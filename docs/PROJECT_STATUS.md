@@ -1,5 +1,13 @@
 # Project status
 
+## Current beta.4 gameplay and beginner instructions — 2026-11-28
+
+The operator reports substantially better performance around 20 FPS and delayed texture loading. The exact a245251 application closed normally after about 4m41s. Audit 006 records nine non-sparse intervals 15.3–25.5 FPS/median 20.9, variable drawing workload, two excluded two-draw transitions, texture time-limit/backlog evidence and a distinct missing external BCPack-table configuration. An existing private table file passed four explicit decoder/table-consistency cases after the unconfigured parser case failed; no table is redistributed. Gameplay with that configuration, complete textures, sustained 30 FPS, a controlled speedup and prolonged stability remain unverified.
+
+Standalone no-argument execution reproduces help/exit code 2, consistent with testers reporting that the EXE opens and closes. English/Spanish quick-start guides show the full ZIP layout, separate original game directory, PowerShell 7/AMD SDK/table-file setup and the exact folder to enter. Release-page guidance is already updated without altering assets/hashes. A visible no-argument guide in a future binary is pending; no such change is claimed in beta.4. [Audit 006](reports/GAMEPLAY_AUDIT_006.md), [Spanish setup](QUICK_START.es.md), [English setup](QUICK_START.en.md).
+
+Prior main PR #11 postmerge run 46174310122 completed successful validate and separate 0016 Spanish/English notification requests. This update remains documentation only; the experimental runtime is not promoted to main. Official Discord documentation confirms optional local Rich Presence is feasible; the maintainer's future rule awaits a public application ID and implementation, and current binaries have no presence integration.
+
 ## Beta.4 application landing update — 2026-11-28
 
 Main documentation points to the compiled experimental beta.4 from exact clean source `a245251ca9823c50ac927db208227cd18181e339`, SHA-256 `5523750540c5f63da826407085163b51e958993eb2d536c060b605a4af885986`. PR #10 merged into the experimental branch as `2228176`. Both proposal checks passed; actual optimized build/probes/embedded-icon verification and bounded preparation completed. Nine native size/image cases passed on AMD and WARP; application-source validation passed 85 selected Rust/twelve launcher cases, nine omissions. These counts are not main's older-runtime test coverage. Main's runtime remains unchanged.
