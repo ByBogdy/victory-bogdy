@@ -1,5 +1,11 @@
 # Project status
 
+## Beta.7 released and played — 2026-11-28
+
+[v0.2.0-beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) is built from signed source `4cc8ccb` (executable SHA-256 `c85b30b9f53d8da6ec4df5b957867d302d51a6fd0bf7f990a795019221151079`). The operator reports much better, non-glitching textures and prefers it to every earlier beta; overall image quality is not yet full. In-world about 19–20 base FPS at typical load, 14–18 in heavy areas; normal exit. A private Series X 1080p→1440p experiment looked better at similar FPS for the same load and ran about 20 minutes without a crash. Forest texture flicker remains and is shown not to come from texture uploads. See [audit 011](reports/GAMEPLAY_AUDIT_011.md).
+
+Next: an official 1440p launcher option, the forest flicker, and CPU submission work for more real FPS, without lowering quality.
+
 ## Beta.7 AMD source candidate — 2026-11-28
 
 Beta.7 groups texture, shader, CPU-wait and security corrections, each with a regression that fails before and passes after (or a characterization test that passes on old and new code), an independent correctness review and a security review. Details: [audit 010](reports/AUDIT_010_BETA7_SOURCE.md).
