@@ -1,5 +1,11 @@
 # Source provenance and credits
 
+## AMD generation comparison iteration
+
+Title-window selection adapts trustno1-coder/VIctory-NVIDIA `3f054e46778d4348b312f9aef02c4772f15007d0` (host.rs/lifecycle.rs). Alias-source ownership adapts `74d6f2408bd9f0a6b99fb72b6583623f95e7e5d9`, preserving CwWwWwW/fxceless PR #1336 and CuteBooty/victory-8gb credits, across resource/object/draw/external/texture-ahead call sites. Bogdy adds overflow/concurrency checks and an explicitly executed GPU lifetime test without a silent unavailable-host pass. Optional DXGI presentation adapts the host.rs portion of NVIDIA `8fc22547c81a0ae6e2e9d0669f776854016fb8a1`; it remains opt-in here. No unrelated frontend, shader or mod paths are imported.
+
+Generation callback layout follows official AMD SDK `7539ae8b6568ad29ed78a753404351daf3b5cca7`, Kits/FidelityFX/framegeneration/include/ffx_framegeneration.h. New recording counters measure accepted SDK command recording, not displayed frames. CLI/launcher comparison controls, direct output drain tests and honest base-rate labels are original Bogdy changes. The direct-recording experiment selects existing attributed core paths and retains asynchronous submission for native generation. These references do not establish an AMD FPS gain.
+
 ## AMD PC FSR experiment
 
 The optional native PC upscaler in runtime/crates/victory-gpu/src/streamline/pc_fsr.rs uses the API layouts/context approach reviewed in DexNom/VIctory 4ad869278a348826516e9c3255ff3fd5a947c7c7 modules/fidelityfx.rs and AMD SDK v2.4.0 headers. It runs on the existing attributed NVIDIA ordered host-list/resource/temporal-input bridge; it does not transplant a second renderer. Analytical-provider selection adapts eikkapine/victory-amd def438032d5ca49969d8f6fbac5c89ddc4080104 framegen.rs, GPL-3.0. Original provider validation, resource checks, retained resized-context lifetime, CLI/profile/installer and tests are documented in AMD_FSR_EXPERIMENT.md. AMD DLLs remain external and subject to their separate license; they are fetched only from official commit 7539ae8b6568ad29ed78a753404351daf3b5cca7 with pinned identity and signature checks. Other surveyed forks are credited in that report; no unrelated binary/mod path is imported.

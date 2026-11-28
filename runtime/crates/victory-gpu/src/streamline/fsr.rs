@@ -248,6 +248,44 @@ struct ConfigureFrameGeneration {
     frame_id: u64,
 }
 
+/// SDK 2.4.0 ffxDispatchDescFrameGeneration. Count callback work, never
+/// infer displayed/generated FPS from an enabled configuration bit.
+#[repr(C)]
+struct GenerateDescription {
+    header: Header,
+    command_list: *mut c_void,
+    present_color: Resource,
+    outputs: [Resource; 4],
+    requested_frames: u32,
+    reset: bool,
+    transfer_function: u32,
+    luminance: [f32; 2],
+    generation_rect: Rect,
+    frame_id: u64,
+}
+
+struct GenerationTelemetry([AtomicU64; 6]);
+impl GenerationTelemetry {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 6])
+    }
+    fn record(&self, code: u32, requested: u32, reset: bool, micros: u64) {
+        self.0[0].fetch_add(1, Relaxed);
+        if code == OK {
+            self.0[1].fetch_add(1, Relaxed);
+            self.0[2].fetch_add(u64::from(requested), Relaxed);
+        } else {
+            self.0[4].fetch_add(1, Relaxed);
+        }
+        self.0[3].fetch_add(u64::from(reset), Relaxed);
+        self.0[5].fetch_add(micros, Relaxed);
+    }
+    fn take(&self) -> [u64; 6] {
+        std::array::from_fn(|i| self.0[i].swap(0, Relaxed))
+    }
+}
+static GENERATION: GenerationTelemetry = GenerationTelemetry::new();
+
 #[repr(C)]
 struct PrepareV2 {
     header: Header,
@@ -502,9 +540,14 @@ pub(crate) fn live_swap_chain() -> bool {
     SWAP_CHAIN.load(Acquire)
 }
 
-/// Frames shown for each one rendered: 2 while frame generation runs.
+/// No independent FSR display counter is available. Keep base FPS intact;
+/// callback recording counters are reported separately, without multiplying.
 pub(crate) fn shown_per_frame() -> Option<u32> {
-    (SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)).then_some(2)
+    SWAP_CHAIN.load(Relaxed).then_some(1)
+}
+
+pub(crate) fn enabled() -> bool {
+    SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)
 }
 
 /// Our swap chain, made by FidelityFX for `hwnd` on `queue` (the frame
@@ -636,9 +679,47 @@ fn retire(ffx: &Ffx, live: &mut Live) -> bool {
 
 unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
     let Some(ffx) = FFX.get() else { return 1 };
+    if params.is_null() || user.is_null() {
+        GENERATION.record(1, 0, false, 0);
+        return 1;
+    }
+    // SAFETY: SDK-owned callback descriptor; only decode the pinned type.
+    let header = unsafe { &*params };
+    if header.kind != 0x0002_0003 {
+        GENERATION.record(1, 0, false, 0);
+        once!(
+            warn,
+            kind = header.kind,
+            "FSR generation callback has an unsupported description"
+        );
+        return 1;
+    }
+    // SAFETY: this callback/type uses the SDK 2.4.0 layout above.
+    let description = unsafe { &*params.cast::<GenerateDescription>() };
+    let requested = description.requested_frames;
+    let reset = description.reset;
+    if requested > 4 {
+        GENERATION.record(1, 0, reset, 0);
+        once!(
+            warn,
+            requested,
+            "FSR generation callback exceeds the SDK output-array bound"
+        );
+        return 1;
+    }
+    let began = std::time::Instant::now();
     // SAFETY: `user` is the boxed frame generation context the configuration
     // named; `params` the swap chain's dispatch description.
-    unsafe { (ffx.dispatch)(user.cast(), params) }
+    let code = unsafe { (ffx.dispatch)(user.cast(), params) };
+    GENERATION.record(code, requested, reset, began.elapsed().as_micros() as u64);
+    if code != OK {
+        once!(
+            warn,
+            code,
+            "AMD FSR generation dispatch failed; enabled presents alone do not prove generated work"
+        );
+    }
+    code
 }
 
 /// Into `list` (the last list before our Present, on the same queue): with a
@@ -1050,6 +1131,10 @@ pub(crate) fn line_counts() -> Option<(u64, u64, u64, u64)> {
     static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let due = LINES.fetch_add(1, Relaxed) % 10 == 9;
     (SWAP_CHAIN.load(Relaxed) && due).then(|| {
+        let [calls, accepted, requested, resets, failed, micros] = GENERATION.take();
+        tracing::info!(calls, accepted, requested_outputs = requested, resets, failed,
+            cpu_recording_ms = micros as f64 / 1000.0,
+            "AMD FSR generation callback work; outputs requested by accepted dispatches, not measured displayed frames");
         (
             PRESENTS_ON.swap(0, Relaxed),
             PRESENTS_OFF.swap(0, Relaxed),
@@ -1084,12 +1169,44 @@ mod tests {
             136
         );
         assert_eq!(size_of::<ConfigureFrameGeneration>(), 144);
+        assert_eq!(size_of::<GenerateDescription>(), 312);
+        assert_eq!(
+            std::mem::offset_of!(GenerateDescription, requested_frames),
+            264
+        );
+        assert_eq!(std::mem::offset_of!(GenerateDescription, frame_id), 304);
         assert_eq!(std::mem::offset_of!(PrepareV2, command_list), 32);
         assert_eq!(std::mem::offset_of!(PrepareV2, frame_time_delta), 64);
         assert_eq!(std::mem::offset_of!(PrepareV2, camera_near), 72);
         assert_eq!(std::mem::offset_of!(PrepareV2, depth), 88);
         assert_eq!(std::mem::offset_of!(PrepareV2, camera_position), 184);
         assert_eq!(size_of::<PrepareV2>(), 232);
+    }
+
+    #[test]
+    fn generation_telemetry_counts_only_accepted_output_requests() {
+        let meter = GenerationTelemetry::new();
+        meter.record(OK, 1, false, 10);
+        meter.record(1, 1, false, 20);
+        meter.record(OK, 0, true, 30);
+        assert_eq!(meter.take(), [3, 2, 1, 1, 1, 60]);
+        assert_eq!(meter.take(), [0; 6]);
+    }
+
+    #[test]
+    fn generation_telemetry_keeps_concurrent_callbacks() {
+        let meter = GenerationTelemetry::new();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let meter = &meter;
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        meter.record(OK, 1, false, 1);
+                    }
+                });
+            }
+        });
+        assert_eq!(meter.take(), [4000, 4000, 4000, 0, 0, 4000]);
     }
 
     fn facts(

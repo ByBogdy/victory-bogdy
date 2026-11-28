@@ -17,6 +17,10 @@ try {
     @'
 param([string]$Verb,[string]$Image)
 if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'fail.marker')) { exit 7 }
+if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'flood.marker')) {
+    [Console]::Out.Write(('o'*131072))
+    [Console]::Error.Write(('e'*131072))
+}
 [ordered]@{
     Verb=$Verb
     Image=$Image
@@ -75,7 +79,23 @@ exit 0
     $rejected=$false
     try { & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $fgLog -SkipPreparation -FsrFrameGeneration -FidelityFxDirectory (Join-Path $scratch 'absent-sdk') } catch { $rejected=$_.Exception.Message -like '*SDK is missing*' }
     Assert ($rejected -and $env:VICTORY_TEST_SENTINEL -eq 'keep') 'Missing SDK was not rejected before runtime execution.'
-    Write-Output 'LAUNCHER_TESTS: 7 cases passed; synthetic runtime only, no title or DLL execution.'
+    [IO.File]::WriteAllText((Join-Path $scratch 'flood.marker'),'exercise both pipes beyond their buffers')
+    $directLog=Join-Path $scratch 'direct'
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $directLog -SkipPreparation -FsrFrameGeneration -FidelityFxDirectory $sdk -NoConsole -FrameGenerationStartOff -TextureRoomPercent 80 -RecordingMode direct -AllowTearing
+    $direct=Get-ChildItem -LiteralPath $directLog -Filter '*.launch.json'|Get-Content -Raw|ConvertFrom-Json
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw|ConvertFrom-Json
+    Assert ($direct.OutputMode -eq 'direct-files' -and $direct.ExitCode -eq 0 -and $direct.FrameGenerationStartOff -and $direct.TextureRoomPercent -eq 80 -and $direct.RecordingMode -eq 'direct' -and $direct.AllowTearingRequested) 'Direct-file launch metadata lost comparison settings.'
+    foreach($flag in @('--framegen-start-off','--texture-room-percent','--recording-mode','--allow-tearing')){Assert ($flag -in $observed.Arguments) 'Comparison argument did not reach the child.'}
+    Assert ((Get-Item -LiteralPath $direct.RuntimeStderrLog).Length -ge 131072 -and (Get-Item -LiteralPath $direct.RuntimeStdoutLog).Length -ge 131072) 'Direct capture did not drain both full pipes.'
+    Assert ($env:VICTORY_TEST_SENTINEL -eq 'keep' -and !$observed.Sentinel) 'Direct launch leaked inherited environment.'
+    [IO.File]::WriteAllText((Join-Path $scratch 'fail.marker'),'fail')
+    $rejected=$false
+    try{& $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'direct-fail') -InspectOnly -NoConsole -TextureNoWait}catch{$rejected=$_.Exception.Message -like '*code 7*'}
+    Assert ($rejected -and $env:VICTORY_TEXTURE_NO_WAIT -eq 'inherited' -and $env:VICTORY_TEST_SENTINEL -eq 'keep') 'Direct child failure lost exit code or environment restoration.'
+    $rejected=$false
+    try{& $launcher -Executable $runtime -GameDirectory $scratch -SkipPreparation -FrameGenerationStartOff}catch{$rejected=$_.Exception.Message -like '*requires FsrFrameGeneration*'}
+    Assert $rejected 'Start-off without generation-ready was accepted.'
+    Write-Output 'LAUNCHER_TESTS: 10 cases passed; synthetic runtime only, no title or DLL execution.'
 } finally {
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
     $resolved=[IO.Path]::GetFullPath($scratch)

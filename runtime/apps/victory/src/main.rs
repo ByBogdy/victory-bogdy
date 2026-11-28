@@ -126,6 +126,18 @@ enum Command {
         fidelityfx_dir: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = FsrQuality::Quality)]
         fsr_quality: FsrQuality,
+        /// Keep the generation swapchain ready but start with generation off (F1 enables it).
+        #[arg(long, requires = "fsr_framegen")]
+        framegen_start_off: bool,
+        /// Explicitly match the texture budget across comparison runs.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(50..=97))]
+        texture_room_percent: Option<u32>,
+        /// Experimental CPU recording/submission path; profile preserves the tested setting.
+        #[arg(long, value_enum, default_value_t = RecordingMode::Profile)]
+        recording_mode: RecordingMode,
+        /// Request DXGI immediate presentation if supported, with refusal fallback.
+        #[arg(long)]
+        allow_tearing: bool,
         #[arg(last = true)]
         title_args: Vec<String>,
     },
@@ -145,6 +157,24 @@ enum Command {
 enum PerformanceProfile {
     Baseline,
     Portable,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RecordingMode {
+    Profile,
+    Direct,
+}
+impl RecordingMode {
+    fn settings(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Profile => &[],
+            Self::Direct => &[
+                ("VICTORY_THIN", "0"),
+                ("VICTORY_ASYNC_SUBMIT", "1"),
+                ("VICTORY_JOIN_PARTS", "0"),
+            ],
+        }
+    }
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum FsrQuality {
@@ -254,6 +284,10 @@ fn main() -> Result<()> {
             fsr_upscale,
             fidelityfx_dir,
             fsr_quality,
+            framegen_start_off,
+            texture_room_percent,
+            recording_mode,
+            allow_tearing,
             title_args,
         } => {
             #[cfg(windows)]
@@ -265,6 +299,10 @@ fn main() -> Result<()> {
                     std::env::set_var("VICTORY_DLSS", "0");
                     std::env::set_var("VICTORY_FRAMEGEN", "0");
                     std::env::set_var("VICTORY_FSR_FRAMEGEN", if fsr_framegen { "1" } else { "0" });
+                    std::env::set_var("VICTORY_TEARING", if allow_tearing { "1" } else { "0" });
+                    for (key, value) in recording_mode.settings() {
+                        std::env::set_var(key, value);
+                    }
                     if fsr_framegen || fsr_upscale {
                         let dir = fidelityfx_dir
                             .as_ref()
@@ -275,18 +313,31 @@ fn main() -> Result<()> {
                         std::env::set_var("VICTORY_DLSS_MODE", fsr_quality.name());
                         std::env::set_var(
                             "VICTORY_FRAMEGEN_X",
-                            if fsr_framegen { "2" } else { "0" },
+                            if fsr_framegen && !framegen_start_off {
+                                "2"
+                            } else {
+                                "0"
+                            },
                         );
                         std::env::set_var(
                             "VICTORY_TEXTURE_ROOM_PERCENT",
                             if fsr_framegen { "80" } else { "90" },
                         );
                     }
+                    if let Some(percent) = texture_room_percent {
+                        std::env::set_var("VICTORY_TEXTURE_ROOM_PERCENT", percent.to_string());
+                    }
                 }
                 victory_hle::runtime::set_title_args(title_args);
             }
             #[cfg(not(windows))]
-            let _ = title_args;
+            let _ = (
+                title_args,
+                framegen_start_off,
+                texture_room_percent,
+                recording_mode,
+                allow_tearing,
+            );
             run::run(&exe, unimplemented, strict, execute, console)
         }
         Command::FrameStats { file } => bogdy_stats::run(&file),
@@ -377,6 +428,64 @@ mod tests {
                 ..
             }
         ));
+    }
+    #[test]
+    fn amd_fsr_cli_comparison_controls_require_valid_combinations() {
+        assert!(
+            Cli::try_parse_from([
+                "victory-amd",
+                "run",
+                "synthetic.exe",
+                "--framegen-start-off"
+            ])
+            .is_err()
+        );
+        for percent in ["0", "49", "98", "101"] {
+            assert!(
+                Cli::try_parse_from([
+                    "victory-amd",
+                    "run",
+                    "synthetic.exe",
+                    "--texture-room-percent",
+                    percent
+                ])
+                .is_err()
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "victory-amd",
+            "run",
+            "synthetic.exe",
+            "--fsr-framegen",
+            "--fidelityfx-dir",
+            "sdk",
+            "--framegen-start-off",
+            "--texture-room-percent",
+            "80",
+            "--recording-mode",
+            "direct",
+            "--allow-tearing",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Run {
+                framegen_start_off: true,
+                texture_room_percent: Some(80),
+                recording_mode: RecordingMode::Direct,
+                allow_tearing: true,
+                ..
+            }
+        ));
+        assert!(RecordingMode::Profile.settings().is_empty());
+        assert_eq!(
+            RecordingMode::Direct.settings(),
+            &[
+                ("VICTORY_THIN", "0"),
+                ("VICTORY_ASYNC_SUBMIT", "1"),
+                ("VICTORY_JOIN_PARTS", "0")
+            ]
+        );
     }
     #[test]
     fn preparation_worker_budget_rejects_zero_and_excessive_counts() {

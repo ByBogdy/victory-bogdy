@@ -1,5 +1,13 @@
 # Changelog
 
+## AMD generation comparison experiment — 2026-11-28
+
+- Ported reviewed title-window selection and alias-source lifetime fixes, including native FSR inputs; added atomic/concurrent and real GPU lifetime checks.
+- Added actual generation callback recording/failure counters and removed nominal doubled FSR FPS from the visible rate labels.
+- Added explicit texture budget/start-off controls, optional direct recording and supported immediate presentation with fallback, preserving baseline settings.
+- Added optional direct-file runtime logging and ten launcher cases, including full output pipes and failure/environment restoration.
+- Validation: 80 selected Rust cases plus a separate passed GPU regression; nine format omissions. New gameplay gains and independent generated presentation rate remain unverified.
+
 ## Gameplay audit and continuation checkpoint — 2026-11-28
 
 - Recorded operator-reported 15–16 FPS gameplay, a one-minute diagnostic capture and active native FSR/generation bridge evidence, with explicit rendering/presentation limits.
