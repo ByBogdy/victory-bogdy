@@ -1,5 +1,13 @@
 # Verified test record
 
+## 2026-11-28 — AMD comparison source validation
+
+Working basis work/amd-generation-next over 5b67b9, with focused correctness checkpoint 2b53dcd. Required validation passed privacy/parser/fmt/check/clippy, 80 selected Rust cases and ten synthetic launcher cases; nine explicit format omissions. Added coverage includes four title-window choices, reference zero/overflow/concurrent balance, pinned SDK generation descriptor layout and concurrent recording telemetry, plus CLI comparison prerequisites/ranges. Direct-file launch tests fill both pipes beyond their buffers and check exit/error metadata and inherited-environment restoration. An initial helper leaked asynchronous VoidTaskResult objects into its return value; the synthetic case caught it and explicit suppression fixed it before success.
+
+Separately executed `cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib an_alias_source_is_held_after_the_title_releases_it -- --ignored --test-threads=1`: one actual D3D12 GPU case passed, host availability required. It proves the alias source remains alive after the title releases it and is freed after the held reference drops. The explicitly ignored hardware test is not silently counted as hosted-CI execution.
+
+This checks source/contracts and GPU resource lifetime, not a new gameplay benchmark. Generation callback counts are successful SDK recording requests, not independently measured presented frames. Optimized exact-artifact and scene results remain separate. The previous operator-tested executable/cache remain intact.
+
 ## 2026-11-28 — first gameplay/active-FSR observation, audit 003
 
 Same clean released artifact `1cf15caa4c8e738b94e16c0395d5334eb1d84196`, hash `c73c6bd9795c6bfa85e507692d6444ebd6dc317ffb821da771b0cf0f82825f64`; Series S/portable/native FSR quality/generation requested. The operator reports constant 15–16 FPS in gameplay. A read-only 60-second monitor ran 60.340 seconds and collected 45 process samples; eleven approximately five-second runtime FPS summaries within the timestamp span ranged 13.0–15.2, median 14.4. These are interval-summary statistics, not raw frame percentiles. The exact scene/camera was not observed and FG toggled briefly during the window.

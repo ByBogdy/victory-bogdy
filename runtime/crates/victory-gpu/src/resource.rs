@@ -1491,6 +1491,25 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Owned alias source, following CwWwWwW/fxceless PR #1336 and
+/// VIctory-NVIDIA 74d6f24 (GPL-3.0). The copy retains this until recorded.
+#[cfg(windows)]
+pub(crate) struct Held(This);
+
+#[cfg(windows)]
+impl Held {
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        crate::object::release_boxed::<Resource>(self.0);
+    }
+}
+
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
@@ -1520,7 +1539,23 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
 #[cfg(windows)]
-pub(crate) fn alias_of(this: This) -> Option<This> {
+pub(crate) fn alias_of(this: This) -> Option<Held> {
+    // Pin under TARGETS_AT: releasing the title's final reference afterward
+    // must not free the source before the caller records its alias copy.
+    alias_with(this, |other| {
+        crate::object::add_ref_alive(other).then(|| Held(other))
+    })
+    .flatten()
+}
+
+/// Lookup-only callers must not acquire/drop an owning alias reference.
+#[cfg(windows)]
+pub(crate) fn is_aliased(this: This) -> bool {
+    alias_with(this, |_| ()).is_some()
+}
+
+#[cfg(windows)]
+fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1581,7 +1616,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             );
         }
     }
-    same.then_some(other)
+    same.then(|| found(other))
 }
 
 /// Says (once per kind of pair, at most 64 lines) that the texture the
@@ -1747,7 +1782,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -5469,5 +5504,57 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(
             more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed)
         );
+    }
+
+    /// Adapted from NVIDIA 74d6f24 / CwWwWwW PR #1336. Explicit GPU test:
+    /// no silent success if the host is unavailable.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an available D3D12 GPU; run explicitly with --ignored"]
+    fn an_alias_source_is_held_after_the_title_releases_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::host::host().expect("GPU alias-lifetime test needs a D3D12 host");
+        let null = std::ptr::null();
+        let mut source = null;
+        let mut view = null;
+        let source_desc = ResourceDesc {
+            flags: 4,
+            ..texture(4, 4, 42, 1)
+        };
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &source_desc,
+                0,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut source
+            ),
+            S_OK
+        );
+        assert_eq!(
+            create_at_address(
+                null,
+                resource(source).data() as u64,
+                &texture(4, 4, 67, 1),
+                0,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut view
+            ),
+            S_OK
+        );
+        resource(view).host.placed.store(true, Relaxed);
+        assert!(is_aliased(view));
+        let held = alias_of(view).expect("an owned alias source");
+        assert_eq!(held.get(), source);
+        resource_release(source);
+        assert!(host_resource(held.get()).is_some());
+        assert!(textures().contains(&(source as usize)));
+        drop(held);
+        assert!(!textures().contains(&(source as usize)));
+        resource_release(view);
     }
 }

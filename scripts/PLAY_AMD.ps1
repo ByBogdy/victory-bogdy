@@ -6,9 +6,44 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     [ValidateSet('baseline','portable')][string]$PerformanceProfile='baseline',
     [switch]$FsrUpscale, [switch]$FsrFrameGeneration,
     [ValidateSet('quality','balanced','performance')][string]$FsrQuality='quality',
-    [string]$FidelityFxDirectory)
+    [string]$FidelityFxDirectory,
+    [switch]$FrameGenerationStartOff,
+    [ValidateRange(50,97)][Nullable[int]]$TextureRoomPercent,
+    [ValidateSet('profile','direct')][string]$RecordingMode='profile',
+    [switch]$AllowTearing, [switch]$NoConsole)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($FrameGenerationStartOff -and !$FsrFrameGeneration) { throw 'FrameGenerationStartOff requires FsrFrameGeneration.' }
+
+function Invoke-DirectRuntime([string]$Program,[string[]]$RuntimeArguments,[string]$StderrLog) {
+    $start=[Diagnostics.ProcessStartInfo]::new($Program)
+    $start.UseShellExecute=$false
+    $start.CreateNoWindow=$true
+    $start.RedirectStandardOutput=$true
+    $start.RedirectStandardError=$true
+    # Preserve script-executable support used by tools and synthetic fixtures.
+    if ([IO.Path]::GetExtension($Program) -eq '.ps1') {
+        $start.FileName=(Get-Command pwsh -ErrorAction Stop).Source
+        foreach($arg in @('-NoProfile','-File',$Program)){$start.ArgumentList.Add($arg)}
+    }
+    foreach($arg in $RuntimeArguments){$start.ArgumentList.Add($arg)}
+    $stdout=$null;$stderr=$null;$process=$null
+    try {
+        $stdout=[IO.File]::Open($StderrLog+'.stdout.log',[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::ReadWrite)
+        $stderr=[IO.File]::Open($StderrLog,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::ReadWrite)
+        $process=[Diagnostics.Process]::Start($start)
+        $outTask=$process.StandardOutput.BaseStream.CopyToAsync($stdout)
+        $errTask=$process.StandardError.BaseStream.CopyToAsync($stderr)
+        while(!$process.WaitForExit(1000)) {
+            if($outTask.IsFaulted -or $errTask.IsFaulted){throw 'Runtime output capture failed.'}
+        }
+        $null=$outTask.GetAwaiter().GetResult();$null=$errTask.GetAwaiter().GetResult()
+        return $process.ExitCode
+    } finally {
+        if($process){if(!$process.HasExited){$process.Kill($true);$process.WaitForExit()};$process.Dispose()}
+        if($stdout){$stdout.Dispose()};if($stderr){$stderr.Dispose()}
+    }
+}
 $root = Split-Path $PSScriptRoot -Parent
 if ([string]::IsNullOrWhiteSpace($GameDirectory)) { $GameDirectory = $env:VICTORY_GAME_DIR }
 if ([string]::IsNullOrWhiteSpace($GameDirectory)) { $GameDirectory = Read-Host 'Folder containing your authorized local game installation' }
@@ -72,6 +107,12 @@ try {
         FsrUpscaleRequested=[bool]($FsrUpscale -or $FsrFrameGeneration)
         FsrFrameGenerationRequested=[bool]$FsrFrameGeneration
         FsrQuality=$FsrQuality
+        FrameGenerationStartOff=[bool]$FrameGenerationStartOff
+        TextureRoomPercent=$TextureRoomPercent
+        RecordingMode=$RecordingMode;AllowTearingRequested=[bool]$AllowTearing
+        OutputMode=$(if($NoConsole){'direct-files'}else{'console-tee'})
+        RuntimeStderrLog=$log
+        RuntimeStdoutLog=$(if($NoConsole){$log+'.stdout.log'}else{$log})
         LauncherOverrides=$(if ($TextureNoWait) { @{VICTORY_TEXTURE_NO_WAIT='1'} } else { @{} })
         Notes='Private launch metadata. Requests are not proof of feature activation. Correlate runtime provider and presentation counters; no FPS inferred.'
     }
@@ -79,17 +120,26 @@ try {
     Write-Host ('Texture refresh: ' + $(if ($TextureNoWait) { 'nonblocking experiment' } else { 'baseline' }))
     Write-Host 'Experimental runtime. Stable gameplay, FSR and 30 real FPS have not been verified.'
     Write-Host 'Licensing is not granted automatically. Required external codec tables are not included.'
-    if ($InspectOnly) { & $Executable inspect $image 2>&1 | Tee-Object -FilePath $log }
+    if ($InspectOnly) {
+        if($NoConsole){$result=Invoke-DirectRuntime $Executable @('inspect',$image) $log}
+        else { & $Executable inspect $image 2>&1 | Tee-Object -FilePath $log; $result=$LASTEXITCODE }
+    }
     else {
         $runArgs = @('run',$image,'--execute','--console',$Console)
         if ($PerformanceProfile -eq 'portable') { $runArgs += @('--performance-profile','portable') }
+        if ($RecordingMode -ne 'profile') { $runArgs += @('--recording-mode',$RecordingMode) }
+        if ($AllowTearing) { $runArgs += '--allow-tearing' }
+        if ($null -ne $TextureRoomPercent) { $runArgs += @('--texture-room-percent',[string]$TextureRoomPercent) }
+        if ($FrameGenerationStartOff) { $runArgs += '--framegen-start-off' }
         if ($FsrUpscale -or $FsrFrameGeneration) {
             $runArgs += @('--fidelityfx-dir',$FidelityFxDirectory,'--fsr-quality',$FsrQuality)
             if ($FsrFrameGeneration) { $runArgs += '--fsr-framegen' } else { $runArgs += '--fsr-upscale' }
         }
-        & $Executable @runArgs 2>&1 | Tee-Object -FilePath $log
+        if($NoConsole){$result=Invoke-DirectRuntime $Executable $runArgs $log}
+        else { & $Executable @runArgs 2>&1 | Tee-Object -FilePath $log; $result=$LASTEXITCODE }
     }
-    $result = $LASTEXITCODE
+    $capture['EndedUtc']=[DateTime]::UtcNow.ToString('o');$capture['ExitCode']=$result
+    $capture | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ($log + '.launch.json') -Encoding utf8
     Write-Host "Private log: $log"
     Write-Host 'Do not upload this raw log without removing private and proprietary details.'
     if ($result -ne 0) { throw "Runtime exited with code $result. Inspect the private log." }

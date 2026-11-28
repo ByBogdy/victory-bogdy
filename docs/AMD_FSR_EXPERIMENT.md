@@ -10,6 +10,8 @@ The inherited NVIDIA bridge deliberately refuses FSR frame generation without DL
 
 ## Implementation and limits
 
+- The next comparison iteration adds `-NoConsole`, `-FrameGenerationStartOff`, explicit `-TextureRoomPercent 80`, `-RecordingMode direct` and `-AllowTearing`; see [beta.2 instructions](releases/v0.2.0-beta.2.md). Baseline recording/presentation settings remain available; the direct/tearing paths are separate experiments with unverified gameplay benefit.
+- Generation callback telemetry distinguishes accepted/failed SDK command recording, requested outputs and resets. Visible FSR rates remain base FPS; physical generated/display rate is unmeasured. The nominal multiplied labels described in historical audit 003 belong to beta.1.
 - Default baseline behavior and the original executable/launchers remain available.
 - `--performance-profile portable` opts into the pinned NVIDIA launcher's portable copy/submission/texture settings, including joined submissions/copies, GPU-side steps, prelude uploads, nonblocking refresh and a 16 ms staging budget without catch-up. No proprietary mod, DLSS provider, or shader-hash pass omission is enabled. This is a profile experiment, not proof of an individual setting's benefit.
 - `run --fsr-upscale --fidelityfx-dir SDK` selects PC FSR without interpolation; `--fsr-framegen` additionally requests 2x interpolation. Quality, balanced and performance ratios are selectable with `--fsr-quality`.

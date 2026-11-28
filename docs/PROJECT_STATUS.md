@@ -1,5 +1,13 @@
 # Project status
 
+## Current AMD comparison build work — 2026-11-28
+
+The tested beta 1cf15ca and its warmed cache are preserved. A new source iteration integrates reviewed title-window and alias-copy lifetime fixes, adds accepted/failed AMD generation callback counters, and keeps visible FSR FPS as the base rate rather than nominal multiplication. It exposes equal texture-budget and generation-start-off controls, opt-in direct recording/asynchronous submission and supported immediate presentation with refusal fallback. Public -NoConsole drains both runtime streams directly to private files. Details/instructions: [beta.2 notes](releases/v0.2.0-beta.2.md).
+
+Required local validation passed 80 selected Rust cases and ten synthetic launcher cases, nine explicit format omissions. A separately requested real D3D12 alias-source lifetime regression passed on Radeon. Final clean optimized build, exact-artifact SDK/inspection/binding checks and signed-source CI are separate pending gates at this source checkpoint. No new gameplay FPS gain, physical display doubling or image-completeness claim is made. All seven upstream heads were rechecked and unchanged since audit 003; this iteration selectively ports already-reviewed fixes, not an automatic wholesale update.
+
+Next: publish the checked source through signed PR/CI, build/probe a clean traceable beta.2, then compare the same real scene with generation off/on and separately with recording/presentation experiments. Keep the old executable path/cache intact and do not run preparation/builds while benchmarking.
+
 ## Current gameplay audit and handoff — 2026-11-28
 
 The operator reports 15–16 FPS constant in gameplay with the unchanged beta executable from clean source `1cf15ca`. A one-minute diagnostic capture contains eleven base-FPS interval summaries at 13.0–15.2 FPS, median 14.4; the scene/camera and image correctness were not independently observed. The native PC FSR path recorded actual upscale work and generation-enabled presents, with zero failed prepare calls in five inspected summary intervals. The displayed FSR multiplier remains nominal, so neither doubled display throughput nor 30 real FPS is verified. The operator closed the game; exit code 0. See [gameplay audit 003](reports/GAMEPLAY_AUDIT_003.md) for timings, memory, omissions, toggles and limitations.

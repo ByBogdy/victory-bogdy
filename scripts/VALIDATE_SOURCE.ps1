@@ -70,6 +70,11 @@ try {
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory --bin victory-amd amd_fsr_cli
         if ($LASTEXITCODE -ne 0) { throw 'AMD profile/FSR command validation failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib streamline -- --test-threads=1
+        if ($LASTEXITCODE -ne 0) { throw 'Streamline/FSR regression tests failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib title_window_tests -- --test-threads=1
+        if ($LASTEXITCODE -ne 0) { throw 'Title-window selection regression tests failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib alias_reference -- --test-threads=1
+        if ($LASTEXITCODE -ne 0) { throw 'Alias lifetime reference regression tests failed.' }
         if ($LASTEXITCODE -ne 0) { throw 'Upscaling/FG layouts and input-contract tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib pipeline::known
         if ($LASTEXITCODE -ne 0) { throw 'Recorded pipeline state/partial-write regression tests failed.' }

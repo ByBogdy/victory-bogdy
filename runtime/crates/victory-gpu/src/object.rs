@@ -71,6 +71,18 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// A reference more to `this` only while it still has one: `false` if it is
+/// being released (its count reached 0). From CuteBooty/victory-8gb (after
+/// fxceless, victory-fork d4a528ba), for [`crate::resource::alias_of`].
+pub(crate) fn add_ref_alive(this: This) -> bool {
+    // SAFETY: `this` is one of our objects, not freed yet.
+    let refs = &unsafe { &*this }.refs;
+    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        if n == 0 { None } else { n.checked_add(1) }
+    })
+    .is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
@@ -381,6 +393,43 @@ pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alias_reference_does_not_resurrect_or_wrap() {
+        static TABLE: Table<0> = Table([]);
+        let object = Object::new(&TABLE);
+        let this = &raw const object;
+        assert!(!add_ref_alive(this));
+        object.refs.store(1, Ordering::Relaxed);
+        assert!(add_ref_alive(this));
+        assert_eq!(release(this), 1);
+        assert_eq!(release(this), 0);
+        assert!(!add_ref_alive(this));
+        object.refs.store(u32::MAX, Ordering::Relaxed);
+        assert!(!add_ref_alive(this));
+        assert_eq!(object.refs.load(Ordering::Relaxed), u32::MAX);
+    }
+
+    #[test]
+    fn alias_reference_is_balanced_across_copying_threads() {
+        static TABLE: Table<0> = Table([]);
+        let object = Object::new(&TABLE);
+        object.refs.store(1, Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let object = &object;
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        assert!(add_ref_alive(object));
+                        release(object);
+                    }
+                });
+            }
+        });
+        assert_eq!(object.refs.load(Ordering::Relaxed), 1);
+        assert_eq!(release(&object), 0);
+        assert!(!add_ref_alive(&object));
+    }
 
     const TAG: Iid = [1; 16];
     const OTHER_TAG: Iid = [2; 16];
