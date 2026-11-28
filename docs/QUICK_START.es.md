@@ -1,10 +1,10 @@
-# Cómo arrancar beta.4, paso a paso
+# Cómo arrancar beta.6, paso a paso
 
 Necesitas Windows x64, PowerShell 7, hardware compatible, tu instalación local autorizada del juego y sus datos externos requeridos. Esta descarga contiene el runtime experimental; no incluye el juego, tablas BCPack ni el SDK de AMD. Funcionar en el PC del autor no garantiza compatibilidad con todos los equipos.
 
 ## 1. Descarga el ZIP completo
 
-[Descargar el ZIP de beta.4](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.4/victory-bogdy-v0.2.0-beta.4-windows-x64-znver2.zip).
+[Descargar el ZIP de beta.6](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.6/victory-bogdy-v0.2.0-beta.6-windows-x64-znver2.zip).
 
 En el ZIP, botón derecho → **Extraer todo**. Usa una carpeta nueva, por ejemplo `C:\VIctory-Bogdy`. Abre la carpeta extraída: debes ver estos archivos juntos:
 
@@ -82,3 +82,7 @@ La primera preparación puede tardar. El lanzador prepara shaders y luego intent
 - Si sigue cerrándose, comparte el **mensaje/código exacto**, CPU, GPU y versión de Windows. Evita publicar logs completos, partidas o rutas personales.
 
 Beta.4 es experimental y está compilada para `znver2`. No se garantiza que arranque o rinda igual en todos los procesadores y gráficas. Los aproximadamente 20 FPS reportados por el autor corresponden a su prueba; siguen pendientes pruebas prolongadas y mejoras de carga/calidad de texturas.
+
+## Discord opcional
+
+Con Discord de escritorio abierto, la partida solicita automáticamente el texto JUGANDO EN PC - GTA 6 BY BOGDY y la imagen logo. No crees bots ni introduzcas tokens: todos usan la aplicación compartida. Discord respeta tus ajustes de actividad y privacidad. [Detalles](DISCORD_RICH_PRESENCE.md).

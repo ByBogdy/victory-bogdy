@@ -4,15 +4,19 @@
 
 Experimental AMD-focused Windows x64 compatibility runtime, with attributed upstream source, traceable application builds and measured results.
 
-## New texture candidate: beta.5
+## New AMD beta.6: textures, shaders and Discord
 
-**[Experimental beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5)** rechecks deferred CPU uploads after a newer host texture write. Required validation passed 89 selected Rust and twelve launcher cases, with nine explicit omissions; optimized build, AMD SDK, no-execute binding and embedded icon checks passed. **Gameplay remains untested.** Keep beta.4 as the preferred reference and compare the same scene/quality with generation OFF. [Audit 007](docs/reports/GAMEPLAY_AUDIT_007.md).
+**[Experimental beta.6 download](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6)**. Preserve beta.4 as the preferred reference: beta.6 still needs gameplay comparison. The texture queue lowers isolated CPU costs (scan −9.45%, mixed updates −87.84%); **these are not measured gameplay FPS gains**. An array-LOD correction repairs a synthetic DXIL validation failure. [Audit 008](docs/reports/GAMEPLAY_AUDIT_008.md).
 
-With external tables configured, beta.4 gave 19.1–20.3 base FPS in twelve final intervals, median 19.95, and a short session ended normally. This is not prolonged stability, complete textures or an isolated speedup. The guide below retains beta.4 as that reference; beta.5 also requires the complete ZIP and the same external dependencies.
+**Optional automatic Rich Presence:** playing with Discord desktop open requests JUGANDO EN PC - GTA 6 BY BOGDY and asset logo. All players share the configured application; no bot/account token or application setup is required. User privacy settings apply. Connection/protocol tests pass; actual title/profile/artwork verification remains pending gameplay. [Behavior and opt-out](docs/DISCORD_RICH_PRESENCE.md).
+
+Application source: **99 selected Rust /12 launcher cases**, eleven explicit omissions, isolated Discord suite and separate native checks. Requested caption/icon and official AMD providers retained. **Prepare shaders with this new executable**, preserving older caches/betas. No 30-real-FPS, complete-texture or flicker/crash-free claim.
+
+Beta.5 closed normally in a short session, with 28 variable-workload intervals 12.5–25.8 base FPS, median 19.45. The operator considers beta.4 steadier. Configured-table beta.4 gave 19.1–20.3 base FPS in twelve final intervals; this is not general stability or an isolated speedup either.
 
 ## Start here: EXE opens and closes?
 
-**[Download the complete beta.4 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.4/victory-bogdy-v0.2.0-beta.4-windows-x64-znver2.zip)** and extract everything into a new folder. Keep `victory-amd.exe`, `build-info.json`, the `.cmd` launchers and `scripts` together. Keep the original game EXE with its complete game installation. Start through `PLAY_AMD_FSR.cmd` and give it the **game folder**, not the EXE filename.
+**[Download the complete beta.6 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.6/victory-bogdy-v0.2.0-beta.6-windows-x64-znver2.zip)** and extract everything into a new folder. Keep `victory-amd.exe`, `build-info.json`, the `.cmd` launchers and `scripts` together. Keep the original game EXE with its complete game installation. Start through `PLAY_AMD_FSR.cmd` and give it the **game folder**, not the EXE filename.
 
 The standalone runtime prints help and exits with code 2 when opened without arguments; this was reproduced on the exact beta.4 binary. PowerShell 7, the external AMD SDK and your authorized external BCPack tables are required for the documented FSR/texture path. **[Follow the illustrated folder layout and five steps](docs/QUICK_START.en.md)** · [Guía en español](docs/QUICK_START.es.md).
 
