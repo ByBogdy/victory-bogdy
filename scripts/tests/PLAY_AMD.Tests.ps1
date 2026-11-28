@@ -1,0 +1,70 @@
+[CmdletBinding()]
+param()
+Set-StrictMode -Version Latest
+$ErrorActionPreference='Stop'
+$launcher=Join-Path (Split-Path $PSScriptRoot -Parent) 'PLAY_AMD.ps1'
+$scratch=Join-Path ([IO.Path]::GetTempPath()) ('victory-launch-test-'+[guid]::NewGuid().ToString('N'))
+$old=@{}
+foreach($key in @('VICTORY_TEXTURE_NO_WAIT','VICTORY_TEST_SENTINEL')) {
+    $old[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
+}
+function Assert([bool]$Condition,[string]$Message) { if(!$Condition){throw $Message} }
+try {
+    New-Item -ItemType Directory -Path $scratch | Out-Null
+    $image=Join-Path $scratch 'game_scarlett_master.exe'
+    [IO.File]::WriteAllText($image,'Synthetic fixture; never loaded.')
+    $runtime=Join-Path $scratch 'mock-runtime.ps1'
+    @'
+param([string]$Verb,[string]$Image)
+if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'fail.marker')) { exit 7 }
+[ordered]@{
+    Verb=$Verb
+    Image=$Image
+    NoWait=[Environment]::GetEnvironmentVariable('VICTORY_TEXTURE_NO_WAIT','Process')
+    Sentinel=[Environment]::GetEnvironmentVariable('VICTORY_TEST_SENTINEL','Process')
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'observed.json')
+exit 0
+'@ | Set-Content -LiteralPath $runtime -Encoding utf8
+    $manifestPath=Join-Path $scratch 'build-info.json'
+    $manifest=@{executable='mock-runtime.ps1';sha256=(Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash.ToLowerInvariant();sourceCommit=('1'*40);sourceDirty=$false}
+    $manifest | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
+    $env:VICTORY_TEXTURE_NO_WAIT='inherited'
+    $env:VICTORY_TEST_SENTINEL='keep'
+    $baseLog=Join-Path $scratch 'baseline'
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $baseLog -InspectOnly -SkipPreparation -Console series-s
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ($observed.Verb -eq 'inspect' -and !$observed.NoWait -and !$observed.Sentinel) 'Baseline inherited an experiment switch.'
+    Assert ($env:VICTORY_TEXTURE_NO_WAIT -eq 'inherited' -and $env:VICTORY_TEST_SENTINEL -eq 'keep') 'Baseline did not restore inherited variables.'
+    $meta=Get-ChildItem -LiteralPath $baseLog -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
+    Assert ($meta.BuildManifestVerified -and $meta.SourceCommit -eq $manifest.sourceCommit -and !$meta.TextureNoWait) 'Baseline artifact metadata is incorrect.'
+    $trialLog=Join-Path $scratch 'trial'
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $trialLog -InspectOnly -SkipPreparation -Console series-s -TextureNoWait
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    $trial=Get-ChildItem -LiteralPath $trialLog -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
+    Assert ($observed.NoWait -eq '1' -and !$observed.Sentinel) 'Nonblocking switch was not isolated.'
+    Assert ($trial.TextureNoWait -and $trial.LauncherOverrides.VICTORY_TEXTURE_NO_WAIT -eq '1' -and $trial.Console -eq $meta.Console -and $trial.ExecutableSha256 -eq $meta.ExecutableSha256) 'Trial changed its artifact or console.'
+    Assert ($env:VICTORY_TEXTURE_NO_WAIT -eq 'inherited') 'Trial leaked its environment.'
+    $manifest.sha256='0'*64
+    $manifest | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
+    $rejected=$false
+    try { & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $trialLog -InspectOnly } catch { $rejected=$_.Exception.Message -like '*does not match*' }
+    Assert $rejected 'Mismatched artifact manifest was accepted.'
+    $manifest.sha256=(Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash.ToLowerInvariant()
+    $manifest | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
+    [IO.File]::WriteAllText((Join-Path $scratch 'fail.marker'),'fail')
+    $rejected=$false
+    try { & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $trialLog -InspectOnly -TextureNoWait } catch { $rejected=$_.Exception.Message -like '*code 7*' }
+    Assert ($rejected -and $env:VICTORY_TEXTURE_NO_WAIT -eq 'inherited' -and $env:VICTORY_TEST_SENTINEL -eq 'keep') 'Failure did not restore the process environment.'
+    Remove-Item -LiteralPath (Join-Path $scratch 'fail.marker'),$manifestPath
+    $unknownLog=Join-Path $scratch 'unknown'
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $unknownLog -InspectOnly
+    $unknown=Get-ChildItem -LiteralPath $unknownLog -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
+    Assert (!$unknown.BuildManifestVerified -and $null -eq $unknown.SourceCommit) 'Missing manifest was labeled as a known source.'
+    Write-Output 'LAUNCHER_TESTS: 5 cases passed; synthetic inspection only, no game or GPU workload.'
+} finally {
+    foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
+    $resolved=[IO.Path]::GetFullPath($scratch)
+    $tempRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
+    if(!$resolved.StartsWith($tempRoot,[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($resolved) -notlike 'victory-launch-test-*'){throw 'Unexpected fixture cleanup path.'}
+    if(Test-Path -LiteralPath $resolved){Remove-Item -LiteralPath $resolved -Recurse -Force}
+}

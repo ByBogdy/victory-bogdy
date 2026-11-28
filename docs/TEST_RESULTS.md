@@ -1,5 +1,15 @@
 # Verified test record
 
+## 2026-11-28 — beta gameplay slowdown
+
+Existing clean application `610da42` reused. Operator reports about 30 FPS in menus, 3–4 in game. The later beta log records final world-workload summaries of 2.7, 2.7 and 3.2 FPS, memory-remapping waits and GPU device removal 0x887A0006. These are changing-workload interval averages, not a controlled benchmark. NVIDIA's reported 15 FPS requested Series X/DLL/FG options with effective frame type unknown. See [audit 002](reports/STARTUP_AUDIT_002.md).
+
+`pwsh -NoProfile -File scripts/tests/PLAY_AMD.Tests.ps1`: five synthetic cases passed: baseline isolation/restoration, isolated no-wait switch, manifest mismatch rejection, failure restoration, and unknown identity without a manifest. No title/GPU workload ran. Actual post-change gameplay is pending. Private monitor metadata now verifies the running artifact instead of hardcoding alpha.
+
+
+
+Validation completed: `scripts/VALIDATE_SOURCE.ps1 -AllowDirty` exited 0: privacy/PowerShell parsing, policy fmt/clippy, runtime fmt/check, 54 selected Rust tests passed with nine explicit format cases ignored, plus five synthetic launcher cases. Existing imported warnings remain. The actual 610da42 artifact also passed hash-verified `PLAY_AMD.ps1 -InspectOnly -SkipPreparation -Console series-s -TextureNoWait` (exit 0); inspection only, no title execution or GPU workload.
+
 ## 2026-11-28 — AMD preload experiment
 
 Working tree on `experiment/amd-preload` over `d4e7f09`, runtime 0.2.0. Selected checks: **54 passed, nine explicitly ignored**, no failures: original library 5; formats 38/9 ignored; source-output policy 4; inactive entitlement 1; frame statistics 1; worker validation 1; full-state PSO roundtrip/torn writes 2; shader cache reuse/damage 2. Runtime compilation, formatting, policy-library clippy and source privacy passed. This is not the entire imported test suite.

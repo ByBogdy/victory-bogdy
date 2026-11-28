@@ -1,5 +1,12 @@
 # Changelog
 
+## AMD texture-wait investigation — 2026-11-28
+
+- Documented the beta gameplay slowdown, texture-memory waits and GPU failure.
+- Added an isolated optional no-wait trial, verified private artifact metadata and five synthetic launcher cases.
+- Preserved the binary/defaults; no measured FPS improvement.
+
+
 ## 0.2.0 experimental AMD preload — 2026-11-28
 
 - Integrated credited portable NVIDIA-reference core and full graphics PSO capture/replay; preserved Bogdy licensing/data safeguards.
