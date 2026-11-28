@@ -1,5 +1,9 @@
 # Project status
 
+## Current published experiment — 2026-11-28
+
+The latest application is v0.2.0-beta.3, exact source f2b591de777dd4de1ba188c152656eeeaa8ecdda on experiment/amd-preload. Main's runtime snapshot is older. Updated English/Spanish READMEs report all beta observations and preserve the distinction. Beta.3 had operator-reported peaks21–22 FPS/best visual experience, changing-workload interval measurements and a later access-violation crash after about12m50s; no stable release or sustained20 FPS claim. Current technical continuation remains in the experimental branch's PROJECT_STATUS/TEST_RESULTS; the records below describe the earlier main snapshot.
+
 Project: VIctory Bogdy. Stage: experimental runtime build, loader checks and first prerelease preparation.
 
 Source repository: https://github.com/ByBogdy/victory-bogdy
