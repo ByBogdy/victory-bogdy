@@ -28,7 +28,7 @@ foreach ($relative in $files) {
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing tracked file: $relative" }
     $ext = [IO.Path]::GetExtension($relative).ToLowerInvariant()
     if ($ext -notin @('.rs','.toml','.lock','.md','.ps1','.cmd','.yml','.yaml','.gitignore','.gitattributes','.victory-root','.sh','') -or
-        $relative -match '(?i)(^|/)(logs|backups|cache|local|dependencies|releases|\.secrets)/|SYSTEM_AUDIT|PC_SETTINGS_BACKUP') {
+        $relative -match '(?i)(^|/)(logs|backups|cache|local|dependencies|\.secrets)/|^releases/|SYSTEM_AUDIT|PC_SETTINGS_BACKUP') {
         throw "Forbidden publication artifact: $relative"
     }
     $bytes = [IO.File]::ReadAllBytes($path)

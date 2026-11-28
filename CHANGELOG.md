@@ -33,4 +33,5 @@
 - Added traceable build/release scripts, private launcher logging and notices for 85 dependencies.
 - Found an embedded developer workspace path in an unpublished draft binary; removed the production compile-time path and added binary path scanning and private symbol-path handling.
 - Source-directory markers continue to protect game-derived output paths.
+- Corrected a publication-guard false positive: reviewed Markdown notes under docs/releases are allowed; root binary-release folders and binary extensions remain blocked from source Git history.
 - Actual gameplay, FSR/FG and FPS remain unverified. First distribution is an experimental prerelease.
