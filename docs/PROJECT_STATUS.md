@@ -1,5 +1,13 @@
 # Project status
 
+## Deferred texture candidate and configured beta.4 reference — 2026-11-28
+
+Published beta.4 exact application source `a245251` remains the preferred operator reference. With external tables configured, the observed session exited normally after about 256 seconds; twelve later intervals report 19.1–20.3 base FPS, median approximately 19.95, at similar draw counts. The requested three-minute monitor stopped early after 121 seconds. This is neither matched-scene improvement nor long-term/complete-image proof. Generation was OFF. See [audit 007](reports/GAMEPLAY_AUDIT_007.md).
+
+Local source `086fba0` adds the credited deferred-upload host-write recheck, default ON, with four passing focused regressions after a recorded pre-fix failure. The native readback fixture at `62e9a12` passes debug and optimized runs; its isolated median is 41.0683 ms per 512 synthetic readbacks. The gameplay `copying back` timer excludes these texture readbacks, so no parallel optimization or deduplication is adopted on that evidence. The batch helper is test-only. Required source validation at `31b7c3f` passed 89 selected Rust cases and twelve launcher cases, with nine external-format omissions. Native tests and a new application remain separate gates.
+
+Preserve the AMD size-query optimizer protection, exact `GRAND THEFT AUTO 6 - BY BOGDY` caption/original VI icon, old binaries/caches/saves and external-data boundary. Conditional Discord presence remains unimplemented pending a public application ID. Save focused checkpoints approximately every three minutes during active work. Fifteen upstream heads were refreshed; broad NVIDIA merges require selective review rather than blind import. Next: finish required checks, review/publish the source, build/probe a traceable prerelease, then compare texture quality and sustained frame times in the same scene.
+
 ## Current beta.4 source checkpoint — 2026-11-28
 
 Beta.3 is published at exact source `f2b591d`; the operator reported their best visual experience and peaks of 21–22 FPS, then flickering textures and an access violation after about 12m50s. It is not generally stable. [Audit 005](reports/GAMEPLAY_AUDIT_005.md) records two changing-scene captures, the repeated AMD compiler fault location, saved-data durability and limitations. Generation was OFF. The first capture's eleven interval summaries span 14.5–20.2 FPS, median 16.7; no controlled speedup, complete rendering or 30-real-FPS result is established.

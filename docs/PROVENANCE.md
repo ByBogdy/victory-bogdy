@@ -1,5 +1,11 @@
 # Source provenance and credits
 
+## Deferred texture host-write correction and native readback lab
+
+The submission-time host-written recheck selectively adapts [trustno1-coder/VIctory-NVIDIA 3f6ba0116fd1bce95f78e66b5ad00558768a0501](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/3f6ba0116fd1bce95f78e66b5ad00558768a0501), GPL-3.0-or-later. Existing notices remain. Bogdy adds the isolated claim helper, deterministic before/after regression, ordinary/legacy/staging-state assertions and rate-limited suppression diagnostics. This is not a wholesale renderer/optimizer update or a verified gameplay repair.
+
+The synthetic D3D12 readback fixture, byte/padding/order/invalid-ticket checks and repeatable timing lab are Bogdy additions using existing attributed format tiling and host APIs. [XaviFortes/VIctory-RDNA e4250eb5771a6cd492bb50d2feddbddfa529959c](https://github.com/XaviFortes/VIctory-RDNA/commit/e4250eb5771a6cd492bb50d2feddbddfa529959c) and lifetime follow-up `af65a791ba3ab0f97cf9108f83649b5fb9735cb1` were reviewed as leads; their parallelization/deduplication code is not imported. Production readback behavior is unchanged. [Audit 007](reports/GAMEPLAY_AUDIT_007.md) distinguishes the actual frame timer from the isolated texture-readback lab and records the configured-table reference.
+
 ## Scalar-code bounds correction and texture investigation
 
 The minimal shader-IR tracking-table correction and synthetic regression selectively adapt [fxceless/victory-fork 8ddcf358306835dd4ac95bea6d4672a65b4ab9a5](https://github.com/fxceless/victory-fork/commit/8ddcf358306835dd4ac95bea6d4672a65b4ab9a5), GPL-3.0, credited there to illuminatedfellow, Vice-Tay `00eaf47c77431830c0342bb87f88de8bf2e4fb06` and avatarmanz/VIctory-7900XTX #325. Bogdy reproduced the panic before the fix and tested the corrected path. The source contains synthetic words, not title assets.

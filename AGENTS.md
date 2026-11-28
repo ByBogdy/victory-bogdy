@@ -2,6 +2,10 @@
 
 These instructions preserve the maintainer's requirements across sessions.
 
+Power-loss continuity: checkpoint about every 3 minutes of active work in the existing project status documents and focused local commits. Label unfinished work and intentional pre-fix regression failures accurately; publish only reviewed passing source/application checkpoints. This supersedes the earlier 5–10 minute cadence. Keep private data outside public history and do not promise work or memory after power loss.
+
+Conditional future Discord Rich Presence: official desktop support is verified. When a valid public application ID and original VI/Bogdy artwork are configured and desktop Discord is available, use application identity `GTA 6 BY BOGDY` and activity text `JUGANDO EN PC - GTA 6 BY BOGDY`, with the project logo. Discord controls the localized Playing header. Current releases do not implement this yet. Keep it optional, bounded/nonblocking, off the render thread, harmless when Discord is absent, and scoped to the actual title session (not preparation/inspection); clear at session end. No account/bot token or client secret is needed for the requested local presence. Verify actual visibility before announcing it shipped. Application ID/integration remain pending.
+
 Standing user requirement: future playable builds must keep the game window caption exactly `GRAND THEFT AUTO 6 - BY BOGDY`, including updates while rendering, and use the project's original VI/Bogdy icon. Preserve every upstream copyright/license/provenance notice; do not replace historical release binaries. Verify which compiled artifact includes this change before claiming the branding is visible.
 
 Apply this identity to all newly compiled betas/prereleases and their launchers. Recheck upstream heads at experiment boundaries and every15–20 minutes during active work, record exact pins/timestamps, and review/test selected changes. Do not imply continuous unattended monitoring.

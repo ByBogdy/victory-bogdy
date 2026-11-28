@@ -1,5 +1,12 @@
 # Changelog
 
+## Deferred texture candidate — 2026-11-28
+
+- Recheck host-written texture identity before claiming a deferred CPU upload, preserving staging state when the old upload would overwrite a newer GPU write; credit NVIDIA 3f6ba011.
+- Reproduced the old decision failure; all four prelude regressions pass and are now required by source validation.
+- Added an explicit native byte/padding/order/invalid-ticket readback test and seven-sample optimized baseline. Frame timer review does not support attributing its 13–14 ms to texture landing; production readback remains serial.
+- Recorded the preferred configured-table beta.4 reference, approximately 20 base FPS with a short normal-exit session, in audit 007. Full quality, longer stability, new-gameplay gains and 30 real FPS remain unverified.
+
 ## Beta.4 source candidate — 2026-11-28
 
 - Reproduced the AMD buffer-size/load compiler fault and preserved the query index/handle identity through REUSE; retained normal folding, reuse and dead-code elimination elsewhere.

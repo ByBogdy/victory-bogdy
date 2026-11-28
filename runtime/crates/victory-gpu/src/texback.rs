@@ -284,9 +284,173 @@ pub(crate) fn land(back: &Back) {
     }
 }
 
+/// Baseline batch entry point, retained as the reference for the lab.
+#[cfg(test)]
+pub(crate) fn land_many(backs: &[Back]) {
+    for back in backs {
+        land(back);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(layout: &victory_formats::texture::Layout, at: usize, value: u8) -> Back {
+        use windows::core::Interface;
+        let host = crate::host::host().expect("a D3D12 host is required; never silently skipped");
+        let mut footprints = Vec::new();
+        let mut rows = Vec::new();
+        let mut total = 0usize;
+        for mip in &layout.mips {
+            let row = mip.width * layout.desc.element_bytes;
+            let pitch = row.next_multiple_of(256);
+            footprints.push(D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: total as u64,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT,
+                    Width: mip.width,
+                    Height: mip.height,
+                    Depth: 1,
+                    RowPitch: pitch,
+                },
+            });
+            rows.push(mip.height);
+            total += pitch as usize * mip.height as usize;
+        }
+        let (upload, mapped) = host.upload_buffer(total as u64).unwrap();
+        // SAFETY: the fixture owns this mapped upload allocation.
+        unsafe { std::ptr::write_bytes(mapped, value, total) };
+        let buffer = host.read_back_buffer(total as u64).unwrap();
+        // A genuine GPU copy into a readback heap, completed before CPU landing.
+        // SAFETY: owned objects on one device and valid copy-compatible buffers.
+        unsafe {
+            let queue: ID3D12CommandQueue = host
+                .device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = host
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let list: ID3D12GraphicsCommandList = host
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .unwrap();
+            list.CopyBufferRegion(&buffer, 0, &upload, 0, total as u64);
+            list.Close().unwrap();
+            let command: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(command)]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            let began = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(began.elapsed().as_secs() < 10, "fixture GPU copy timed out");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        Back {
+            buffer,
+            footprints,
+            rows,
+            mips: layout.desc.mips,
+            layout: layout.clone(),
+            ticket: track(at, at, at + layout.size as usize),
+        }
+    }
+
+    fn expected(layout: &victory_formats::texture::Layout, padding: u8, value: u8) -> Vec<u8> {
+        let mut bytes = vec![padding; layout.size as usize];
+        for (mip, m) in layout.mips.iter().enumerate() {
+            let pitch = (m.width * layout.desc.element_bytes).next_multiple_of(256) as usize;
+            let linear = vec![value; pitch * m.height as usize];
+            layout
+                .tile(&mut bytes, mip as u32, 0, &linear, pitch, linear.len())
+                .unwrap();
+        }
+        bytes
+    }
+
+    /// Own synthetic GPU buffers and CPU destinations only; no title assets.
+    #[test]
+    #[ignore = "requires a real D3D12 host; explicit native byte-equivalence/performance lab"]
+    fn native_readback_batch_preserves_pixels_padding_and_invalidation() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 63,
+            height: 17,
+            depth: 1,
+            mips: 4,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_D,
+        })
+        .unwrap();
+        let mut destinations: Vec<Vec<u8>> =
+            (0..4).map(|_| vec![0x3c; layout.size as usize]).collect();
+        let backs: Vec<_> = destinations
+            .iter_mut()
+            .enumerate()
+            .map(|(n, dst)| fixture(&layout, dst.as_mut_ptr() as usize, 0x41 + n as u8))
+            .collect();
+        land_many(&backs);
+        for (n, dst) in destinations.iter().enumerate() {
+            assert_eq!(*dst, expected(&layout, 0x3c, 0x41 + n as u8));
+        }
+        // Identical allocation, different valid values: last one wins; an
+        // invalid later readback must not suppress an earlier valid write.
+        let at = destinations[0].as_mut_ptr() as usize;
+        let first = fixture(&layout, at, 0x65);
+        let last = fixture(&layout, at, 0x76);
+        land_many(&[first, last]);
+        assert_eq!(destinations[0], expected(&layout, 0x3c, 0x76));
+        let first = fixture(&layout, at, 0x87);
+        let invalid = fixture(&layout, at, 0x98);
+        invalid.ticket.valid.store(false, Ordering::Release);
+        land_many(&[first, invalid]);
+        assert_eq!(destinations[0], expected(&layout, 0x3c, 0x87));
+        // Bigger real-world readback size for the opt-in repeatable lab.
+        if let Ok(rounds) = std::env::var("VICTORY_READBACK_LAB_ROUNDS") {
+            let rounds: usize = rounds.parse().unwrap();
+            assert!((1..=4096).contains(&rounds));
+            let layout = Layout::new(&Desc {
+                width: 256,
+                height: 256,
+                mips: 1,
+                ..layout.desc
+            })
+            .unwrap();
+            let mut data: Vec<Vec<u8>> = (0..4).map(|_| vec![0x3c; layout.size as usize]).collect();
+            let backs: Vec<_> = data
+                .iter_mut()
+                .enumerate()
+                .map(|(n, dst)| fixture(&layout, dst.as_mut_ptr() as usize, 0x11 + n as u8))
+                .collect();
+            for _ in 0..8 {
+                land_many(&backs);
+            }
+            let mut ms = Vec::new();
+            for _ in 0..7 {
+                let began = std::time::Instant::now();
+                for _ in 0..rounds {
+                    land_many(&backs);
+                }
+                ms.push(began.elapsed().as_secs_f64() * 1000.0);
+            }
+            for (n, dst) in data.iter().enumerate() {
+                assert_eq!(*dst, expected(&layout, 0x3c, 0x11 + n as u8));
+            }
+            println!(
+                "READBACK_LAB rounds={rounds} textures=4 bytes_each={} samples_ms={ms:?}",
+                layout.size
+            );
+        }
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {

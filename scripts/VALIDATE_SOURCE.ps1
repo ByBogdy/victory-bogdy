@@ -81,7 +81,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Title-window selection regression tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib alias_reference -- --test-threads=1
         if ($LASTEXITCODE -ne 0) { throw 'Alias lifetime reference regression tests failed.' }
-        if ($LASTEXITCODE -ne 0) { throw 'Upscaling/FG layouts and input-contract tests failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib prelude_upload_tests -- --test-threads=1
+        if ($LASTEXITCODE -ne 0) { throw 'Deferred texture host-write regression tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib pipeline::known
         if ($LASTEXITCODE -ne 0) { throw 'Recorded pipeline state/partial-write regression tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib shader_cache

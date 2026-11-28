@@ -1,5 +1,13 @@
 # Verified test record
 
+## 2026-11-28 — deferred texture correctness and measured readback baseline
+
+The stale deferred-upload regression failed before the guard (`c796dc0`, expected no claim, received first-upload claim). Source `086fba0` passes all four prelude cases, including unchanged staging flags when a newer host write suppresses the stale upload and ordinary/explicit-legacy behavior. Required validation at `31b7c3f` passed privacy/parser/fmt/check/clippy, 89 selected Rust cases and twelve launcher cases, with nine explicit external-format omissions. The four prelude cases are included in the 89. Existing runtime warnings remain; no all-runtime warning-free claim.
+
+Native synthetic D3D12 copy/readback/tiling case passed in debug and optimized builds, with complete output/padding verification, four disjoint destinations, ordered repeated writes and a later invalid ticket. Source `62e9a12`, Rust 1.98.1/release/znver2 lab: seven samples 40.6012/43.5744/41.8985/41.2811/40.2473/40.3998/41.0683 ms per 512 readbacks; median 41.0683. This ignored native case is not hosted CI or gameplay coverage. Production readback ordering is unchanged; `land_many` is test-only.
+
+Configured external-table beta.4 run: approximately 256 seconds, normal exit 0, partial requested capture 121.063 seconds/109 samples. Twelve late comparable-draw intervals 19.1–20.3 base FPS; generation OFF. Four explicit external-format tests passed locally; tables remain external/unpublished. Warning absence is not complete-image proof. See [audit 007](reports/GAMEPLAY_AUDIT_007.md) for transition exclusions, timer scope, evidence and limitations. No verified new-gameplay gain is claimed.
+
 ## 2026-11-28 — beta.4 compiler identity and branding source
 
 Shader checkpoint `b0b8476` over merged `106ea214`: a synthetic size-query/load shader crashed the native AMD compiler before the correction. Dedicated size handles alone and identity protection of only handle calls still failed. Mask bisect isolated REUSE bit 4; disassembly showed a shared index chain. Scoping protection to the new size-query index/handle instructions now passes on both AMD hardware and WARP with default optimization and all fixture output verified. WARP first caught an expected-byte-count versus record-count mismatch; the fixture now expects forty four-byte records under existing fork semantics. Two pure regressions verify unrelated reuse and unused-query dead-code elimination. All nine size/image cases passed explicitly with `--include-ignored --test-threads=1`; hardware availability is required, no silent pass.
