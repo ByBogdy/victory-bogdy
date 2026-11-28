@@ -1,5 +1,15 @@
 # Project status
 
+## Current recommendation and beta.2 gameplay audit — 2026-11-28
+
+Keep [v0.2.0-beta.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.1), executable source `1cf15ca`, as the more stable tested reference so far: the operator reported constant 15–16 FPS and that observed session closed normally. This is a relative recommendation, not a general stability or visual-completeness guarantee.
+
+[v0.2.0-beta.2](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.2), exact clean executable source `c620b6af327e476b408baf041b4a149e6b3900e0`, is published and remains experimental. The operator reports playable peaks near 20 FPS and partly loaded textures, followed by a sudden crash. Eight pre-transition base-FPS interval summaries span 15.6–18.8 FPS, median 17.95. The scene then changed substantially; a later heavier interval fell to 8.8, with another later run interval at 7.8. Different drawing workloads and incomplete rendering prevent a controlled speedup claim. See [audit 004](reports/GAMEPLAY_AUDIT_004.md).
+
+The process exited with `0xC0000005` after about 8m46s wall time. Generation stayed OFF in all 49 recorded generation-summary windows; callback/accepted/requested-output and prepare-failure counters were zero. Thus this session does not test active generation or establish the crash's cause. Do not promote beta.2 as the stable replacement or claim that callback absence proves the SDK swapchain unrelated. Preserve both binaries, caches and traceable release hashes.
+
+The clean optimized beta.2 build, binary privacy scan, exact-artifact provider/inspection/binding checks and signed PR #6 validation passed. PR #6 merged as `d418ac4`; post-merge run [46141317667](https://github.com/ByBogdy/victory-bogdy/actions/runs/46141317667) passed validate and the separate Spanish/English 0011 notification requests. Next priority is crash/texture diagnosis with one variable at a time, followed by a matched-scene generation comparison after stability permits it. No global system tuning was performed.
+
 ## Current AMD comparison build work — 2026-11-28
 
 The tested beta 1cf15ca and its warmed cache are preserved. A new source iteration integrates reviewed title-window and alias-copy lifetime fixes, adds accepted/failed AMD generation callback counters, and keeps visible FSR FPS as the base rate rather than nominal multiplication. It exposes equal texture-budget and generation-start-off controls, opt-in direct recording/asynchronous submission and supported immediate presentation with refusal fallback. Public -NoConsole drains both runtime streams directly to private files. Details/instructions: [beta.2 notes](releases/v0.2.0-beta.2.md).

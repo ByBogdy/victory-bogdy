@@ -1,5 +1,11 @@
 # Changelog
 
+## Beta.2 exploratory gameplay and retained reference — 2026-11-28
+
+- Published the clean beta.2 application and verified its exact-artifact probes, signed CI and separate ES/EN notifications.
+- Recorded operator-reported playable peaks near 20 FPS with incomplete textures, changing-workload base intervals and a later access-violation crash while generation remained off.
+- Retained beta.1 as the more stable tested reference so far; preserved both releases and hashes. No controlled speedup, complete rendering or active-generation result is claimed.
+
 ## AMD generation comparison experiment — 2026-11-28
 
 - Ported reviewed title-window selection and alias-source lifetime fixes, including native FSR inputs; added atomic/concurrent and real GPU lifetime checks.
