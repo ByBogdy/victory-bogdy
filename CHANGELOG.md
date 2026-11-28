@@ -22,3 +22,15 @@
 ### Next
 
 - Review and select a reference runtime, preserve its provenance and prepare the first reproducible runtime build and controlled launch test.
+
+## Experimental runtime integration — 2026-11-28
+
+- Imported attributed DexNom source at the pinned commit into a separate runtime workspace.
+- Added the actual victory-amd Windows binary target and original frame-statistics command integration.
+- Built the first optimized Zen 2 application; help, authorized image inspection and mapping/import binding returned success with zero missing imports. Title code was not executed.
+- Removed embedded BCPack table data and automatic active-entitlement assertions. Added explicit external-data test annotations.
+- Selected checks: original policy tests, 22 synthetic format tests, inactive-entitlement regression and command integration passed. Eight format tests remain explicitly omitted.
+- Added traceable build/release scripts, private launcher logging and notices for 85 dependencies.
+- Found an embedded developer workspace path in an unpublished draft binary; removed the production compile-time path and added binary path scanning and private symbol-path handling.
+- Source-directory markers continue to protect game-derived output paths.
+- Actual gameplay, FSR/FG and FPS remain unverified. First distribution is an experimental prerelease.

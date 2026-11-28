@@ -4,7 +4,7 @@
 
 VIctory Bogdy source is offered under **GNU GPL version 3 or, at your option, a later version**, as declared by the package metadata and the accompanying [license text](../LICENSE). Preserve the applicable license and notices when redistributing modified source or binaries. Reused components must retain their own compatible licenses, attribution and provenance.
 
-This repository currently contains project-authored performance policy and development tooling. The reference runtimes have not yet been imported. The license does not grant rights to game assets, third-party trademarks, proprietary console components or unrelated SDK files.
+This repository contains project-authored performance policy/tooling and the attributed GPL runtime imported from DexNom/VIctory. See the provenance record and third-party notices. The source license does not grant rights to game assets, third-party trademarks, proprietary console components or unrelated SDK files.
 
 ## Excluded material
 

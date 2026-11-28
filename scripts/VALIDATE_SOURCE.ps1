@@ -27,7 +27,7 @@ foreach ($relative in $files) {
     $path = Join-Path $root $relative
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing tracked file: $relative" }
     $ext = [IO.Path]::GetExtension($relative).ToLowerInvariant()
-    if ($ext -notin @('.rs','.toml','.lock','.md','.ps1','.yml','.yaml','.gitignore','.gitattributes','.sh','') -or
+    if ($ext -notin @('.rs','.toml','.lock','.md','.ps1','.cmd','.yml','.yaml','.gitignore','.gitattributes','.victory-root','.sh','') -or
         $relative -match '(?i)(^|/)(logs|backups|cache|local|dependencies|releases|\.secrets)/|SYSTEM_AUDIT|PC_SETTINGS_BACKUP') {
         throw "Forbidden publication artifact: $relative"
     }
@@ -51,5 +51,19 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed.' }
     & cargo clippy --workspace --locked -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw 'Rust lint failed.' }
+    if (Test-Path -LiteralPath (Join-Path $root 'runtime/Cargo.toml')) {
+        & cargo fmt --manifest-path runtime/Cargo.toml --all -- --check
+        if ($LASTEXITCODE -ne 0) { throw 'Runtime formatting failed.' }
+        & cargo check --manifest-path runtime/Cargo.toml --workspace --locked
+        if ($LASTEXITCODE -ne 0) { throw 'Runtime compilation check failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-formats --lib
+        if ($LASTEXITCODE -ne 0) { throw 'Format/texture codec tests failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-core --lib policy
+        if ($LASTEXITCODE -ne 0) { throw 'Source-directory asset policy regression tests failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-hle --lib no_active_license_is_fabricated
+        if ($LASTEXITCODE -ne 0) { throw 'Entitlement regression test failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory --bin victory-amd bogdy_stats
+        if ($LASTEXITCODE -ne 0) { throw 'Application frame-statistics integration test failed.' }
+    }
 } finally { Pop-Location }
 Write-Output 'SOURCE_VALIDATED: no gameplay or performance claim is implied.'

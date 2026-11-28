@@ -2,7 +2,7 @@
 
 ## Implemented foundation
 
-The Cargo workspace currently contains one dependency-free Rust library, `crates/bogdy-performance`. It is deliberately independent of a graphics API so its policy can be tested before renderer integration.
+The outer Cargo workspace contains the dependency-free `crates/bogdy-performance` library. The separate `runtime/` workspace imports the attributed DexNom compatibility modules and links this original library into the Windows command-line application. Dynamic-resolution policy remains independent of actual GPU integration.
 
 | API | Behavior | Limits |
 | --- | --- | --- |
@@ -20,8 +20,10 @@ Reviewed source → local commit → format/tests/lint/publication checks → Gi
 
 Automatic publication uses a repository-local Git hook. Private system diagnostics live outside this public source checkout. A failed publication retains the local commit. No process continuously installs releases on the user's computer.
 
-## Runtime integration still pending
+## Experimental runtime integration
 
-The references provide a console loader, API compatibility, shader translation and Direct3D 12 command/resource translation. Those are distinct requirements; a renderer alone cannot execute a console title. Their source is under review and has not yet been imported into this foundation.
+The pinned DexNom source now supplies the console loader, API compatibility, shader translation and Direct3D 12 command/resource translation under `runtime/`. These are distinct requirements; a renderer alone cannot execute a console title. Application compilation, executable inspection and import binding have passed locally. Title execution/rendering are not yet verified.
 
-Next integration decisions require a pinned source baseline, license/provenance review, reproducible build, diagnostics and a controlled launch. FSR needs actual depth, motion vectors, jitter, exposure and resource-state integration. Frame Generation needs separate timing and validation. No flags or menu entries are published for these unimplemented features.
+Bogdy removes embedded binary format tables and automatic ownership assertions, adds traceable build/release tooling and its frame-statistics command, and prevents build-machine paths being embedded by the asset policy. Source-tree markers still prevent derived-data writes into either source workspace. External data tests are explicit rather than silently represented as run.
+
+Next is a controlled launch. FSR still needs verified depth, motion vectors, jitter, exposure and resource-state handling. Frame Generation needs separate implementation, timing and validation. No working FSR/FG mode is claimed.

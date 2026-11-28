@@ -8,9 +8,15 @@ AMD-focused experimental compatibility project for Windows x64, built from sourc
 
 [Español](README.es.md) · [Installation](docs/INSTALLATION.md) · [Architecture](docs/ARCHITECTURE.md) · [Verified tests](docs/TEST_RESULTS.md) · [Roadmap](docs/ROADMAP.md) · [Discord](https://discord.gg/Q2qbVBvW9c)
 
-**Current status:** early development. There is no validated playable build, 30 FPS result, FSR integration or frame-generation result. Successful compilation does not establish game compatibility.
+**Current status: experimental runtime alpha.** The Windows application now compiles, and local executable inspection and loader/import binding have passed. Gameplay has not been started or verified. There is no validated 30-FPS, FSR or Frame Generation result. A successful build is not proof of game compatibility.
 
-Implemented here: CPU-aware dynamic-resolution control logic, frame-time statistics, reproducible source validation and publication safeguards. These components are tested in isolation; integration into a renderer remains pending. Local system-audit evidence and backups are kept outside this public source repository.
+The source includes a GPL-licensed runtime derived from DexNom/VIctory, with documented Bogdy changes, frame-time analysis and publication safeguards. CPU-aware resolution policy remains tested in isolation and is not connected to rendering. Private system-audit evidence and backups stay outside this repository.
+
+## Experimental download
+
+Use [GitHub Releases](https://github.com/ByBogdy/victory-bogdy/releases) for published application builds. Prefer the complete ZIP, which includes the executable, launcher, build manifest and required license notices. The initial Zen 2 build targets Windows x64 and `znver2`; use the source build's `generic` target for a different CPU.
+
+This alpha is for startup diagnostics. External BCPack format tables are not embedded or distributed, and the runtime does not assert an active game entitlement. These limitations can prevent startup or texture decoding. No game files or proprietary DLLs are supplied. [Runtime installation](docs/BUILD_GUIDE.md).
 
 Reference runtimes under review:
 
@@ -32,7 +38,13 @@ cargo test --workspace --locked
 cargo build --workspace --release --locked
 ```
 
-This currently builds the `bogdy-performance` Rust library. No game installer or playable `victory-amd.exe` release is available yet. No game files are needed for these tests. [Complete installation, updating and troubleshooting](docs/INSTALLATION.md).
+The commands above build and test the policy library. To compile the actual Windows application:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy RemoteSigned -File ./scripts/BUILD_AMD.ps1 -CpuTarget znver2
+```
+
+Application output and a build manifest are written to a unique folder under `build/artifacts/`. No game files are needed for compilation. A game installation is required only for inspection or launch tests. [Full build and runtime guide](docs/BUILD_GUIDE.md) · [Toolchain setup](docs/INSTALLATION.md).
 
 | Component | Verified state |
 | --- | --- |
@@ -41,19 +53,20 @@ This currently builds the `bogdy-performance` Rust library. No game installer or
 | Benchmark promotion policy | Tested: repeated comparable trials and regression limits |
 | Source and publication checks | Local validation and independent GitHub Actions |
 | Community notifications | Separate Spanish and English messages after successful CI |
-| Compatibility runtime and graphics backend | Reference review and integration pending |
-| FSR, Frame Generation and playable 1080p/30 FPS | Not implemented or verified in this project |
+| Compatibility runtime / D3D12 backend | DexNom source integrated; build and loader binding passed; actual rendering not verified |
+| FSR | Inherited upscaler bridge is unconfigured and unverified; no claimed 1080p integration |
+| Frame Generation / playable 1080p at 30 real FPS | Not implemented or verified |
 
 Every pushed change is checked by CI. A development commit is not automatically a stable release. Promotion requires comparable measurements of actual rendered frames and must not count generated frames as real FPS. See `docs/UPDATES.md`.
 
 After every meaningful experiment, update the tested status, test record and changelog, including failed attempts. This rule is preserved in [AGENTS.md](AGENTS.md). [Contributing](CONTRIBUTING.md) · [Change history](CHANGELOG.md).
 
-Source is licensed under [GPL-3.0-or-later](LICENSE). The reference runtimes have not been imported into this initial foundation. [Pinned provenance and credits](docs/PROVENANCE.md) · [Legal and asset policies](docs/LEGAL_AND_ASSETS.md).
+Source is licensed under [GPL-3.0-or-later](LICENSE). DexNom/VIctory and its upstream authors retain credit for the imported runtime; Bogdy's changes are identified separately. [Pinned provenance and credits](docs/PROVENANCE.md) · [Dependency notices](docs/THIRD_PARTY_NOTICES.md) · [Asset policies](docs/LEGAL_AND_ASSETS.md).
 
 This independent community project is unaffiliated with Rockstar Games, Take-Two, Microsoft, AMD or the reference maintainers.
 
 ## Estado en español
 
-Proyecto experimental para AMD. Todavía no existe una versión jugable verificada ni resultados de 30 FPS, FSR o generación de fotogramas. Los módulos de rendimiento están probados de forma aislada y pendientes de integrar en el motor. Los cambios se validan antes de publicarse y las mejoras se demostrarán con mediciones comparables.
+Ya compila el runtime experimental y ha pasado la inspección y enlace del ejecutable local. El arranque, la jugabilidad, FSR y los FPS siguen sin verificar. Las builds se publican en Releases con su fuente, pruebas y limitaciones; no se incluyen archivos del juego ni diagnósticos privados.
 
 [Instalación en español](docs/INSTALLATION.es.md) · **Discord: https://discord.gg/Q2qbVBvW9c**.

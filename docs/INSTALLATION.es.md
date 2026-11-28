@@ -2,7 +2,7 @@
 
 ## Qué se puede instalar
 
-La versión actual es una biblioteca Rust y herramientas de desarrollo. **Todavía no hay un port jugable, instalador del juego ni release de `victory-amd.exe`.** El runtime y el backend gráfico están pendientes de integrar. No se necesitan archivos del juego para las pruebas actuales.
+Se incluyen la biblioteca de rendimiento y un runtime experimental de Windows que ya compila y supera la inspección/enlace del ejecutable local. **El arranque y la jugabilidad siguen sin verificar.** Las builds publicadas están en [Releases](https://github.com/ByBogdy/victory-bogdy/releases); consulta la [guía del runtime](BUILD_GUIDE.md). No se distribuye el juego. Compilar y ejecutar las pruebas unitarias no requiere sus archivos.
 
 ## Requisitos de Windows x64
 
@@ -85,7 +85,7 @@ Las notificaciones usan el secreto de Actions `BOGDY_DISCORD_WEBHOOK`; su valor 
 | Windows bloquea el script | Usa el comando por proceso indicado arriba; conserva las protecciones. |
 | La publicación detecta cambios sin commit | Revisa y confirma solo las fuentes previstas. |
 | GitHub rechaza un workflow | Añade el permiso `workflow` a la conexión de GitHub CLI. |
-| No aparece un `.exe` jugable | Es el estado actual: el runtime sigue pendiente. |
+| El build del workspace solo genera una biblioteca | Usa `scripts/BUILD_AMD.ps1` para el runtime separado y consulta BUILD_GUIDE.md. La jugabilidad sigue sin verificar. |
 
 Usa la plantilla de incidencias con texto saneado y el commit. No adjuntes archivos del juego, informes privados, credenciales o rutas personales.
 

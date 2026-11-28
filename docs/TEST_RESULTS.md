@@ -18,9 +18,28 @@ Local environment: Windows x64 with the pinned Rust 1.98.1 MSVC toolchain. CI: G
 
 The five unit tests cover duration-based FPS calculation, invalid frame data, CPU-bottleneck behavior, bounded GPU-driven scale control/hysteresis and rejection of incomparable or regressing benchmark candidates.
 
+## 2026-11-28 — experimental runtime source and first application
+
+Working-tree implementation is based on the documented DexNom checkout and Bogdy changes; the final source commit is recorded by the build manifest and prerelease. The first local application was built with Rust 1.98.1, Windows x64 MSVC, `target-cpu=znver2`.
+
+Observed checks:
+
+- Runtime workspace compilation check: 90 packages compiled successfully.
+- First optimized application compilation: completed successfully.
+- `--help`: passed; the application exposes the actual inspect/census/translate/warm/run/config/frame-stats commands.
+- `inspect` on the authorized local executable: exit 0.
+- `run` without `--execute`: exit 0, title and supplied DLL imports bound with zero unresolved imports. No title code executed.
+- Format/texture tests: 22 passed, 0 failed, 8 explicitly ignored. Four require external format tables; the remainder are benchmarks/reference-file tests.
+- Offline store regression: passed; no active game entitlement is fabricated.
+- Application frame-statistics integration: 1 passed.
+- Original five performance-policy tests, format and library lint: passed.
+- Four source-directory policy regression tests passed after removing the production build-path literal. The selected suite totals 33 passed and 8 explicitly ignored format cases; other filtered tests are not claimed as executed.
+
+The first draft binary's privacy scan found an embedded source-workspace path in the imported asset-policy helper. That binary was not uploaded. The production helper was changed to rely on canonicalized source markers, and the builder now checks both ASCII and UTF-16 data for actual developer paths before producing a publishable manifest. Symbol files and raw build logs are excluded from release packages. The follow-up policy checks and final build scan are recorded with the published manifest/checkpoint.
+
 ## Limitations
 
-- No console executable has been loaded by this project.
+- The authorized executable has been inspected and prepared/bound; it has not been executed by these smoke tests.
 - No gameplay, graphics correctness, FSR, Frame Generation, temperatures or game FPS has been verified.
 - Private CPU/RAM/storage microbenchmarks are not game benchmarks and are not public machine reports.
 - A compilation or green CI run does not establish a playable build.

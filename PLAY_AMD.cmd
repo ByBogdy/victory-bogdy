@@ -1,0 +1,14 @@
+@echo off
+setlocal DisableDelayedExpansion
+where pwsh >nul 2>nul
+if errorlevel 1 (
+  echo PowerShell 7 is required. See the installation guide.
+  pause
+  exit /b 1
+)
+pwsh -NoProfile -ExecutionPolicy RemoteSigned -File "%~dp0scripts\PLAY_AMD.ps1" -GameDirectory "%~1"
+set "victory_exit=%errorlevel%"
+echo.
+echo VIctory Bogdy exited with code %victory_exit%.
+pause
+exit /b %victory_exit%

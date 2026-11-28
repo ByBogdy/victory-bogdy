@@ -12,11 +12,21 @@ These public source repositories were cloned for review on 2026-11-28:
 
 | Repository | Reviewed checkout commit | License declared by that checkout | Integration state |
 | --- | --- | --- | --- |
-| [DexNom/VIctory](https://github.com/DexNom/VIctory) | `4ad869278a348826516e9c3255ff3fd5a947c7c7` | GPL-3.0-or-later | Runtime not yet imported |
+| [DexNom/VIctory](https://github.com/DexNom/VIctory) | `4ad869278a348826516e9c3255ff3fd5a947c7c7` | GPL-3.0-or-later | Source imported under `runtime/`; no binary tables imported |
 | [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) | `64d4931b3dd90305134512b805fc98f04119fb6e` | GPL-3.0-or-later | Runtime not yet imported |
 | [stellarr-studio/kelvaroq](https://github.com/stellarr-studio/kelvaroq) | `92606ea7f5da5bab74e4eee7f3045b060c7020a8` | GPL-3.0-or-later | Runtime not yet imported |
 
 Credits belong to these projects and their upstream authors for the referenced compatibility, graphics and research work. VIctory Bogdy is independently maintained and does not imply their endorsement.
+
+## Runtime import and Bogdy modifications
+
+195 tracked text source/manifests/license files were imported from the pinned DexNom checkout: `crates/`, `apps/`, `xtask/`, synthetic fixtures and workspace configuration. Credit also belongs to VIctory's original upstream authors, including the Marvisak/VIctory project. No precompiled runtime, game file or binary format table was imported. Existing source notices are preserved.
+
+Bogdy changes: Windows binary target/CLI branding `victory-amd`; integration of the original `bogdy-performance` library through the `frame-stats` command; external runtime loading of BCPack tables instead of embedding them; inactive/unverified store entitlement responses instead of an automatic ownership assertion; explicit external-data test annotations; a generic synthetic path comment sanitized without changing behavior; source formatting; build/path-remapping, launcher and release tooling.
+
+The asset-policy helper additionally uses canonicalized source-tree markers at runtime instead of embedding the developer's workspace path. The original compiled-path helper is retained only for tests; all four policy regression cases passed.
+
+The format tests that need undistributed tables are explicitly ignored by default, rather than reported as executed. No third-party author is removed or replaced by the Bogdy name. [Dependency license texts](THIRD_PARTY_NOTICES.md) cover the 85 resolved registry packages inventoried for this build.
 
 Before importing a component, record its repository, exact commit, original path, notices, applicable license and any local modifications. Review provenance of data tables and SDK assets separately; a source repository's license must not be treated as proof that unrelated proprietary files are redistributable.
 

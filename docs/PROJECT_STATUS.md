@@ -1,6 +1,6 @@
 # Project status
 
-Project: VIctory Bogdy. Stage: foundation and reference review.
+Project: VIctory Bogdy. Stage: experimental runtime build, loader checks and first prerelease preparation.
 
 Source repository: https://github.com/ByBogdy/victory-bogdy
 
@@ -8,9 +8,11 @@ Local source checks passed: five Rust tests, rustfmt, clippy and publication hyg
 
 Implemented: frame-time summary, dynamic-resolution controller, comparable-benchmark promotion gate, local source validation, CI and guarded source publishing.
 
-Not integrated or verified: compatibility runtime, graphics backend, gameplay, FSR, frame generation, GPU timestamp collection, shader warmup, texture streaming and a playable executable.
+Integrated experimentally: attributed DexNom runtime and D3D12 backend source, original frame-statistics CLI integration, external codec-table loading and inactive-entitlement responses. A Windows executable has compiled and passed help, inspection and binding smoke tests.
 
-Reference source has been cloned and pinned in the private development workspace. License and implementation review is in progress. No prior installation or precompiled runtime is used.
+Not verified: actual game execution/rendering, gameplay, FSR, frame generation, GPU timestamps, shader warmup, texture streaming or 30 real FPS.
+
+The pinned DexNom source is included under runtime/ with provenance and preserved notices. Other references remain review sources. No prior installation or precompiled runtime is used. Texts for 85 registry dependency licenses are recorded. Undistributed codec tables remain an external dependency.
 
 The private workspace contains system audit evidence, settings exports and three bounded CPU/RAM/SSD baseline trials. These results do not establish gameplay FPS. No global operating-system tuning has been applied.
 
@@ -20,4 +22,4 @@ Repository publication and the post-commit automatic push were verified. Indepen
 
 Installation and update guides are available in English and Spanish. Architecture, provenance, asset/license policies, contribution/issue templates and the changelog describe the actual early-stage implementation. `AGENTS.md` requires updating GitHub and the test record after meaningful experiments and publishing actual application builds as traceable Releases.
 
-Next concrete action: choose and integrate a pinned reference runtime, review its data dependencies and license/provenance, build the first actual application and perform a controlled image inspection/launch. Keep the performance-policy tests distinct from this work. No playable build is currently available.
+Next concrete action: complete the publishable binary privacy scan, record the exact clean build manifest and independent CI, upload the experimental application package and perform a controlled title-launch test with the user. Keep library, loader and actual gameplay results distinct. No verified playable build exists.

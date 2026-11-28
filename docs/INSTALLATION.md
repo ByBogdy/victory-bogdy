@@ -2,7 +2,7 @@
 
 ## Current package
 
-This is a development foundation: a Rust library and validation/publication scripts. There is no playable application, game installer or `victory-amd.exe` release yet. Compatibility-runtime and renderer integration are pending. No game files are required for these tests.
+The repository includes the policy library and an experimental Windows runtime. The application compiles and loader inspection/binding have passed; gameplay is not verified. Download published packages from [Releases](https://github.com/ByBogdy/victory-bogdy/releases), and follow the [runtime build/installation guide](BUILD_GUIDE.md). No game installer or game content is supplied. No game files are required for compilation or unit tests.
 
 ## Prerequisites for Windows x64
 
@@ -88,6 +88,6 @@ Optional Discord notifications use the Actions secret `BOGDY_DISCORD_WEBHOOK`; n
 | Publisher reports dirty source | Review and commit intended source files; exclude private artifacts. |
 | Workflow upload rejected | Refresh the CLI connection's `workflow` scope. |
 | Push or CI fails | Inspect and fix the failure; the local commit is retained. |
-| No playable `.exe` | Expected at this stage: runtime integration is pending. |
+| Only a library appears after the workspace build | Use `scripts/BUILD_AMD.ps1` for the separate runtime workspace; consult BUILD_GUIDE.md. Gameplay is still unverified. |
 
 Use the issue template with sanitized text and the commit. Do not attach game files, raw system audits, credentials or personal paths.
