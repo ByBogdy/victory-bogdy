@@ -419,6 +419,24 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if wm::GetParent(hwnd).is_null() {
+            wm::SetWindowTextW(hwnd, victory_gpu::branding::window_title_wide().as_ptr());
+            // The executable's original project icon is process-owned and
+            // shared: retain it for every window without destroying it.
+            static ICON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let icon = *ICON.get_or_init(|| {
+                let instance =
+                    windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+                wm::LoadIconW(instance, 1usize as PCWSTR) as usize
+            });
+            if icon != 0 {
+                wm::SendMessageW(
+                    hwnd,
+                    wm::WM_SETICON,
+                    wm::ICON_SMALL as usize,
+                    icon as LPARAM,
+                );
+                wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_BIG as usize, icon as LPARAM);
+            }
             fullscreen(hwnd);
             english_input();
             capture_mouse(hwnd, true);
@@ -432,6 +450,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Preserve the requested identity when the title or runtime updates its
+    // caption. Child controls keep their own labels and message behavior.
+    let lparam = if message == wm::WM_SETTEXT && unsafe { wm::GetParent(hwnd).is_null() } {
+        victory_gpu::branding::window_title_wide().as_ptr() as LPARAM
+    } else {
+        lparam
+    };
     if message == wm::WM_SETFOCUS {
         english_input();
     }
@@ -779,17 +804,42 @@ mod tests {
             std::ptr::null(),
         );
         assert!(!hwnd.is_null());
-        let mut text = [0u16; 16];
-        // SAFETY: our window; the buffer holds 16 characters.
+        let mut text = [0u16; 128];
+        // SAFETY: our window and a buffer of the reported length.
         unsafe {
             assert_eq!(
                 wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_POPUP != 0,
                 enabled("VICTORY_FULLSCREEN")
             );
             wm::SetWindowTextW(hwnd, w!("after"));
-            let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
-            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
+            let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
+            assert_eq!(
+                String::from_utf16_lossy(&text[..n as usize]),
+                victory_gpu::branding::WINDOW_TITLE
+            );
             assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
+            let child = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("child label"),
+                wm::WS_CHILD,
+                0,
+                0,
+                4,
+                4,
+                hwnd,
+                null,
+                null,
+                std::ptr::null(),
+            );
+            assert!(!child.is_null());
+            wm::SetWindowTextW(child, w!("child update"));
+            let n = wm::GetWindowTextW(child, text.as_mut_ptr(), text.len() as i32);
+            assert_eq!(
+                String::from_utf16_lossy(&text[..n as usize]),
+                "child update"
+            );
+            wm::DestroyWindow(child);
             wm::DestroyWindow(hwnd);
         }
     }

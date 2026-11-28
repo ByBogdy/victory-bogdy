@@ -119,7 +119,7 @@ try {
         Notes='Private launch metadata. Requests are not proof of feature activation. Correlate runtime provider and presentation counters; no FPS inferred.'
     }
     $capture | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ($log + '.launch.json') -Encoding utf8
-    Write-Host ('Texture refresh: ' + $(if ($TextureNoWait) { 'nonblocking experiment' } else { 'baseline' }))
+    Write-Host ('Texture refresh: ' + $(if ($TextureNoWait) { 'explicit nonblocking override' } elseif ($PerformanceProfile -eq 'portable') { 'portable profile' } else { 'baseline profile' }))
     Write-Host 'Experimental runtime. Stable gameplay, FSR and 30 real FPS have not been verified.'
     Write-Host 'Licensing is not granted automatically. Required external codec tables are not included.'
     if ($InspectOnly) {
@@ -145,7 +145,10 @@ try {
     $capture | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ($log + '.launch.json') -Encoding utf8
     Write-Host "Private log: $log"
     Write-Host 'Do not upload this raw log without removing private and proprietary details.'
-    if ($result -ne 0) { throw "Runtime exited with code $result. Inspect the private log." }
+    if ($result -ne 0) {
+        $hex=[Convert]::ToString([int]$result,16).PadLeft(8,'0').ToUpperInvariant()
+        throw "Runtime exited with code $result (0x$hex). Inspect the private log."
+    }
 } finally {
     foreach ($key in @([Environment]::GetEnvironmentVariables('Process').Keys | Where-Object { $_ -like 'VICTORY_*' })) {
         [Environment]::SetEnvironmentVariable($key,$null,'Process')

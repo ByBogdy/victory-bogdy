@@ -48,6 +48,10 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
+    build_native(native)
+}
+
+fn build_native(native: NativeProgram) -> Result<HostShader, ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
@@ -137,6 +141,116 @@ const COUNT: &[u32] = &[
     0xBE84_030A, // s_mov_b32 s4, s10
     0xBE85_0380, // s_mov_b32 s5, 0
 ];
+
+/// Synthetic reproduction of upstream VIctory #2122's size/load handle
+/// shape, adapted to this fork's table layout. No title shader is used.
+/// Run explicitly in an isolated test process: an unfixed RDNA4 compiler
+/// may terminate that process while creating the compute pipeline.
+#[test]
+#[ignore = "requires isolated hardware/WARP execution; may terminate an unfixed driver compiler process"]
+fn rdna4_buffer_size_and_load_use_distinct_handles() {
+    use super::host::{Dispatch, Host, Root};
+    eprintln!("RDNA4 synthetic regression: lowering and validating");
+    // Exact synthetic instruction sequence from upstream #2122. Each of
+    // 32 lanes copies its input word and the console descriptor's record
+    // count (stride four here) to a raw UAV.
+    let words = [
+        0xBE84_0300u32,
+        0xBE85_0380,
+        0xF408_0202,
+        0xFA00_0000,
+        0xBE8C_0302,
+        0xBE8D_0380,
+        0xF408_0406,
+        0xFA00_0000,
+        0x3402_0082,
+        0xBF8C_C07F,
+        0xE030_1000,
+        0x8002_0201,
+        0xBF8C_3F70,
+        0x7E06_020A,
+        0xE070_1000,
+        0x8004_0201,
+        0xE070_1080,
+        0x8004_0301,
+        0xBF81_0000,
+    ];
+    let param = |slot| RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data: slot,
+        slot,
+    };
+    let entry = |kind, user_data| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 4,
+        dwords: 4,
+        user_data,
+        slot: user_data,
+    };
+    let shader = build_native(NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![param(0), param(2)],
+        used: vec![entry(ResourceType::Srv, 0), entry(ResourceType::Uav, 2)],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 4 << 1,
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    })
+    .expect("size/load program translates");
+    if let Some(path) = std::env::var_os("VICTORY_SYNTHETIC_DXIL_OUT") {
+        std::fs::write(path, &shader.dxil).expect("write explicitly requested synthetic DXIL");
+    }
+    eprintln!("RDNA4 synthetic regression: creating hardware/WARP pipelines and dispatching");
+    let data: Vec<u32> = (0..40).map(|k| 0x1000 + 7 * k).collect();
+    let views = [
+        View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        },
+        View::RawUav(64),
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("warp", true), ("hardware", false)] {
+        let host = Host::new(warp).unwrap_or_else(|e| panic!("{label}: adapter required: {e}"));
+        eprintln!("RDNA4 synthetic regression: {label} pipeline");
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = if u.slot == 0 { 0 } else { 32 };
+        }
+        let got = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let want: Vec<u32> = (0..32).map(|l| 0x1000 + 7 * l).chain([40; 32]).collect();
+        assert_eq!(
+            got[0], want,
+            "{label}: loaded words and 40 four-byte records"
+        );
+        eprintln!("RDNA4 synthetic regression: {label} outputs verified");
+    }
+}
 
 /// A puddle pass of the title picks three textures from the view heap,
 /// reads the first one's size and samples the other two.

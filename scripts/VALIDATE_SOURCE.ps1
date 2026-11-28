@@ -61,10 +61,14 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Format/texture codec tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-shader --lib scalar_codes_past_the_registers_do_not_panic
         if ($LASTEXITCODE -ne 0) { throw 'Scalar-code bounds regression failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-shader --lib identity_sensitive_
+        if ($LASTEXITCODE -ne 0) { throw 'Buffer-size index identity regression failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-core --lib policy
         if ($LASTEXITCODE -ne 0) { throw 'Source-directory asset policy regression tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-hle --lib no_active_license_is_fabricated
         if ($LASTEXITCODE -ne 0) { throw 'Entitlement regression test failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-hle --lib hooked_windows_still_reach_the_title_procedure -- --test-threads=1
+        if ($LASTEXITCODE -ne 0) { throw 'Window branding/child caption regression failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory --bin victory-amd bogdy_stats
         if ($LASTEXITCODE -ne 0) { throw 'Application frame-statistics integration test failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory --bin victory-amd preparation_worker_budget

@@ -903,6 +903,7 @@ impl Module {
                 let class = self.class(&effects, i);
                 if passes & REUSE != 0
                     && class == Effect::Pure
+                    && !self.distinct_handles.contains(&i)
                     && let Some(key) = self.key(i)
                 {
                     if let Some(&first) = known.get(&key) {
@@ -1355,6 +1356,54 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn identity_sensitive_indices_survive_reuse_without_disabling_other_reuse() {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let x = m.call(b, reads, vec![one, one]);
+        let y = m.call(b, reads, vec![two, two]);
+        let access = m.bin(b, Bin::Add, x, y);
+        let mark = m.instruction_mark();
+        let query = m.bin(b, Bin::Add, x, y);
+        m.distinguish_since(mark);
+        let ordinary = m.bin(b, Bin::Add, x, y);
+        m.call(b, writes, vec![access, query]);
+        m.call(b, writes, vec![ordinary, access]);
+        m.terminate(b, Term::Ret);
+        m.optimise(REUSE | DEAD);
+        assert_eq!(stores(&m, b), [[access, query], [access, access]]);
+    }
+
+    #[test]
+    fn identity_sensitive_unused_queries_are_still_dead() {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            pure,
+        } = kit();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let x = m.call(b, reads, vec![one, two]);
+        let mark = m.instruction_mark();
+        let unused = m.call(b, pure, vec![x, two]);
+        m.distinguish_since(mark);
+        m.call(b, writes, vec![x, one]);
+        m.terminate(b, Term::Ret);
+        m.optimise(REUSE | DEAD);
+        let V::Inst(unused) = unused else {
+            unreachable!()
+        };
+        assert!(!m.blocks[b].body.contains(&unused));
+        assert_eq!(stores(&m, b), [[x, one]]);
     }
 
     #[test]

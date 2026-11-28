@@ -1,5 +1,12 @@
 # Changelog
 
+## Beta.4 source candidate — 2026-11-28
+
+- Reproduced the AMD buffer-size/load compiler fault and preserved the query index/handle identity through REUSE; retained normal folding, reuse and dead-code elimination elsewhere.
+- Passed all nine native size/image cases on AMD and WARP, two optimizer regressions and required 85 selected Rust/twelve launcher cases, with nine format omissions.
+- Added the exact requested game/launcher caption and original embedded VI icon, preserving credits and historical binaries; clarified texture profile and native error output.
+- Recorded beta.3's best-visual report, peaks 21–22 FPS, later flicker/crash and measured limitations in audit 005. No new gameplay gain or stable release claim; next optimized artifact/preparation/test remain separate gates.
+
 ## Next shader/texture source checkpoint — 2026-11-28
 
 - Reproduced and repaired the shader IR scalar-code bounds panic using a credited synthetic upstream regression; eleven local IR cases passed.

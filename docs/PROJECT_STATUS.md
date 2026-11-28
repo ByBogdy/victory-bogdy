@@ -1,5 +1,17 @@
 # Project status
 
+## Current beta.4 source checkpoint — 2026-11-28
+
+Beta.3 is published at exact source `f2b591d`; the operator reported their best visual experience and peaks of 21–22 FPS, then flickering textures and an access violation after about 12m50s. It is not generally stable. [Audit 005](reports/GAMEPLAY_AUDIT_005.md) records two changing-scene captures, the repeated AMD compiler fault location, saved-data durability and limitations. Generation was OFF. The first capture's eleven interval summaries span 14.5–20.2 FPS, median 16.7; no controlled speedup, complete rendering or 30-real-FPS result is established.
+
+Focused local code checkpoint `b0b8476` reproduces and repairs a synthetic size-query/load compiler fault on actual AMD hardware. The PR 2122 adaptation needed additional protection for the size-query index chain against REUSE, preserving other optimizer behavior. Both cache-only and handle-only attempts failed; the optimizer mask comparison and corrected fixture semantics are recorded in audit 005. All nine native size/image cases now pass on AMD and WARP. Required validation passed 85 selected Rust cases, twelve launcher cases and nine format omissions; the native window/child-caption test is included in the 85. The explicit GPU regression is separate and not claimed as hosted CI coverage.
+
+New source enforces `GRAND THEFT AUTO 6 - BY BOGDY` on the game and launchers and embeds an original VI icon, preserving credits and old releases. Launcher texture/error labels are clarified. The clean optimized beta.4 artifact, exact-artifact probes, embedded-icon verification, preparation and gameplay are separate pending gates at this source checkpoint; do not claim published beta.3 already has this branding.
+
+Upstream review at 13:32 UTC found the previous seven references unchanged; Marvisak, myokex and CuteBooty also unchanged, PR 2122 still open at `bf526d7`. Fxceless advanced to `368967f8`, a 40-file reset toward NVIDIA `959dcaf` plus ray-tracing/water settings. Selected descriptor changes remove ray-guide/livery diagnostics; no isolated AMD performance correction was selected. Do not import the whole change or enable RT for an unmeasured gain. Recheck during active experiments. Descriptor synchronization around 24–29 ms/frame remains the next measured profiling target after crash/texture validation.
+
+Existing persistent saves wrote a committed version and a private hash-verified snapshot exists; Continue/reload remains unverified. Main's README is updated by merged docs-only PR #9, `d7a26f6`, with successful postmerge validation and separate ES/EN 0014 notifications. Experimental runtime remains on this branch. Preserve caches/older artifacts and compare the next candidate at identical scene/quality/reserve with generation OFF before changing another variable. [Beta.4 instructions](releases/v0.2.0-beta.4.md).
+
 ## Account-switch continuation checkpoint — 2026-11-28
 
 The operator-tested peaks-near-20-FPS application is already published as [v0.2.0-beta.2](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.2), exact source `c620b6a`. Its incomplete textures and access-violation crash are recorded in audit 004. Beta.1 remains the more stable observed reference. Current development is on `experiment/amd-preload`; the default `main` branch's timestamp does not identify the latest experimental release.

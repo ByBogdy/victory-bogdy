@@ -1,5 +1,13 @@
 # Verified test record
 
+## 2026-11-28 — beta.4 compiler identity and branding source
+
+Shader checkpoint `b0b8476` over merged `106ea214`: a synthetic size-query/load shader crashed the native AMD compiler before the correction. Dedicated size handles alone and identity protection of only handle calls still failed. Mask bisect isolated REUSE bit 4; disassembly showed a shared index chain. Scoping protection to the new size-query index/handle instructions now passes on both AMD hardware and WARP with default optimization and all fixture output verified. WARP first caught an expected-byte-count versus record-count mismatch; the fixture now expects forty four-byte records under existing fork semantics. Two pure regressions verify unrelated reuse and unused-query dead-code elimination. All nine size/image cases passed explicitly with `--include-ignored --test-threads=1`; hardware availability is required, no silent pass.
+
+Required `VALIDATE_SOURCE.ps1 -AllowDirty` passed privacy/parser/fmt/check/clippy, 85 selected Rust cases, twelve launcher cases and nine explicit external-format omissions. An earlier full run before adding the window case passed 84; it is not a second independent coverage total. The native window case verifies the exact top-level caption after a title update and preserves a child label. The source generates an original ICO and embeds its resource through the Windows SDK, without new dependencies. Final optimized artifact/resource check and gameplay remain separate pending checks at this checkpoint.
+
+Beta.3's actual crash, interval statistics, save-write snapshot and limitations are in [audit 005](reports/GAMEPLAY_AUDIT_005.md). No new FPS gain, flicker repair or full-game crash resolution is claimed. Default-main README PR #9 postmerge run 46149666316 succeeded for validate and separate ES/EN 0014 notification requests; it promoted documentation only.
+
 ## 2026-11-28 — shader scalar bounds and texture comparison checkpoint
 
 Code checkpoint `46de99b` over published `d9b477a`. Added the synthetic fxceless `8ddcf358` scalar-code regression before changing the table: it failed with index 215 against 128 entries. Expanded the scalar-code tracking table to 256; all eleven `ir::tests` then passed. This proves that synthetic panic is repaired, not that this title's shaders, texture completeness or driver crash are fixed.
