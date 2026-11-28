@@ -35,6 +35,7 @@ foreach ($path in @($exe,$manifest,(Join-Path $root 'LICENSE'),(Join-Path $root 
 }
 Copy-Item -LiteralPath (Join-Path $root 'scripts/PLAY_AMD.ps1') -Destination (Join-Path $package 'scripts')
 Copy-Item -LiteralPath (Join-Path $root 'scripts/PREPARE_AMD.ps1') -Destination (Join-Path $package 'scripts')
+Copy-Item -LiteralPath (Join-Path $root 'scripts/INSTALL_AMD_FSR.ps1') -Destination (Join-Path $package 'scripts')
 Copy-Item -LiteralPath (Join-Path $root 'docs/THIRD_PARTY_NOTICES.md') -Destination (Join-Path $package 'THIRD_PARTY_NOTICES.md')
 Copy-Item -LiteralPath $notesPath -Destination (Join-Path $package 'README.md')
 $archive = Join-Path $BuildDirectory ("victory-bogdy-" + $Tag + '-windows-x64-' + $info.cpuTarget + '.zip')

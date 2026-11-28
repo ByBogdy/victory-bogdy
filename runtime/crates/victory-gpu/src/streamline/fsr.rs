@@ -136,14 +136,14 @@ struct ResourceDescription {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Resource {
+pub(super) struct Resource {
     resource: *mut c_void,
     description: ResourceDescription,
     state: u32,
 }
 
 impl Resource {
-    const NONE: Resource = Resource {
+    pub(super) const NONE: Resource = Resource {
         resource: std::ptr::null_mut(),
         description: ResourceDescription {
             kind: 0,
@@ -159,7 +159,7 @@ impl Resource {
     };
 
     /// `ffxApiGetResourceDX12` of a 2D texture in D3D12 state `state`.
-    fn texture(texture: &ID3D12Resource, state: u32) -> Resource {
+    pub(super) fn texture(texture: &ID3D12Resource, state: u32) -> Resource {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let usage = match desc.Format {
@@ -190,6 +190,10 @@ impl Resource {
             },
             state: ffx_state(state),
         }
+    }
+
+    pub(super) fn supported(&self) -> bool {
+        self.description.kind == TYPE_TEXTURE2D && self.description.format != 0
     }
 }
 
@@ -273,6 +277,65 @@ type Create =
 type Destroy = unsafe extern "C" fn(context: *mut Context, memory: *const c_void) -> u32;
 type Configure = unsafe extern "C" fn(context: *mut Context, desc: *const Header) -> u32;
 type Dispatch = unsafe extern "C" fn(context: *mut Context, desc: *const Header) -> u32;
+type Query = unsafe extern "C" fn(context: *mut Context, desc: *mut Header) -> u32;
+
+#[repr(C)]
+struct Providers {
+    header: Header,
+    effect: u64,
+    device: *mut c_void,
+    count: *mut u64,
+    ids: *mut u64,
+    names: *mut *const std::ffi::c_char,
+}
+#[repr(C)]
+struct OverrideProvider {
+    header: Header,
+    id: u64,
+}
+
+// Analytical provider selection follows eikkapine/victory-amd def4380,
+// framegen.rs (GPL-3.0). The ML provider needs a real world-space camera,
+// which this bridge does not yet capture; never supply an invented pose.
+fn analytical_provider(query: Query, effect: u64) -> Result<u64, String> {
+    let mut count = 0u64;
+    let mut desc = Providers {
+        header: Header::new(4),
+        effect,
+        device: std::ptr::null_mut(),
+        count: &mut count,
+        ids: std::ptr::null_mut(),
+        names: std::ptr::null_mut(),
+    };
+    // SAFETY: an SDK provider-count query with owned output storage.
+    let code = unsafe { query(std::ptr::null_mut(), &raw mut desc.header) };
+    if code != OK || count == 0 || count > 64 {
+        return Err(format!(
+            "FSR provider query failed ({code}, {count} providers)"
+        ));
+    }
+    let capacity = count as usize;
+    let mut ids = vec![0; capacity];
+    let mut names = vec![std::ptr::null(); capacity];
+    desc.ids = ids.as_mut_ptr();
+    desc.names = names.as_mut_ptr();
+    // SAFETY: arrays sized by the bounded SDK count.
+    let code = unsafe { query(std::ptr::null_mut(), &raw mut desc.header) };
+    if code != OK || count as usize > capacity {
+        return Err("FSR provider inventory changed during query".into());
+    }
+    for (id, name) in ids.into_iter().zip(names).take(count as usize) {
+        if !name.is_null() {
+            // SAFETY: static NUL-terminated names owned by the signed SDK.
+            let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+            if name.starts_with("3.") {
+                tracing::info!(provider = %name, effect, "AMD FSR analytical provider selected; ML camera path disabled");
+                return Ok(id);
+            }
+        }
+    }
+    Err("AMD SDK has no analytical FSR 3 provider; ML frame generation requires verified world-camera inputs".into())
+}
 
 /// The loader's exports.
 struct Ffx {
@@ -282,6 +345,7 @@ struct Ffx {
     destroy: Destroy,
     configure: Configure,
     dispatch: Dispatch,
+    analytical: Option<(u64, u64)>,
 }
 
 static FFX: OnceLock<Ffx> = OnceLock::new();
@@ -406,11 +470,21 @@ fn load(dir: &Path) -> Result<Ffx, String> {
             unsafe { std::mem::transmute::<*const c_void, $t>(find($name)?) }
         };
     }
+    let analytical = if super::pc_fsr::ready() {
+        let query = get!(c"ffxQuery", Query);
+        Some((
+            analytical_provider(query, CREATE_FRAMEGENERATION)?,
+            analytical_provider(query, CREATE_SWAPCHAIN_FOR_HWND_DX12)?,
+        ))
+    } else {
+        None
+    };
     Ok(Ffx {
         create: get!(c"ffxCreateContext", Create),
         destroy: get!(c"ffxDestroyContext", Destroy),
         configure: get!(c"ffxConfigure", Configure),
         dispatch: get!(c"ffxDispatch", Dispatch),
+        analytical,
         _loader: loader,
         _framegen: framegen,
     })
@@ -463,6 +537,15 @@ pub(crate) fn swap_chain(
         queue: queue.as_raw(),
     };
     create.header.next = (&raw mut version).cast();
+    let mut provider = OverrideProvider {
+        header: Header::new(5),
+        id: 0,
+    };
+    if let Some((_, id)) = ffx.analytical {
+        provider.id = id;
+        provider.header.next = create.header.next;
+        create.header.next = &raw mut provider.header;
+    }
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     // SAFETY: filled descriptions that live through the call.
     let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
@@ -821,6 +904,15 @@ fn create_context(
     };
     version.header.next = first_after_version;
     create.header.next = (&raw mut version).cast();
+    let mut provider = OverrideProvider {
+        header: Header::new(5),
+        id: 0,
+    };
+    if let Some((id, _)) = ffx.analytical {
+        provider.id = id;
+        provider.header.next = create.header.next;
+        create.header.next = &raw mut provider.header;
+    }
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     // SAFETY: filled descriptions that live through the call.
     let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };

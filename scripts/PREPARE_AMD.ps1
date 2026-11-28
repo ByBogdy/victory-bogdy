@@ -5,6 +5,7 @@ param(
     [string[]]$AdditionalPaths=@(),
     [ValidateRange(1,64)][int]$ShaderJobs=4,
     [ValidateRange(1,8)][int]$PipelineJobs=2,
+    [ValidateSet('baseline','portable')][string]$PerformanceProfile='baseline',
     [switch]$Diagnostic
 )
 Set-StrictMode -Version Latest
@@ -55,7 +56,9 @@ try{
     Write-Host 'Some pipelines can only be recorded during a title run; a later preparation resumes them.'
     $inventory=@($paths | ForEach-Object { $file=$inputs[$_]; [ordered]@{path=$file.FullName;bytes=$file.Length;modifiedUtc=$file.LastWriteTimeUtc.ToString('o')} })
     [ordered]@{files=$inventory;largeFilesExcluded=$skipped;startedUtc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $logs ((Get-Date -Format yyyyMMdd-HHmmss)+'-inputs.json')) -Encoding utf8
-    & $Executable preload @paths --shader-jobs $ShaderJobs --pipeline-jobs $PipelineJobs 2>&1 | Tee-Object -FilePath $log
+    $prepareArgs = @('preload') + $paths + @('--shader-jobs',$ShaderJobs,'--pipeline-jobs',$PipelineJobs)
+    if ($PerformanceProfile -eq 'portable') { $prepareArgs += @('--performance-profile','portable') }
+    & $Executable @prepareArgs 2>&1 | Tee-Object -FilePath $log
     if($LASTEXITCODE -ne 0){throw 'Preparation failed; completed cache entries and private logs were preserved.'}
     Write-Output "PRIVATE_PREPARATION_LOG=$log"
 }finally{

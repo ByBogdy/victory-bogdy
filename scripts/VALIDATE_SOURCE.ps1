@@ -67,6 +67,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Application frame-statistics integration test failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory --bin victory-amd preparation_worker_budget
         if ($LASTEXITCODE -ne 0) { throw 'Preparation worker-count validation test failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory --bin victory-amd amd_fsr_cli
+        if ($LASTEXITCODE -ne 0) { throw 'AMD profile/FSR command validation failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib streamline -- --test-threads=1
+        if ($LASTEXITCODE -ne 0) { throw 'Upscaling/FG layouts and input-contract tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib pipeline::known
         if ($LASTEXITCODE -ne 0) { throw 'Recorded pipeline state/partial-write regression tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib shader_cache

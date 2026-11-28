@@ -24,6 +24,8 @@ use std::path::PathBuf;
     about = "VIctory Bogdy AMD experimental runtime with shader and recorded-pipeline preparation"
 )]
 struct Cli {
+    #[arg(long, global = true, value_enum, default_value_t = PerformanceProfile::Baseline)]
+    performance_profile: PerformanceProfile,
     #[command(subcommand)]
     command: Command,
 }
@@ -114,6 +116,16 @@ enum Command {
         execute: bool,
         #[arg(long, value_enum, default_value_t=Console::SeriesX)]
         console: Console,
+        /// Use the signed AMD PC upscaler and request two-frame interpolation.
+        #[arg(long, requires = "fidelityfx_dir")]
+        fsr_framegen: bool,
+        /// Use the AMD PC upscaler without interpolation for comparison.
+        #[arg(long, requires = "fidelityfx_dir")]
+        fsr_upscale: bool,
+        #[arg(long)]
+        fidelityfx_dir: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = FsrQuality::Quality)]
+        fsr_quality: FsrQuality,
         #[arg(last = true)]
         title_args: Vec<String>,
     },
@@ -121,6 +133,33 @@ enum Command {
         file: PathBuf,
     },
     Config,
+    /// Probe signed AMD libraries and a PC upscale context without title execution.
+    #[cfg(windows)]
+    FsrCheck {
+        #[arg(long)]
+        fidelityfx_dir: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PerformanceProfile {
+    Baseline,
+    Portable,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum FsrQuality {
+    Quality,
+    Balanced,
+    Performance,
+}
+impl FsrQuality {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Quality => "quality",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -145,12 +184,16 @@ fn valid_jobs(jobs: Option<usize>) -> Result<Option<usize>> {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
     #[cfg(windows)]
     d3d12_runtime::match_d3d12_core();
     #[cfg(windows)]
-    amd_profile::apply();
+    amd_profile::apply(matches!(
+        cli.performance_profile,
+        PerformanceProfile::Portable
+    ));
     victory_core::logging::init("info");
-    match Cli::parse().command {
+    match cli.command {
         Command::Inspect {
             file,
             imports,
@@ -207,6 +250,10 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
+            fsr_framegen,
+            fsr_upscale,
+            fidelityfx_dir,
+            fsr_quality,
             title_args,
         } => {
             #[cfg(windows)]
@@ -217,7 +264,24 @@ fn main() -> Result<()> {
                     std::env::set_var("VICTORY_PIPELINE_BOOK", "1");
                     std::env::set_var("VICTORY_DLSS", "0");
                     std::env::set_var("VICTORY_FRAMEGEN", "0");
-                    std::env::set_var("VICTORY_FSR_FRAMEGEN", "0");
+                    std::env::set_var("VICTORY_FSR_FRAMEGEN", if fsr_framegen { "1" } else { "0" });
+                    if fsr_framegen || fsr_upscale {
+                        let dir = fidelityfx_dir
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("AMD FSR requires --fidelityfx-dir"))?;
+                        std::env::set_var("VICTORY_FIDELITYFX_DIR", dir);
+                        std::env::set_var("VICTORY_PC_FSR", "1");
+                        std::env::set_var("VICTORY_FSR_PATH", "1");
+                        std::env::set_var("VICTORY_DLSS_MODE", fsr_quality.name());
+                        std::env::set_var(
+                            "VICTORY_FRAMEGEN_X",
+                            if fsr_framegen { "2" } else { "0" },
+                        );
+                        std::env::set_var(
+                            "VICTORY_TEXTURE_ROOM_PERCENT",
+                            if fsr_framegen { "80" } else { "90" },
+                        );
+                    }
                 }
                 victory_hle::runtime::set_title_args(title_args);
             }
@@ -226,6 +290,23 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console)
         }
         Command::FrameStats { file } => bogdy_stats::run(&file),
+        #[cfg(windows)]
+        Command::FsrCheck { fidelityfx_dir } => {
+            victory_hle::streamline::use_pc_fsr(&fidelityfx_dir).map_err(anyhow::Error::msg)?;
+            let mut asked =
+                victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+            asked.fsr_framegen = true;
+            asked.fidelityfx_dir = fidelityfx_dir;
+            let available = victory_hle::streamline::init(&asked);
+            ensure!(
+                available.fsr_framegen,
+                "AMD frame-generation libraries did not initialize; check the signed SDK directory"
+            );
+            println!(
+                "AMD_PC_UPSCALER_CONTEXT_OK; FSR_FRAMEGEN_LIBRARIES_READY; no title or generated frames tested"
+            );
+            Ok(())
+        }
         Command::Config => {
             let cfg = victory_core::Config::load()?;
             println!("{cfg:#?}");
@@ -250,6 +331,53 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn amd_fsr_cli_requires_an_explicit_sdk_directory() {
+        assert!(
+            Cli::try_parse_from(["victory-amd", "run", "synthetic.exe", "--fsr-framegen"]).is_err()
+        );
+        let cli = Cli::try_parse_from([
+            "victory-amd",
+            "--performance-profile",
+            "portable",
+            "run",
+            "synthetic.exe",
+            "--fsr-framegen",
+            "--fidelityfx-dir",
+            "sdk",
+            "--fsr-quality",
+            "balanced",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.performance_profile,
+            PerformanceProfile::Portable
+        ));
+        assert!(matches!(
+            cli.command,
+            Command::Run {
+                fsr_framegen: true,
+                fsr_quality: FsrQuality::Balanced,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn amd_fsr_cli_keeps_the_default_baseline_and_interpolation_off() {
+        let cli = Cli::try_parse_from(["victory-amd", "run", "synthetic.exe"]).unwrap();
+        assert!(matches!(
+            cli.performance_profile,
+            PerformanceProfile::Baseline
+        ));
+        assert!(matches!(
+            cli.command,
+            Command::Run {
+                fsr_framegen: false,
+                fsr_upscale: false,
+                ..
+            }
+        ));
+    }
     #[test]
     fn preparation_worker_budget_rejects_zero_and_excessive_counts() {
         assert!(valid_jobs(Some(0)).is_err());

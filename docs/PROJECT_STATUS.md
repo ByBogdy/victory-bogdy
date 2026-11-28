@@ -1,5 +1,15 @@
 # Project status
 
+## Current AMD FSR development checkpoint — 2026-11-28
+
+The previously pending texture diagnosis is now published through signed commit a400f86 and merged PR #2, merge commit 1ad8ffb. Both PR CI validation jobs passed. The merged-branch CI/paired-notification result must be checked separately.
+
+The operator's subsequent no-wait runs still stalled (final transition intervals 1.4 and 1.2 FPS), although measured texture-memory lock waits fell to zero. New work adds optional portable submission/copy/texture settings, a signed AMD PC upscaler, optional analytical FSR 3 generation independent of DLSS, and an official pinned SDK installer. See [AMD FSR experiment](AMD_FSR_EXPERIMENT.md).
+
+Development checks so far: two PC API layout/bounds tests and two CLI-contract tests passed; seven synthetic launcher cases passed. Real Radeon debug probes created FSR 4.1.2 at 1280x720 to 1920x1080 and loaded the frame-generation DLLs; the second selected analytical generator 3.1.6 and swapchain 3.1.7, exit 0. Required pinned-toolchain validation passed: 71 selected Rust cases, nine explicit external/benchmark omissions, seven synthetic launcher cases, privacy/parser/fmt/check/clippy, no failures. The optimized artifact remains a separate pending check. No new gameplay FPS or interpolation correctness is established. No new releasable binary yet at this checkpoint.
+
+Next: finish analytical-provider probe and required validation, save focused source checkpoints, build/inspect a clean exact-commit application, and publish a traceable experimental package after signed PR/CI. Preserve the alpha, existing beta and privacy boundaries. No global tuning or driver changes.
+
 ## Latest diagnosis — 2026-11-28
 
 The operator has now tested clean beta 610da42: menus about 30 FPS, game about 3–4 FPS. The latest private log corroborates 2.7–3.2 FPS in its final world-workload summaries and ends with host GPU device removal (0x887A0006). Texture-refresh aggregates show substantial title-memory waits. This supersedes older pending-title-test notes.

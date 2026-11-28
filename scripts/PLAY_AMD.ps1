@@ -2,7 +2,11 @@
 param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string]$LogDirectory,
     [ValidateSet('alpha','amd-preload-v1')][string]$CacheProfile='amd-preload-v1',
     [ValidateSet('series-x','series-s')][string]$Console='series-s',
-    [switch]$SkipPreparation, [switch]$TextureNoWait)
+    [switch]$SkipPreparation, [switch]$TextureNoWait,
+    [ValidateSet('baseline','portable')][string]$PerformanceProfile='baseline',
+    [switch]$FsrUpscale, [switch]$FsrFrameGeneration,
+    [ValidateSet('quality','balanced','performance')][string]$FsrQuality='quality',
+    [string]$FidelityFxDirectory)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -26,7 +30,15 @@ if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
     }
 }
 if (!$InspectOnly -and !$SkipPreparation -and $CacheProfile -eq 'amd-preload-v1') {
-    & (Join-Path $PSScriptRoot 'PREPARE_AMD.ps1') -Executable $Executable -GameDirectory $folder.FullName
+    & (Join-Path $PSScriptRoot 'PREPARE_AMD.ps1') -Executable $Executable -GameDirectory $folder.FullName -PerformanceProfile $PerformanceProfile
+}
+if ($FsrUpscale -or $FsrFrameGeneration) {
+    if (!$FidelityFxDirectory) { $FidelityFxDirectory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy/providers/fidelityfx-v2.4.0' }
+    $required = @('amd_fidelityfx_upscaler_dx12.dll')
+    if ($FsrFrameGeneration) { $required += @('amd_fidelityfx_loader_dx12.dll','amd_fidelityfx_framegeneration_dx12.dll') }
+    foreach ($name in $required) {
+        if (!(Test-Path -LiteralPath (Join-Path $FidelityFxDirectory $name) -PathType Leaf)) { throw 'AMD PC SDK is missing. Run scripts/INSTALL_AMD_FSR.ps1 or pass -FidelityFxDirectory.' }
+    }
 }
 $privateRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy'
 $runtimeHome = if ($CacheProfile -eq 'alpha') { $privateRoot } else { Join-Path $privateRoot 'amd-preload-v1' }
@@ -56,15 +68,27 @@ try {
         Console=$Console; CacheProfile=$CacheProfile
         InspectOnly=[bool]$InspectOnly; SkipPreparation=[bool]$SkipPreparation
         TextureNoWait=[bool]$TextureNoWait
+        PerformanceProfile=$PerformanceProfile
+        FsrUpscaleRequested=[bool]($FsrUpscale -or $FsrFrameGeneration)
+        FsrFrameGenerationRequested=[bool]$FsrFrameGeneration
+        FsrQuality=$FsrQuality
         LauncherOverrides=$(if ($TextureNoWait) { @{VICTORY_TEXTURE_NO_WAIT='1'} } else { @{} })
-        Notes='Private launch metadata. Frame generation remains disabled by the AMD runtime. No FPS inferred.'
+        Notes='Private launch metadata. Requests are not proof of feature activation. Correlate runtime provider and presentation counters; no FPS inferred.'
     }
     $capture | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ($log + '.launch.json') -Encoding utf8
     Write-Host ('Texture refresh: ' + $(if ($TextureNoWait) { 'nonblocking experiment' } else { 'baseline' }))
     Write-Host 'Experimental runtime. Stable gameplay, FSR and 30 real FPS have not been verified.'
     Write-Host 'Licensing is not granted automatically. Required external codec tables are not included.'
     if ($InspectOnly) { & $Executable inspect $image 2>&1 | Tee-Object -FilePath $log }
-    else { & $Executable run $image --execute --console $Console 2>&1 | Tee-Object -FilePath $log }
+    else {
+        $runArgs = @('run',$image,'--execute','--console',$Console)
+        if ($PerformanceProfile -eq 'portable') { $runArgs += @('--performance-profile','portable') }
+        if ($FsrUpscale -or $FsrFrameGeneration) {
+            $runArgs += @('--fidelityfx-dir',$FidelityFxDirectory,'--fsr-quality',$FsrQuality)
+            if ($FsrFrameGeneration) { $runArgs += '--fsr-framegen' } else { $runArgs += '--fsr-upscale' }
+        }
+        & $Executable @runArgs 2>&1 | Tee-Object -FilePath $log
+    }
     $result = $LASTEXITCODE
     Write-Host "Private log: $log"
     Write-Host 'Do not upload this raw log without removing private and proprietary details.'

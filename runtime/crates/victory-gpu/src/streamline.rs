@@ -164,6 +164,9 @@ pub struct Upscale {
     pub camera: plan::Camera,
     pub pre_exposure: f32,
     pub frame_ms: f32,
+    pub sharpness: Option<f32>,
+    pub meters: f32,
+    pub dispatch_flags: u32,
 }
 
 // SAFETY: pointers to title objects that live until the list has run (the
@@ -182,6 +185,8 @@ pub const OUTPUT: usize = 6;
 pub enum Taken {
     /// DLSS does it: the title's own must not run.
     Dlss,
+    /// The signed AMD PC SDK records it on the ordered host list.
+    PcFsr,
     /// Only noted for frame generation: the title's own runs.
     Noted,
     /// Neither: the title's own runs. Why, for the log.
@@ -196,6 +201,13 @@ macro_rules! once {
 }
 
 pub(crate) mod fsr;
+mod pc_fsr;
+
+/// Load and probe the signed PC upscaler before executing any title code.
+pub fn use_pc_fsr(dir: &Path) -> Result<(), String> {
+    pc_fsr::init(dir)?;
+    pc_fsr::probe()
+}
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -355,7 +367,7 @@ pub fn init(asked: &Asked) -> Available {
     // Series S, with its own FidelityFX upscaler running beside our frame generation, the title
     // stopped on a check (0x80000003 at +0x2219650) seconds into the start (2026-11-27: muted
     // runs here, issues #272, #308 and #331; with DLSS on, both consoles ran).
-    let fsr_needs_dlss = asked.fsr_framegen && !available.dlss;
+    let fsr_needs_dlss = asked.fsr_framegen && !available.dlss && !pc_fsr::ready();
     if fsr_needs_dlss {
         tracing::warn!(
             "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
@@ -473,7 +485,11 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
         } else {
             "FRAME GEN: AMD FSR 3 (CHOSEN IN F1), 2X AT MOST".into()
         });
-        lines.push("FSR 3 FRAME GEN NEEDS DLSS UPSCALING (ON)".into());
+        lines.push(if pc_fsr::ready() {
+            "UPSCALING: AMD PC FSR, NO DLSS REQUIRED".into()
+        } else {
+            "FSR 3 FRAME GEN NEEDS DLSS UPSCALING (ON)".into()
+        });
     } else if f.fsr_needs_dlss {
         lines.push("FRAME GEN OFF: FSR 3 NEEDS DLSS UPSCALING ON".into());
         lines.push(
@@ -927,12 +943,15 @@ fn load(path: &Path) -> Result<Sl, String> {
 /// Whether the title's FidelityFX calls are to be served (DLSS or frame
 /// generation is on): `victory_hle` then puts its own in front of them.
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
+    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting() || pc_fsr::ready()
 }
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
 /// and Streamline loaded).
 pub fn upscaling() -> bool {
+    if pc_fsr::ready() {
+        return true;
+    }
     PLAN.get().is_some_and(|p| p.dlss)
 }
 
@@ -1209,6 +1228,9 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
+    if pc_fsr::ready() {
+        return pc_upscale(up);
+    }
     let plan = PLAN.get();
     let dlss = plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
     // (FSR 3 frame generation reads the same inputs at the present.)
@@ -1247,6 +1269,60 @@ pub fn upscale(up: &Upscale) -> Taken {
         return Taken::No("the title's list records nowhere (no host list)");
     }
     if dlss { Taken::Dlss } else { Taken::Noted }
+}
+
+fn pc_upscale(up: &Upscale) -> Taken {
+    if [COLOUR, DEPTH, MOTION, OUTPUT]
+        .iter()
+        .any(|&i| up.resources[i].0.is_null())
+    {
+        return Taken::No("AMD PC FSR requires colour, depth, motion and output textures");
+    }
+    if let Err(why) = validate(up) {
+        return Taken::No(why);
+    }
+    let up = *up;
+    let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+    let recorded = crate::list::external(
+        up.list,
+        Box::new(move |host| {
+            let mut textures: Textures = Default::default();
+            for (i, &(resource, state)) in up.resources.iter().enumerate() {
+                if resource.is_null() {
+                    continue;
+                }
+                if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
+                    crate::host::fail(format_args!("AMD PC FSR input {i} could not be prepared"));
+                }
+                let wanted = if i == OUTPUT {
+                    plan::output_state(state)
+                } else {
+                    plan::input_state(state)
+                };
+                textures[i] = match crate::external::host_texture(host, resource, wanted) {
+                    Some((texture, legal)) if legal == wanted => Some((texture, legal)),
+                    _ => crate::host::fail(format_args!(
+                        "AMD PC FSR resource {i} has no compatible host texture"
+                    )),
+                };
+            }
+            if let Err(why) = pc_fsr::record(host, &up, &textures) {
+                crate::host::fail(format_args!("AMD PC FSR temporal dispatch: {why}"));
+            }
+            // Only successful PC dispatches can feed interpolation. The list's
+            // submission makes these inputs current; the present consumes them once.
+            if fsr::noting() {
+                note(host, &up, id);
+            }
+            crate::external::output_written(up.resources[OUTPUT].0);
+            true
+        }),
+    );
+    if recorded {
+        Taken::PcFsr
+    } else {
+        Taken::No("AMD PC FSR has no open host command list")
+    }
 }
 
 /// The title's own upscaling ran for this reason.
@@ -1641,6 +1717,9 @@ fn record(
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
 /// for it goes once submitted work has run.
 pub fn upscaler_destroyed(context: usize) {
+    if pc_fsr::ready() {
+        pc_fsr::destroy(context);
+    }
     let (Some(sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else {
         return;
     };
