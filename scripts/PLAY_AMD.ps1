@@ -11,7 +11,7 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     [ValidateRange(50,97)][Nullable[int]]$TextureRoomPercent,
     [ValidateRange(0,8192)][Nullable[int]]$TextureTargetReserveMB,
     [ValidateSet('profile','direct')][string]$RecordingMode='profile',
-    [switch]$AllowTearing, [switch]$NoConsole)
+    [switch]$AllowTearing, [switch]$NoConsole, [switch]$NoDiscordPresence)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($FrameGenerationStartOff -and !$FsrFrameGeneration) { throw 'FrameGenerationStartOff requires FsrFrameGeneration.' }
@@ -93,6 +93,9 @@ try {
     $env:VICTORY_DATA_DIR = Join-Path $privateRoot 'data'
     # An explicitly configured external table file is private and optional.
     if ($previous.ContainsKey('VICTORY_BCPACK_TABLES')) { $env:VICTORY_BCPACK_TABLES = $previous['VICTORY_BCPACK_TABLES'] }
+    # The player's own Discord opt-out (process variable) is kept; -NoDiscordPresence is the switch.
+    $presenceOff = $NoDiscordPresence -or ($previous.ContainsKey('VICTORY_DISCORD_PRESENCE') -and $previous['VICTORY_DISCORD_PRESENCE'] -eq '0')
+    if ($presenceOff) { $env:VICTORY_DISCORD_PRESENCE = '0' }
     # One-variable experiment: translation settings, PSOs and frame generation are unchanged.
     if ($TextureNoWait) { $env:VICTORY_TEXTURE_NO_WAIT = '1' }
     $capture = [ordered]@{
@@ -112,6 +115,7 @@ try {
         TextureRoomPercent=$TextureRoomPercent
         TextureTargetReserveMB=$TextureTargetReserveMB
         RecordingMode=$RecordingMode;AllowTearingRequested=[bool]$AllowTearing
+        DiscordPresence=$(if ($presenceOff) { 'off (player opt-out)' } else { 'optional; Discord settings apply' })
         OutputMode=$(if($NoConsole){'direct-files'}else{'console-tee'})
         RuntimeStderrLog=$log
         RuntimeStdoutLog=$(if($NoConsole){$log+'.stdout.log'}else{$log})
@@ -134,6 +138,7 @@ try {
         if ($null -ne $TextureRoomPercent) { $runArgs += @('--texture-room-percent',[string]$TextureRoomPercent) }
         if ($null -ne $TextureTargetReserveMB) { $runArgs += @('--texture-target-reserve-mb',[string]$TextureTargetReserveMB) }
         if ($FrameGenerationStartOff) { $runArgs += '--framegen-start-off' }
+        if ($presenceOff) { $runArgs += '--no-discord-presence' }
         if ($FsrUpscale -or $FsrFrameGeneration) {
             $runArgs += @('--fidelityfx-dir',$FidelityFxDirectory,'--fsr-quality',$FsrQuality)
             if ($FsrFrameGeneration) { $runArgs += '--fsr-framegen' } else { $runArgs += '--fsr-upscale' }

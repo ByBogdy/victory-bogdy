@@ -1,5 +1,16 @@
 # Project status
 
+## Beta.7 AMD source candidate — 2026-11-28
+
+Beta.7 groups texture, shader, CPU-wait and security corrections, each with a regression that fails before and passes after (or a characterization test that passes on old and new code), an independent correctness review and a security review. Details: [audit 010](reports/AUDIT_010_BETA7_SOURCE.md).
+
+- Textures: small back-to-back textures no longer null their neighbours (black far walls; NVIDIA 71add4c). Indexed textures are looked at again up to about three minutes after upload instead of about 20 seconds, so textures the title fills after loading screens are refreshed (vilocity 789261c). The long looks are parked outside the queue scan so they do not add CPU time on the submitting path.
+- Shaders: on wave64 hosts (AMD), a scalar written under a per-lane branch is now the wave's value after the join (Marvisak PR #3593, issue #3562). A new native regression failed on an RX 9060 XT before the change and passes after; the full native shader suite passes on that card. The translator fingerprint changes, so the new executable needs a fresh preparation.
+- CPU: a submission's write-watch asking holds its lock once instead of twice (VIopus e000e02).
+- Security: players can turn Discord presence off from the launcher; the presence helper and .cmd launchers no longer run a pwsh from the current or runtime folder; the AMD upscaler is pinned by SHA-256 and failing SDK files are set aside; the publication privacy scan is wider.
+
+No beta.7 application has been built or played at this checkpoint. No FPS gain, complete HD textures, flicker-free image or long-term stability is claimed. The operator's goal remains gradual real-FPS progress toward 30 with no loss of texture or shader quality.
+
 ## Beta.6 first gameplay and beta.7 texture source — 2026-11-28
 
 The operator ran beta.6 (`8b8eda1`) with the beta.4 settings: normal exit after about 274 seconds, exact caption observed, cinematics 23.4–27.2 base FPS, and a short 44-second in-world capture of 17.7–19.4 base FPS, median 18.6 at about 3,000 draws. That is not matched to beta.4's ~20.0 median, so no regression or improvement is claimed; the operator reports beta.6 as the steadiest so far. Discord accepted the title's activity with artwork and cleared it at exit; profile visibility is still to be confirmed visually. Saves were not exercised. See [audit 009](reports/GAMEPLAY_AUDIT_009.md).

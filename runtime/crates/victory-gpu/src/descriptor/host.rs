@@ -1344,6 +1344,30 @@ pub(crate) struct TextureQueue {
     /// What `slots` holds, for reading without the lock (the host heap
     /// keeps the same; none in tests made without a heap).
     marks: std::sync::Arc<QueueMarks>,
+    /// Slots uploaded whole whose next look again is far off ([`PARK_AFTER`]):
+    /// held here, not in `slots`, until they are due ([`TextureQueue::unpark`]).
+    parked: Parked,
+}
+
+/// A look again this many frames or more after a slot's upload is parked
+/// ([`TextureQueue::recheck`]): the two long looks of `draw.rs`'s
+/// `RECHECK_FRAMES` (1200 and 3600 frames after the one before) would keep
+/// slots in `slots` some nine times longer, and every pass's census walks all
+/// of `slots` under the queue's lock, which the title's recording threads
+/// wait for. The earlier looks (576 frames after the upload in all) stay.
+const PARK_AFTER: u64 = 1000;
+
+/// [`TextureQueue::parked`]: the entries, and their slots by due frame (with
+/// the write each was parked as; an entry put or taken out since is gone
+/// from `by_slot`, and its line here is passed over when it comes up).
+#[derive(Default)]
+struct Parked {
+    by_slot: std::collections::HashMap<
+        u32,
+        Waiting,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    by_due: std::collections::BinaryHeap<std::cmp::Reverse<(u64, u32, u64)>>,
 }
 
 /// Dense queue records avoid chasing tree nodes during every locked scan.
@@ -1414,19 +1438,64 @@ impl TextureQueue {
         }
     }
 
-    /// Slot `index` holds `waiting` now.
+    /// Slot `index` holds `waiting` now (a parked entry of it is gone).
     fn put(&mut self, index: u32, waiting: Waiting) {
+        self.parked.by_slot.remove(&index);
         self.marks.set(index, waiting.write);
         self.slots.insert(index, waiting);
     }
 
-    /// Slot `index` leaves the queue; whether it was there.
+    /// Slot `index` leaves the queue, parked or not; whether it was there.
     fn take_out(&mut self, index: u32) -> bool {
-        let was = self.slots.remove(&index).is_some();
+        let parked = self.parked.by_slot.remove(&index).is_some();
+        let was = self.slots.remove(&index).is_some() || parked;
         if was {
             self.marks.set(index, 0);
         }
         was
+    }
+
+    /// Whether slot `index` is in the queue, parked or not.
+    fn holds(&self, index: u32) -> bool {
+        self.slots.contains_key(&index) || self.parked.by_slot.contains_key(&index)
+    }
+
+    /// The entry of slot `index`, parked or not.
+    fn entry(&self, index: u32) -> Option<&Waiting> {
+        self.slots
+            .get(&index)
+            .or_else(|| self.parked.by_slot.get(&index))
+    }
+
+    /// Parks slot `index`'s entry until its due frame ([`PARK_AFTER`]). Its
+    /// mark stays: the queue still holds it.
+    fn park(&mut self, index: u32) {
+        if let Some(w) = self.slots.remove(&index) {
+            self.parked
+                .by_due
+                .push(std::cmp::Reverse((w.due, index, w.write)));
+            self.parked.by_slot.insert(index, w);
+        }
+    }
+
+    /// The parked entries due at `frame` go back into `slots`, as they were
+    /// parked; lines of entries put or taken out since are dropped.
+    fn unpark(&mut self, frame: u64) {
+        while let Some(&std::cmp::Reverse((due, index, write))) = self.parked.by_due.peek() {
+            if due > frame {
+                break;
+            }
+            self.parked.by_due.pop();
+            if self
+                .parked
+                .by_slot
+                .get(&index)
+                .is_some_and(|w| w.write == write)
+                && let Some(w) = self.parked.by_slot.remove(&index)
+            {
+                self.slots.insert(index, w);
+            }
+        }
     }
 
     /// A texture view was written into slot `index` in `frame`, due from
@@ -1434,7 +1503,7 @@ impl TextureQueue {
     /// the host slot from a view the queue may hold already, which then
     /// stays as it is.
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
-        if seen && self.slots.contains_key(&index) {
+        if seen && self.holds(index) {
             return;
         }
         self.writes += 1;
@@ -1481,7 +1550,10 @@ impl TextureQueue {
     /// here, waited that long behind it (run timeline, 2026-11-26).
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
         let mut due = Due::default();
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
+        // Parked entries are in the queue and wait for a look again; none is
+        // due before [`TextureQueue::unpark`] gives it back.
+        let parked = self.parked.by_slot.len() as u64;
+        let mut c = [self.slots.len() as u64 + parked, 0, 0, 0, 0, parked];
         for (&index, w) in self.slots.iter() {
             let again = w.checked.2 != 0;
             if w.mapped > 0 {
@@ -1542,6 +1614,74 @@ pub(crate) enum Told {
 struct Due {
     again: Vec<(u64, u32, u64, Option<Checked>)>,
     fresh: Vec<(u64, u32, u64)>,
+}
+
+#[cfg(test)]
+mod parked_recheck_tests {
+    use super::*;
+
+    /// A slot written in frame 0 and uploaded whole, its look again set for
+    /// frame `due`; its write number.
+    fn rechecked(q: &mut TextureQueue, index: u32, due: u64) -> u64 {
+        q.written(index, 0, 0, false);
+        let write = q.writes;
+        q.recheck(index, write, due, (0x10_0000, 4096), 77, 5, 0);
+        write
+    }
+
+    /// A long look again leaves the slots the census walks, is still counted
+    /// as waiting for its look, answers `checked`/`mapped` as before, and is
+    /// due again at its frame exactly as it was. Short ones stay.
+    #[test]
+    fn far_looks_are_parked_and_come_back_as_they_were() {
+        let mut q = TextureQueue::default();
+        let far = rechecked(&mut q, 7, 1776);
+        let near = rechecked(&mut q, 8, 576);
+        assert_eq!(q.slots.len(), 1, "only the near look stays in the walk");
+        assert!(q.slots.contains_key(&8) && q.parked.by_slot.contains_key(&7));
+        let census = q.due_and_census(1775).1;
+        assert_eq!((census[0], census[5]), (2, 2));
+        assert_eq!(census, q.census(1775));
+        assert_eq!(q.checked(7), Some((0x10_0000, 4096, 77, 5, 0)));
+        assert_eq!(q.mapped(7), 0);
+        q.unpark(1775);
+        assert!(!q.slots.contains_key(&7), "not before its frame");
+        q.unpark(1776);
+        let (due, _) = q.due_and_census(1776);
+        let (order, known) = due.ordered(10);
+        assert!(order.contains(&(7, far)) && order.contains(&(8, near)));
+        let at = order.iter().position(|&(i, _)| i == 7).expect("slot 7 due");
+        assert_eq!(known[at], Some((0x10_0000, 4096, 77, 5, 0)));
+        assert!(q.parked.by_slot.is_empty());
+    }
+
+    /// A parked slot written again, changed or taken out is never given back
+    /// as it was parked; a write the queue may hold already ("seen") keeps it.
+    #[test]
+    fn a_parked_slot_written_or_taken_out_does_not_come_back_stale() {
+        let mut q = TextureQueue::default();
+        rechecked(&mut q, 1, 2000);
+        q.written(1, 10, 10, true);
+        assert!(q.parked.by_slot.contains_key(&1), "a seen write keeps it");
+        q.written(1, 20, 20, false);
+        let newer = q.writes;
+        assert!(!q.parked.by_slot.contains_key(&1));
+        q.unpark(5000);
+        assert_eq!(q.slots.get(&1).map(|w| w.write), Some(newer));
+        assert_eq!(q.checked(1), None, "the new write is a fresh entry");
+
+        rechecked(&mut q, 2, 2000);
+        assert!(q.take_out(2), "a parked slot is in the queue");
+        q.unpark(5000);
+        assert!(!q.holds(2));
+
+        rechecked(&mut q, 3, 2000);
+        q.changed(3, 30, 30);
+        q.unpark(5000);
+        let w = q.slots.get(&3).copied().expect("changed slot queued");
+        assert_eq!((w.due, w.checked.2), (30, 0));
+        assert!(q.parked.by_slot.is_empty() && q.parked.by_due.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -1777,16 +1917,16 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
+            if due.saturating_sub(uploaded) >= PARK_AFTER {
+                self.park(index);
+            }
         }
     }
 
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
-    /// waiting for such a look.
+    /// waiting for such a look (parked or not).
     fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
-        self.slots
-            .get(&index)
-            .map(|w| w.checked)
-            .filter(|c| c.2 != 0)
+        self.entry(index).map(|w| w.checked).filter(|c| c.2 != 0)
     }
 
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
@@ -1796,7 +1936,7 @@ impl TextureQueue {
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
         self.writes += 1;
         let write = self.writes;
-        let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
+        let due = self.entry(index).map_or(due, |w| w.due.min(due));
         self.put(
             index,
             Waiting {
@@ -1813,7 +1953,7 @@ impl TextureQueue {
     /// Bytes of slot `index`'s memory that were mapped at its last upload
     /// (0: not uploaded, or all of it was).
     fn mapped(&self, index: u32) -> u64 {
-        self.slots.get(&index).map_or(0, |w| w.mapped)
+        self.entry(index).map_or(0, |w| w.mapped)
     }
 
     /// For the frame line (made with the slots due, by
@@ -1828,7 +1968,8 @@ impl TextureQueue {
     /// memory not there.)
     #[cfg(test)]
     fn census(&self, frame: u64) -> [u64; 6] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
+        let parked = self.parked.by_slot.len() as u64;
+        let mut c = [self.slots.len() as u64 + parked, 0, 0, 0, 0, parked];
         for w in self.slots.values() {
             let again = w.checked.2 != 0;
             if w.mapped > 0 {
@@ -2758,7 +2899,10 @@ impl HostHeap {
     /// ([`TextureQueue::census`]).
     #[cfg(test)]
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 6]) {
-        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
+        let mut queue = self.queue(super::queue_site::DUE);
+        queue.unpark(frame);
+        let (due, census) = queue.due_and_census(frame);
+        drop(queue);
         (if max == 0 { Vec::new() } else { due.order(max) }, census)
     }
 
@@ -2773,7 +2917,10 @@ impl HostHeap {
         frame: u64,
         max: usize,
     ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
-        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
+        let mut queue = self.queue(super::queue_site::DUE);
+        queue.unpark(frame);
+        let (due, census) = queue.due_and_census(frame);
+        drop(queue);
         let (order, known) = if max == 0 {
             (Vec::new(), Vec::new())
         } else {
@@ -4759,6 +4906,9 @@ impl HostHeap {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn texture_slot_state(&self, index: u32, frame: u64) -> String {
         let textures = self.queue(super::queue_site::OTHER);
+        if let Some(w) = textures.parked.by_slot.get(&index) {
+            return format!("parked until @{} for a look again", w.due);
+        }
         match textures.slots.get(&index) {
             None => "not queued".into(),
             Some(w) => format!(
