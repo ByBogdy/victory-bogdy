@@ -24,6 +24,10 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+/// Scalars at per-lane joins (Marvisak/VIctory #3562), a child module so it
+/// shares the emitter's state.
+#[path = "joins.rs"]
+mod joins;
 
 type Why = &'static str;
 
@@ -299,6 +303,10 @@ struct Lower<'a> {
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
+    /// At joins a console wave reaches along several edges at once: each
+    /// lane's edge, as the rank of its predecessor in code order
+    /// ([`Lower::wave_scalars`]), filled with the phis.
+    edge_ranks: Vec<(V, usize)>,
     read_phis: HashSet<Value>,
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
@@ -2173,6 +2181,7 @@ impl<'a> Lower<'a> {
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
+            edge_ranks: Vec::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
             coherent: HashSet::new(),
@@ -3010,6 +3019,7 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
+            self.wave_scalars(b);
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
@@ -14111,6 +14121,16 @@ impl<'a> Lower<'a> {
                     _ => self.s.m.i32(0),
                 };
                 incoming.push((x, qb));
+            }
+            self.s.m.set_phi(v, incoming);
+        }
+        for (v, b) in std::mem::take(&mut self.edge_ranks) {
+            let ranks = self.pred_ranks(b);
+            let mut incoming = Vec::new();
+            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                incoming.push((self.s.m.i32(ranks[n]), qb));
             }
             self.s.m.set_phi(v, incoming);
         }

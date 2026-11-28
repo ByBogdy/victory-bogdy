@@ -895,8 +895,19 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
 /// Frames after a whole upload of a texture picked by index at which its
-/// memory is looked at again, each counted from the look before.
-const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+/// memory is looked at again, each counted from the look before. The last
+/// two looks reach past the loading screens: counted in frames, the first
+/// five end some 20 s after the upload at 30 fps, and textures the title
+/// fills later kept what their memory held then for the rest of the run
+/// (voidopcode/vilocity 789261c; its run found 9 such textures changed at
+/// the 1200-frame look).
+const RECHECK_FRAMES: [u64; 7] = [4, 12, 40, 120, 400, 1200, 3600];
+
+/// The wait before the next look again at a texture that `looks` looks have
+/// found unchanged ([`RECHECK_FRAMES`]); none after the last.
+fn next_look(looks: u8) -> Option<u64> {
+    RECHECK_FRAMES.get(usize::from(looks) + 1).copied()
+}
 
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
@@ -3505,7 +3516,7 @@ impl State {
                     tells.tell(
                         index,
                         write,
-                        match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                        match next_look(looks) {
                             Some(wait) => {
                                 Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded)
                             }
@@ -6577,6 +6588,45 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod recheck_schedule_tests {
+    use super::{RECHECK_FRAMES, next_look};
+
+    /// The looks a texture gets, as the pass walks them from its first look
+    /// (`looks` 0) on: each wait in turn, then none after the seventh look,
+    /// some 179 s at 30 fps after the upload in all.
+    #[test]
+    fn the_looks_again_end_after_the_last_wait() {
+        let mut looks = 0u8;
+        let mut waits = vec![RECHECK_FRAMES[0]];
+        while let Some(wait) = next_look(looks) {
+            waits.push(wait);
+            looks += 1;
+        }
+        assert_eq!(waits, RECHECK_FRAMES);
+        assert_eq!(looks, 6);
+        assert_eq!(next_look(6), None);
+        assert_eq!(next_look(u8::MAX), None);
+        assert_eq!(waits.iter().sum::<u64>(), 5376);
+    }
+
+    /// The looks again after a texture's upload reach past the loading
+    /// screens: textures the title fills later than about 20 s at 30 fps
+    /// otherwise kept what their memory held at the last look for the rest
+    /// of the run. Two minutes at 30 fps at least, each wait longer than the
+    /// one before, and the first looks as they were.
+    #[test]
+    fn rechecks_reach_past_the_loading_screens() {
+        let total: u64 = RECHECK_FRAMES.iter().sum();
+        assert!(
+            total >= 120 * 30,
+            "the last look comes {total} frames after the upload"
+        );
+        assert!(RECHECK_FRAMES.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(RECHECK_FRAMES[..5], [4, 12, 40, 120, 400]);
     }
 }
 

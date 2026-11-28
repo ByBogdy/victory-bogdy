@@ -294,6 +294,41 @@ fn some_lane_of_a_mask_is_a_number_the_whole_wave_agrees_on() {
     }
 }
 
+/// A scalar a per-lane branch writes is the wave's after the join (Marvisak/VIctory #3562,
+/// PR #3593): `s38` is 0x5555, the lanes above s0 run `v_readlane_b32 s38, v0, 45`, and
+/// after `s_or_b64 exec` lane 0, which skipped the branch, stores `s38`. On the console the
+/// wave ran the branch if any lane took it, so lane 0 reads 45 like the others; with no lane
+/// in the branch (s0 = 63) every lane keeps 0x5555.
+#[test]
+fn a_scalar_a_lane_branch_writes_is_the_waves_after_the_join() {
+    let native = native(&[
+        0xBEA6_03FF,
+        0x0000_5555, // s_mov_b32 s38, 0x5555
+        0x7D82_0000, // v_cmp_lt_u32 vcc, s0, v0
+        0xBEA2_246A, // s_and_saveexec_b64 s[34:35], vcc
+        0xBF88_0002, // s_cbranch_execz over the read
+        0xD760_0026,
+        256 | (128 + 45) << 9, // v_readlane_b32 s38, v0, 45
+        0x88FE_227E,           // s_or_b64 exec, exec, s[34:35]
+        0x7E06_0226,           // v_mov_b32 v3, s38
+        0x7D84_0080,           // v_cmp_eq_u32 vcc, 0, v0
+        0xBEA4_246A,           // s_and_saveexec_b64 s[36:37], vcc (lane 0 alone)
+        0xE070_0000,
+        0x8002_0300, // buffer_store_dword v3, off, s[8:11], 0
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = on_64_lanes(&native, &p);
+    for (from, want) in [(39, 45), (0, 45), (63, 0x5555)] {
+        let Some(out) = dispatched(&shader, &[from]) else {
+            return;
+        };
+        assert_eq!(
+            out, want,
+            "lanes above {from} took the branch: lane 0 reads {out:#x}"
+        );
+    }
+}
+
 /// `native` for a host of 64-lane waves.
 fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     let st = structure::structure(p).expect("structure");

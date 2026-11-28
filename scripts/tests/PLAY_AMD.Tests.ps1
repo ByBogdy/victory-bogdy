@@ -26,6 +26,7 @@ if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'flood.marker')) {
     Image=$Image
     NoWait=[Environment]::GetEnvironmentVariable('VICTORY_TEXTURE_NO_WAIT','Process')
     Sentinel=[Environment]::GetEnvironmentVariable('VICTORY_TEST_SENTINEL','Process')
+    Presence=[Environment]::GetEnvironmentVariable('VICTORY_DISCORD_PRESENCE','Process')
     Arguments=@($args)
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'observed.json')
 exit 0
@@ -108,7 +109,23 @@ exit 0
     $rejected=$false
     try{& $launcher -Executable $runtime -GameDirectory $scratch -SkipPreparation -FrameGenerationStartOff}catch{$rejected=$_.Exception.Message -like '*requires FsrFrameGeneration*'}
     Assert $rejected 'Start-off without generation-ready was accepted.'
-    Write-Output 'LAUNCHER_TESTS: 12 cases passed; synthetic runtime only, no title or DLL execution.'
+    foreach($marker in 'fail.marker','flood.marker'){Remove-Item -LiteralPath (Join-Path $scratch $marker) -Force -ErrorAction SilentlyContinue}
+    # Discord presence: on unless the player opts out, by switch or by their own process variable.
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'presence-on') -SkipPreparation
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ($observed.Verb -eq 'run' -and '--no-discord-presence' -notin $observed.Arguments -and !$observed.Presence) 'Default launch disabled or altered Discord presence.'
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'presence-off') -SkipPreparation -NoDiscordPresence
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    $off=Get-ChildItem -LiteralPath (Join-Path $scratch 'presence-off') -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
+    Assert ('--no-discord-presence' -in $observed.Arguments -and $observed.Presence -eq '0' -and $off.DiscordPresence -like 'off*') 'NoDiscordPresence did not reach the runtime or its metadata.'
+    Assert (!$env:VICTORY_DISCORD_PRESENCE) 'NoDiscordPresence leaked into the caller environment.'
+    $env:VICTORY_DISCORD_PRESENCE='0'
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'presence-inherited') -SkipPreparation
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ('--no-discord-presence' -in $observed.Arguments -and $observed.Presence -eq '0') 'The player''s own presence opt-out was dropped by the launcher.'
+    Assert ($env:VICTORY_DISCORD_PRESENCE -eq '0') 'Inherited presence opt-out was not restored.'
+    [Environment]::SetEnvironmentVariable('VICTORY_DISCORD_PRESENCE',$null,'Process')
+    Write-Output 'LAUNCHER_TESTS: 14 cases passed; synthetic runtime only, no title or DLL execution.'
 } finally {
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
     $resolved=[IO.Path]::GetFullPath($scratch)

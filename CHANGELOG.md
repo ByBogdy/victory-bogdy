@@ -3,6 +3,10 @@
 ## Beta.7 AMD source (in progress) — 2026-11-28
 
 - Keep small back-to-back textures and address-0 views from making one another stale (adapted from VIctory-NVIDIA 71add4c); regressions fail before and pass after, and run in required validation.
+- Look at indexed textures again at 1200 and 3600 frames after upload (vilocity 789261c), parked outside the queue scan.
+- Give every lane the wave's scalar after a per-lane join on wave64 (Marvisak PR #3593); native RX 9060 XT regression fails before, passes after.
+- Hold the write-watch asking once per submission (VIopus e000e02).
+- Security: launcher presence opt-out (`-NoDiscordPresence`, kept `VICTORY_DISCORD_PRESENCE=0`), absolute pwsh lookup, current-folder-safe .cmd launchers, SHA-256 upscaler pin with rejected files set aside, wider privacy scan.
 - Record beta.6's first gameplay session in audit 009: normal exit, exact caption, cinematics 23.4–27.2 base FPS, short in-world median 18.6 (unmatched), Discord activity acknowledged with artwork and cleared at exit, and the measured submitting-thread bottleneck.
 
 ## Beta.6 AMD candidate — 2026-11-28

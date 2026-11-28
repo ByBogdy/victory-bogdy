@@ -1,7 +1,9 @@
 @echo off
 title GRAND THEFT AUTO 6 - BY BOGDY
 setlocal DisableDelayedExpansion
-where pwsh >nul 2>nul
+rem Never run a pwsh that lies in the current folder, only the installed one on PATH.
+set "NoDefaultCurrentDirectoryInExePath=1"
+where "$PATH:pwsh" >nul 2>nul
 if errorlevel 1 (
   echo PowerShell 7 is required.
   pause

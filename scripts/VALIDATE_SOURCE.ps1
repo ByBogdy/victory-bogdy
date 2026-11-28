@@ -16,13 +16,18 @@ if (!$AllowDirty) {
 $files = @(Run-Git -Arguments @('ls-files', '--cached', '--others', '--exclude-standard')) | Select-Object -Unique
 if (!$files.Count) { throw 'No source files found.' }
 $patterns = @(
-    '(?i)[A-Z]:[\\/]Users[\\/][^\\/\s]+',
-    '(?i)\bDESKTOP-[A-Z0-9]+\b',
-    '(?i)discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+',
+    # Personal profile paths, also with doubled (escaped) or mixed separators.
+    '(?i)[A-Z]:[\\/]+Users[\\/]+[^\\/\s"''<>]+',
+    '(?i)\b(?:DESKTOP|LAPTOP)-[A-Z0-9]+\b',
+    '(?i)discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+/[A-Za-z0-9_-]+',
+    # Discord bot/user tokens.
+    '\b[MN][A-Za-z\d]{23,25}\.[\w-]{6}\.[\w-]{27,}\b',
     '\bgh[pousr]_[A-Za-z0-9]{20,}\b',
     '\bgithub_pat_[A-Za-z0-9_]{20,}\b',
     '-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
 )
+# E-mail addresses other than no-reply ones; third-party licence notices keep their authors' addresses.
+$email = '(?i)\b(?!no-?reply@)[A-Z0-9._%+-]+@(?!(?:users\.)?noreply\.)[A-Z0-9.-]+\.[A-Z]{2,}\b'
 foreach ($relative in $files) {
     $path = Join-Path $root $relative
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing tracked file: $relative" }
@@ -36,6 +41,9 @@ foreach ($relative in $files) {
     $content = [Text.Encoding]::UTF8.GetString($bytes)
     foreach ($pattern in $patterns) {
         if ($content -match $pattern) { throw "Private data or credential pattern in: $relative" }
+    }
+    if ($relative -notmatch '(?i)THIRD_PARTY_NOTICES|LICENSE' -and $content -match $email) {
+        throw "E-mail address in: $relative"
     }
     if ($ext -eq '.ps1') {
         $tokens = $null; $errors = $null
@@ -90,9 +98,9 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Deferred texture host-write regression tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib beta6_queue_tests -- --test-threads=1
         if ($LASTEXITCODE -ne 0) { throw 'Texture queue storage/order regressions failed.' }
-        foreach ($filter in @('small_neighbours_stay', 'views_of_no_memory_take_no_place')) {
+        foreach ($filter in @('small_neighbours_stay', 'views_of_no_memory_take_no_place', 'rechecks_reach_past_the_loading_screens', 'the_looks_again_end_after_the_last_wait', 'the_one_asking_holds_everything_once', 'the_rest_of_the_one_asking_has_a_number_of_its_own', 'parked_recheck_tests', 'packed_neighbours', 'replaces_it', 'moves_to_its_new_span', 'start_of_a_packed_texture')) {
             & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib $filter -- --test-threads=1
-            if ($LASTEXITCODE -ne 0) { throw "Placed texture view staleness regression failed: $filter" }
+            if ($LASTEXITCODE -ne 0) { throw "Beta.7 texture/asking regression failed: $filter" }
         }
         foreach ($filter in @('the_texture_queue', 'the_slots_due', 'slots_waiting_for_a_look_again', 'slots_held_for_lack_of_room')) {
             & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib $filter -- --test-threads=1

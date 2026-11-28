@@ -230,8 +230,20 @@ static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), 
 /// Pages `[first, last)` held in [`ASKING`] until dropped.
 struct Asking(usize, usize);
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// Debug builds: this thread holds everything ([`Asking::hold_all`]), so
+    /// any hold it asks for again would wait for itself forever.
+    static HOLDS_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
+        #[cfg(debug_assertions)]
+        assert!(
+            !HOLDS_ALL.get(),
+            "a thread that holds every asking asked for a hold again (it would wait for itself)"
+        );
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         if held.iter().any(|&(a, b)| a < last && first < b) {
             held = waited(0, || {
@@ -248,12 +260,19 @@ impl Asking {
 
     /// Everything: an asking for a whole submission.
     fn hold_all() -> Asking {
-        Asking::hold(0, usize::MAX)
+        let all = Asking::hold(0, usize::MAX);
+        #[cfg(debug_assertions)]
+        HOLDS_ALL.set(true);
+        all
     }
 }
 
 impl Drop for Asking {
     fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        if (self.0, self.1) == (0, usize::MAX) {
+            HOLDS_ALL.set(false);
+        }
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
             held.swap_remove(i);
@@ -339,6 +358,11 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    ask_ahead_held(ranges, false);
+}
+
+/// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
+fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -355,7 +379,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if journal().kept {
         return;
     }
-    let _all = Asking::hold_all();
+    let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut i = 0;
     while i < pieces.len() {
@@ -572,14 +596,19 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
-    ask_ahead(ranges);
-    ask_rest(ranges);
+    // Both parts under one hold of everything (taken here, before the
+    // journal's lock as always): a second hold waited for the other
+    // threads' askings again, about 0.5 ms a time (edckis/VIopus e000e02,
+    // run fills-ab3), and no other asking now comes between the parts.
+    let _all = Asking::hold_all();
+    ask_ahead_held(ranges, true);
+    ask_rest(ranges, true);
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
-/// asking stands.
-fn ask_rest(ranges: &[(usize, usize)]) {
-    let _all = Asking::hold_all();
+/// asking stands. `held`: the caller holds everything.
+fn ask_rest(ranges: &[(usize, usize)], held: bool) {
+    let _all = (!held).then(Asking::hold_all);
     let mut ahead = {
         let mut j = journal_mut();
         std::mem::take(&mut j.ahead)
@@ -3995,7 +4024,7 @@ mod tests {
         let (copied, _) = writes(p, p + 4 * PAGE, false).expect("watched");
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
-        ask_rest(&ranges);
+        ask_rest(&ranges, false);
         let last = journal().written.get(&(p / PAGE + 1)).copied();
         ask_once_end();
         assert!(
@@ -4004,6 +4033,51 @@ mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A submission's one asking holds everything once for both its parts
+    /// ([`ask_once`]): it finishes (neither part takes the hold again on
+    /// this thread), and the journal answers every range from it, those
+    /// asked together and one lying alone, with the pages written before.
+    #[test]
+    fn the_one_asking_holds_everything_once() {
+        // SAFETY: fresh write-watched allocations, freed at the end.
+        let alloc = |pages: usize| unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                pages * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        let (p, q) = (alloc(4), alloc(1));
+        assert!(p != 0 && q != 0);
+        let ranges = [(p, p + PAGE), (p + 2 * PAGE, p + 3 * PAGE), (q, q + PAGE)];
+        for &(start, _) in &ranges {
+            // SAFETY: committed pages of ours.
+            unsafe { (start as *mut u8).write_volatile(1) };
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            ask_once(&ranges);
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the one asking finished");
+        for &(start, end) in &ranges {
+            let (_, written) = asked(start, end).expect("answered from the journal");
+            assert!(
+                written.iter().any(|&(page, _)| page == start / PAGE),
+                "the write at {start:#x} is in the journal"
+            );
+        }
+        ask_once_end();
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            VirtualFree(q as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     /// The runtime maps a view and then tells us; a copy's refresh on another

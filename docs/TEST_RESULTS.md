@@ -1,5 +1,16 @@
 # Verified test record
 
+## 2026-11-28 — beta.7 source regressions, native shaders and reviews
+
+- `rechecks_reach_past_the_loading_screens` failed on the old schedule (last look 576 frames after upload) and passes; `the_looks_again_end_after_the_last_wait` walks the seven waits (5,376 frames).
+- `a_scalar_a_lane_branch_writes_is_the_waves_after_the_join` (native wave64 on an RX 9060 XT): failed before the joins change (lane 0 read 0x5555 instead of 45) and passes after. Full native `victory-shader` suite on the same card: 293 passed, 0 failed; of six explicitly ignored cases, the same two documented alternatives (strict joins, flush-to-zero conversion) fail as before.
+- `parked_recheck_tests` (two cases): far looks leave the census walk and return as parked; a parked slot written, changed or taken out never returns stale.
+- `the_one_asking_holds_everything_once` passes on the old and new `ask_once`; debug builds now panic if a thread holding every asking asks again. 48 watch, 10 draw and 68 descriptor tests pass.
+- Launcher tests: 14 cases (two new presence opt-out cases). Presence: policy/CLI/pwsh-lookup Rust tests and the isolated pipe suite pass. FSR installer: genuine copies verify, a one-byte-altered copy is rejected and set aside.
+- Release build: 11 inherited warnings, none in beta.7 lines; clippy reports none on the 165 changed lines. Independent correctness review: no defects; its cost and test findings were addressed. Security review findings addressed as listed in audit 010.
+
+No application build, preparation or gameplay for beta.7 yet.
+
 ## 2026-11-28 — beta.6 gameplay and beta.7 texture-staleness regressions
 
 Beta.6 exact `8b8eda1`/`da81370…` gameplay, operator-closed, exit 0 after about 274 s. Capture A (180 s from loading) cinematic intervals 23.4–27.2 base FPS. Capture B in-world, only 44 s observed: nine intervals 17.7–19.4, median 18.6, ~3,000 draws; concurrent private analysis added CPU load. Generation OFF, 0 ERROR/device-removal lines. Presence: activity acknowledged with artwork during the title session and cleared at exit; profile visibility unconfirmed. No save write. Unmatched against beta.4; see [audit 009](reports/GAMEPLAY_AUDIT_009.md).
