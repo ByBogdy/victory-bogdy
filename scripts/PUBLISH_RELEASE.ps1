@@ -30,10 +30,11 @@ $manifest = Join-Path $BuildDirectory 'build-info.json'
 $package = Join-Path $BuildDirectory 'package'
 if (Test-Path -LiteralPath $package) { throw 'Package directory already exists; inspect before replacing.' }
 New-Item -ItemType Directory -Path (Join-Path $package 'scripts') -Force | Out-Null
-foreach ($path in @($exe,$manifest,(Join-Path $root 'LICENSE'),(Join-Path $root 'PLAY_AMD.cmd'))) {
+foreach ($path in @($exe,$manifest,(Join-Path $root 'LICENSE'),(Join-Path $root 'PLAY_AMD.cmd'),(Join-Path $root 'PREPARE_AMD.cmd'))) {
     Copy-Item -LiteralPath $path -Destination $package
 }
 Copy-Item -LiteralPath (Join-Path $root 'scripts/PLAY_AMD.ps1') -Destination (Join-Path $package 'scripts')
+Copy-Item -LiteralPath (Join-Path $root 'scripts/PREPARE_AMD.ps1') -Destination (Join-Path $package 'scripts')
 Copy-Item -LiteralPath (Join-Path $root 'docs/THIRD_PARTY_NOTICES.md') -Destination (Join-Path $package 'THIRD_PARTY_NOTICES.md')
 Copy-Item -LiteralPath $notesPath -Destination (Join-Path $package 'README.md')
 $archive = Join-Path $BuildDirectory ("victory-bogdy-" + $Tag + '-windows-x64-' + $info.cpuTarget + '.zip')

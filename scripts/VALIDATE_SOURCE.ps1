@@ -64,6 +64,12 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Entitlement regression test failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory --bin victory-amd bogdy_stats
         if ($LASTEXITCODE -ne 0) { throw 'Application frame-statistics integration test failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory --bin victory-amd preparation_worker_budget
+        if ($LASTEXITCODE -ne 0) { throw 'Preparation worker-count validation test failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib pipeline::known
+        if ($LASTEXITCODE -ne 0) { throw 'Recorded pipeline state/partial-write regression tests failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib shader_cache
+        if ($LASTEXITCODE -ne 0) { throw 'Persistent shader-cache regression tests failed.' }
     }
 } finally { Pop-Location }
 Write-Output 'SOURCE_VALIDATED: no gameplay or performance claim is implied.'

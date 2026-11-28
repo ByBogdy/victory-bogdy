@@ -1,6 +1,7 @@
 [package]
 name = "victory"
 default-run = "victory-amd"
+autobins = false
 description = "Command-line front end: inspect, census, convert, run."
 version.workspace = true
 edition.workspace = true
@@ -22,7 +23,6 @@ blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
-tracing.workspace = true
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

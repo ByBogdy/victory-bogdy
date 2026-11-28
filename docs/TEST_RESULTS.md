@@ -1,5 +1,13 @@
 # Verified test record
 
+## 2026-11-28 — AMD preload experiment
+
+Working tree on `experiment/amd-preload` over `d4e7f09`, runtime 0.2.0. Selected checks: **54 passed, nine explicitly ignored**, no failures: original library 5; formats 38/9 ignored; source-output policy 4; inactive entitlement 1; frame statistics 1; worker validation 1; full-state PSO roundtrip/torn writes 2; shader cache reuse/damage 2. Runtime compilation, formatting, policy-library clippy and source privacy passed. This is not the entire imported test suite.
+
+Optimized application and binary path privacy scan passed. First actual Radeon preparation of the shader archive and executable completed with 25,701 unique containers cached, 203 unsupported, 380 seconds, zero known full PSOs and exit 0. Unsupported cases: 198 without a supported stage, five descriptor-read-as-data cases. No gameplay improvement measured. A long progress-message gap ended normally; no compiler hang was established. The first helper failed before engine execution due to a reserved PowerShell variable; the corrected helper completed.
+
+Expanded automatic discovery diagnostic subsequently found 33 eligible files and excluded eight over 2 GiB. It did not change the cache. Its full run, a clean checkpoint build, actual title test and subsequent PSO replay remain separate pending checks. Use the same executable path for prepare/play. Shader counts include new and reusable translations, not driver pipelines or rendered frames.
+
 ## 2026-11-28 — initial performance foundation
 
 Source implementation commit: `9303966`. Independently validated source/documentation checkpoint: [`1178024`](https://github.com/ByBogdy/victory-bogdy/commit/1178024277ce31ed48f3fbc5f245e00b1b9969f6).

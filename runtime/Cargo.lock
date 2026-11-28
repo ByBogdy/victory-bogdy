@@ -225,19 +225,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
-name = "hidapi"
-version = "2.6.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "818c0e1d27887aaf76fe737042e27a66b796a7b099e6d2e1a72d106c2dff3fa6"
-dependencies = [
- "cc",
- "cfg-if",
- "libc",
- "pkg-config",
- "windows-sys",
-]
-
-[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -333,12 +320,6 @@ name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
-
-[[package]]
-name = "pkg-config"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "proc-macro2"
@@ -653,14 +634,13 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "victory"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
  "bogdy-performance",
  "clap",
  "memchr",
- "tracing",
  "victory-core",
  "victory-formats",
  "victory-game",
@@ -673,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "victory-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -685,11 +665,11 @@ dependencies = [
 
 [[package]]
 name = "victory-formats"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "victory-game"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "memchr",
  "zlib-rs",
@@ -697,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "victory-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -713,9 +693,8 @@ dependencies = [
 
 [[package]]
 name = "victory-hle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
- "hidapi",
  "opus-pure",
  "tempfile",
  "tracing",
@@ -731,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "victory-loader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -745,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "victory-pe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "object",
  "thiserror",
@@ -753,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "victory-pipeline"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -764,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "victory-shader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
  "windows",
@@ -918,7 +897,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",

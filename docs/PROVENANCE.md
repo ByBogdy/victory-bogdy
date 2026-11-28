@@ -13,12 +13,16 @@ These public source repositories were cloned for review on 2026-11-28:
 | Repository | Reviewed checkout commit | License declared by that checkout | Integration state |
 | --- | --- | --- | --- |
 | [DexNom/VIctory](https://github.com/DexNom/VIctory) | `4ad869278a348826516e9c3255ff3fd5a947c7c7` | GPL-3.0-or-later | Source imported under `runtime/`; no binary tables imported |
-| [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) | `64d4931b3dd90305134512b805fc98f04119fb6e` | GPL-3.0-or-later | Runtime not yet imported |
+| [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) | `64d4931b3dd90305134512b805fc98f04119fb6e` | GPL-3.0-or-later | Portable core and shader/PSO preparation imported on experiment/amd-preload |
 | [stellarr-studio/kelvaroq](https://github.com/stellarr-studio/kelvaroq) | `92606ea7f5da5bab74e4eee7f3045b060c7020a8` | GPL-3.0-or-later | Runtime not yet imported |
 
 Credits belong to these projects and their upstream authors for the referenced compatibility, graphics and research work. VIctory Bogdy is independently maintained and does not imply their endorsement.
 
 ## Runtime import and Bogdy modifications
+
+The `experiment/amd-preload` update follows the pinned NVIDIA checkout's core `crates/`, workspace/build fingerprints and selected application helpers: census, inspect, run, shader, translate, native_1440p and warm. Full-state graphics capture/replay derives from victory-gpu/src/pipeline/known.rs and apps/victory/src/warm.rs. Existing AMD contributions by upstream authors, including Belobug, retain credit. The D3D12 matching/export helper is adapted from that reference entry point. No proprietary DLL downloader/play frontend or MFG unlocker is exposed by the new frontend.
+
+Bogdy retains external BCPack loading, inactive store entitlement responses and canonical source-output policy. Original additions include minimal CLI/preload orchestration, worker validation, process-only AMD profile, automatic carrier discovery, private preparation inventories and launcher/packaging/documentation. Optional inherited GPU bridge source does not imply active DLSS or verified FSR. The initial alpha provenance below remains historical.
 
 195 tracked text source/manifests/license files were imported from the pinned DexNom checkout: `crates/`, `apps/`, `xtask/`, synthetic fixtures and workspace configuration. Credit also belongs to VIctory's original upstream authors, including the Marvisak/VIctory project. No precompiled runtime, game file or binary format table was imported. Existing source notices are preserved.
 

@@ -1,0 +1,64 @@
+[CmdletBinding()]
+param(
+    [string]$Executable,
+    [string]$GameDirectory,
+    [string[]]$AdditionalPaths=@(),
+    [ValidateRange(1,64)][int]$ShaderJobs=4,
+    [ValidateRange(1,8)][int]$PipelineJobs=2,
+    [switch]$Diagnostic
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference='Stop'
+if(!$Executable){$Executable=Join-Path (Split-Path $PSScriptRoot -Parent) 'victory-amd.exe'}
+if(!(Test-Path -LiteralPath $Executable -PathType Leaf)){throw 'Compiled runtime executable is missing.'}
+if(!$GameDirectory){$GameDirectory=$env:VICTORY_GAME_DIR}
+if(!$GameDirectory){$GameDirectory=Read-Host 'Authorized local game folder'}
+$game=Get-Item -LiteralPath $GameDirectory
+if(!$game.PSIsContainer){throw 'GameDirectory must be a folder.'}
+$archive=Join-Path $game.FullName 'shaders.rpf'
+$image=Join-Path $game.FullName 'game_scarlett_master.exe'
+foreach($path in @($archive,$image)){if(!(Test-Path -LiteralPath $path -PathType Leaf)){throw 'Required local shader archive or executable is missing.'}}
+if(@(Get-Process -Name victory-amd -ErrorAction SilentlyContinue).Count){throw 'Close the game or other preparation process before preparing the cache.'}
+# Scan all supported carriers automatically, without following links. Very large
+# archives require a streaming decoder; never read them whole into RAM silently.
+$inputs=@{}
+$skipped=0
+$extensions=@('.rpf','.exe','.dll','.sgd5','.dxbc','.cso','.bin')
+foreach($scanRoot in (@($game.FullName)+$AdditionalPaths)){
+    foreach($file in Get-ChildItem -LiteralPath $scanRoot -File -Recurse -ErrorAction Stop){
+        if(($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){continue}
+        if($file.Extension.ToLowerInvariant() -notin $extensions){continue}
+        if($file.Length -gt 2GB){$skipped++;continue}
+        $inputs[$file.FullName]=$file
+    }
+}
+$paths=@($inputs.Keys | Sort-Object)
+if(!$paths.Count){throw 'No supported local shader carriers were found.'}
+Write-Host "Automatic scan: $($paths.Count) supported files; $skipped files above 2 GiB excluded. Originals remain read only."
+if($Diagnostic){Write-Output "Ready: shader workers=$ShaderJobs, pipeline workers=$PipelineJobs. No cache changes in diagnostic mode.";return}
+$privateRoot=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy'
+$runtimeCacheHome=Join-Path $privateRoot 'amd-preload-v1'
+$logs=Join-Path $runtimeCacheHome 'logs'
+New-Item -ItemType Directory -Path $logs -Force | Out-Null
+$log=Join-Path $logs ((Get-Date -Format yyyyMMdd-HHmmss)+'-prepare.log')
+$old=@{}
+foreach($key in [Environment]::GetEnvironmentVariables('Process').Keys){
+    if($key -like 'VICTORY_*'){$old[$key]=[Environment]::GetEnvironmentVariable($key,'Process')}
+}
+try{
+    foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$null,'Process')}
+    $env:VICTORY_HOME=$runtimeCacheHome
+    $env:VICTORY_GAME_DIR=$game.FullName
+    $env:VICTORY_CACHE_DIR=Join-Path $runtimeCacheHome 'cache'
+    $env:VICTORY_DATA_DIR=Join-Path $privateRoot 'data'
+    Write-Host 'Preparing real shaders and previously recorded full PSOs. First preparation may have no PSO catalog yet.'
+    Write-Host 'Some pipelines can only be recorded during a title run; a later preparation resumes them.'
+    $inventory=@($paths | ForEach-Object { $file=$inputs[$_]; [ordered]@{path=$file.FullName;bytes=$file.Length;modifiedUtc=$file.LastWriteTimeUtc.ToString('o')} })
+    [ordered]@{files=$inventory;largeFilesExcluded=$skipped;startedUtc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $logs ((Get-Date -Format yyyyMMdd-HHmmss)+'-inputs.json')) -Encoding utf8
+    & $Executable preload @paths --shader-jobs $ShaderJobs --pipeline-jobs $PipelineJobs 2>&1 | Tee-Object -FilePath $log
+    if($LASTEXITCODE -ne 0){throw 'Preparation failed; completed cache entries and private logs were preserved.'}
+    Write-Output "PRIVATE_PREPARATION_LOG=$log"
+}finally{
+    foreach($key in @('VICTORY_HOME','VICTORY_GAME_DIR','VICTORY_CACHE_DIR','VICTORY_DATA_DIR')){[Environment]::SetEnvironmentVariable($key,$null,'Process')}
+    foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
+}

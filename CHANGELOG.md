@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0 experimental AMD preload — 2026-11-28
+
+- Integrated credited portable NVIDIA-reference core and full graphics PSO capture/replay; preserved Bogdy licensing/data safeguards.
+- Built the AMD application; 54 selected tests passed, nine explicit cases ignored. Binary path privacy scan passed.
+- Actual preparation: 25,701 shaders cached, 203 unsupported, 380 seconds, zero recorded PSOs initially. No gameplay improvement claimed.
+- Automatic local carrier discovery, standalone preparation and prelaunch preparation; 33 eligible files and eight oversized exclusions in diagnostic mode. Complete wider scan pending.
+
 ## Unreleased — 2026-11-28
 
 ### Implemented

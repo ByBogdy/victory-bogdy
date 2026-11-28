@@ -1,25 +1,27 @@
-//! `victory`: the command-line front end.
-//!
-//! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
-
+// SPDX-License-Identifier: GPL-3.0-or-later
+// VIctory Bogdy CLI over the attributed portable runtime and PSO recorder.
+mod amd_profile;
 mod bogdy_stats;
 mod census;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod d3d12_runtime;
 mod inspect;
 mod run;
 mod shader;
 mod translate;
+#[cfg(windows)]
+mod warm;
 
-use std::path::PathBuf;
-
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
     name = "victory-amd",
     version,
-    about = "VIctory Bogdy experimental compatibility runtime — inspect, diagnose and test authorized local files"
+    about = "VIctory Bogdy AMD experimental runtime with shader and recorded-pipeline preparation"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -28,186 +30,97 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Analyze one real rendered-frame duration in milliseconds per line.
-    /// Generated-frame timings must not be included.
-    FrameStats { file: PathBuf },
-    /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
-        /// List every imported function.
         #[arg(long)]
         imports: bool,
-        /// List every exported function.
         #[arg(long)]
         exports: bool,
     },
-    /// Aggregate the imports of every PE image under the given paths and
-    /// show which ones our runtime covers. Defaults to the configured
-    /// game and test-title directories.
     Census {
         paths: Vec<PathBuf>,
-        /// Do not count host pass-through as covered.
         #[arg(long)]
         strict: bool,
-        /// List every missing `dll!function`, most used first.
         #[arg(long)]
         missing: bool,
     },
-    /// List the `dll!export` pairs an import library describes.
     LibExports {
         lib: PathBuf,
-        /// List every export, not just per-DLL counts.
         #[arg(long)]
         list: bool,
     },
-    /// Find shader containers in files or directories (also inside engine
-    /// archives, if uncompressed) and report their layout.
     ShaderInfo {
         paths: Vec<PathBuf>,
-        /// Print one line per container found.
         #[arg(long)]
         verbose: bool,
-        /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
     },
-    /// Run every shader found (containers, SGD5 files) through the
-    /// translator and report what it cannot handle yet.
     Translate {
         paths: Vec<PathBuf>,
-        /// Check emitted DXIL with dxil.dll's validator (`VICTORY_DXIL`,
-        /// else the newest Windows SDK's).
         #[arg(long)]
         validate: bool,
-        /// Also create a host D3D12 pipeline for each emitted shader.
         #[arg(long)]
         pipelines: bool,
-        /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
-        /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
     },
-    /// Translate the shaders of a title's archives into the cache and make
-    /// their compute pipelines, so that a run finds them there.
-    Warm {
-        #[command(flatten)]
-        rays: RayOptions,
+    /// Translate discoverable shaders into the persistent cache.
+    Shaders {
         paths: Vec<PathBuf>,
-        /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
-        /// Only translate: no host pipelines.
-        #[arg(long)]
-        no_pipelines: bool,
     },
-    /// Prepare, map and bind a title executable; with --execute, run it.
+    /// Prepare shaders selected by a previously collected shader-hash list.
+    WarmShaders {
+        file: PathBuf,
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// Rebuild full recorded PSOs in bounded child processes, resuming valid work.
+    #[cfg(windows)]
+    Warm {
+        #[arg(long)]
+        jobs: Option<usize>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        again: bool,
+        #[arg(long)]
+        used: bool,
+        #[arg(long, hide = true)]
+        these: Option<String>,
+    },
+    /// Prepare shaders and previously recorded PSOs. No unknown graphics PSO is fabricated.
+    #[cfg(windows)]
+    Preload {
+        paths: Vec<PathBuf>,
+        #[arg(long, default_value_t = 4)]
+        shader_jobs: usize,
+        #[arg(long, default_value_t = 2)]
+        pipeline_jobs: usize,
+    },
+    /// Bind the local title, or execute with --execute. Defaults to the existing Series X baseline.
     Run {
-        #[command(flatten)]
-        rays: RayOptions,
         exe: PathBuf,
-        /// What unimplemented imports do when called.
-        #[arg(long, value_enum, default_value_t = Unimplemented::Trap)]
+        #[arg(long, value_enum, default_value_t=Unimplemented::Trap)]
         unimplemented: Unimplemented,
-        /// Disable host pass-through (everything must be implemented by us).
         #[arg(long)]
         strict: bool,
-        /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        #[arg(long, value_enum, default_value_t=Console::SeriesX)]
         console: Console,
-        /// Arguments for the title, after `--` (it reads the whole command
-        /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Show the resolved configuration and check it.
+    FrameStats {
+        file: PathBuf,
+    },
     Config,
-}
-
-#[derive(clap::Args)]
-struct RayOptions {
-    /// Enable experimental ray tracing.
-    #[arg(long)]
-    rt: bool,
-    /// Disable the ray structure builder, traversal, activation and hit resolve.
-    #[arg(long)]
-    no_rt: bool,
-    /// Trace against the prebuilt world BVH without rebuilding dynamic geometry.
-    #[arg(long, conflicts_with_all = ["rt", "no_rt"])]
-    rt_static_bvh: bool,
-}
-
-impl RayOptions {
-    fn selected(&self, preference: Option<bool>) -> Option<bool> {
-        if self.no_rt {
-            Some(false)
-        } else if self.rt {
-            Some(true)
-        } else {
-            preference
-        }
-    }
-
-    #[cfg(windows)]
-    fn apply(&self, cfg: &victory_core::Config) {
-        if self.rt_static_bvh {
-            // SAFETY: Windows supports setting the process environment across threads.
-            unsafe { std::env::set_var("VICTORY_RAY_TRACING", "static-bvh") };
-            return;
-        }
-        if !self.rt
-            && !self.no_rt
-            && std::env::var("VICTORY_RAY_TRACING").as_deref() == Ok("static-bvh")
-        {
-            return;
-        }
-        if let Some(on) = self.selected(cfg.ray_tracing) {
-            // SAFETY: Windows supports updating the process environment even
-            // when logging threads exist. Title-requested relaunches inherit it.
-            unsafe { std::env::set_var("VICTORY_RAY_TRACING", if on { "1" } else { "0" }) };
-        }
-    }
-}
-
-#[cfg(test)]
-mod ray_cli_tests {
-    use super::*;
-
-    #[test]
-    fn normal_run_and_warm_keep_cli_precedence() {
-        for (mode, expected) in [
-            (vec![], Some(true)),
-            (vec!["--rt"], Some(true)),
-            (vec!["--no-rt"], Some(false)),
-            (vec!["--rt", "--no-rt"], Some(false)),
-            (vec!["--no-rt", "--rt"], Some(false)),
-        ] {
-            for verb in ["run", "warm"] {
-                let args = ["victory", verb, "file"]
-                    .into_iter()
-                    .chain(mode.iter().copied());
-                let cli = Cli::try_parse_from(args).unwrap();
-                let rays = match cli.command {
-                    Command::Run { rays, .. } | Command::Warm { rays, .. } => rays,
-                    _ => unreachable!(),
-                };
-                assert_eq!(rays.selected(Some(true)), expected);
-            }
-        }
-        assert_eq!(
-            RayOptions {
-                rt: false,
-                no_rt: false,
-                rt_static_bvh: false
-            }
-            .selected(None),
-            None
-        );
-    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -215,23 +128,29 @@ enum Unimplemented {
     Trap,
     Zero,
 }
-
 #[derive(Clone, Copy, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
 }
 
-fn main() -> Result<()> {
-    victory_core::logging::init("info");
-    // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if victory_hle::modules::audio::capture::child() {
-        return Ok(());
+fn valid_jobs(jobs: Option<usize>) -> Result<Option<usize>> {
+    if let Some(n) = jobs {
+        ensure!(
+            (1..=64).contains(&n),
+            "worker count must be between 1 and 64"
+        );
     }
-    let cli = Cli::parse();
-    match cli.command {
-        Command::FrameStats { file } => bogdy_stats::run(&file),
+    Ok(jobs)
+}
+
+fn main() -> Result<()> {
+    #[cfg(windows)]
+    d3d12_runtime::match_d3d12_core();
+    #[cfg(windows)]
+    amd_profile::apply();
+    victory_core::logging::init("info");
+    match Cli::parse().command {
         Command::Inspect {
             file,
             imports,
@@ -254,100 +173,87 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
-        } => {
-            // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-            {
-                victory_shader::emit::set_view_heap_limit(n);
-            }
-            // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("VICTORY_HOST_WAVE")
-                .ok()
-                .and_then(|v| v.parse().ok())
-            {
-                victory_shader::emit::set_host_max_wave(n);
-            }
-            translate::run(paths, validate, pipelines, list, jobs)
+        } => translate::run(paths, validate, pipelines, list, valid_jobs(jobs)?),
+        Command::Shaders { paths, jobs } => translate::precompile(paths, valid_jobs(jobs)?),
+        Command::WarmShaders { file, paths, jobs } => {
+            translate::warm(paths, &file, valid_jobs(jobs)?)
         }
+        #[cfg(windows)]
         Command::Warm {
-            rays,
-            paths,
             jobs,
-            no_pipelines,
-        } => translate::warm(paths, jobs, !no_pipelines, rays),
+            limit,
+            again,
+            used,
+            these,
+        } => warm::run(valid_jobs(jobs)?, limit, again, used, these),
+        #[cfg(windows)]
+        Command::Preload {
+            paths,
+            shader_jobs,
+            pipeline_jobs,
+        } => {
+            valid_jobs(Some(shader_jobs))?;
+            valid_jobs(Some(pipeline_jobs))?;
+            println!(
+                "Preparing discoverable shaders, then recorded full PSOs. A first run may have no recorded PSOs yet."
+            );
+            translate::precompile(paths, Some(shader_jobs))?;
+            warm::run(Some(pipeline_jobs), None, false, false, None)?;
+            warm::into_library(None)
+        }
         Command::Run {
-            rays,
             exe,
             unimplemented,
             strict,
             execute,
             console,
-            title_args: _,
+            title_args,
         } => {
-            let result = run::run(&exe, unimplemented, strict, execute, console, rays);
-            // The process's own end, as `main`'s Result maps it: Ok is 0,
-            // Err is 1. A title that ends the process itself logs its own
-            // line and never returns here.
-            let code = if result.is_ok() { 0 } else { 1 };
-            tracing::info!("runtime exit: code {code}");
-            result
+            #[cfg(windows)]
+            {
+                // Windows environment is set before this process creates GPU/runtime threads.
+                // Only owned process state changes; no global or driver settings are written.
+                unsafe {
+                    std::env::set_var("VICTORY_PIPELINE_BOOK", "1");
+                    std::env::set_var("VICTORY_DLSS", "0");
+                    std::env::set_var("VICTORY_FRAMEGEN", "0");
+                    std::env::set_var("VICTORY_FSR_FRAMEGEN", "0");
+                }
+                victory_hle::runtime::set_title_args(title_args);
+            }
+            #[cfg(not(windows))]
+            let _ = title_args;
+            run::run(&exe, unimplemented, strict, execute, console)
         }
-        Command::Config => show_config(),
+        Command::FrameStats { file } => bogdy_stats::run(&file),
+        Command::Config => {
+            let cfg = victory_core::Config::load()?;
+            println!("{cfg:#?}");
+            Ok(())
+        }
     }
 }
 
-fn show_config() -> Result<()> {
-    let cfg = victory_core::Config::load()?;
-    let status = |p: &Option<PathBuf>| match p {
-        Some(p) if p.exists() => format!("{}", p.display()),
-        Some(p) => format!("{}  (does not exist)", p.display()),
-        None => "(not set)".to_owned(),
-    };
-    println!(
-        "config file : {}",
-        cfg.source
-            .as_ref()
-            .map_or("(none)".into(), |p| p.display().to_string())
-    );
-    println!("game_dir    : {}", status(&cfg.game_dir));
-    println!(
-        "ray_tracing : {}",
-        match cfg.ray_tracing {
-            Some(true) => "on",
-            Some(false) => "off",
-            None => "individual stage settings",
-        }
-    );
-    println!("cache_dir   : {}", cfg.cache_dir.display());
-    println!("data_dir    : {}", cfg.data_dir.display());
-    for t in &cfg.test_titles {
-        println!("test_title  : {}", status(&Some(t.clone())));
-    }
-    for p in cfg
-        .game_dir
-        .iter()
-        .chain(&cfg.test_titles)
-        .chain([&cfg.cache_dir, &cfg.data_dir])
-    {
-        if let Err(e) = victory_core::ensure_outside_repo(p) {
-            println!("POLICY VIOLATION: {e}");
-        }
-    }
-    Ok(())
-}
-
-/// Paths given on the command line, or the configured game + test titles.
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     if !paths.is_empty() {
         return Ok(paths);
     }
     let cfg = victory_core::Config::load()?;
-    let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
-    anyhow::ensure!(
-        !all.is_empty(),
-        "no paths given and none configured (see victory.example.toml)"
+    let paths: Vec<_> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
+    ensure!(
+        !paths.is_empty(),
+        "supply authorized input paths or configure VICTORY_GAME_DIR"
     );
-    Ok(all)
+    Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preparation_worker_budget_rejects_zero_and_excessive_counts() {
+        assert!(valid_jobs(Some(0)).is_err());
+        assert!(valid_jobs(Some(65)).is_err());
+        assert_eq!(valid_jobs(Some(2)).unwrap(), Some(2));
+    }
 }

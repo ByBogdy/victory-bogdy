@@ -1,5 +1,19 @@
 # Project status
 
+## Current experimental checkpoint — 2026-11-28 (supersedes older sections)
+
+Branch: `experiment/amd-preload`, based on main `d4e7f09`. Runtime version 0.2.0. Coherent portable core, shader preparation and full-state graphics PSO recording/replay are integrated from the pinned NVIDIA reference at `64d4931b3dd90305134512b805fc98f04119fb6e`; preserve all upstream attribution. Bogdy retains external BCPack tables, inactive entitlement responses and canonical output safeguards. The frontend excludes the proprietary downloader and MFG unlocker. DLSS and frame generation are disabled.
+
+Optimized application build and binary path scan passed. Selected validation: 54 tests passed, nine explicitly ignored external/reference/benchmark cases; runtime compilation, formatting, policy-library clippy and publication checks passed. Filtered imported tests are not claimed run; upstream warnings remain visible.
+
+Actual first Radeon preparation completed: **25,701 shaders cached, 203 unsupported, 380 seconds; zero known full PSOs**. The 203 comprise 198 containers without a supported stage and five descriptor-read-as-data cases. Exit 0 means the preparation completed, not that every shader translated. No gameplay improvement is established. The previously tested alpha remains unchanged.
+
+Automatic preparation now discovers supported carriers recursively, excludes links and files over 2 GiB, and keeps inventories/cache/logs private. Diagnostic: 33 eligible files, eight oversized files excluded. `PLAY_AMD.ps1` prepares before a beta run; `-SkipPreparation` skips the offline pass, while pipeline recording remains active. Beta helper defaults to Series S; use `-Console series-x` to retain the older console setting for comparison. Neither observed output resolution nor gameplay FPS is verified.
+
+Next: build the clean checkpoint, inspect it, run the expanded automatic scan, then perform a monitored title test. A first title run must record full PSO recipes; run preparation again afterward to replay them. Use the same executable path for preparation and play because driver warmup is path-sensitive. Publish a traceable prerelease only after exact-commit CI passes. Update actual test counts, reports, paired public updates and these existing continuity documents. No caches, raw logs, game assets or credentials may be published.
+
+The inspected GDKX folder is a signed Microsoft installer bundle; no SDK component was installed, imported or redistributed. No global system tuning was applied. FSR, frame generation and 30 real FPS in gameplay remain unverified. The following sections retain earlier alpha history.
+
 Project: VIctory Bogdy. Stage: experimental runtime build, loader checks and first prerelease preparation.
 
 Source repository: https://github.com/ByBogdy/victory-bogdy

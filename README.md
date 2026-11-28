@@ -1,5 +1,7 @@
 # VIctory Bogdy
 
+**AMD preload experiment:** `experiment/amd-preload` adds automatic local shader preparation and recording/warmup of full graphics pipelines. First Radeon preparation: **25,701 shaders cached, 203 unsupported, 380 s; zero recorded PSOs initially**. This is not a gameplay FPS result. The older alpha package does not include the new helpers. [Automatic setup / Preparación automática](docs/SHADER_PREPARATION.md).
+
 [![Source checks](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml/badge.svg)](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 [![Discord](https://img.shields.io/badge/community-Discord-5865F2)](https://discord.gg/Q2qbVBvW9c)
