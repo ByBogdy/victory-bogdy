@@ -2,7 +2,7 @@
 param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string]$LogDirectory,
     [ValidateSet('alpha','amd-preload-v1')][string]$CacheProfile='amd-preload-v1',
     [ValidateSet('series-x','series-s')][string]$Console='series-s',
-    [switch]$SkipPreparation)
+    [switch]$SkipPreparation, [switch]$TextureNoWait)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -14,6 +14,17 @@ $image = Join-Path $folder.FullName 'game_scarlett_master.exe'
 if (!(Test-Path -LiteralPath $image -PathType Leaf)) { throw 'The required local title executable is missing.' }
 if (!$Executable) { $Executable = Join-Path $root 'victory-amd.exe' }
 if (!(Test-Path -LiteralPath $Executable -PathType Leaf)) { throw 'victory-amd.exe is missing; extract the complete release package or pass -Executable.' }
+# Bind the private capture to the artifact actually selected, rather than the source tree HEAD.
+$Executable = (Resolve-Path -LiteralPath $Executable).Path
+$runtimeHash = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash.ToLowerInvariant()
+$manifestPath = Join-Path (Split-Path $Executable -Parent) 'build-info.json'
+$manifest = $null
+if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    if ($manifest.executable -ne [IO.Path]::GetFileName($Executable) -or $manifest.sha256 -ne $runtimeHash) {
+        throw 'Selected runtime does not match its build manifest.'
+    }
+}
 if (!$InspectOnly -and !$SkipPreparation -and $CacheProfile -eq 'amd-preload-v1') {
     & (Join-Path $PSScriptRoot 'PREPARE_AMD.ps1') -Executable $Executable -GameDirectory $folder.FullName
 }
@@ -21,7 +32,7 @@ $privateRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 
 $runtimeHome = if ($CacheProfile -eq 'alpha') { $privateRoot } else { Join-Path $privateRoot 'amd-preload-v1' }
 if (!$LogDirectory) { $LogDirectory = Join-Path $runtimeHome 'logs' }
 New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null
-$log = Join-Path $LogDirectory ((Get-Date -Format yyyyMMdd-HHmmss) + '-runtime.log')
+$log = Join-Path $LogDirectory ((Get-Date -Format yyyyMMdd-HHmmss-fff) + '-' + [guid]::NewGuid().ToString('N').Substring(0,8) + '-runtime.log')
 $previous = @{}
 foreach ($key in [Environment]::GetEnvironmentVariables('Process').Keys) {
     if ($key -like 'VICTORY_*') { $previous[$key] = [Environment]::GetEnvironmentVariable($key,'Process') }
@@ -34,7 +45,23 @@ try {
     $env:VICTORY_DATA_DIR = Join-Path $privateRoot 'data'
     # An explicitly configured external table file is private and optional.
     if ($previous.ContainsKey('VICTORY_BCPACK_TABLES')) { $env:VICTORY_BCPACK_TABLES = $previous['VICTORY_BCPACK_TABLES'] }
-    Write-Host 'Experimental runtime. Gameplay, FSR and 30 FPS have not been verified.'
+    # One-variable experiment: translation settings, PSOs and frame generation are unchanged.
+    if ($TextureNoWait) { $env:VICTORY_TEXTURE_NO_WAIT = '1' }
+    $capture = [ordered]@{
+        CapturedUtc=[DateTime]::UtcNow.ToString('o')
+        Executable=$Executable; ExecutableSha256=$runtimeHash
+        SourceCommit=$(if ($manifest) { $manifest.sourceCommit } else { $null })
+        SourceDirty=$(if ($manifest) { $manifest.sourceDirty } else { $null })
+        BuildManifestVerified=($null -ne $manifest)
+        Console=$Console; CacheProfile=$CacheProfile
+        InspectOnly=[bool]$InspectOnly; SkipPreparation=[bool]$SkipPreparation
+        TextureNoWait=[bool]$TextureNoWait
+        LauncherOverrides=$(if ($TextureNoWait) { @{VICTORY_TEXTURE_NO_WAIT='1'} } else { @{} })
+        Notes='Private launch metadata. Frame generation remains disabled by the AMD runtime. No FPS inferred.'
+    }
+    $capture | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ($log + '.launch.json') -Encoding utf8
+    Write-Host ('Texture refresh: ' + $(if ($TextureNoWait) { 'nonblocking experiment' } else { 'baseline' }))
+    Write-Host 'Experimental runtime. Stable gameplay, FSR and 30 real FPS have not been verified.'
     Write-Host 'Licensing is not granted automatically. Required external codec tables are not included.'
     if ($InspectOnly) { & $Executable inspect $image 2>&1 | Tee-Object -FilePath $log }
     else { & $Executable run $image --execute --console $Console 2>&1 | Tee-Object -FilePath $log }
@@ -43,7 +70,7 @@ try {
     Write-Host 'Do not upload this raw log without removing private and proprietary details.'
     if ($result -ne 0) { throw "Runtime exited with code $result. Inspect the private log." }
 } finally {
-    foreach ($key in @('VICTORY_HOME','VICTORY_GAME_DIR','VICTORY_CACHE_DIR','VICTORY_DATA_DIR','VICTORY_BCPACK_TABLES')) {
+    foreach ($key in @([Environment]::GetEnvironmentVariables('Process').Keys | Where-Object { $_ -like 'VICTORY_*' })) {
         [Environment]::SetEnvironmentVariable($key,$null,'Process')
     }
     foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key,$previous[$key],'Process') }

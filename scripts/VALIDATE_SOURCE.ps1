@@ -43,6 +43,7 @@ foreach ($relative in $files) {
         if ($errors.Count) { throw "PowerShell parse error: $relative" }
     }
 }
+& (Join-Path $PSScriptRoot 'tests/PLAY_AMD.Tests.ps1')
 Push-Location $root
 try {
     & cargo fmt --all -- --check

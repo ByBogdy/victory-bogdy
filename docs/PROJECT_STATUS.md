@@ -1,5 +1,16 @@
 # Project status
 
+## Latest diagnosis — 2026-11-28
+
+The operator has now tested clean beta 610da42: menus about 30 FPS, game about 3–4 FPS. The latest private log corroborates 2.7–3.2 FPS in its final world-workload summaries and ends with host GPU device removal (0x887A0006). Texture-refresh aggregates show substantial title-memory waits. This supersedes older pending-title-test notes.
+
+The AMD profile omits NVIDIA's nonblocking texture-refresh setting and 16 ms/no-catch-up staging configuration. Added optional `-TextureNoWait` to isolate the first setting, artifact-verified private launch metadata and five passing synthetic launcher cases. No new application binary or measured speedup. See [audit 002](reports/STARTUP_AUDIT_002.md).
+
+The operator's NVIDIA 15 FPS used Series X and requested DLL/FG options. Exact binary, equivalent scene/output, provider activation and rendered-versus-generated FPS are unknown. This is not a matched baseline.
+
+Next: compare the same beta/Series S/cache/scene with only TextureNoWait enabled, checking waits, FPS, textures and stability. Budget/submission changes, wider preparation, PSO replay and prerelease completion remain pending.
+
+
 ## Current experimental checkpoint — 2026-11-28 (supersedes older sections)
 
 Branch: `experiment/amd-preload`, based on main `d4e7f09`. Runtime version 0.2.0. Coherent portable core, shader preparation and full-state graphics PSO recording/replay are integrated from the pinned NVIDIA reference at `64d4931b3dd90305134512b805fc98f04119fb6e`; preserve all upstream attribution. Bogdy retains external BCPack tables, inactive entitlement responses and canonical output safeguards. The frontend excludes the proprietary downloader and MFG unlocker. DLSS and frame generation are disabled.
