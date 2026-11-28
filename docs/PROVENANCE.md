@@ -1,5 +1,11 @@
 # Source provenance and credits
 
+## Scalar-code bounds correction and texture investigation
+
+The minimal shader-IR tracking-table correction and synthetic regression selectively adapt [fxceless/victory-fork 8ddcf358306835dd4ac95bea6d4672a65b4ab9a5](https://github.com/fxceless/victory-fork/commit/8ddcf358306835dd4ac95bea6d4672a65b4ab9a5), GPL-3.0, credited there to illuminatedfellow, Vice-Tay `00eaf47c77431830c0342bb87f88de8bf2e4fb06` and avatarmanz/VIctory-7900XTX #325. Bogdy reproduced the panic before the fix and tested the corrected path. The source contains synthetic words, not title assets.
+
+Explicit CLI/launcher exposure of the existing target reserve and its argument/metadata tests are Bogdy changes motivated by private aggregate texture-queue evidence. The broader fxceless `2eade68` memory-budget patch was reviewed but not imported; its measured over-budget condition is not established here. Static sampler ordering already comes from the existing NVIDIA pin. No ray-guide omission or additional shader hash skip is adopted as a speedup. The earlier skornuta `57fb136` pin/credits remain; its current license-removal-only update is not imported. A Belobug source lookup returned 404 and supplies no imported code.
+
 ## AMD generation comparison iteration
 
 Title-window selection adapts trustno1-coder/VIctory-NVIDIA `3f054e46778d4348b312f9aef02c4772f15007d0` (host.rs/lifecycle.rs). Alias-source ownership adapts `74d6f2408bd9f0a6b99fb72b6583623f95e7e5d9`, preserving CwWwWwW/fxceless PR #1336 and CuteBooty/victory-8gb credits, across resource/object/draw/external/texture-ahead call sites. Bogdy adds overflow/concurrency checks and an explicitly executed GPU lifetime test without a silent unavailable-host pass. Optional DXGI presentation adapts the host.rs portion of NVIDIA `8fc22547c81a0ae6e2e9d0669f776854016fb8a1`; it remains opt-in here. No unrelated frontend, shader or mod paths are imported.

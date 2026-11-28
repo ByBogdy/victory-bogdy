@@ -41,7 +41,7 @@ exit 0
     Assert ($observed.Verb -eq 'inspect' -and !$observed.NoWait -and !$observed.Sentinel) 'Baseline inherited an experiment switch.'
     Assert ($env:VICTORY_TEXTURE_NO_WAIT -eq 'inherited' -and $env:VICTORY_TEST_SENTINEL -eq 'keep') 'Baseline did not restore inherited variables.'
     $meta=Get-ChildItem -LiteralPath $baseLog -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
-    Assert ($meta.BuildManifestVerified -and $meta.SourceCommit -eq $manifest.sourceCommit -and !$meta.TextureNoWait) 'Baseline artifact metadata is incorrect.'
+    Assert ($meta.BuildManifestVerified -and $meta.SourceCommit -eq $manifest.sourceCommit -and !$meta.TextureNoWait -and $null -eq $meta.TextureTargetReserveMB) 'Baseline artifact metadata is incorrect.'
     $trialLog=Join-Path $scratch 'trial'
     & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $trialLog -InspectOnly -SkipPreparation -Console series-s -TextureNoWait
     $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
@@ -81,13 +81,26 @@ exit 0
     Assert ($rejected -and $env:VICTORY_TEST_SENTINEL -eq 'keep') 'Missing SDK was not rejected before runtime execution.'
     [IO.File]::WriteAllText((Join-Path $scratch 'flood.marker'),'exercise both pipes beyond their buffers')
     $directLog=Join-Path $scratch 'direct'
-    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $directLog -SkipPreparation -FsrFrameGeneration -FidelityFxDirectory $sdk -NoConsole -FrameGenerationStartOff -TextureRoomPercent 80 -RecordingMode direct -AllowTearing
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $directLog -SkipPreparation -FsrFrameGeneration -FidelityFxDirectory $sdk -NoConsole -FrameGenerationStartOff -TextureRoomPercent 80 -TextureTargetReserveMB 2048 -RecordingMode direct -AllowTearing
     $direct=Get-ChildItem -LiteralPath $directLog -Filter '*.launch.json'|Get-Content -Raw|ConvertFrom-Json
     $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw|ConvertFrom-Json
-    Assert ($direct.OutputMode -eq 'direct-files' -and $direct.ExitCode -eq 0 -and $direct.FrameGenerationStartOff -and $direct.TextureRoomPercent -eq 80 -and $direct.RecordingMode -eq 'direct' -and $direct.AllowTearingRequested) 'Direct-file launch metadata lost comparison settings.'
-    foreach($flag in @('--framegen-start-off','--texture-room-percent','--recording-mode','--allow-tearing')){Assert ($flag -in $observed.Arguments) 'Comparison argument did not reach the child.'}
+    Assert ($direct.OutputMode -eq 'direct-files' -and $direct.ExitCode -eq 0 -and $direct.FrameGenerationStartOff -and $direct.TextureRoomPercent -eq 80 -and $direct.TextureTargetReserveMB -eq 2048 -and $direct.RecordingMode -eq 'direct' -and $direct.AllowTearingRequested) 'Direct-file launch metadata lost comparison settings.'
+    foreach($flag in @('--framegen-start-off','--texture-room-percent','--texture-target-reserve-mb','--recording-mode','--allow-tearing')){Assert ($flag -in $observed.Arguments) 'Comparison argument did not reach the child.'}
+    $reserveAt=[Array]::IndexOf(@($observed.Arguments),'--texture-target-reserve-mb')
+    Assert ($observed.Arguments[$reserveAt+1] -eq '2048') 'Target reserve argument value changed.'
     Assert ((Get-Item -LiteralPath $direct.RuntimeStderrLog).Length -ge 131072 -and (Get-Item -LiteralPath $direct.RuntimeStdoutLog).Length -ge 131072) 'Direct capture did not drain both full pipes.'
     Assert ($env:VICTORY_TEST_SENTINEL -eq 'keep' -and !$observed.Sentinel) 'Direct launch leaked inherited environment.'
+    $zeroLog=Join-Path $scratch 'zero-reserve'
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $zeroLog -SkipPreparation -NoConsole -TextureTargetReserveMB 0
+    $zero=Get-ChildItem -LiteralPath $zeroLog -Filter '*.launch.json'|Get-Content -Raw|ConvertFrom-Json
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw|ConvertFrom-Json
+    $reserveAt=[Array]::IndexOf(@($observed.Arguments),'--texture-target-reserve-mb')
+    Assert ($zero.TextureTargetReserveMB -eq 0 -and $reserveAt -ge 0 -and $observed.Arguments[$reserveAt+1] -eq '0') 'Explicit zero reserve was treated as omitted.'
+    foreach($invalid in @(-1,8193)) {
+        $rejected=$false
+        try{& $launcher -Executable $runtime -GameDirectory $scratch -SkipPreparation -TextureTargetReserveMB $invalid}catch{$rejected=$_.Exception -is [Management.Automation.ParameterBindingException]}
+        Assert $rejected 'Out-of-range texture target reserve was accepted.'
+    }
     [IO.File]::WriteAllText((Join-Path $scratch 'fail.marker'),'fail')
     $rejected=$false
     try{& $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'direct-fail') -InspectOnly -NoConsole -TextureNoWait}catch{$rejected=$_.Exception.Message -like '*code 7*'}
@@ -95,7 +108,7 @@ exit 0
     $rejected=$false
     try{& $launcher -Executable $runtime -GameDirectory $scratch -SkipPreparation -FrameGenerationStartOff}catch{$rejected=$_.Exception.Message -like '*requires FsrFrameGeneration*'}
     Assert $rejected 'Start-off without generation-ready was accepted.'
-    Write-Output 'LAUNCHER_TESTS: 10 cases passed; synthetic runtime only, no title or DLL execution.'
+    Write-Output 'LAUNCHER_TESTS: 12 cases passed; synthetic runtime only, no title or DLL execution.'
 } finally {
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
     $resolved=[IO.Path]::GetFullPath($scratch)

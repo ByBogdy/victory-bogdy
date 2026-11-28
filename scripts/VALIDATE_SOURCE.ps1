@@ -59,6 +59,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Runtime compilation check failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-formats --lib
         if ($LASTEXITCODE -ne 0) { throw 'Format/texture codec tests failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-shader --lib scalar_codes_past_the_registers_do_not_panic
+        if ($LASTEXITCODE -ne 0) { throw 'Scalar-code bounds regression failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-core --lib policy
         if ($LASTEXITCODE -ne 0) { throw 'Source-directory asset policy regression tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-hle --lib no_active_license_is_fabricated

@@ -9,6 +9,7 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     [string]$FidelityFxDirectory,
     [switch]$FrameGenerationStartOff,
     [ValidateRange(50,97)][Nullable[int]]$TextureRoomPercent,
+    [ValidateRange(0,8192)][Nullable[int]]$TextureTargetReserveMB,
     [ValidateSet('profile','direct')][string]$RecordingMode='profile',
     [switch]$AllowTearing, [switch]$NoConsole)
 Set-StrictMode -Version Latest
@@ -109,6 +110,7 @@ try {
         FsrQuality=$FsrQuality
         FrameGenerationStartOff=[bool]$FrameGenerationStartOff
         TextureRoomPercent=$TextureRoomPercent
+        TextureTargetReserveMB=$TextureTargetReserveMB
         RecordingMode=$RecordingMode;AllowTearingRequested=[bool]$AllowTearing
         OutputMode=$(if($NoConsole){'direct-files'}else{'console-tee'})
         RuntimeStderrLog=$log
@@ -130,6 +132,7 @@ try {
         if ($RecordingMode -ne 'profile') { $runArgs += @('--recording-mode',$RecordingMode) }
         if ($AllowTearing) { $runArgs += '--allow-tearing' }
         if ($null -ne $TextureRoomPercent) { $runArgs += @('--texture-room-percent',[string]$TextureRoomPercent) }
+        if ($null -ne $TextureTargetReserveMB) { $runArgs += @('--texture-target-reserve-mb',[string]$TextureTargetReserveMB) }
         if ($FrameGenerationStartOff) { $runArgs += '--framegen-start-off' }
         if ($FsrUpscale -or $FsrFrameGeneration) {
             $runArgs += @('--fidelityfx-dir',$FidelityFxDirectory,'--fsr-quality',$FsrQuality)
