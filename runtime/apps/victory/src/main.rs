@@ -6,6 +6,8 @@ mod census;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod d3d12_runtime;
+#[cfg(windows)]
+mod discord_presence;
 mod inspect;
 mod run;
 mod shader;
@@ -16,6 +18,32 @@ mod warm;
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+#[cfg(all(test, windows))]
+mod discord_presence_cli_tests {
+    use super::*;
+
+    #[test]
+    fn discord_presence_opt_out_is_explicit_and_run_only() {
+        for (extra, disabled) in [(None, false), (Some("--no-discord-presence"), true)] {
+            let mut args = vec!["victory-amd", "run", "synthetic.exe"];
+            args.extend(extra);
+            let parsed = Cli::try_parse_from(args).unwrap();
+            assert!(
+                matches!(parsed.command, Command::Run { no_discord_presence, .. } if no_discord_presence == disabled)
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "victory-amd",
+                "inspect",
+                "synthetic.exe",
+                "--no-discord-presence"
+            ])
+            .is_err()
+        );
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -141,6 +169,9 @@ enum Command {
         /// Request DXGI immediate presentation if supported, with refusal fallback.
         #[arg(long)]
         allow_tearing: bool,
+        /// Disable optional local Discord Rich Presence for this title session.
+        #[arg(long)]
+        no_discord_presence: bool,
         #[arg(last = true)]
         title_args: Vec<String>,
     },
@@ -292,6 +323,7 @@ fn main() -> Result<()> {
             texture_target_reserve_mb,
             recording_mode,
             allow_tearing,
+            no_discord_presence,
             title_args,
         } => {
             #[cfg(windows)]
@@ -347,7 +379,14 @@ fn main() -> Result<()> {
                 recording_mode,
                 allow_tearing,
             );
-            run::run(&exe, unimplemented, strict, execute, console)
+            run::run(
+                &exe,
+                unimplemented,
+                strict,
+                execute,
+                console,
+                no_discord_presence,
+            )
         }
         Command::FrameStats { file } => bogdy_stats::run(&file),
         #[cfg(windows)]
