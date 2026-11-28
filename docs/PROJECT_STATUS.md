@@ -1,5 +1,17 @@
 # Project status
 
+## Account-switch continuation checkpoint — 2026-11-28
+
+The operator-tested peaks-near-20-FPS application is already published as [v0.2.0-beta.2](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.2), exact source `c620b6a`. Its incomplete textures and access-violation crash are recorded in audit 004. Beta.1 remains the more stable observed reference. Current development is on `experiment/amd-preload`; the default `main` branch's timestamp does not identify the latest experimental release.
+
+New tested local code checkpoint `46de99b` over `d9b477a` fixes the shader IR scalar-code bounds panic and exposes the existing target reserve as `--texture-target-reserve-mb` / `-TextureTargetReserveMB` (0–8192 MiB; omitted preserves defaults). The upstream synthetic regression first failed at index 215/length128, then passed after expanding the table to 256. All eleven local IR tests pass; required validation passed 82 selected Rust cases and twelve launcher cases, nine format omissions. A first validation attempt caught an unavailable logging-crate reference; it was removed before the passing run. No new dependency, shader pass omission or global setting is introduced.
+
+The latest texture log still reserved about 1.6 GiB for render targets while 2.7 GiB lay free inside texture blocks; the weighted queue crossed its explicit 80% line. Actual reported use was below the reported budget. This motivates a one-variable 3072-versus-2048-MiB target-reserve comparison with the same artifact, scene, quality, texture budget 80, profile recording and generation-ready OFF. This is a hypothesis; no new FPS/texture gain or crash fix has been measured. Separately test upscale-only with the same explicit budget/reserve to isolate the initialized generation swapchain.
+
+Seven prior repo/SDK heads were rechecked unchanged. Five additional accessible sources were inspected (Marvisak, fxceless, CuteBooty, myokex, skornuta); Belobug's direct source lookup returned 404. The scalar fix selectively adapts fxceless `8ddcf358`; sampler ordering is already present through NVIDIA. Broad block-budget/ray-guide changes are not imported. Skornuta's newer head only removes licensing material; retain the existing reviewed pin/attribution.
+
+Next after the operator changes account: verify the actual signed proposal/CI and this checkpoint, then build/probe a clean traceable next experimental application and prepare its shaders. A translator-source change requires a new cache fingerprint; retain old warmed entries/binaries and exclude warmup from FPS comparisons. No beta.3 binary, new gameplay result, active-generation benchmark or completed next release is claimed at this checkpoint. Private machine paths, dumps and raw logs remain outside public history.
+
 ## Current recommendation and beta.2 gameplay audit — 2026-11-28
 
 Keep [v0.2.0-beta.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.1), executable source `1cf15ca`, as the more stable tested reference so far: the operator reported constant 15–16 FPS and that observed session closed normally. This is a relative recommendation, not a general stability or visual-completeness guarantee.

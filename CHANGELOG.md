@@ -1,5 +1,12 @@
 # Changelog
 
+## Next shader/texture source checkpoint — 2026-11-28
+
+- Reproduced and repaired the shader IR scalar-code bounds panic using a credited synthetic upstream regression; eleven local IR cases passed.
+- Added an explicit process-only render-target reserve comparison control, keeping defaults unchanged when omitted.
+- Required checks passed 82 selected Rust and twelve launcher cases, with nine format omissions. No new application or measured FPS/texture/crash improvement yet.
+- Preserved beta.2's published peaks-near-20-FPS experiment and beta.1's more stable observed reference; saved continuation state for an account switch.
+
 ## Beta.2 exploratory gameplay and retained reference — 2026-11-28
 
 - Published the clean beta.2 application and verified its exact-artifact probes, signed CI and separate ES/EN notifications.

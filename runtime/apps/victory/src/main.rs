@@ -132,6 +132,9 @@ enum Command {
         /// Explicitly match the texture budget across comparison runs.
         #[arg(long, value_parser = clap::value_parser!(u32).range(50..=97))]
         texture_room_percent: Option<u32>,
+        /// Override the existing reserve for render targets; omitted keeps the profile's setting.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(0..=8192))]
+        texture_target_reserve_mb: Option<u32>,
         /// Experimental CPU recording/submission path; profile preserves the tested setting.
         #[arg(long, value_enum, default_value_t = RecordingMode::Profile)]
         recording_mode: RecordingMode,
@@ -286,6 +289,7 @@ fn main() -> Result<()> {
             fsr_quality,
             framegen_start_off,
             texture_room_percent,
+            texture_target_reserve_mb,
             recording_mode,
             allow_tearing,
             title_args,
@@ -327,6 +331,10 @@ fn main() -> Result<()> {
                     if let Some(percent) = texture_room_percent {
                         std::env::set_var("VICTORY_TEXTURE_ROOM_PERCENT", percent.to_string());
                     }
+                    if let Some(reserve) = texture_target_reserve_mb {
+                        std::env::set_var("VICTORY_CARD_ROOM_FOR_TARGETS_MB", reserve.to_string());
+                        eprintln!("texture render-target reserve override: {reserve} MiB");
+                    }
                 }
                 victory_hle::runtime::set_title_args(title_args);
             }
@@ -335,6 +343,7 @@ fn main() -> Result<()> {
                 title_args,
                 framegen_start_off,
                 texture_room_percent,
+                texture_target_reserve_mb,
                 recording_mode,
                 allow_tearing,
             );
@@ -425,6 +434,7 @@ mod tests {
             Command::Run {
                 fsr_framegen: false,
                 fsr_upscale: false,
+                texture_target_reserve_mb: None,
                 ..
             }
         ));
@@ -486,6 +496,34 @@ mod tests {
                 ("VICTORY_JOIN_PARTS", "0")
             ]
         );
+    }
+    #[test]
+    fn amd_fsr_cli_target_reserve_is_explicit_and_bounded() {
+        for (text, expected) in [("0", 0), ("2048", 2048), ("8192", 8192)] {
+            let cli = Cli::try_parse_from([
+                "victory-amd",
+                "run",
+                "synthetic.exe",
+                "--texture-target-reserve-mb",
+                text,
+            ])
+            .unwrap();
+            assert!(matches!(cli.command, Command::Run {
+                texture_target_reserve_mb: Some(actual), ..
+            } if actual == expected));
+        }
+        for text in ["-1", "8193", "4294967296", "invalid"] {
+            assert!(
+                Cli::try_parse_from([
+                    "victory-amd",
+                    "run",
+                    "synthetic.exe",
+                    "--texture-target-reserve-mb",
+                    text,
+                ])
+                .is_err()
+            );
+        }
     }
     #[test]
     fn preparation_worker_budget_rejects_zero_and_excessive_counts() {
