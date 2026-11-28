@@ -921,6 +921,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging,
             copy,
             on_demand,
+            resource: resource as usize,
         });
         return;
     }
@@ -1045,6 +1046,44 @@ fn claim_upload(
     (!was_uploaded || was_dirty).then_some(!was_uploaded)
 }
 
+fn claim_prelude_upload(
+    resource: usize,
+    recheck: bool,
+    uploaded: &std::sync::atomic::AtomicBool,
+    dirty: &std::sync::atomic::AtomicBool,
+) -> Option<bool> {
+    // Adapted from VIctory-NVIDIA 3f6ba011: another recording thread can
+    // submit a host-written bake after this sample list was recorded.
+    // Title memory is then stale; leave both staging flags untouched.
+    if recheck && is_host_written(resource) {
+        static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                "prelude upload suppressed after a newer host texture write"
+            );
+        }
+        return None;
+    }
+    claim_upload(uploaded, dirty)
+}
+
+fn is_host_written(resource: usize) -> bool {
+    HOST_WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&resource))
+}
+
+/// Keep the old decision only for an explicit process-scoped comparison.
+fn prelude_recheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_RECHECK").is_none_or(|v| v != "0"))
+}
+
 /// A title texture a list samples, its upload decided at the list's
 /// submission ([`prelude_uploads`]): its staging buffer, its host copy (both
 /// held by the list until it is reset), and its levels on demand. (Ported
@@ -1055,6 +1094,8 @@ pub(crate) struct PreludeUpload {
     staging: Arc<Staging>,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     on_demand: Option<crate::resource::OnDemand>,
+    /// Title identity checked again when the deferred upload is submitted.
+    resource: usize,
 }
 
 impl PreludeUpload {
@@ -1070,7 +1111,12 @@ impl PreludeUpload {
     /// levels on demand given memory, what the host copy holds).
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
-        let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+        let Some(first_upload) = claim_prelude_upload(
+            self.resource,
+            prelude_recheck(),
+            &self.staging.uploaded,
+            &self.staging.dirty,
+        ) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
@@ -2562,8 +2608,74 @@ mod title_memory_tests {
 /// [`claim_upload`] (ported from Belobug/VIctory-Belobug-AMD 5d6bd84).
 #[cfg(test)]
 mod prelude_upload_tests {
-    use super::claim_upload;
-    use std::sync::atomic::{AtomicBool, Ordering::Release};
+    use super::{HOST_WRITTEN, claim_prelude_upload, claim_upload};
+    use std::sync::atomic::{
+        AtomicBool,
+        Ordering::{Acquire, Release},
+    };
+
+    struct HostWriteMark(usize);
+    impl HostWriteMark {
+        fn new(resource: usize) -> Self {
+            HOST_WRITTEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .insert(resource);
+            Self(resource)
+        }
+    }
+    impl Drop for HostWriteMark {
+        fn drop(&mut self) {
+            if let Some(set) = HOST_WRITTEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                set.remove(&self.0);
+            }
+        }
+    }
+
+    /// The sample list was recorded before a bake wrote the host texture.
+    /// Claiming its old staging upload at submission would overwrite the bake.
+    #[test]
+    fn host_write_after_recording_prevents_stale_prelude_claim() {
+        let resource = 0x5b07_0001usize;
+        let uploaded = AtomicBool::new(false);
+        let dirty = AtomicBool::new(true);
+        let _later_write = HostWriteMark::new(resource);
+        assert_eq!(
+            claim_prelude_upload(resource, true, &uploaded, &dirty),
+            None
+        );
+        assert!(!uploaded.load(Acquire));
+        assert!(
+            dirty.load(Acquire),
+            "skipping must not consume staging state"
+        );
+    }
+
+    #[test]
+    fn prelude_host_write_recheck_keeps_ordinary_and_legacy_claims() {
+        let resource = 0x5b07_0002usize;
+        let uploaded = AtomicBool::new(false);
+        let dirty = AtomicBool::new(true);
+        assert_eq!(
+            claim_prelude_upload(resource, true, &uploaded, &dirty),
+            Some(true)
+        );
+        assert_eq!(
+            claim_prelude_upload(resource, true, &uploaded, &dirty),
+            None
+        );
+        dirty.store(true, Release);
+        let _later_write = HostWriteMark::new(resource);
+        assert_eq!(
+            claim_prelude_upload(resource, false, &uploaded, &dirty),
+            Some(false)
+        );
+    }
 
     /// The first upload is claimed, a second list of the submission skips,
     /// an unchanged texture skips, a changed one is claimed in the same
