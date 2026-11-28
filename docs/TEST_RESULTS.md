@@ -1,5 +1,13 @@
 # Verified test record
 
+## 2026-11-28 — beta.5 exact application and audit 007 landing
+
+Documentation-only main update. Exact beta.5 application source 4ca0021 passed required 89 selected Rust/twelve launcher/nine explicit omissions, including four prelude regressions after the old stale-upload decision failed its new regression. Separate native synthetic D3D12 tests verify all pixel/padding bytes, copy order and invalid-ticket handling in debug/release. The optimized native baseline median 41.0683 ms per 512 readbacks is not a frame-time result; the gameplay copying-back timer excludes texture landing. No production readback parallelism/deduplication is imported.
+
+Optimized clean application, private-path scan, exact executable help, signed AMD upscaler 4.1.2/analytical generator 3.1.6/swapchain 3.1.7 probe, inspection, no-execute binding (zero missing imports) and original embedded VI icon byte match passed. Original game hash unchanged. SHA-256 cb4664745e57c92a93b9d99ecba926e4e25e8cd1c5b577fd124c69ce4bf83cf4. No beta.5 gameplay test yet; main's own CI counts stay separate.
+
+Configured-table beta.4 preferred reference: about 256 seconds, normal exit 0; partial capture 121.063 seconds/109 samples, twelve late intervals 19.1–20.3 base FPS, generation OFF. Explicit sparse/transition outliers excluded. No matched-scene speedup or complete-image claim. Four external-format tests passed locally; data stays external and is not redistributed. [Audit007](reports/GAMEPLAY_AUDIT_007.md).
+
 ## 2026-11-28 — no-argument startup and beta.4 audit 006
 
 Invoking the unchanged released a245251 binary with no arguments prints command-line help and exits 2. The documented ZIP includes the required eleven files; its existing server digests remain unchanged after bilingual setup instructions were added to the release page. Setup steps were checked against the actual launcher/provider scripts, including the required game filename and external-table environment variable. No new startup-guide executable is claimed.
