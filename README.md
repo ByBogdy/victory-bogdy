@@ -4,6 +4,12 @@
 
 Experimental AMD-focused Windows x64 compatibility runtime, with attributed upstream source, traceable application builds and measured results.
 
+## Start here: EXE opens and closes?
+
+**[Download the complete beta.4 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.4/victory-bogdy-v0.2.0-beta.4-windows-x64-znver2.zip)** and extract everything into a new folder. Keep `victory-amd.exe`, `build-info.json`, the `.cmd` launchers and `scripts` together. Keep the original game EXE with its complete game installation. Start through `PLAY_AMD_FSR.cmd` and give it the **game folder**, not the EXE filename.
+
+The standalone runtime prints help and exits with code 2 when opened without arguments; this was reproduced on the exact beta.4 binary. PowerShell 7, the external AMD SDK and your authorized external BCPack tables are required for the documented FSR/texture path. **[Follow the illustrated folder layout and five steps](docs/QUICK_START.en.md)** · [Guía en español](docs/QUICK_START.es.md).
+
 ## Latest application and actual gameplay — 28 November 2026
 
 **[Download v0.2.0-beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4)**. Download the complete ZIP and retain its build-info.json. All application releases remain experimental prereleases.
@@ -13,7 +19,7 @@ Experimental AMD-focused Windows x64 compatibility runtime, with attributed upst
 | beta.1 | Reported constant 15–16 FPS; its observed session closed normally | Eleven base-rate interval summaries 13.0–15.2, median 14.4; not a matched benchmark |
 | beta.2 | Reported playable peaks near 20 FPS; incomplete textures | Eight explicitly selected pre-transition intervals 15.6–18.8, median 17.95; later drops and an access-violation crash |
 | beta.3 | Reported peaks 21–22 FPS and the best visual/stability experience so far | First moving-scene capture: eleven base intervals 14.5–20.2, median 16.7; a second capture included lower rates and sparse-draw transitions. The session later showed texture flicker and crashed after about 12m50s |
-| beta.4 | New compiler-fix candidate; gameplay not yet tested | Synthetic AMD/WARP reproduction repaired, not a new FPS or full-game stability result |
+| beta.4 | Operator reports substantially better performance around 20 FPS; normal 4m41s closure, textures load late | Nine non-sparse intervals 15.3–25.5, median 20.9, variable workload; missing BCPack-table configuration and time-budget backlog found. Complete textures/prolonged stability unverified |
 
 **These are different sessions/workloads, not proof of an isolated speedup, sustained 20 FPS or general stability.** The latest crash is recorded as 0xC0000005. Its cause remains under investigation; nearby texture flicker does not establish causation. The next application will be evaluated as a candidate for stable 15–20 FPS, not labelled stable before testing.
 

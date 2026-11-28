@@ -1,0 +1,84 @@
+# Starting beta.4, step by step
+
+You need Windows x64, PowerShell 7, compatible hardware, your authorized local game installation and the required external data. This experimental runtime download does not include the game, BCPack tables or AMD SDK. Working on the maintainer's PC does not establish compatibility with every system.
+
+## 1. Download and extract the complete ZIP
+
+[Download the beta.4 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.4/victory-bogdy-v0.2.0-beta.4-windows-x64-znver2.zip).
+
+Right-click the ZIP → **Extract all**. Use a new folder such as `C:\VIctory-Bogdy`. Open the extracted folder; these files must stay together:
+
+```text
+C:\VIctory-Bogdy\
+    victory-amd.exe
+    PLAY_AMD_FSR.cmd
+    PLAY_AMD.cmd
+    PREPARE_AMD.cmd
+    build-info.json
+    scripts\
+        PLAY_AMD.ps1
+        PREPARE_AMD.ps1
+        INSTALL_AMD_FSR.ps1
+```
+
+The separate `victory-amd.exe` asset is a command-line runtime. With no arguments it prints help and exits with code 2; double-clicking it can make the console disappear immediately. **Start with the full ZIP and the `.cmd` launcher.**
+
+## 2. Keep the complete game in its own folder
+
+Keep the original executable and its name. Your existing installation can stay where it is, for example:
+
+```text
+D:\Games\GTA6\
+    game_scarlett_master.exe
+    ... all other original game files and folders ...
+```
+
+Keep `victory-amd.exe` in `C:\VIctory-Bogdy`. Keep `game_scarlett_master.exe` with the rest of the game. Copying only the game's EXE into the runtime folder does not make a complete game installation.
+
+## 3. Install PowerShell 7 and the AMD provider
+
+Install [PowerShell 7 from Microsoft](https://learn.microsoft.com/powershell/scripting/install/install-powershell-on-windows). Windows PowerShell 5.1 is a different version.
+
+Right-click an empty area inside `C:\VIctory-Bogdy` → **Open in Terminal**. If unavailable, open PowerShell and run `Set-Location -LiteralPath 'C:\VIctory-Bogdy'`. Then run:
+
+```powershell
+pwsh -NoProfile -File .\scripts\INSTALL_AMD_FSR.ps1
+```
+
+The installer fetches the pinned official AMD SDK and verifies identities/signatures. It uses VIctory Bogdy's local application data; copying those DLLs into the game directory is unnecessary.
+
+## 4. Configure your external BCPack table file
+
+You need a compatible, authorized table file you already have. This project neither includes it nor supplies a download link. Textures requiring BCPack cannot decode without it; the game EXE and AMD SDK do not replace it.
+
+In the same terminal, replace this example with your actual table-file path:
+
+```powershell
+$env:VICTORY_BCPACK_TABLES = 'D:\My data\bcpack-tables.bin'
+.\PLAY_AMD_FSR.cmd
+```
+
+This setting belongs to that terminal and its child process. Repeat these two commands after opening a new terminal. If the variable is already configured in your environment, you can open `PLAY_AMD_FSR.cmd` directly.
+
+## 5. Enter the game directory when asked
+
+At `Folder containing your authorized local game installation`, enter the directory containing the original executable:
+
+```text
+D:\Games\GTA6
+```
+
+Press Enter. Enter the folder containing `game_scarlett_master.exe`, rather than the EXE file itself or `C:\VIctory-Bogdy`.
+
+First preparation can take time. The launcher prepares shaders and then attempts to start the game. Frame generation starts OFF. Exclude preparation and initial loading from FPS comparisons.
+
+## Troubleshooting
+
+- **PowerShell 7 is required:** install PowerShell 7 and reopen the terminal.
+- **The required local title executable is missing:** check the directory in step 5 and retain the original filename.
+- **AMD PC SDK is missing:** repeat step 3 from the extracted runtime directory.
+- **external format tables are not configured / cannot read configured external format tables:** check the variable and file from step 4.
+- **Selected runtime does not match its build manifest:** extract the complete ZIP into a new folder, keeping its EXE and `build-info.json` together.
+- For other failures, report the **exact error/code**, CPU, GPU and Windows version. Keep raw logs, saves and personal paths private.
+
+Beta.4 is experimental and targets `znver2`. Startup and performance on every CPU/GPU are unverified. The maintainer's roughly 20-FPS report is one local observation; prolonged stability and improved texture loading/quality remain pending.

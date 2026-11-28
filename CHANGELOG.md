@@ -1,5 +1,11 @@
 # Changelog
 
+## Easy startup and beta.4 gameplay audit — 2026-11-28
+
+- Added English/Spanish beginner guides with separate runtime/game folder layouts, full ZIP download, PowerShell/SDK/external BCPack configuration and common error messages.
+- Reproduced the no-argument EXE help/exit-2 behavior; published release-page instructions without changing historical binary assets.
+- Recorded beta.4's operator around20-FPS report, normal 4m41s closure, variable-workload capture and delayed/missing-texture findings in audit 006. No complete-rendering or prolonged-stability claim.
+
 ## Beta.4 landing documentation — 2026-11-28
 
 - Point the English/Spanish landing pages to beta.4's exact compiled source/hash and verified compiler reproduction, visible identity and preparation results.

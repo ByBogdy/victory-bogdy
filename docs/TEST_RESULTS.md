@@ -1,5 +1,13 @@
 # Verified test record
 
+## 2026-11-28 — no-argument startup and beta.4 audit 006
+
+Invoking the unchanged released a245251 binary with no arguments prints command-line help and exits 2. The documented ZIP includes the required eleven files; its existing server digests remain unchanged after bilingual setup instructions were added to the release page. Setup steps were checked against the actual launcher/provider scripts, including the required game filename and external-table environment variable. No new startup-guide executable is claimed.
+
+The user-run beta.4 session exits 0 after about 4m41s. Audit 006 describes the minute's interval/sample limits, operator roughly20-FPS report, delayed textures, time-budget backlog and the separate missing-table warning. The existing external-table parser test explicitly fails without a configured table file. The previously pending main postmerge run 46174310122 succeeded for validate and separate 0016 ES/EN notify. This main documentation change is separate from future runtime modifications and hardware compatibility testing.
+
+After locating an existing local external file, four explicitly requested format cases passed with process-scoped configuration: `the_shipped_tables_parse`, `bucket_lookup_matches_a_scan_of_the_starts`, `payload_step_matches_the_reference_decode`, `bc7_dictionary_indices_line_up`. The absent-table parser test had failed first. No fixture/title payload is published; these four cases are not counted as hosted CI execution or proof of game image/FPS improvement. The table remains external and is not assigned the source repository's license.
+
 ## 2026-11-28 — beta.4 landing documentation
 
 This main update changes documentation only. The experimental application at exact source `a245251` passed its required 85 selected Rust/twelve launcher cases and nine explicit omissions; separate native AMD/WARP size/image cases, optimized build/privacy/probes/icon and bounded preparation results are attributed to that branch/application, not main's older code. Signed PR #10 proposal checks passed. No new gameplay/FPS/texture correctness result is inferred. The release manifest and asset digests identify the shipped application.

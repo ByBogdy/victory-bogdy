@@ -4,6 +4,12 @@
 
 Runtime experimental para Windows x64 orientado a AMD, con créditos de origen, compilaciones trazables y resultados medidos.
 
+## Empieza aquí: ¿el EXE se abre y se cierra?
+
+**[Descarga el ZIP completo de beta.4](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.4/victory-bogdy-v0.2.0-beta.4-windows-x64-znver2.zip)** y extrae todo en una carpeta nueva. Deja juntos `victory-amd.exe`, `build-info.json`, los lanzadores `.cmd` y `scripts`. Conserva el EXE original del juego con su instalación completa. Arranca desde `PLAY_AMD_FSR.cmd` e indica la **carpeta del juego**, no la ruta hasta su EXE.
+
+El runtime abierto sin argumentos muestra la ayuda y termina con código 2; lo hemos reproducido con el binario exacto de beta.4. La ruta FSR/texturas documentada necesita PowerShell 7, el SDK AMD externo y tus tablas BCPack autorizadas externas. **[Guía fácil con carpetas y cinco pasos](docs/QUICK_START.es.md)** · [English guide](docs/QUICK_START.en.md).
+
 ## Última aplicación y partida real — 28 de noviembre de 2026
 
 **[Descargar v0.2.0-beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4)**. Extrae el ZIP completo y conserva build-info.json. Todas las versiones siguen publicadas como experimentales.
@@ -13,7 +19,7 @@ Runtime experimental para Windows x64 orientado a AMD, con créditos de origen, 
 | beta.1 | 15–16 FPS constantes reportados; cierre normal en aquella sesión | Once intervalos base de 13,0–15,2, mediana 14,4; sin comparación equivalente |
 | beta.2 | Picos cercanos a 20 FPS y sensación jugable; texturas a medias | Ocho intervalos seleccionados antes de una transición: 15,6–18,8, mediana 17,95; después hubo caídas y crash |
 | beta.3 | Picos de 21–22 FPS y la mejor experiencia visual/estabilidad observada por el usuario | Primera captura recorriendo escenas: once intervalos base de 14,5–20,2, mediana 16,7. La segunda tuvo caídas y transiciones con muy pocos dibujos. La sesión acabó con parpadeos y crash tras unos 12 min 50 s |
-| beta.4 | Nueva candidata con corrección del compilador; todavía sin partida de prueba | Reproducción sintética reparada en AMD y WARP; no demuestra nuevos FPS ni estabilidad del juego |
+| beta.4 | El usuario reporta mucha mejora, alrededor de 20 FPS; cierre normal tras 4m41s, texturas que cargan tarde | Nueve intervalos no vacíos de 15,3–25,5, mediana 20,9, con carga variable; faltaba configurar tablas BCPack y hay cola limitada por tiempo. Sin texturas completas/estabilidad prolongada verificadas |
 
 **Son cargas y sesiones diferentes: no demuestran una mejora aislada, 20 FPS sostenidos ni estabilidad general.** El último cierre devuelve 0xC0000005. Se investiga la causa; que las texturas parpadearan antes no demuestra que lo provocaran. La siguiente build se probará como candidata a 15–20 FPS estables.
 
