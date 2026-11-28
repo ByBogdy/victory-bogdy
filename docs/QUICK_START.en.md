@@ -1,10 +1,10 @@
-# Starting beta.4, step by step
+# Starting beta.6, step by step
 
 You need Windows x64, PowerShell 7, compatible hardware, your authorized local game installation and the required external data. This experimental runtime download does not include the game, BCPack tables or AMD SDK. Working on the maintainer's PC does not establish compatibility with every system.
 
 ## 1. Download and extract the complete ZIP
 
-[Download the beta.4 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.4/victory-bogdy-v0.2.0-beta.4-windows-x64-znver2.zip).
+[Download the beta.6 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.6/victory-bogdy-v0.2.0-beta.6-windows-x64-znver2.zip).
 
 Right-click the ZIP → **Extract all**. Use a new folder such as `C:\VIctory-Bogdy`. Open the extracted folder; these files must stay together:
 
@@ -82,3 +82,7 @@ First preparation can take time. The launcher prepares shaders and then attempts
 - For other failures, report the **exact error/code**, CPU, GPU and Windows version. Keep raw logs, saves and personal paths private.
 
 Beta.4 is experimental and targets `znver2`. Startup and performance on every CPU/GPU are unverified. The maintainer's roughly 20-FPS report is one local observation; prolonged stability and improved texture loading/quality remain pending.
+
+## Optional Discord presence
+
+With Discord desktop open, title execution automatically requests JUGANDO EN PC - GTA 6 BY BOGDY and the logo asset. No bot, token or application setup is required for players. Discord privacy/activity settings apply. [Details](DISCORD_RICH_PRESENCE.md).

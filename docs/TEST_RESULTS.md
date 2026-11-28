@@ -1,5 +1,13 @@
 # Verified test record
 
+## 2026-11-28 — beta.6 application landing
+
+Documentation-only main update. Actual clean application source 8b8eda1 passed99 selected Rust/twelve launcher cases, eleven explicit omissions (nine external-format cases, one native LOD gate, one optimized timing lab), plus isolated local-IPC tests. Native gates executed separately: five pixel-program dimensions validate after the LOD correction; all nine size/image cases pass, preserving the required AMD/WARP query regression. Existing descriptor checks overlap coverage and are not added twice. Main's own validation/test counts remain separate.
+
+Optimized Rust 1.98.1/znver2 build 3m31, binary privacy scan, help, signed AMD SDK/context, inspection, no-execute binding 0 missing, original VI icon resource byte match and requested caption checks passed. Exact EXE SHA-256 da81370952f59108f7b9d6bedd6c153f7ff35712dd86aa91923a1ab0edc24e2b. Original game hash unchanged; offline probes do not publish presence. PR15 signed exact-tree checks pass and merge 33bd8c6 is verified. [Audit 008](reports/GAMEPLAY_AUDIT_008.md) records the synthetic CPU baseline/comparison and beta.5 changing-scene results without claiming new gameplay FPS.
+
+Presence tests use isolated fake pipes for fragments, identity/logo, acknowledgement, rejected-image text fallback, ping, parent-exit cleanup, unavailable/silent service and malformed packets. No real activity is set during tests; a real Discord handshake-only probe reaches READY. Actual gameplay acknowledgement/profile/artwork verification is pending. [Presence contract](DISCORD_RICH_PRESENCE.md).
+
 ## 2026-11-28 — beta.5 exact application and audit 007 landing
 
 Documentation-only main update. Exact beta.5 application source 4ca0021 passed required 89 selected Rust/twelve launcher/nine explicit omissions, including four prelude regressions after the old stale-upload decision failed its new regression. Separate native synthetic D3D12 tests verify all pixel/padding bytes, copy order and invalid-ticket handling in debug/release. The optimized native baseline median 41.0683 ms per 512 readbacks is not a frame-time result; the gameplay copying-back timer excludes texture landing. No production readback parallelism/deduplication is imported.
@@ -71,3 +79,5 @@ The first draft binary's privacy scan found an embedded source-workspace path in
 - A compilation or green CI run does not establish a playable build.
 
 Future entries must include the exact source basis, commands, scenario, duration, trial count, cache state, outcome and limitations. Record negative results; do not silently replace them with later successes. Public summaries must omit personal data and proprietary material.
+
+Published artifact follow-up: five server digests/tag source and eleven ZIP entries verified. ZIP SHA-256: 5dcd3259e1b3634b7e8a15afddc57fe1c19f41001ab5d51479aa04287b20c171. Exact executable preparation completed: 25,782 cached/203 unsupported shaders in 288s, all 512 bounded used PSOs made in6s with zero refused/crashed workers in the batch. Old70bad markers retained; not full-library preparation. Actual beta.6 gameplay remains unverified.
