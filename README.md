@@ -8,7 +8,7 @@ AMD-focused experimental compatibility project for Windows x64, built from sourc
 
 [Español](README.es.md) · [Installation](docs/INSTALLATION.md) · [Architecture](docs/ARCHITECTURE.md) · [Verified tests](docs/TEST_RESULTS.md) · [Roadmap](docs/ROADMAP.md) · [Discord](https://discord.gg/Q2qbVBvW9c)
 
-**Current status: experimental runtime alpha.** The Windows application now compiles, and local executable inspection and loader/import binding have passed. Gameplay has not been started or verified. There is no validated 30-FPS, FSR or Frame Generation result. A successful build is not proof of game compatibility.
+**Current status: experimental runtime alpha.** The application compiles and reaches menus/loading, where about 30 FPS was observed. Loading subsequently stalls severely; sustained gameplay and 30-real-FPS gameplay are not verified. No working FSR/Frame Generation result is claimed. [First startup audit](docs/reports/STARTUP_AUDIT_001.md).
 
 The source includes a GPL-licensed runtime derived from DexNom/VIctory, with documented Bogdy changes, frame-time analysis and publication safeguards. CPU-aware resolution policy remains tested in isolation and is not connected to rendering. Private system-audit evidence and backups stay outside this repository.
 
@@ -70,3 +70,22 @@ This independent community project is unaffiliated with Rockstar Games, Take-Two
 Ya compila el runtime experimental y ha pasado la inspección y enlace del ejecutable local. El arranque, la jugabilidad, FSR y los FPS siguen sin verificar. Las builds se publican en Releases con su fuente, pruebas y limitaciones; no se incluyen archivos del juego ni diagnósticos privados.
 
 [Instalación en español](docs/INSTALLATION.es.md) · **Discord: https://discord.gg/Q2qbVBvW9c**.
+
+## Where to set the build and game paths
+
+| Field | What it must point to |
+| --- | --- |
+| Extracted build folder | The folder containing `victory-amd.exe`, `PLAY_AMD.cmd`, `build-info.json` and `scripts/` from the release ZIP |
+| `-Executable` | Our compiled `victory-amd.exe`, not the game's executable |
+| `-GameDirectory` | Your authorized game folder containing `game_scarlett_master.exe`, not the path to that file itself |
+
+For a release ZIP, extract everything together and open `PLAY_AMD.cmd`; it asks for the game directory. To supply both paths explicitly, including paths with spaces:
+
+```powershell
+$buildFolder = Read-Host 'Folder where you extracted the complete build ZIP'
+$gameFolder = Read-Host 'Game folder containing game_scarlett_master.exe'
+$runtimeExe = Join-Path $buildFolder 'victory-amd.exe'
+pwsh -NoProfile -ExecutionPolicy RemoteSigned -File (Join-Path $buildFolder 'scripts/PLAY_AMD.ps1') -Executable $runtimeExe -GameDirectory $gameFolder
+```
+
+For a source build, `BUILD_AMD.ps1` prints `APPLICATION_BUILD=` followed by the real unique artifact folder. Use that folder to locate `victory-amd.exe`, and run the source checkout's `scripts/PLAY_AMD.ps1` with `-Executable` set to it. Do not pass a literal placeholder or the Cargo target directory. Add `-InspectOnly` for inspection without title execution. Caches and raw logs are kept privately, not in GitHub.

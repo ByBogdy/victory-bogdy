@@ -39,7 +39,7 @@ The first draft binary's privacy scan found an embedded source-workspace path in
 
 ## Limitations
 
-- The authorized executable has been inspected and prepared/bound; it has not been executed by these smoke tests.
+- The original smoke tests only inspected/bound the image. Subsequent actual startup tests reached menus/loading and then severe stalls; see reports/STARTUP_AUDIT_001.md. Sustained gameplay remains unverified.
 - No gameplay, graphics correctness, FSR, Frame Generation, temperatures or game FPS has been verified.
 - Private CPU/RAM/storage microbenchmarks are not game benchmarks and are not public machine reports.
 - A compilation or green CI run does not establish a playable build.

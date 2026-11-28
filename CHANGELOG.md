@@ -35,3 +35,11 @@
 - Source-directory markers continue to protect game-derived output paths.
 - Corrected a publication-guard false positive: reviewed Markdown notes under docs/releases are allowed; root binary-release folders and binary extensions remain blocked from source Git history.
 - Actual gameplay, FSR/FG and FPS remain unverified. First distribution is an experimental prerelease.
+
+## First actual startup audit
+
+- Published v0.1.0-alpha.1 and preserved its clean source/build identity.
+- Recorded menus/loading near 30 FPS followed by severe multi-second stalls, pipeline backlog and texture/memory pressure. Sustained gameplay was not verified.
+- Added a sanitized report, explicit operator-observation limits and independent process-counter aggregates. No raw logs or personal paths are uploaded.
+- Documented where release users and source builders specify the build directory, runtime executable and game directory.
+- Prioritized NVIDIA-reference shader/PSO preparation and portable resource management for the next AMD experiment.

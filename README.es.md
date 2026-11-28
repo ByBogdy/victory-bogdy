@@ -5,7 +5,7 @@
 
 Proyecto experimental para Windows x64 orientado a hardware AMD, corrección gráfica, rendimiento medido y compilación desde fuentes.
 
-**Alpha experimental del runtime.** Ya compila `victory-amd.exe` y ha superado la inspección y el enlace de imports del ejecutable local. Todavía no se ha verificado el arranque, la jugabilidad, FSR, la generación de fotogramas ni los FPS del juego.
+**Alpha experimental del runtime.** Compila y llega a menús/cargas, donde se observaron unos 30 FPS. Después aparecen parones graves y no se ha verificado gameplay sostenido. FSR y generación de fotogramas siguen sin validar. [Primer informe real](docs/reports/STARTUP_AUDIT_001.md).
 
 ## Descargar la build
 
@@ -52,3 +52,24 @@ La regla de actualizar la documentación y GitHub después de las pruebas, regis
 [GPL-3.0-or-later](LICENSE). Se conservan créditos y avisos del runtime de DexNom y sus autores originales; los cambios de Bogdy se identifican por separado. No se distribuyen archivos del juego, cachés, volcados ni credenciales. [Procedencia](docs/PROVENANCE.md) · [Avisos de dependencias](docs/THIRD_PARTY_NOTICES.md) · [Políticas](docs/LEGAL_AND_ASSETS.md).
 
 **Discord del proyecto: https://discord.gg/Q2qbVBvW9c**.
+
+## Dónde indicar la ruta de la build y del juego
+
+| Ruta | Contenido correcto |
+| --- | --- |
+| Carpeta de la build | El ZIP completo extraído: `victory-amd.exe`, `PLAY_AMD.cmd`, `build-info.json` y carpeta `scripts/` |
+| Parámetro `-Executable` | Nuestro `victory-amd.exe` compilado |
+| Parámetro `-GameDirectory` | La carpeta del juego que contiene `game_scarlett_master.exe` |
+
+No confundas los dos ejecutables: el lanzador recibe la carpeta del juego y localiza su ejecutable dentro. Para un ZIP de Releases, extrae todo junto y abre `PLAY_AMD.cmd`; te pedirá esa carpeta.
+
+Para indicar ambas rutas manualmente, admitiendo espacios:
+
+```powershell
+$carpetaBuild = Read-Host 'Carpeta donde has extraído el ZIP completo de la build'
+$carpetaJuego = Read-Host 'Carpeta que contiene game_scarlett_master.exe'
+$ejecutableRuntime = Join-Path $carpetaBuild 'victory-amd.exe'
+pwsh -NoProfile -ExecutionPolicy RemoteSigned -File (Join-Path $carpetaBuild 'scripts/PLAY_AMD.ps1') -Executable $ejecutableRuntime -GameDirectory $carpetaJuego
+```
+
+Si compilas desde fuentes, `BUILD_AMD.ps1` imprime `APPLICATION_BUILD=` con la carpeta exacta bajo `build/artifacts/`. Usa el `.exe` de esa carpeta en `-Executable` y el script `scripts/PLAY_AMD.ps1` de tu copia del código. Añade `-InspectOnly` si primero quieres inspeccionar sin ejecutar el juego. No uses literalmente un nombre de ejemplo. Los logs completos y las cachés permanecen privados.
