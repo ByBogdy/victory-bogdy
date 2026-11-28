@@ -1,5 +1,21 @@
 # Verified test record
 
+## 2026-11-28 — beta.6 optional Rich Presence
+
+Source `2f4c72f` passes required validation: 99 selected Rust/twelve launcher cases, eleven explicit omissions, plus the isolated local-pipe presence suite. The additional Rust cases verify title-only policy and explicit run-only CLI opt-out. Script integration tests exercise the same embedded invocation as the application and the standalone source helper: public application ID/image identity, fragmented READY, successful acknowledgement, rejected-image text fallback, PING/PONG, clearing after mock-title exit, unavailable/silent service, oversized/unknown-opcode rejection and absence of synthetic private user data in saved state. Tests never connect to real Discord or publish an actual activity.
+
+A separate real-desktop connection-only probe with application 1576336210010312704 reached `Ready`, without setting activity. This does not establish title activity acknowledgement, profile visibility or image rendering. The maintainer supplied asset key `logo`; no bot/token/client secret is used. Code is isolated from rendering, bounded at connection/write/handshake/packet boundaries, watches the parent process and preserves previous acknowledgement evidence after exit. [Presence contract](DISCORD_RICH_PRESENCE.md). New executable/gameplay verification remains pending.
+
+## 2026-11-28 — beta.6 queue experiment and array LOD correction
+
+Required validation at `f925ab8` passed privacy/parser/fmt/check/clippy, 97 selected Rust and twelve synthetic launcher cases. Eleven explicit omissions: nine external-data format cases, one native DXIL array-LOD validation case and one optimized queue lab. The latter two were explicitly run and passed locally; omission from default CI is intentional. Existing runtime warnings remain. All 47 existing descriptor cases also passed on the local host; these overlap selected queue coverage and are not 47 additional unique tests.
+
+Optimized native test binary, Rust 1.98.1/release/znver2, baseline 646d6e9 versus candidate 837a006: 12000 slots, 128 scans and 128000 mixed updates, seven samples. Scan median 60.4391→54.726 ms (−9.45%); updates14.3168→1.7408ms (−87.84%). Both runs pass three cases, including ordered-reference replacement/removal and deterministic service order. [Audit008](reports/GAMEPLAY_AUDIT_008.md) records ranges and limits. No FPS extrapolation.
+
+Native DXIL regression 50d8fe5 fails before the shader correction with 1DArray's extra defined coordinate. Source 322f081 passes native validation for 1DArray, 2DArray, 1D, 2D, 3D, each exporting both clamped/unclamped LOD. The validator is required, never silently skipped. Separately, all nine native size/image cases pass after the correction; the buffer-query fixture explicitly requires AMD hardware and WARP and verifies all output. No title shaders/assets are included.
+
+Beta.5 actual capture: requested 180 seconds/observed 152.610 seconds/136 process samples, normal exit 0. One two-draw 338.5 FPS transition excluded; 28 remaining intervals 12.5–25.8 base FPS, median 19.45, variable workload. Generation OFF, 5114 off/0 on/0 prepare failures; 0 ERROR/device-removal lines. Stale-upload counter reaches at least 16; visual repair and matched beta.4 comparison are not established. No beta.6 gameplay result yet.
+
 ## 2026-11-28 — deferred texture correctness and measured readback baseline
 
 The stale deferred-upload regression failed before the guard (`c796dc0`, expected no claim, received first-upload claim). Source `086fba0` passes all four prelude cases, including unchanged staging flags when a newer host write suppresses the stale upload and ordinary/explicit-legacy behavior. Required validation at `31b7c3f` passed privacy/parser/fmt/check/clippy, 89 selected Rust cases and twelve launcher cases, with nine explicit external-format omissions. The four prelude cases are included in the 89. Existing runtime warnings remain; no all-runtime warning-free claim.

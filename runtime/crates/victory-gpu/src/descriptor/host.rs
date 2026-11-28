@@ -1312,9 +1312,13 @@ fn host_texture_left_out() {
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
+///
+/// Selectively follows NVIDIA 28f87efc's contiguous scan idea. Keep the
+/// existing Waiting metadata and transitions; service order is still
+/// explicitly sorted by write identity in Due::ordered, not storage order.
 #[derive(Default)]
 pub(crate) struct TextureQueue {
-    slots: std::collections::BTreeMap<u32, Waiting>,
+    slots: QueueSlots,
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
@@ -1323,6 +1327,65 @@ pub(crate) struct TextureQueue {
     /// What `slots` holds, for reading without the lock (the host heap
     /// keeps the same; none in tests made without a heap).
     marks: std::sync::Arc<QueueMarks>,
+}
+
+/// Dense queue records avoid chasing tree nodes during every locked scan.
+/// Slot indices may be sparse; memory grows with live records, not the
+/// largest title slot. Both collections are owned by the queue's mutex.
+#[derive(Default)]
+struct QueueSlots {
+    entries: Vec<(u32, Waiting)>,
+    positions: std::collections::HashMap<
+        u32,
+        usize,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+}
+
+impl QueueSlots {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&self, index: &u32) -> Option<&Waiting> {
+        self.positions.get(index).map(|&at| &self.entries[at].1)
+    }
+
+    fn get_mut(&mut self, index: &u32) -> Option<&mut Waiting> {
+        let &at = self.positions.get(index)?;
+        Some(&mut self.entries[at].1)
+    }
+
+    fn contains_key(&self, index: &u32) -> bool {
+        self.positions.contains_key(index)
+    }
+
+    fn insert(&mut self, index: u32, waiting: Waiting) -> Option<Waiting> {
+        if let Some(old) = self.get_mut(&index) {
+            return Some(std::mem::replace(old, waiting));
+        }
+        self.positions.insert(index, self.entries.len());
+        self.entries.push((index, waiting));
+        None
+    }
+
+    fn remove(&mut self, index: &u32) -> Option<Waiting> {
+        let at = self.positions.remove(index)?;
+        let (_, removed) = self.entries.swap_remove(at);
+        if let Some(&(moved, _)) = self.entries.get(at) {
+            *self.positions.get_mut(&moved).expect("live queue slot") = at;
+        }
+        Some(removed)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u32, &Waiting)> {
+        self.entries.iter().map(|(index, waiting)| (index, waiting))
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &Waiting> {
+        self.entries.iter().map(|(_, waiting)| waiting)
+    }
 }
 
 impl TextureQueue {
@@ -1402,7 +1465,7 @@ impl TextureQueue {
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
         let mut due = Due::default();
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
-        for (&index, w) in &self.slots {
+        for (&index, w) in self.slots.iter() {
             let again = w.checked.2 != 0;
             if w.mapped > 0 {
                 c[3] += 1;
@@ -1462,6 +1525,123 @@ pub(crate) enum Told {
 struct Due {
     again: Vec<(u64, u32, u64, Option<Checked>)>,
     fresh: Vec<(u64, u32, u64)>,
+}
+
+#[cfg(test)]
+mod beta6_queue_tests {
+    use super::*;
+
+    // Exercise replacement and removal against the old ordered storage;
+    // especially removal of an entry whose replacement occupies its place.
+    #[test]
+    fn queue_storage_matches_ordered_reference_after_reuse() {
+        let mut queue = TextureQueue::default();
+        let mut reference = std::collections::BTreeMap::new();
+        let mut seed = 19u64;
+        for n in 0..8192u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let index = ((seed >> 32) % 257) as u32;
+            if n % 3 == 0 {
+                assert_eq!(queue.slots.remove(&index), reference.remove(&index));
+            } else {
+                let waiting = Waiting {
+                    due: n + 7,
+                    written: n,
+                    write: n + 1,
+                    looks: (n % 17) as u8,
+                    mapped: n * 4096,
+                    checked: (n, n + 1, n + 2, (n % 19) as u8, n + 3),
+                };
+                assert_eq!(
+                    queue.slots.insert(index, waiting),
+                    reference.insert(index, waiting)
+                );
+            }
+            if n % 31 == 0 {
+                let mut actual: Vec<_> = queue.slots.iter().map(|(&i, &w)| (i, w)).collect();
+                actual.sort_unstable_by_key(|x| x.0);
+                assert_eq!(
+                    actual,
+                    reference.iter().map(|(&i, &w)| (i, w)).collect::<Vec<_>>()
+                );
+                for index in 0..257 {
+                    assert_eq!(queue.slots.get(&index), reference.get(&index));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queue_scan_preserves_service_order_after_swapped_removals() {
+        let mut queue = TextureQueue::default();
+        for index in 0..80 {
+            queue.written(index, u64::from(index), 0, false);
+        }
+        for index in (0..80).step_by(3) {
+            queue.remove(index);
+        }
+        let mut newest: Vec<_> = (0..80).filter(|i| i % 3 != 0).collect();
+        newest.reverse();
+        let mut expected = Vec::new();
+        let (mut first, mut end) = (0, newest.len());
+        while first < end {
+            expected.push(newest[first]);
+            first += 1;
+            if first < end {
+                end -= 1;
+                expected.push(newest[end]);
+            }
+        }
+        let actual: Vec<_> = queue.due(100, 100).into_iter().map(|x| x.0).collect();
+        assert_eq!(actual, expected);
+    }
+
+    /// Explicit synthetic timing lab; not a GPU or gameplay FPS test.
+    #[test]
+    #[ignore = "explicit optimized queue timing lab"]
+    fn queue_scan_and_updates_lab() {
+        use std::hint::black_box;
+        let mut queue = TextureQueue::default();
+        for index in 0..12_000u32 {
+            queue.written(index, u64::from(index), u64::from(index % 7), false);
+            let write = queue.writes;
+            match index % 4 {
+                0 => queue.recheck(index, write, 5, (u64::from(index) * 4096, 4096), 17, 1, 3),
+                1 => queue.partly(index, write, 3, 4096),
+                2 => queue.later(index, write, 1, 4),
+                _ => (),
+            }
+        }
+        // Touch the same fixture before each seven-sample measurement.
+        for _ in 0..8 {
+            black_box(queue.due_and_census(10));
+        }
+        let mut updates = TextureQueue::default();
+        for index in 0..12_000u32 {
+            updates.written(index, 0, 0, false);
+        }
+        let mut scan_ms = Vec::new();
+        let mut update_ms = Vec::new();
+        for sample in 0..7u64 {
+            let began = std::time::Instant::now();
+            for _ in 0..128 {
+                black_box(queue.due_and_census(10));
+            }
+            scan_ms.push(began.elapsed().as_secs_f64() * 1000.0);
+            let began = std::time::Instant::now();
+            for n in 0..128_000u32 {
+                let index = n.wrapping_mul(97) % 12_000;
+                updates.written(index, 20 + sample, 0, n % 2 == 0);
+                black_box(updates.mapped(index));
+            }
+            update_ms.push(began.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(queue.census(10)[0], 12_000);
+        assert_eq!(queue.due(10, 12_000).len(), 12_000);
+        println!(
+            "QUEUE_LAB slots=12000 scans=128 updates=128000 scan_ms={scan_ms:?} update_ms={update_ms:?}"
+        );
+    }
 }
 
 impl Due {
@@ -2641,12 +2821,17 @@ impl HostHeap {
     /// (`crate::resource::card_accounting`).
     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
         let textures = self.queue(super::queue_site::OTHER);
-        textures
+        let mut due: Vec<_> = textures
             .slots
             .iter()
             .filter(|(_, w)| w.due <= frame)
             .map(|(&index, w)| (index, w.mapped > 0 || w.checked.2 != 0))
-            .collect()
+            .collect();
+        drop(textures);
+        // Preserve the old ordered diagnostic output without sorting while
+        // holding the queue's mutex.
+        due.sort_unstable_by_key(|x| x.0);
+        due
     }
 
     /// The texture view of title slot `index` (as handed out with `write`)

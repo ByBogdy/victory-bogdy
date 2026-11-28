@@ -1,5 +1,14 @@
 # Changelog
 
+## Beta.6 AMD candidate — 2026-11-28
+
+- Add optional automatic Discord Rich Presence for actual title sessions, using the public application and uploaded `logo`. Embedded local helper, bounded operations, process-exit cleanup, explicit opt-out and isolated protocol tests; real handshake passed, title/profile visibility still requires gameplay.
+
+- Store texture queue records contiguously with sparse position lookup, preserving metadata, service/write order and held-slot behavior. Measured isolated CPU median reductions: 9.45% in scans and 87.84% in mixed updates; no gameplay FPS claim.
+- Repair array CalculateLOD coordinates, credited to NVIDIA a30a2281/VItoriaBr 18df163. A synthetic pixel shader failed native DXIL validation before and passes five dimensions afterward.
+- Pass 97 selected Rust/twelve launcher cases, 11 explicit omissions, plus explicit native LOD/lab gates and native nine size/image checks preserving the AMD compiler fix. Retain the stale-upload guard, original caption/icon and quality.
+- Record beta.5's short normal closure, varying-workload median 19.45baseFPS and operator preference for beta.4 in audit 008. New application/gameplay checks remain separate.
+
 ## Deferred texture candidate — 2026-11-28
 
 - Recheck host-written texture identity before claiming a deferred CPU upload, preserving staging state when the old upload would overwrite a newer GPU write; credit NVIDIA 3f6ba011.

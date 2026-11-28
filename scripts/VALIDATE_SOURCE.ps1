@@ -44,6 +44,7 @@ foreach ($relative in $files) {
     }
 }
 & (Join-Path $PSScriptRoot 'tests/PLAY_AMD.Tests.ps1')
+& (Join-Path $PSScriptRoot 'tests/DISCORD_PRESENCE.Tests.ps1')
 Push-Location $root
 try {
     & cargo fmt --all -- --check
@@ -63,6 +64,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Scalar-code bounds regression failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-shader --lib identity_sensitive_
         if ($LASTEXITCODE -ne 0) { throw 'Buffer-size index identity regression failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-shader --lib array_lod_tests -- --test-threads=1
+        if ($LASTEXITCODE -ne 0) { throw 'Array LOD fixture compilation failed (native validation is an explicit separate gate).' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-core --lib policy
         if ($LASTEXITCODE -ne 0) { throw 'Source-directory asset policy regression tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-hle --lib no_active_license_is_fabricated
@@ -75,6 +78,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Preparation worker-count validation test failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory --bin victory-amd amd_fsr_cli
         if ($LASTEXITCODE -ne 0) { throw 'AMD profile/FSR command validation failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory --bin victory-amd discord_presence -- --test-threads=1
+        if ($LASTEXITCODE -ne 0) { throw 'Discord title-session policy/CLI regression failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib streamline -- --test-threads=1
         if ($LASTEXITCODE -ne 0) { throw 'Streamline/FSR regression tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib title_window_tests -- --test-threads=1
@@ -83,6 +88,12 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Alias lifetime reference regression tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib prelude_upload_tests -- --test-threads=1
         if ($LASTEXITCODE -ne 0) { throw 'Deferred texture host-write regression tests failed.' }
+        & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib beta6_queue_tests -- --test-threads=1
+        if ($LASTEXITCODE -ne 0) { throw 'Texture queue storage/order regressions failed.' }
+        foreach ($filter in @('the_texture_queue', 'the_slots_due', 'slots_waiting_for_a_look_again', 'slots_held_for_lack_of_room')) {
+            & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib $filter -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw "Texture queue transition regression failed: $filter" }
+        }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib pipeline::known
         if ($LASTEXITCODE -ne 0) { throw 'Recorded pipeline state/partial-write regression tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib shader_cache

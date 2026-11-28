@@ -12424,7 +12424,14 @@ impl<'a> Lower<'a> {
                 }
             }
             if op == 81 {
-                // The clamped then the unclamped level of detail.
+                // The array layer is not a spatial CalculateLOD coordinate.
+                // DXIL requires unused coordinates to be undef, including
+                // the layer of 1D/2D arrays. NVIDIA a30a2281 / VItoriaBr 18df163.
+                let [x0, x1, x2] = match kind {
+                    6 => [cs[0], fu, fu],
+                    7 => [cs[0], cs[1], fu],
+                    _ => [cs[0], cs[1], cs[2]],
+                };
                 let Operand::Vector { reg, .. } = *data else {
                     return Err("an image result");
                 };
@@ -12437,7 +12444,7 @@ impl<'a> Lower<'a> {
                         Attr::ReadOnly,
                         f32t,
                         81,
-                        &[h, sh, cs[0], cs[1], cs[2], clamped],
+                        &[h, sh, x0, x1, x2, clamped],
                     );
                     let x = self.as_int(lod);
                     self.write(inst, Reg::V(reg + k as u8), x, guard);

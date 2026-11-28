@@ -1,5 +1,15 @@
 # Source provenance and credits
 
+## Optional local Discord presence
+
+Original Bogdy Rust lifecycle wrapper, embedded PowerShell/.NET asynchronous IPC helper, private aggregate diagnostics and isolated fake-pipe tests. Protocol behavior was checked against [Discord's unauthenticated Rich Presence documentation](https://github.com/discord/discord-api-docs/blob/main/developers/discord-social-sdk/development-guides/setting-rich-presence.mdx) and the official [discord-rpc framing/serialization reference](https://github.com/discord/discord-rpc). No SDK/DLL, implementation source or new crate from that repository is redistributed. Only the maintainer's public application ID and asset key are configured; no Discord credential is required.
+
+## Beta.6 queue storage and array LOD
+
+The contiguous queue-storage experiment selectively follows [NVIDIA 28f87efc4fb49e6c1a6b3ed0feafadbbade56f3b](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/28f87efc4fb49e6c1a6b3ed0feafadbbade56f3b), GPL-3.0-or-later. Bogdy retains the existing complete `Waiting` metadata and transition logic, adds a small vector/position-map adapter, preserves diagnostic sorting outside the lock, and adds ordered-reference/service-order regressions and the reproducible seven-sample lab. Upstream's full hot/cold metadata split, delayed batching and lock changes are not imported.
+
+Array CalculateLOD coordinates selectively adapt [NVIDIA a30a2281ab3d2c6363ad5689358fa0d475213c2f](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/a30a2281ab3d2c6363ad5689358fa0d475213c2f), credited there to uiliannn/VItoriaBr `18df163`, GPL notices preserved. Bogdy adds an actual synthetic pixel-program/native-DXIL-validator regression, reproducing the failure before the fix and validating five dimensions after it. [Microsoft's DXIL specification](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#calculatelod) independently defines the coordinate contract. No title shader is included. See [audit 008](reports/GAMEPLAY_AUDIT_008.md) for timings, credits, rejected alternatives and limits.
+
 ## Deferred texture host-write correction and native readback lab
 
 The submission-time host-written recheck selectively adapts [trustno1-coder/VIctory-NVIDIA 3f6ba0116fd1bce95f78e66b5ad00558768a0501](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/3f6ba0116fd1bce95f78e66b5ad00558768a0501), GPL-3.0-or-later. Existing notices remain. Bogdy adds the isolated claim helper, deterministic before/after regression, ordinary/legacy/staging-state assertions and rate-limited suppression diagnostics. This is not a wholesale renderer/optimizer update or a verified gameplay repair.
