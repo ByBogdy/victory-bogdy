@@ -1,0 +1,55 @@
+[CmdletBinding()]
+param([switch]$AllowDirty)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+function Run-Git([string[]]$Arguments) {
+    $result = & git -C $root @Arguments
+    if ($LASTEXITCODE -ne 0) { throw 'Git validation command failed.' }
+    return $result
+}
+if (!(Test-Path -LiteralPath (Join-Path $root 'LICENSE'))) { throw 'LICENSE is missing.' }
+if (!$AllowDirty) {
+    $dirty = @(Run-Git -Arguments @('status', '--porcelain'))
+    if ($dirty.Count) { throw 'Commit the reviewed source before publishing.' }
+}
+$files = @(Run-Git -Arguments @('ls-files', '--cached', '--others', '--exclude-standard')) | Select-Object -Unique
+if (!$files.Count) { throw 'No source files found.' }
+$patterns = @(
+    '(?i)[A-Z]:[\\/]Users[\\/][^\\/\s]+',
+    '(?i)\bDESKTOP-[A-Z0-9]+\b',
+    '(?i)discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+',
+    '\bgh[pousr]_[A-Za-z0-9]{20,}\b',
+    '\bgithub_pat_[A-Za-z0-9_]{20,}\b',
+    '-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
+)
+foreach ($relative in $files) {
+    $path = Join-Path $root $relative
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing tracked file: $relative" }
+    $ext = [IO.Path]::GetExtension($relative).ToLowerInvariant()
+    if ($ext -notin @('.rs','.toml','.lock','.md','.ps1','.yml','.yaml','.gitignore','.gitattributes','.sh','') -or
+        $relative -match '(?i)(^|/)(logs|backups|cache|local|dependencies|releases|\.secrets)/|SYSTEM_AUDIT|PC_SETTINGS_BACKUP') {
+        throw "Forbidden publication artifact: $relative"
+    }
+    $bytes = [IO.File]::ReadAllBytes($path)
+    if ($bytes.Length -gt 2MB -or $bytes -contains 0) { throw "Non-source artifact: $relative" }
+    $content = [Text.Encoding]::UTF8.GetString($bytes)
+    foreach ($pattern in $patterns) {
+        if ($content -match $pattern) { throw "Private data or credential pattern in: $relative" }
+    }
+    if ($ext -eq '.ps1') {
+        $tokens = $null; $errors = $null
+        $null = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+        if ($errors.Count) { throw "PowerShell parse error: $relative" }
+    }
+}
+Push-Location $root
+try {
+    & cargo fmt --all -- --check
+    if ($LASTEXITCODE -ne 0) { throw 'Rust formatting check failed.' }
+    & cargo test --workspace --locked
+    if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed.' }
+    & cargo clippy --workspace --locked -- -D warnings
+    if ($LASTEXITCODE -ne 0) { throw 'Rust lint failed.' }
+} finally { Pop-Location }
+Write-Output 'SOURCE_VALIDATED: no gameplay or performance claim is implied.'

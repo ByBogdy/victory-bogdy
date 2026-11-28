@@ -1,0 +1,6 @@
+#!/bin/sh
+# A failed publication never discards the local commit.
+pwsh -NoProfile -File scripts/PUBLISH_UPDATE.ps1 || {
+  echo 'VIctory Bogdy: commit saved locally; source publication needs attention.' >&2
+  exit 1
+}
