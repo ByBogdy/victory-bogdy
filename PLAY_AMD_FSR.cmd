@@ -1,4 +1,5 @@
 @echo off
+title GRAND THEFT AUTO 6 - BY BOGDY
 setlocal DisableDelayedExpansion
 where pwsh >nul 2>nul
 if errorlevel 1 (

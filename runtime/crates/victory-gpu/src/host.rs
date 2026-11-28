@@ -10642,7 +10642,7 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
-    /// The caption the window had, once read.
+    /// The fixed project caption, including its terminating NUL.
     caption: Option<Vec<u16>>,
 }
 
@@ -11137,30 +11137,12 @@ impl Meter {
             }
         }
         if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
+            self.caption = Some(crate::branding::window_title_wide().to_vec());
         }
         let Some(caption) = &self.caption else { return };
-        // With frame generation showing more frames than are rendered, both rates.
-        let text = if crate::streamline::fsr_generation_enabled() {
-            format!(" | VIctory AMD {fps:.0} base fps | FSR ON (display rate unmeasured)")
-        } else {
-            match crate::streamline::shown_per_frame() {
-                1 => format!(
-                    " | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"
-                ),
-                per => format!(
-                    " | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame",
-                    fps * f64::from(per)
-                ),
-            }
-        };
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
+        // Keep the exact requested caption; frame counters stay in the
+        // existing overlay/logs instead of replacing visible branding.
+        let text = caption.clone();
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
         // presenting never waits; it takes the newest text when free.

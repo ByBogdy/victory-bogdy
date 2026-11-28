@@ -2,6 +2,10 @@
 
 These instructions preserve the maintainer's requirements across sessions.
 
+Standing user requirement: future playable builds must keep the game window caption exactly `GRAND THEFT AUTO 6 - BY BOGDY`, including updates while rendering, and use the project's original VI/Bogdy icon. Preserve every upstream copyright/license/provenance notice; do not replace historical release binaries. Verify which compiled artifact includes this change before claiming the branding is visible.
+
+Apply this identity to all newly compiled betas/prereleases and their launchers. Recheck upstream heads at experiment boundaries and every15–20 minutes during active work, record exact pins/timestamps, and review/test selected changes. Do not imply continuous unattended monitoring.
+
 1. Read `docs/PROJECT_STATUS.md`, `docs/TEST_RESULTS.md` and the changelog before continuing. Verify the actual Git state and working-tree changes.
 2. After every meaningful test or experiment, record its purpose, source commit or working-tree basis, commands, relevant conditions, measured outcome and limitations. Record failures and regressions too.
 3. Update installation, architecture and status documentation when verified behavior changes. Add matching public Spanish and English entries under `docs/updates/` for significant results.

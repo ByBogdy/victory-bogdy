@@ -226,9 +226,25 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Handle calls whose identities must survive common-expression reuse.
+    /// This does not keep an unused call alive.
+    distinct_handles: std::collections::HashSet<u32>,
 }
 
 impl Module {
+    pub fn instruction_mark(&self) -> usize {
+        self.insts.len()
+    }
+
+    /// Preserve just the index/handle chain emitted for a buffer size
+    /// query. Reusing the index computation also reproduces the RDNA4
+    /// compiler fault even when its two handle calls remain distinct.
+    /// Dead-code elimination and constant folding still apply.
+    pub fn distinguish_since(&mut self, mark: usize) {
+        self.distinct_handles
+            .extend((mark..self.insts.len()).map(|i| i as u32));
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

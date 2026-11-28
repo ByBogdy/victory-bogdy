@@ -20,6 +20,7 @@ mod ahead;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+pub mod branding;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
