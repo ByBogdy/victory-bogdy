@@ -1,5 +1,9 @@
 # Source provenance and credits
 
+## AMD PC FSR experiment
+
+The optional native PC upscaler in runtime/crates/victory-gpu/src/streamline/pc_fsr.rs uses the API layouts/context approach reviewed in DexNom/VIctory 4ad869278a348826516e9c3255ff3fd5a947c7c7 modules/fidelityfx.rs and AMD SDK v2.4.0 headers. It runs on the existing attributed NVIDIA ordered host-list/resource/temporal-input bridge; it does not transplant a second renderer. Analytical-provider selection adapts eikkapine/victory-amd def438032d5ca49969d8f6fbac5c89ddc4080104 framegen.rs, GPL-3.0. Original provider validation, resource checks, retained resized-context lifetime, CLI/profile/installer and tests are documented in AMD_FSR_EXPERIMENT.md. AMD DLLs remain external and subject to their separate license; they are fetched only from official commit 7539ae8b6568ad29ed78a753404351daf3b5cca7 with pinned identity and signature checks. Other surveyed forks are credited in that report; no unrelated binary/mod path is imported.
+
 ## Current original work
 
 The initial `bogdy-performance` library, validation/publication scripts, CI configuration and project-specific documentation were developed for VIctory Bogdy. No precompiled compatibility executable was renamed or included.

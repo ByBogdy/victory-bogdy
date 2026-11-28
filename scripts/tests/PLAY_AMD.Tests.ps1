@@ -22,6 +22,7 @@ if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'fail.marker')) { exit 7 }
     Image=$Image
     NoWait=[Environment]::GetEnvironmentVariable('VICTORY_TEXTURE_NO_WAIT','Process')
     Sentinel=[Environment]::GetEnvironmentVariable('VICTORY_TEST_SENTINEL','Process')
+    Arguments=@($args)
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'observed.json')
 exit 0
 '@ | Set-Content -LiteralPath $runtime -Encoding utf8
@@ -60,7 +61,21 @@ exit 0
     & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $unknownLog -InspectOnly
     $unknown=Get-ChildItem -LiteralPath $unknownLog -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
     Assert (!$unknown.BuildManifestVerified -and $null -eq $unknown.SourceCommit) 'Missing manifest was labeled as a known source.'
-    Write-Output 'LAUNCHER_TESTS: 5 cases passed; synthetic inspection only, no game or GPU workload.'
+    $sdk=Join-Path $scratch 'sdk'
+    New-Item -ItemType Directory -Path $sdk | Out-Null
+    foreach($name in @('amd_fidelityfx_loader_dx12.dll','amd_fidelityfx_upscaler_dx12.dll','amd_fidelityfx_framegeneration_dx12.dll')) {
+        [IO.File]::WriteAllText((Join-Path $sdk $name),'Synthetic fixture; never loaded.')
+    }
+    $fgLog=Join-Path $scratch 'fg'
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $fgLog -SkipPreparation -PerformanceProfile portable -FsrFrameGeneration -FsrQuality balanced -FidelityFxDirectory $sdk
+    $fg=Get-ChildItem -LiteralPath $fgLog -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ($observed.Verb -eq 'run' -and '--fsr-framegen' -in $observed.Arguments -and '--performance-profile' -in $observed.Arguments -and $sdk -in $observed.Arguments) 'AMD profile/SDK/FG arguments did not reach the mock runtime.'
+    Assert ($fg.FsrFrameGenerationRequested -and $fg.FsrUpscaleRequested -and $fg.PerformanceProfile -eq 'portable' -and $fg.FsrQuality -eq 'balanced') 'FG request metadata is incorrect.'
+    $rejected=$false
+    try { & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $fgLog -SkipPreparation -FsrFrameGeneration -FidelityFxDirectory (Join-Path $scratch 'absent-sdk') } catch { $rejected=$_.Exception.Message -like '*SDK is missing*' }
+    Assert ($rejected -and $env:VICTORY_TEST_SENTINEL -eq 'keep') 'Missing SDK was not rejected before runtime execution.'
+    Write-Output 'LAUNCHER_TESTS: 7 cases passed; synthetic runtime only, no title or DLL execution.'
 } finally {
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
     $resolved=[IO.Path]::GetFullPath($scratch)

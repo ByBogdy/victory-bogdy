@@ -145,7 +145,14 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
+    if std::env::var_os("VICTORY_PC_FSR").is_some_and(|v| v == "1") {
+        victory_hle::streamline::use_pc_fsr(&asked.fidelityfx_dir).map_err(anyhow::Error::msg)?;
+    }
     let available = victory_hle::streamline::init(&asked);
+    anyhow::ensure!(
+        !asked.fsr_framegen || available.fsr_framegen,
+        "AMD FSR frame generation was requested but its signed SDK could not initialize; no title code executed"
+    );
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.

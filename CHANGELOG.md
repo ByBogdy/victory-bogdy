@@ -1,5 +1,13 @@
 # Changelog
 
+## Native AMD FSR experiment — 2026-11-28
+
+- Added optional signed PC FSR upscaling and analytical FSR 3 generation without DLSS, with SDK/provider probes and explicit failure paths.
+- Added the reviewed portable copy/submission/texture profile and matching launcher/preparation settings; baseline preserved.
+- Official pinned SDK installer verifies identities and AMD signatures; no SDK/game binaries distributed.
+- Required validation: 71 selected Rust cases, seven launcher cases, nine explicit omissions; no gameplay FPS or interpolation improvement claimed.
+
+
 ## AMD texture-wait investigation — 2026-11-28
 
 - Documented the beta gameplay slowdown, texture-memory waits and GPU failure.

@@ -1,5 +1,13 @@
 # Verified test record
 
+## 2026-11-28 — native AMD PC FSR development checkpoint
+
+Basis: work/amd-fsr-performance over local c8cde62, before final source publication. Two PC FSR SDK layout/bounds tests passed; two CLI tests passed (explicit SDK required, baseline/interpolation-off default). Seven synthetic launcher cases passed, including SDK/profile/FG argument forwarding and missing-SDK rejection. These fixtures do not execute title code or load their synthetic DLL files.
+
+An initial debug `fsr-check --fidelityfx-dir` run on the local Radeon created AMD PC upscaler provider 4.1.2 (1280x720 to 1920x1080), destroyed the unused context and initialized the signed FG libraries, exit 0. A second debug probe after explicit analytical selection also exited 0 and selected generator 3.1.6 and swapchain 3.1.7. Neither probe loaded title code or generated frames. Required pinned Rust validation subsequently passed: 71 selected Rust cases (54 existing, two CLI cases, 15 bridge/ABI/temporal-input cases), nine explicit format omissions, seven synthetic launcher cases, privacy/parser/fmt/check/clippy. Existing imported warnings remain. The final optimized artifact is still separate.
+
+SDK v2.4.0 official commit 7539ae8b6568ad29ed78a753404351daf3b5cca7 was downloaded privately. Three file identities and valid AMD Authenticode signatures passed; AMD's license and a private hash inventory were saved. Current Windows-target cargo metadata has 82 registry dependencies, all already covered by the existing 85-package notice inventory. No DLL or raw log is added to public source.
+
 ## 2026-11-28 — beta gameplay slowdown
 
 Existing clean application `610da42` reused. Operator reports about 30 FPS in menus, 3–4 in game. The later beta log records final world-workload summaries of 2.7, 2.7 and 3.2 FPS, memory-remapping waits and GPU device removal 0x887A0006. These are changing-workload interval averages, not a controlled benchmark. NVIDIA's reported 15 FPS requested Series X/DLL/FG options with effective frame type unknown. See [audit 002](reports/STARTUP_AUDIT_002.md).
