@@ -1,5 +1,10 @@
 # Changelog
 
+## Beta.7 AMD source (in progress) — 2026-11-28
+
+- Keep small back-to-back textures and address-0 views from making one another stale (adapted from VIctory-NVIDIA 71add4c); regressions fail before and pass after, and run in required validation.
+- Record beta.6's first gameplay session in audit 009: normal exit, exact caption, cinematics 23.4–27.2 base FPS, short in-world median 18.6 (unmatched), Discord activity acknowledged with artwork and cleared at exit, and the measured submitting-thread bottleneck.
+
 ## Beta.6 AMD candidate — 2026-11-28
 
 - Add optional automatic Discord Rich Presence for actual title sessions, using the public application and uploaded `logo`. Embedded local helper, bounded operations, process-exit cleanup, explicit opt-out and isolated protocol tests; real handshake passed, title/profile visibility still requires gameplay.

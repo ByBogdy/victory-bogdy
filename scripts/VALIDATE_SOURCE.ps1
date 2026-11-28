@@ -90,6 +90,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Deferred texture host-write regression tests failed.' }
         & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib beta6_queue_tests -- --test-threads=1
         if ($LASTEXITCODE -ne 0) { throw 'Texture queue storage/order regressions failed.' }
+        foreach ($filter in @('small_neighbours_stay', 'views_of_no_memory_take_no_place')) {
+            & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib $filter -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw "Placed texture view staleness regression failed: $filter" }
+        }
         foreach ($filter in @('the_texture_queue', 'the_slots_due', 'slots_waiting_for_a_look_again', 'slots_held_for_lack_of_room')) {
             & cargo test --manifest-path runtime/Cargo.toml --locked -p victory-gpu --lib $filter -- --test-threads=1
             if ($LASTEXITCODE -ne 0) { throw "Texture queue transition regression failed: $filter" }
