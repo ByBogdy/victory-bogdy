@@ -6,19 +6,28 @@ Runtime experimental para Windows x64 orientado a AMD, con créditos de origen, 
 
 ## Última aplicación y partida real — 28 de noviembre de 2026
 
-**[Descargar v0.2.0-beta.3](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.3)**. Extrae el ZIP completo y conserva build-info.json. Todas las versiones siguen publicadas como experimentales.
+**[Descargar v0.2.0-beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4)**. Extrae el ZIP completo y conserva build-info.json. Todas las versiones siguen publicadas como experimentales.
 
 | Versión | Experiencia reportada | Límites medidos |
 | --- | --- | --- |
 | beta.1 | 15–16 FPS constantes reportados; cierre normal en aquella sesión | Once intervalos base de 13,0–15,2, mediana 14,4; sin comparación equivalente |
 | beta.2 | Picos cercanos a 20 FPS y sensación jugable; texturas a medias | Ocho intervalos seleccionados antes de una transición: 15,6–18,8, mediana 17,95; después hubo caídas y crash |
 | beta.3 | Picos de 21–22 FPS y la mejor experiencia visual/estabilidad observada por el usuario | Primera captura recorriendo escenas: once intervalos base de 14,5–20,2, mediana 16,7. La segunda tuvo caídas y transiciones con muy pocos dibujos. La sesión acabó con parpadeos y crash tras unos 12 min 50 s |
+| beta.4 | Nueva candidata con corrección del compilador; todavía sin partida de prueba | Reproducción sintética reparada en AMD y WARP; no demuestra nuevos FPS ni estabilidad del juego |
 
 **Son cargas y sesiones diferentes: no demuestran una mejora aislada, 20 FPS sostenidos ni estabilidad general.** El último cierre devuelve 0xC0000005. Se investiga la causa; que las texturas parpadearan antes no demuestra que lo provocaran. La siguiente build se probará como candidata a 15–20 FPS estables.
 
 El objetivo sigue siendo **30 FPS realmente renderizados y una imagen HD completa y estable**. Todavía no está conseguido. Persisten pipelines ausentes, pases indirectos/ray tracing omitidos, texturas incompletas y costes de CPU, copias y descriptores.
 
-## Qué incorpora beta.3
+## Qué añade beta.4
+
+Un shader sintético de consulta de tamaño/lectura que cerraba el compilador AMD ya pasa verificando todos sus resultados en AMD y WARP. Se separan los handles de consulta y se conserva su cadena de índices frente a la reutilización, manteniendo las demás optimizaciones. Adaptación con créditos del [PR 2122 de Marvisak](https://github.com/Marvisak/VIctory/pull/2122), que en este traductor necesitó protección adicional de índices. Pasaron los nueve casos nativos de tamaños/imágenes y la validación requerida de **85 casos Rust / 12 del lanzador**, con nueve omisiones explícitas. Son cifras del código de la aplicación, separadas del CI del runtime antiguo de main.
+
+Compilación optimizada, privacidad, SDK, inspección, enlace sin ejecutar e icono incrustado verificados. Fuente exacta: `a245251ca9823c50ac927db208227cd18181e339`; SHA-256 del ejecutable: `5523750540c5f63da826407085163b51e958993eb2d536c060b605a4af885986`. PR firmado #10 integrado como `2228176`. Esto aún no demuestra que desaparezcan los parpadeos/crashes del juego o que suban los FPS. Prepara shaders con este ejecutable antes de comparar la misma escena. [Pasos y límites](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/releases/v0.2.0-beta.4.md).
+
+Una comprobación adicional con el ejecutable exacto creó el pipeline de host de **las 70 recetas cuyos procesos habían fallado antes**, cada una en un proceso aislado, sin rechazos, crashes ni tiempos agotados. El archivo de exclusiones anterior conserva el mismo hash. Esto prepara la caché del controlador; no completa toda la biblioteca de host, no atribuye todos los fallos anteriores a una sola corrección ni verifica la imagen del juego. También pasaron los 512 pipelines usados de la tanda limitada; preparación de shaders: 25.782 cacheados y 203 no compatibles.
+
+## Base anterior de beta.3
 
 - Corrección reproducida de un acceso fuera de rango en el traductor de shaders, con créditos y once pruebas locales de IR aprobadas.
 - Control explícito de reserva para render targets: `--texture-target-reserve-mb` / `-TextureTargetReserveMB`; omitirlo conserva el valor existente.
@@ -38,7 +47,7 @@ Extrae todo el ZIP. Necesitas PowerShell 7, hardware D3D12 compatible, tu instal
 
 Los lanzadores actuales comparten los datos persistentes del juego, separados de la caché. Durante beta.3 se verificó una escritura real de guardado y una copia privada de versiones confirmadas. Sigue pendiente comprobar que «Continuar» recupera ese progreso tras este crash. El juego decide sus puntos de guardado; no se promete guardar en cualquier momento. No borres la carpeta de datos al renovar cachés ni publiques partidas.
 
-También se prepara para la siguiente compilación el título exacto **GRAND THEFT AUTO 6 - BY BOGDY** y un icono propio VI/Bogdy. La beta.3 ya publicada todavía no contiene ese cambio.
+Beta.4 incorpora el título exacto **GRAND THEFT AUTO 6 - BY BOGDY** y un icono VI original incrustado. Las pruebas de título principal y etiquetas secundarias pasan; falta observarlo en la partida. Beta.3 se conserva intacta y no contiene ese cambio.
 
 ## Rama actual y fuentes
 
@@ -52,13 +61,13 @@ pwsh -NoProfile -File ./scripts/BUILD_AMD.ps1 -CpuTarget znver2
 
 Instala antes Rust 1.98.1, Microsoft C++ Build Tools y Windows SDK. El script imprime la carpeta exacta. `-Executable` recibe nuestro victory-amd.exe y `-GameDirectory` la carpeta del juego; son cosas distintas. Se ofrece destino CPU generic al compilar desde fuentes.
 
-[Estado actual](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROJECT_STATUS.md) · [Pruebas](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/TEST_RESULTS.md) · [Auditoría 003](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_003.md) · [Auditoría 004](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_004.md) · [Guía](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/BUILD_GUIDE.md)
+[Estado actual](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROJECT_STATUS.md) · [Pruebas](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/TEST_RESULTS.md) · [Auditoría 005](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_005.md) · [Guía](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/BUILD_GUIDE.md)
 
 ## Novedades y siguiente paso
 
 Investigamos el acceso inválido repetido dentro de un módulo AMD, el parpadeo de texturas y los costes medidos de descriptores/copias. Revisamos los ports al empezar experimentos y periódicamente durante el trabajo activo; cada cambio seleccionado conserva créditos y necesita pruebas. No se afirma que haya un observador continuo desatendido.
 
-La beta.3 conserva el avance visual reportado y sus resultados, incluido el crash. Aún faltan una prueba prolongada sin cierres, salida/carga de partida y comparaciones de la misma escena antes de publicar una candidata estable.
+Beta.4 está publicada para comprobar el compilador y el nombre/icono. Los picos de 21–22 FPS y la mejora visual reportada pertenecen a beta.3, incluido su crash. Aún faltan una prueba prolongada sin cierres, salida/carga de partida y comparaciones de la misma escena antes de publicar una versión estable.
 
 ## Licencia y comunidad
 

@@ -6,19 +6,28 @@ Experimental AMD-focused Windows x64 compatibility runtime, with attributed upst
 
 ## Latest application and actual gameplay — 28 November 2026
 
-**[Download v0.2.0-beta.3](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.3)**. Download the complete ZIP and retain its build-info.json. All application releases remain experimental prereleases.
+**[Download v0.2.0-beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4)**. Download the complete ZIP and retain its build-info.json. All application releases remain experimental prereleases.
 
 | Version | Operator observation | Measured limits |
 | --- | --- | --- |
 | beta.1 | Reported constant 15–16 FPS; its observed session closed normally | Eleven base-rate interval summaries 13.0–15.2, median 14.4; not a matched benchmark |
 | beta.2 | Reported playable peaks near 20 FPS; incomplete textures | Eight explicitly selected pre-transition intervals 15.6–18.8, median 17.95; later drops and an access-violation crash |
 | beta.3 | Reported peaks 21–22 FPS and the best visual/stability experience so far | First moving-scene capture: eleven base intervals 14.5–20.2, median 16.7; a second capture included lower rates and sparse-draw transitions. The session later showed texture flicker and crashed after about 12m50s |
+| beta.4 | New compiler-fix candidate; gameplay not yet tested | Synthetic AMD/WARP reproduction repaired, not a new FPS or full-game stability result |
 
 **These are different sessions/workloads, not proof of an isolated speedup, sustained 20 FPS or general stability.** The latest crash is recorded as 0xC0000005. Its cause remains under investigation; nearby texture flicker does not establish causation. The next application will be evaluated as a candidate for stable 15–20 FPS, not labelled stable before testing.
 
 The goal remains **30 actual rendered FPS with stable, complete HD imagery**. That goal has not been achieved. Deliberately omitted ray-tracing/indirect passes, missing host pipelines, incomplete textures and CPU/copy/descriptor costs remain.
 
-## What beta.3 includes
+## What beta.4 adds
+
+A synthetic buffer-size/load shader that crashed the native AMD compiler now passes with every output verified on AMD hardware and WARP. The fix separates query handles and preserves their index chain through common-subexpression reuse, retaining the other optimizations. It adapts [Marvisak PR 2122](https://github.com/Marvisak/VIctory/pull/2122); this fork required additional index-chain protection. All nine native size/image cases and required **85 selected Rust / 12 launcher cases** passed, with nine explicit format omissions. These application-source counts are separate from main's older-runtime CI coverage.
+
+The optimized application, binary privacy scan, exact-artifact SDK/inspection/no-execute binding and embedded original icon checks passed. Exact source: `a245251ca9823c50ac927db208227cd18181e339`; executable SHA-256: `5523750540c5f63da826407085163b51e958993eb2d536c060b605a4af885986`. Signed PR #10 merged as `2228176`; source tests do not establish repaired full-game flicker/crashes or higher FPS. Prepare shaders for this exact executable before a matched-scene comparison. [Instructions and limits](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/releases/v0.2.0-beta.4.md).
+
+Additional exact-artifact replay created host pipelines for **all 70 recipes whose earlier worker processes failed**, one isolated process per recipe, with zero refusals/crashes/timeouts. The prior exclusion file is hash-verified unchanged. This primes the driver's cache; it is not complete host-library preparation, proof that one fix accounts for every previous failure, or a visual/gameplay result. The separate bounded 512-used-pipeline preparation also passed; shader preparation cached 25,782 with 203 unsupported.
+
+## Earlier beta.3 foundation
 
 - A reproduced shader IR scalar-code bounds panic corrected with a credited upstream regression; all eleven local IR tests passed.
 - An explicit render-target reserve control: `--texture-target-reserve-mb` / `-TextureTargetReserveMB`, preserving defaults when omitted.
@@ -38,7 +47,7 @@ Extract the complete ZIP. Use PowerShell 7, compatible D3D12 hardware and your a
 
 All current beta launchers share persistent title data separately from shader caches. A real save write and a private copy of committed save files were verified during beta.3 gameplay; loading that exact progress after this crash is still pending. The title's checkpoints control when progress is saved. Keep saves/private backups out of source history; do not delete the data folder when refreshing caches.
 
-The next build is also being prepared to use the exact requested caption **GRAND THEFT AUTO 6 - BY BOGDY** and an original VI/Bogdy icon. The already published beta.3 does not include that branding change.
+Beta.4 includes the exact requested caption **GRAND THEFT AUTO 6 - BY BOGDY** and an original embedded VI icon. Top-level caption and child-label regression checks passed; gameplay observation remains pending. Older beta.3 is unchanged and does not contain this branding.
 
 ## Current source, audits and development
 
@@ -54,13 +63,13 @@ pwsh -NoProfile -File ./scripts/BUILD_AMD.ps1 -CpuTarget znver2
 
 Install the pinned Rust 1.98.1 toolchain, Microsoft C++ Build Tools and Windows SDK first. The builder prints the exact artifact folder. Pass our compiled victory-amd.exe as `-Executable` and the authorized title directory as `-GameDirectory`; do not confuse the two executables. A generic CPU target is available for source builds.
 
-[Current status](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROJECT_STATUS.md) · [Verified tests](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/TEST_RESULTS.md) · [Audit 003](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_003.md) · [Audit 004](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_004.md) · [Build guide](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/BUILD_GUIDE.md)
+[Current status](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROJECT_STATUS.md) · [Verified tests](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/TEST_RESULTS.md) · [Audit 005](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_005.md) · [Build guide](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/BUILD_GUIDE.md)
 
 ## Latest work / novedades
 
 We are diagnosing the repeated AMD-module access violation, texture flicker and the measured descriptor/copy costs before another stability test. Upstream repositories are reviewed at experiment boundaries and periodically during active development; selected patches retain their licenses/credits and require local validation. No unattended continuous repository watcher is claimed.
 
-**Español:** beta.3 publicada, picos reportados de 21–22 FPS y mejora visual observada por el usuario; captura de escenas variables con mediana de intervalos de 16,7 FPS. Después hubo parpadeos y crash. Seguimos preparando una candidata de 15–20 FPS estables; todavía no hay versión estable ni 30 FPS reales verificados. [Resumen completo en español](README.es.md).
+**Español:** beta.4 publicada para probar la corrección reproducida del compilador y el nombre/icono. Los picos reportados de 21–22 FPS y la mejora visual pertenecen a beta.3, que después falló. Todavía no hay versión estable ni 30 FPS reales verificados. [Resumen completo en español](README.es.md).
 
 ## Credits and privacy
 

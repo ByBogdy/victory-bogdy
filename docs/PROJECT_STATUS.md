@@ -1,5 +1,11 @@
 # Project status
 
+## Beta.4 application landing update — 2026-11-28
+
+Main documentation points to the compiled experimental beta.4 from exact clean source `a245251ca9823c50ac927db208227cd18181e339`, SHA-256 `5523750540c5f63da826407085163b51e958993eb2d536c060b605a4af885986`. PR #10 merged into the experimental branch as `2228176`. Both proposal checks passed; actual optimized build/probes/embedded-icon verification and bounded preparation completed. Nine native size/image cases passed on AMD and WARP; application-source validation passed 85 selected Rust/twelve launcher cases, nine omissions. These counts are not main's older-runtime test coverage. Main's runtime remains unchanged.
+
+Beta.4's FPS, full-game stability, flicker and Continue/reload are unverified. Beta.3 retains the operator's best visual/21–22-peak report and later crash. [Experimental current records](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROJECT_STATUS.md) and [actual release](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) hold the separate source/application evidence. New application caption/icon are checked in source/native fixtures and the binary resource; visual gameplay observation is pending.
+
 ## Current published experiment — 2026-11-28
 
 The latest application is v0.2.0-beta.3, exact source f2b591de777dd4de1ba188c152656eeeaa8ecdda on experiment/amd-preload. Main's runtime snapshot is older. Updated English/Spanish READMEs report all beta observations and preserve the distinction. Beta.3 had operator-reported peaks21–22 FPS/best visual experience, changing-workload interval measurements and a later access-violation crash after about12m50s; no stable release or sustained20 FPS claim. Current technical continuation remains in the experimental branch's PROJECT_STATUS/TEST_RESULTS; the records below describe the earlier main snapshot.
