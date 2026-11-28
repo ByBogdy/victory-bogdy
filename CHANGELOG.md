@@ -1,5 +1,10 @@
 # Changelog
 
+## Current experimental README update — 2026-11-28
+
+- Updated English/Spanish landing documentation with beta.1/2/3 releases, actual FPS observations, texture/stability limits and beta.3's later crash.
+- Added save-write/preparation evidence, current experimental source links and paired public update0014. Main's runtime is unchanged; no new stable build or measured speedup.
+
 ## Unreleased — 2026-11-28
 
 ### Implemented

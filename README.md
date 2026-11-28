@@ -1,91 +1,69 @@
 # VIctory Bogdy
 
-[![Source checks](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml/badge.svg)](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml)
-[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
-[![Discord](https://img.shields.io/badge/community-Discord-5865F2)](https://discord.gg/Q2qbVBvW9c)
+[![Source checks](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml/badge.svg)](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml) · [Español](README.es.md) · [Community](https://discord.gg/Q2qbVBvW9c)
 
-AMD-focused experimental compatibility project for Windows x64, built from source, with reproducible development and measured performance.
+Experimental AMD-focused Windows x64 compatibility runtime, with attributed upstream source, traceable application builds and measured results.
 
-[Español](README.es.md) · [Installation](docs/INSTALLATION.md) · [Architecture](docs/ARCHITECTURE.md) · [Verified tests](docs/TEST_RESULTS.md) · [Roadmap](docs/ROADMAP.md) · [Discord](https://discord.gg/Q2qbVBvW9c)
+## Latest application and actual gameplay — 28 November 2026
 
-**Current status: experimental runtime alpha.** The application compiles and reaches menus/loading, where about 30 FPS was observed. Loading subsequently stalls severely; sustained gameplay and 30-real-FPS gameplay are not verified. No working FSR/Frame Generation result is claimed. [First startup audit](docs/reports/STARTUP_AUDIT_001.md).
+**[Download v0.2.0-beta.3](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.3)**. Download the complete ZIP and retain its build-info.json. All application releases remain experimental prereleases.
 
-The source includes a GPL-licensed runtime derived from DexNom/VIctory, with documented Bogdy changes, frame-time analysis and publication safeguards. CPU-aware resolution policy remains tested in isolation and is not connected to rendering. Private system-audit evidence and backups stay outside this repository.
+| Version | Operator observation | Measured limits |
+| --- | --- | --- |
+| beta.1 | Reported constant 15–16 FPS; its observed session closed normally | Eleven base-rate interval summaries 13.0–15.2, median 14.4; not a matched benchmark |
+| beta.2 | Reported playable peaks near 20 FPS; incomplete textures | Eight explicitly selected pre-transition intervals 15.6–18.8, median 17.95; later drops and an access-violation crash |
+| beta.3 | Reported peaks 21–22 FPS and the best visual/stability experience so far | First moving-scene capture: eleven base intervals 14.5–20.2, median 16.7; a second capture included lower rates and sparse-draw transitions. The session later showed texture flicker and crashed after about 12m50s |
 
-## Experimental download
+**These are different sessions/workloads, not proof of an isolated speedup, sustained 20 FPS or general stability.** The latest crash is recorded as 0xC0000005. Its cause remains under investigation; nearby texture flicker does not establish causation. The next application will be evaluated as a candidate for stable 15–20 FPS, not labelled stable before testing.
 
-Use [GitHub Releases](https://github.com/ByBogdy/victory-bogdy/releases) for published application builds. Prefer the complete ZIP, which includes the executable, launcher, build manifest and required license notices. The initial Zen 2 build targets Windows x64 and `znver2`; use the source build's `generic` target for a different CPU.
+The goal remains **30 actual rendered FPS with stable, complete HD imagery**. That goal has not been achieved. Deliberately omitted ray-tracing/indirect passes, missing host pipelines, incomplete textures and CPU/copy/descriptor costs remain.
 
-This alpha is for startup diagnostics. External BCPack format tables are not embedded or distributed, and the runtime does not assert an active game entitlement. These limitations can prevent startup or texture decoding. No game files or proprietary DLLs are supplied. [Runtime installation](docs/BUILD_GUIDE.md).
+## What beta.3 includes
 
-Reference runtimes under review:
+- A reproduced shader IR scalar-code bounds panic corrected with a credited upstream regression; all eleven local IR tests passed.
+- An explicit render-target reserve control: `--texture-target-reserve-mb` / `-TextureTargetReserveMB`, preserving defaults when omitted.
+- Native AMD PC FSR integration and generation controls inherited from the earlier beta, direct-file logging and separate rendered/generation counters.
+- Required validation: **82 selected Rust tests and 12 launcher cases**, nine explicit format omissions. Build, binary privacy scan, exact-artifact provider probe, inspection, no-execute binding and signed-source CI passed.
+- Local preparation for this test: **25,782 shaders cached / 203 unsupported**, and a bounded **512 used pipelines** prepared with zero refusals/crashes. This is not a full PSO/library completion claim.
 
-- <https://github.com/DexNom/VIctory>
-- <https://github.com/trustno1-coder/VIctory-NVIDIA>
-- <https://github.com/stellarr-studio/kelvaroq>
+Beta.3 executable source: `f2b591de777dd4de1ba188c152656eeeaa8ecdda`.
+Executable SHA-256: `3d6597c6806384868e6f423afaef8ca10e255b21cb2b70ed8e85cb6fa90d18ba`.
+The release manifest and asset digests identify the actual application; documentation commits do not replace its binary.
 
-Their code is not claimed as original work. Reuse must retain the relevant license, notices and pinned provenance. No game files, converted resources, machine identifiers or credentials belong in this repository.
+Generation was **OFF** throughout both beta.3 diagnostic captures. Earlier beta.1 logs recorded native FSR/generation activity, but independent generated display throughput is unmeasured. Generated frames never count toward the 30-real-FPS goal.
 
-## Development
+## Try it and keep progress
 
-Install [Git](https://git-scm.com/downloads/win), [Rust through rustup](https://rust-lang.org/tools/install/) and [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the Windows SDK. The scripts use PowerShell 7.
+Extract the complete ZIP. Use PowerShell 7, compatible D3D12 hardware and your authorized local title installation with the required external codec tables. Install the pinned signed AMD SDK with `scripts/INSTALL_AMD_FSR.ps1` if needed, then use `PLAY_AMD_FSR.cmd`. It starts generation OFF. Prepare with the final executable path after translator changes; exclude first-use compilation from FPS comparisons.
+
+All current beta launchers share persistent title data separately from shader caches. A real save write and a private copy of committed save files were verified during beta.3 gameplay; loading that exact progress after this crash is still pending. The title's checkpoints control when progress is saved. Keep saves/private backups out of source history; do not delete the data folder when refreshing caches.
+
+The next build is also being prepared to use the exact requested caption **GRAND THEFT AUTO 6 - BY BOGDY** and an original VI/Bogdy icon. The already published beta.3 does not include that branding change.
+
+## Current source, audits and development
+
+Active experimental source is on [experiment/amd-preload](https://github.com/ByBogdy/victory-bogdy/tree/experiment/amd-preload). The default main branch can contain an older runtime snapshot; its timestamp is not the latest application's publication date. This README reports the latest published experiment without promoting all experimental runtime changes to main.
+
+For current source builds:
 
 ```powershell
-git clone https://github.com/ByBogdy/victory-bogdy.git
+git clone --branch experiment/amd-preload https://github.com/ByBogdy/victory-bogdy.git
 Set-Location -LiteralPath ./victory-bogdy
-rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
-cargo test --workspace --locked
-cargo build --workspace --release --locked
+pwsh -NoProfile -File ./scripts/BUILD_AMD.ps1 -CpuTarget znver2
 ```
 
-The commands above build and test the policy library. To compile the actual Windows application:
+Install the pinned Rust 1.98.1 toolchain, Microsoft C++ Build Tools and Windows SDK first. The builder prints the exact artifact folder. Pass our compiled victory-amd.exe as `-Executable` and the authorized title directory as `-GameDirectory`; do not confuse the two executables. A generic CPU target is available for source builds.
 
-```powershell
-pwsh -NoProfile -ExecutionPolicy RemoteSigned -File ./scripts/BUILD_AMD.ps1 -CpuTarget znver2
-```
+[Current status](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROJECT_STATUS.md) · [Verified tests](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/TEST_RESULTS.md) · [Audit 003](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_003.md) · [Audit 004](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_004.md) · [Build guide](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/BUILD_GUIDE.md)
 
-Application output and a build manifest are written to a unique folder under `build/artifacts/`. No game files are needed for compilation. A game installation is required only for inspection or launch tests. [Full build and runtime guide](docs/BUILD_GUIDE.md) · [Toolchain setup](docs/INSTALLATION.md).
+## Latest work / novedades
 
-| Component | Verified state |
-| --- | --- |
-| Frame-time statistics | Unit tested: real FPS, 1% and 0.1% lows |
-| Dynamic-resolution policy | Tested in isolation; renderer integration pending |
-| Benchmark promotion policy | Tested: repeated comparable trials and regression limits |
-| Source and publication checks | Local validation and independent GitHub Actions |
-| Community notifications | Separate Spanish and English messages after successful CI |
-| Compatibility runtime / D3D12 backend | DexNom source integrated; build and loader binding passed; actual rendering not verified |
-| FSR | Inherited upscaler bridge is unconfigured and unverified; no claimed 1080p integration |
-| Frame Generation / playable 1080p at 30 real FPS | Not implemented or verified |
+We are diagnosing the repeated AMD-module access violation, texture flicker and the measured descriptor/copy costs before another stability test. Upstream repositories are reviewed at experiment boundaries and periodically during active development; selected patches retain their licenses/credits and require local validation. No unattended continuous repository watcher is claimed.
 
-Every pushed change is checked by CI. A development commit is not automatically a stable release. Promotion requires comparable measurements of actual rendered frames and must not count generated frames as real FPS. See `docs/UPDATES.md`.
+**Español:** beta.3 publicada, picos reportados de 21–22 FPS y mejora visual observada por el usuario; captura de escenas variables con mediana de intervalos de 16,7 FPS. Después hubo parpadeos y crash. Seguimos preparando una candidata de 15–20 FPS estables; todavía no hay versión estable ni 30 FPS reales verificados. [Resumen completo en español](README.es.md).
 
-After every meaningful experiment, update the tested status, test record and changelog, including failed attempts. This rule is preserved in [AGENTS.md](AGENTS.md). [Contributing](CONTRIBUTING.md) · [Change history](CHANGELOG.md).
+## Credits and privacy
 
-Source is licensed under [GPL-3.0-or-later](LICENSE). DexNom/VIctory and its upstream authors retain credit for the imported runtime; Bogdy's changes are identified separately. [Pinned provenance and credits](docs/PROVENANCE.md) · [Dependency notices](docs/THIRD_PARTY_NOTICES.md) · [Asset policies](docs/LEGAL_AND_ASSETS.md).
+GPL-3.0-or-later. Original runtime and reused contributions retain their upstream authorship: [provenance](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROVENANCE.md), [dependency notices](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/THIRD_PARTY_NOTICES.md). No title assets, SDK DLLs, codec tables, caches, saves, raw dumps, machine identifiers or credentials are supplied. The runtime does not grant a game entitlement.
 
-This independent community project is unaffiliated with Rockstar Games, Take-Two, Microsoft, AMD or the reference maintainers.
-
-## Estado en español
-
-Ya compila el runtime experimental y ha pasado la inspección y enlace del ejecutable local. El arranque, la jugabilidad, FSR y los FPS siguen sin verificar. Las builds se publican en Releases con su fuente, pruebas y limitaciones; no se incluyen archivos del juego ni diagnósticos privados.
-
-[Instalación en español](docs/INSTALLATION.es.md) · **Discord: https://discord.gg/Q2qbVBvW9c**.
-
-## Where to set the build and game paths
-
-| Field | What it must point to |
-| --- | --- |
-| Extracted build folder | The folder containing `victory-amd.exe`, `PLAY_AMD.cmd`, `build-info.json` and `scripts/` from the release ZIP |
-| `-Executable` | Our compiled `victory-amd.exe`, not the game's executable |
-| `-GameDirectory` | Your authorized game folder containing `game_scarlett_master.exe`, not the path to that file itself |
-
-For a release ZIP, extract everything together and open `PLAY_AMD.cmd`; it asks for the game directory. To supply both paths explicitly, including paths with spaces:
-
-```powershell
-$buildFolder = Read-Host 'Folder where you extracted the complete build ZIP'
-$gameFolder = Read-Host 'Game folder containing game_scarlett_master.exe'
-$runtimeExe = Join-Path $buildFolder 'victory-amd.exe'
-pwsh -NoProfile -ExecutionPolicy RemoteSigned -File (Join-Path $buildFolder 'scripts/PLAY_AMD.ps1') -Executable $runtimeExe -GameDirectory $gameFolder
-```
-
-For a source build, `BUILD_AMD.ps1` prints `APPLICATION_BUILD=` followed by the real unique artifact folder. Use that folder to locate `victory-amd.exe`, and run the source checkout's `scripts/PLAY_AMD.ps1` with `-Executable` set to it. Do not pass a literal placeholder or the Cargo target directory. Add `-InspectOnly` for inspection without title execution. Caches and raw logs are kept privately, not in GitHub.
+Independent community project, unaffiliated with Rockstar Games, Take-Two, Microsoft or AMD. **Community: https://discord.gg/Q2qbVBvW9c**.

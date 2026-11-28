@@ -1,5 +1,9 @@
 # Verified test record
 
+## Current experimental application pointer — 2026-11-28
+
+README update records actual beta.3 results from experiment/amd-preload/f2b591d; it changes no runtime on main. Beta.3's required82 selected Rust/12 launcher cases and later changing-scene gameplay are distinct from validation of this older main branch. Operator peaks21–22 FPS, first capture14.5–20.2/median16.7 and later crash are described in both READMEs. No new application or gameplay gain is produced by these documentation changes.
+
 ## 2026-11-28 — initial performance foundation
 
 Source implementation commit: `9303966`. Independently validated source/documentation checkpoint: [`1178024`](https://github.com/ByBogdy/victory-bogdy/commit/1178024277ce31ed48f3fbc5f245e00b1b9969f6).
