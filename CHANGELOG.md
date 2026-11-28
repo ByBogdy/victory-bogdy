@@ -1,6 +1,8 @@
 # Changelog
 
-## Beta.7 AMD source (in progress) — 2026-11-28
+## Beta.7 AMD — 2026-11-28 (released as v0.2.0-beta.7, source 4cc8ccb)
+
+- Record beta.7 gameplay, a 1080p→1440p Series X quality experiment and the forest flicker diagnosis in audit 011; add beta.7 release notes.
 
 - Keep small back-to-back textures and address-0 views from making one another stale (adapted from VIctory-NVIDIA 71add4c); regressions fail before and pass after, and run in required validation.
 - Look at indexed textures again at 1200 and 3600 frames after upload (vilocity 789261c), parked outside the queue scan.

@@ -1,5 +1,12 @@
 # Verified test record
 
+## 2026-11-28 — beta.7 application, preparation and gameplay
+
+- Clean optimized build of signed `4cc8ccb` (Rust 1.98.1, znver2, 74 s), executable SHA-256 `c85b30b9…1079`, source paths remapped. Signed PR #18 CI passed for push and pull request; merged as `48d2959`; post-merge validation and the separate 0023 ES/EN notifications succeeded.
+- Exact-executable probes: help, FSR provider check (upscaler 4.1.2, generation 3.1.6/3.1.7, signatures valid), inspection and no-execute binding (0 unresolved imports) exit 0; game file unchanged; no offline Discord activity; embedded VI icon identical to the source icon; exact caption present.
+- Preparation: 33 carriers, 25,782 shaders cached, 203 unsupported (same as beta.6), 363 s; all 2,740 recorded used pipelines made in 25 s with 0 refusals and 0 worker failures.
+- Gameplay: about six minutes, exit 0; cinematics 22.2–25.9, in-world 19.1–20.1 at about 3,000 draws, 14.2–17.9 at 3,500–4,500; 0 errors, 0 device removals. Private 1080p→1440p experiment: about 20 minutes, exit 0, a save written. [Audit 011](reports/GAMEPLAY_AUDIT_011.md).
+
 ## 2026-11-28 — beta.7 source regressions, native shaders and reviews
 
 - `rechecks_reach_past_the_loading_screens` failed on the old schedule (last look 576 frames after upload) and passes; `the_looks_again_end_after_the_last_wait` walks the seven waits (5,376 frames).
