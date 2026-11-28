@@ -1,5 +1,17 @@
 # Project status
 
+## Published AMD FSR beta — 2026-11-28
+
+The experimental application is published as [v0.2.0-beta.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.1), exact clean source `1cf15caa4c8e738b94e16c0395d5334eb1d84196`, executable SHA-256 `c73c6bd9795c6bfa85e507692d6444ebd6dc317ffb821da771b0cf0f82825f64`. Required validation passed: 71 selected Rust cases, seven synthetic launcher cases, nine explicit omissions. The optimized build, binary privacy scan and release inventory passed; the previous alpha remains available.
+
+The exact optimized `fsr-check` passed on Radeon: PC upscaler 4.1.2, analytical generator 3.1.6 and swapchain 3.1.7. Hash-verified inspection passed. Binding with Series S/portable/FSR quality/generation requested also exited 0 with zero unresolved title/DLL imports, without executing title code. These checks establish provider initialization and binding, not interpolation correctness or gameplay performance.
+
+Signed PR #3 merged into `experiment/amd-preload` at `cc59daae94dffca258442dfb8c26e4d257a600f9`. Post-merge [CI run 46101648680](https://github.com/ByBogdy/victory-bogdy/actions/runs/46101648680) passed validation and the separate Spanish/English notification requests. Protected branches remain protected; signed API commits and reviewed PRs were used.
+
+Expanded preparation against the same final executable/profile found 34 supported carriers and eight oversized exclusions. Shader preparation completed with 25,782 cached containers and 203 unsupported; 83,585 previously recorded full PSOs were discovered and their preparation is in progress. Do not describe the whole catalog as warmed before completion. A stale local diagnostic consuming excessive memory was stopped before the successful optimized build; earlier FPS observations therefore need a fresh matched comparison. No global Windows or driver settings changed.
+
+Next: record the bounded actual-startup outcome, finish or explicitly checkpoint the resumable pipeline preparation, and compare the same gameplay scene with native FSR generation off/on. UI scene navigation remains unavailable in this session. No new gameplay FPS gain, generated-frame count or visual correctness is established.
+
 ## Current AMD FSR development checkpoint — 2026-11-28
 
 The previously pending texture diagnosis is now published through signed commit a400f86 and merged PR #2, merge commit 1ad8ffb. Both PR CI validation jobs passed. The merged-branch CI/paired-notification result must be checked separately.

@@ -1,5 +1,19 @@
 # Verified test record
 
+## 2026-11-28 — exact optimized AMD FSR artifact and publication
+
+Clean source `1cf15caa4c8e738b94e16c0395d5334eb1d84196`, Rust 1.98.1, Windows x64 MSVC/znver2. Optimized application build and ASCII/UTF-16 developer-path privacy scan passed. Executable SHA-256: `c73c6bd9795c6bfa85e507692d6444ebd6dc317ffb821da771b0cf0f82825f64`. Release asset digest matches. Package ZIP SHA-256: `d46759beb614d7556dbd980ade4db77ac33c9d64d324dbe5565617a275ef40f7`; inventory contains the application, manifest, licenses/notices and launcher/preparation/SDK-install helpers, without SDK DLLs, game files, caches, symbols or raw logs.
+
+Required source validation passed again during guarded release publication: 71 selected Rust tests, seven synthetic launcher cases, nine explicit omissions, privacy/parser/fmt/check/clippy. [PR #3](https://github.com/ByBogdy/victory-bogdy/pull/3) validation and [post-merge CI/paired notification requests](https://github.com/ByBogdy/victory-bogdy/actions/runs/46101648680) succeeded. The prerelease targets the exact tested signed source, rather than the later merge commit.
+
+One exact optimized `fsr-check --fidelityfx-dir <private SDK directory>` exited 0: real PC upscaler context 4.1.2 at 1280x720 to 1920x1080; analytical generator 3.1.6 and swapchain 3.1.7 selected. This creates/destroys an unused upscaler context and initializes providers; it does not dispatch or present generated frames. One hash-verified launcher `-InspectOnly` run passed. One `run` without `--execute`, Series S/portable/quality/native FSR generation requested, exited 0 with zero unresolved imports across the title and supplied DLLs. No title code executed in either inspection/binding case.
+
+Two preceding optimized build attempts failed from allocation/LLVM OOM, including a single-Cargo-job attempt. A stale private diagnostic with excessive memory consumption was identified and stopped; the third single-job build then passed. No global memory/driver/Windows setting was altered. Earlier FPS observations were under different memory pressure and cannot serve as a controlled before/after performance comparison.
+
+Expanded preparation: 34 supported local carriers, eight files over 2 GiB excluded; 25,782 shader containers cached, 203 unsupported, shader phase 330 seconds. Unsupported reasons remain 198 without a supported stage and five descriptor-read-as-data cases. It found 83,585 full PSO recipes from prior title runs; replay is still in progress. Cached shader counts do not represent rendered frames or completed driver pipelines.
+
+One bounded actual-startup smoke ran for 120 seconds with Series S/portable/native FSR quality/generation requested. AMD's 1920x1080 interpolation swapchain was created. No fatal-error/device-removal entry was observed before the deliberately enforced timeout; the launcher and its own title child were then stopped, not a natural successful exit. Counters reported zero presents with generation on and zero PC temporal-upscale records. Thus loaded libraries and a real interpolation swapchain still did not establish active interpolation. Existing unsupported pipeline-method warnings remained. No UI navigation or gameplay scene was observed. Two idle-priority offline pipeline workers continued concurrently, so interval frame-rate counters from this startup are not a benchmark and are not promoted as gameplay FPS. A pipeline replay worker later failed with access violation; replay isolated that recipe and continued.
+
 ## 2026-11-28 — native AMD PC FSR development checkpoint
 
 Basis: work/amd-fsr-performance over local c8cde62, before final source publication. Two PC FSR SDK layout/bounds tests passed; two CLI tests passed (explicit SDK required, baseline/interpolation-off default). Seven synthetic launcher cases passed, including SDK/profile/FG argument forwarding and missing-SDK rejection. These fixtures do not execute title code or load their synthetic DLL files.
