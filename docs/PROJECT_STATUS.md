@@ -1,5 +1,13 @@
 # Project status
 
+## Beta.7 AMD released — 2026-11-28
+
+[v0.2.0-beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7): signed source `4cc8ccbfd707bbbec6268dacdd6891d8180d4929`, executable SHA-256 `c85b30b9f53d8da6ec4df5b957867d302d51a6fd0bf7f990a795019221151079`, ZIP SHA-256 `3fdc250ddbb5565708d05e8d653776854affadc93e13622fe9df52d7912b7842`. All five release assets were verified against the server's digests; the ZIP holds the expected eleven entries.
+
+Beta.7 fixes black far walls from small packed textures, refreshes textures the title fills after loading screens, corrects wave64 scalars after per-lane joins on AMD (native RX 9060 XT regression fails before, passes after), removes one CPU wait per submission and hardens launchers and the presence helper. The operator reports much better, non-glitching textures and prefers it to all earlier betas; in-world about 19–20 base FPS at typical load, 14–18 in heavy areas; normal exit. A Series X 1080p→1440p experiment looked better at similar FPS for the same load. Forest texture flicker remains and does not come from texture uploads.
+
+Next beta: lower CPU usage for more real FPS (top priority), an official 1440p option and the forest flicker. Audits: [010](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_010_BETA7_SOURCE.md), [011](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_011.md).
+
 ## Beta.6 AMD application and optional shared presence — 2026-11-28
 
 Exact clean application source 8b8eda142f50794ed128530377e5358eccbf8b4b; executable SHA-256 da81370952f59108f7b9d6bedd6c153f7ff35712dd86aa91923a1ab0edc24e2b. Optimized Rust 1.98.1/znver2 build passed in 3m31. Binary privacy scan, exact help, signed AMD provider/context probe, inspection, no-execute binding with zero missing imports, source-matching embedded VI icon, requested caption and opt-out CLI passed. Offline probes created no presence activity/status. Signed exact-tree PR15 merged normally as 33bd8c6ccfc159924290b328d9152f76340a19db after both proposal CI checks passed. Main remains documentation only; application-source test counts are not main's older-runtime coverage.

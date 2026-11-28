@@ -1,94 +1,86 @@
 # VIctory Bogdy
 
-[![Source checks](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml/badge.svg)](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml) · [Español](README.es.md) · [Community](https://discord.gg/Q2qbVBvW9c)
+[![Source checks](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml/badge.svg)](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml) · [Español](README.es.md) · [Community Discord](https://discord.gg/Q2qbVBvW9c)
 
-Experimental AMD-focused Windows x64 compatibility runtime, with attributed upstream source, traceable application builds and measured results.
+**An AMD-focused, experimental Windows x64 build of the open-source VIctory console runtime (GPL-3.0-or-later)**, with credited upstream work, traceable releases and published measurements. It ships no game files: you need your own authorized installation.
 
-## New AMD beta.6: textures, shaders and Discord
+> Independent community project, not affiliated with Rockstar Games, Take-Two, Microsoft or AMD. Every release is an experimental prerelease.
 
-**[Experimental beta.6 download](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6)**. Preserve beta.4 as the preferred reference: beta.6 still needs gameplay comparison. The texture queue lowers isolated CPU costs (scan −9.45%, mixed updates −87.84%); **these are not measured gameplay FPS gains**. An array-LOD correction repairs a synthetic DXIL validation failure. [Audit 008](docs/reports/GAMEPLAY_AUDIT_008.md).
+## Download
 
-**Optional automatic Rich Presence:** playing with Discord desktop open requests JUGANDO EN PC - GTA 6 BY BOGDY and asset logo. All players share the configured application; no bot/account token or application setup is required. User privacy settings apply. Connection/protocol tests pass; actual title/profile/artwork verification remains pending gameplay. [Behavior and opt-out](docs/DISCORD_RICH_PRESENCE.md).
+| | |
+| --- | --- |
+| **Latest: [v0.2.0-beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7)** | [Complete ZIP (Windows x64, znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.7/victory-bogdy-v0.2.0-beta.7-windows-x64-znver2.zip) · source `4cc8ccb` · EXE SHA-256 `c85b30b9…1079` · ZIP SHA-256 `3fdc250d…7842` |
+| Previous | [beta.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6) · [beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5) · [beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) · [all releases](https://github.com/ByBogdy/victory-bogdy/releases) |
 
-Application source: **99 selected Rust /12 launcher cases**, eleven explicit omissions, isolated Discord suite and separate native checks. Requested caption/icon and official AMD providers retained. **Prepare shaders with this new executable**, preserving older caches/betas. No 30-real-FPS, complete-texture or flicker/crash-free claim.
+**Download only from this repository's releases page.** There is no official installer that includes the game and no official third-party launcher. Look-alike GitHub organizations, videos and sites offering "complete" packages have circulated; treat them as unsafe.
 
-Beta.5 closed normally in a short session, with 28 variable-workload intervals 12.5–25.8 base FPS, median 19.45. The operator considers beta.4 steadier. Configured-table beta.4 gave 19.1–20.3 base FPS in twelve final intervals; this is not general stability or an isolated speedup either.
+## What's new in beta.7
 
-## Start here: EXE opens and closes?
+- **Textures:** small textures packed back to back no longer null one another (black far walls), and textures the game fills after loading screens are refreshed for about three minutes instead of 20 seconds, without extra work on the thread that limits FPS.
+- **AMD shaders:** wave64 programs now give every lane the wave's scalar after a per-lane branch; a native regression that failed on an RX 9060 XT now passes, with the full native shader suite clean on that card.
+- **CPU:** one fewer wait per submission in memory-write tracking.
+- **Security:** Discord presence can be turned off from the launcher, PowerShell is never run from the release folder, and the AMD upscaler is pinned by SHA-256.
 
-**[Download the complete beta.6 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.6/victory-bogdy-v0.2.0-beta.6-windows-x64-znver2.zip)** and extract everything into a new folder. Keep `victory-amd.exe`, `build-info.json`, the `.cmd` launchers and `scripts` together. Keep the original game EXE with its complete game installation. Start through `PLAY_AMD_FSR.cmd` and give it the **game folder**, not the EXE filename.
+**Observed (one session, 6-core Zen 2 + RX 9060 XT):** the tester reports clearly better, non-glitching textures; overall image quality is still not full. Cinematics 22–26 base FPS; in-world about 19–20 at typical load, 14–18 in heavier areas. Details: [release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) · [audit 011](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_011.md) · [audit 010](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_010_BETA7_SOURCE.md).
 
-The standalone runtime prints help and exits with code 2 when opened without arguments; this was reproduced on the exact beta.4 binary. PowerShell 7, the external AMD SDK and your authorized external BCPack tables are required for the documented FSR/texture path. **[Follow the illustrated folder layout and five steps](docs/QUICK_START.en.md)** · [Guía en español](docs/QUICK_START.es.md).
+## Requirements
 
-## Beta.4 reference and earlier gameplay — 28 November 2026
+- Windows 10/11 x64, a D3D12 GPU with Shader Model 6.6+ (developed on AMD Radeon RDNA4), PowerShell 7.
+- Your own authorized game installation, kept in its own folder.
+- The official AMD FidelityFX SDK v2.4.0 DLLs, installed and verified by `scripts/INSTALL_AMD_FSR.ps1`.
+- Your authorized external BCPack texture tables, pointed to by `VICTORY_BCPACK_TABLES` (not included or redistributed).
 
-**[Download v0.2.0-beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4)**. Download the complete ZIP and retain its build-info.json. All application releases remain experimental prereleases.
+## Quick start
 
-| Version | Operator observation | Measured limits |
+1. Extract the complete ZIP into a **new, empty folder**; keep the EXE, `build-info.json`, the `.cmd` launchers and `scripts` together.
+2. Run `scripts/INSTALL_AMD_FSR.ps1` once if the AMD SDK is missing.
+3. Set `VICTORY_BCPACK_TABLES` to your tables file.
+4. Start `PLAY_AMD_FSR.cmd` and give it the **game folder** (not the game EXE). The first start prepares shaders and pipelines for this executable; let it finish.
+5. Opening `victory-amd.exe` directly only prints help and exits.
+
+Illustrated folder layout and troubleshooting: **[Quick start guide](docs/QUICK_START.en.md)**.
+
+## Measured history
+
+Results from the maintainer's sessions on one PC. Scenes differ between versions, so these are observations, not controlled benchmarks; base FPS excludes generated frames.
+
+| Version | Observation | Base FPS (in-world) |
 | --- | --- | --- |
-| beta.1 | Reported constant 15–16 FPS; its observed session closed normally | Eleven base-rate interval summaries 13.0–15.2, median 14.4; not a matched benchmark |
-| beta.2 | Reported playable peaks near 20 FPS; incomplete textures | Eight explicitly selected pre-transition intervals 15.6–18.8, median 17.95; later drops and an access-violation crash |
-| beta.3 | Reported peaks 21–22 FPS and the best visual/stability experience so far | First moving-scene capture: eleven base intervals 14.5–20.2, median 16.7; a second capture included lower rates and sparse-draw transitions. The session later showed texture flicker and crashed after about 12m50s |
-| beta.4 | Operator reports substantially better performance around 20 FPS; normal 4m41s closure, textures load late | Nine non-sparse intervals 15.3–25.5, median 20.9, variable workload; missing BCPack-table configuration and time-budget backlog found. Complete textures/prolonged stability unverified |
+| beta.1 | First playable; normal close | 13–15 |
+| beta.2 | Peaks near 20; incomplete textures; crash | 15.6–18.8 |
+| beta.3 | Best visuals at the time; flicker; crash after ~13 min | 14.5–20.2 |
+| beta.4 | Steadier, around 20; late textures | 15.3–25.5 (median 20.9) |
+| beta.5 | Short normal session; variable scenes | 12.5–25.8 (median 19.45) |
+| beta.6 | Steadiest so far; Discord presence acknowledged | 17.7–19.4 |
+| **beta.7** | **Much better, non-glitching textures** | 19.1–20.1 typical, 14–18 heavy |
 
-**These are different sessions/workloads, not proof of an isolated speedup, sustained 20 FPS or general stability.** Beta.3 ended with 0xC0000005; the two later short beta.4 sessions closed normally. The longer-session fault is not proven fixed. Nearby texture flicker does not establish its cause.
+## Known limitations
 
-The goal remains **30 actual rendered FPS with stable, complete HD imagery**. That goal has not been achieved. Deliberately omitted ray-tracing/indirect passes, missing host pipelines, incomplete textures and CPU/copy/descriptor costs remain.
+Not yet achieved: 30 real FPS, complete HD textures, flicker-free image in every scene, long sessions, verified save/reload. The limit on a 6-core CPU is one submitting thread (about 46–59 ms per frame) while the GPU waits; that is the current optimization focus. Ray-tracing passes are skipped (no structure builder). Nothing here lowers quality to gain FPS: presets that cut LOD, shadows or resolution are rejected.
 
-## What beta.4 adds
+## Discord Rich Presence
 
-A synthetic buffer-size/load shader that crashed the native AMD compiler now passes with every output verified on AMD hardware and WARP. The fix separates query handles and preserves their index chain through common-subexpression reuse, retaining the other optimizations. It adapts [Marvisak PR 2122](https://github.com/Marvisak/VIctory/pull/2122); this fork required additional index-chain protection. All nine native size/image cases and required **85 selected Rust / 12 launcher cases** passed, with nine explicit format omissions. These application-source counts are separate from main's older-runtime CI coverage.
+With Discord desktop open, a running game can show **JUGANDO EN PC - GTA 6 BY BOGDY** with the project logo. No account, bot token or setup is needed, and your Discord privacy settings apply. Turn it off with `-NoDiscordPresence` on the `PLAY_AMD.ps1` line or `VICTORY_DISCORD_PRESENCE=0`. [Details](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/DISCORD_RICH_PRESENCE.md).
 
-The optimized application, binary privacy scan, exact-artifact SDK/inspection/no-execute binding and embedded original icon checks passed. Exact source: `a245251ca9823c50ac927db208227cd18181e339`; executable SHA-256: `5523750540c5f63da826407085163b51e958993eb2d536c060b605a4af885986`. Signed PR #10 merged as `2228176`; source tests do not establish repaired full-game flicker/crashes or higher FPS. Prepare shaders for this exact executable before a matched-scene comparison. [Instructions and limits](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/releases/v0.2.0-beta.4.md).
+## Build from source
 
-Additional exact-artifact replay created host pipelines for **all 70 recipes whose earlier worker processes failed**, one isolated process per recipe, with zero refusals/crashes/timeouts. The prior exclusion file is hash-verified unchanged. This primes the driver's cache; it is not complete host-library preparation, proof that one fix accounts for every previous failure, or a visual/gameplay result. The separate bounded 512-used-pipeline preparation also passed; shader preparation cached 25,782 with 203 unsupported.
-
-## Earlier beta.3 foundation
-
-- A reproduced shader IR scalar-code bounds panic corrected with a credited upstream regression; all eleven local IR tests passed.
-- An explicit render-target reserve control: `--texture-target-reserve-mb` / `-TextureTargetReserveMB`, preserving defaults when omitted.
-- Native AMD PC FSR integration and generation controls inherited from the earlier beta, direct-file logging and separate rendered/generation counters.
-- Required validation: **82 selected Rust tests and 12 launcher cases**, nine explicit format omissions. Build, binary privacy scan, exact-artifact provider probe, inspection, no-execute binding and signed-source CI passed.
-- Local preparation for this test: **25,782 shaders cached / 203 unsupported**, and a bounded **512 used pipelines** prepared with zero refusals/crashes. This is not a full PSO/library completion claim.
-
-Beta.3 executable source: `f2b591de777dd4de1ba188c152656eeeaa8ecdda`.
-Executable SHA-256: `3d6597c6806384868e6f423afaef8ca10e255b21cb2b70ed8e85cb6fa90d18ba`.
-The release manifest and asset digests identify the actual application; documentation commits do not replace its binary.
-
-Generation was **OFF** throughout both beta.3 diagnostic captures. Earlier beta.1 logs recorded native FSR/generation activity, but independent generated display throughput is unmeasured. Generated frames never count toward the 30-real-FPS goal.
-
-## Try it and keep progress
-
-Extract the complete ZIP. Use PowerShell 7, compatible D3D12 hardware and your authorized local title installation with the required external codec tables. Install the pinned signed AMD SDK with `scripts/INSTALL_AMD_FSR.ps1` if needed, then use `PLAY_AMD_FSR.cmd`. It starts generation OFF. Prepare with the final executable path after translator changes; exclude first-use compilation from FPS comparisons.
-
-All current beta launchers share persistent title data separately from shader caches. A real save write and a private copy of committed save files were verified during beta.3 gameplay; loading that exact progress after this crash is still pending. The title's checkpoints control when progress is saved. Keep saves/private backups out of source history; do not delete the data folder when refreshing caches.
-
-Beta.4 includes the exact requested caption **GRAND THEFT AUTO 6 - BY BOGDY** and an original embedded VI icon. Top-level caption and child-label regression checks passed; gameplay observation remains pending. Older beta.3 is unchanged and does not contain this branding.
-
-## Current source, audits and development
-
-Active experimental source is on [experiment/amd-preload](https://github.com/ByBogdy/victory-bogdy/tree/experiment/amd-preload). The default main branch can contain an older runtime snapshot; its timestamp is not the latest application's publication date. This README reports the latest published experiment without promoting all experimental runtime changes to main.
-
-For current source builds:
+Active development is on [`experiment/amd-preload`](https://github.com/ByBogdy/victory-bogdy/tree/experiment/amd-preload); `main` holds this README and an older runtime snapshot.
 
 ```powershell
 git clone --branch experiment/amd-preload https://github.com/ByBogdy/victory-bogdy.git
 Set-Location -LiteralPath ./victory-bogdy
-pwsh -NoProfile -File ./scripts/BUILD_AMD.ps1 -CpuTarget znver2
+pwsh -NoProfile -File ./scripts/BUILD_AMD.ps1 -CpuTarget znver2   # or -CpuTarget generic
 ```
 
-Install the pinned Rust 1.98.1 toolchain, Microsoft C++ Build Tools and Windows SDK first. The builder prints the exact artifact folder. Pass our compiled victory-amd.exe as `-Executable` and the authorized title directory as `-GameDirectory`; do not confuse the two executables. A generic CPU target is available for source builds.
+Requires the pinned Rust 1.98.1 toolchain, Microsoft C++ Build Tools and the Windows SDK. [Build guide](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/BUILD_GUIDE.md).
 
-[Current status](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROJECT_STATUS.md) · [Verified tests](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/TEST_RESULTS.md) · [Audit 005](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_005.md) · [Build guide](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/BUILD_GUIDE.md)
+## Documentation
 
-## Latest work / novedades
+[Project status](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROJECT_STATUS.md) · [Verified tests](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/TEST_RESULTS.md) · [Changelog](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/CHANGELOG.md) · [Audits](https://github.com/ByBogdy/victory-bogdy/tree/experiment/amd-preload/docs/reports) · [Provenance](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROVENANCE.md)
 
-We are diagnosing the repeated AMD-module access violation, texture flicker and the measured descriptor/copy costs before another stability test. Upstream repositories are reviewed at experiment boundaries and periodically during active development; selected patches retain their licenses/credits and require local validation. No unattended continuous repository watcher is claimed.
+## Credits, licence and privacy
 
-**Español:** beta.4 publicada para probar la corrección reproducida del compilador y el nombre/icono. Los picos reportados de 21–22 FPS y la mejora visual pertenecen a beta.3, que después falló. Todavía no hay versión estable ni 30 FPS reales verificados. [Resumen completo en español](README.es.md).
+GPL-3.0-or-later. The original runtime and every reused contribution keep their upstream authorship and licences: [provenance](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROVENANCE.md) · [third-party notices](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/THIRD_PARTY_NOTICES.md). Releases contain no game assets, SDK DLLs, codec tables, caches, saves, private logs, machine identifiers or credentials. The runtime does not grant or assert a game licence.
 
-## Credits and privacy
-
-GPL-3.0-or-later. Original runtime and reused contributions retain their upstream authorship: [provenance](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROVENANCE.md), [dependency notices](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/THIRD_PARTY_NOTICES.md). No title assets, SDK DLLs, codec tables, caches, saves, raw dumps, machine identifiers or credentials are supplied. The runtime does not grant a game entitlement.
-
-Independent community project, unaffiliated with Rockstar Games, Take-Two, Microsoft or AMD. **Community: https://discord.gg/Q2qbVBvW9c**.
+Community: **https://discord.gg/Q2qbVBvW9c**

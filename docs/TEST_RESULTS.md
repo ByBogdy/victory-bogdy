@@ -1,5 +1,9 @@
 # Verified test record
 
+## 2026-11-28 — beta.7 application release
+
+Source validation on the exact release tree: 113 selected Rust cases, 14 launcher cases and the isolated Discord suite. Native shader suite on an RX 9060 XT: 293 passed, 0 failed. Clean optimized znver2 build; exact-executable help, FSR provider (4.1.2; generation 3.1.6/3.1.7), inspection and no-execute binding (0 unresolved imports) passed; game file unchanged; no offline Discord activity; embedded VI icon and exact caption verified. Preparation: 25,782 shaders (203 unsupported), all 2,740 used pipelines with 0 failures. Signed PRs #18 and #19 passed CI and were merged; release assets verified against server digests. Gameplay observations: [audit 011](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_011.md).
+
 ## 2026-11-28 — beta.6 application landing
 
 Documentation-only main update. Actual clean application source 8b8eda1 passed99 selected Rust/twelve launcher cases, eleven explicit omissions (nine external-format cases, one native LOD gate, one optimized timing lab), plus isolated local-IPC tests. Native gates executed separately: five pixel-program dimensions validate after the LOD correction; all nine size/image cases pass, preserving the required AMD/WARP query regression. Existing descriptor checks overlap coverage and are not added twice. Main's own validation/test counts remain separate.
