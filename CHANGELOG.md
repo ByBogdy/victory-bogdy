@@ -1,5 +1,11 @@
 # Changelog
 
+## Gameplay audit and continuation checkpoint — 2026-11-28
+
+- Recorded operator-reported 15–16 FPS gameplay, a one-minute diagnostic capture and active native FSR/generation bridge evidence, with explicit rendering/presentation limits.
+- Recorded completed offline preparation, isolated pipeline failures, a local console-output bypass and current upstream head comparisons.
+- Preserved the tested beta binary/defaults; no new runtime or unmeasured upstream transplant in this documentation change.
+
 ## Native AMD FSR experiment — 2026-11-28
 
 - Added optional signed PC FSR upscaling and analytical FSR 3 generation without DLSS, with SDK/provider probes and explicit failure paths.
