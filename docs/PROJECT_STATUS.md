@@ -1,5 +1,15 @@
 # Project status
 
+## Current gameplay audit and handoff — 2026-11-28
+
+The operator reports 15–16 FPS constant in gameplay with the unchanged beta executable from clean source `1cf15ca`. A one-minute diagnostic capture contains eleven base-FPS interval summaries at 13.0–15.2 FPS, median 14.4; the scene/camera and image correctness were not independently observed. The native PC FSR path recorded actual upscale work and generation-enabled presents, with zero failed prepare calls in five inspected summary intervals. The displayed FSR multiplier remains nominal, so neither doubled display throughput nor 30 real FPS is verified. The operator closed the game; exit code 0. See [gameplay audit 003](reports/GAMEPLAY_AUDIT_003.md) for timings, memory, omissions, toggles and limitations.
+
+Offline preparation is complete: 25,782 cached shader containers/203 unsupported; 83,585 PSO recipes visited, 83,515 processed results including five refusals, 70 isolated worker failures; 3,160/3,160 startup/slow pipelines in the host library. Preserve the tested executable path and warmed cache. A private direct-file-output launch bypassed a suspected console/Tee startup stall; the public launcher has not yet incorporated that bypass.
+
+The three principal upstream references were checked: NVIDIA advanced to `63b902f` (one new commit since the last survey, 56 beyond the integrated base); DexNom and eikkapine are unchanged. Three other AMD references and the official AMD SDK are also unchanged. NVIDIA's memory defaults are review candidates; its new DLSS-coupled Series S resolution menu is not an AMD fix. No runtime code/default or released binary was changed by this audit.
+
+Next: preserve this working baseline, implement/test optional console-independent launcher logging, investigate copy/readback cost and missing pipelines, and measure matched generation off/on arms with independent generated-frame telemetry. The full continuation state is maintained in this document and TEST_RESULTS; private raw evidence and local launch details stay outside public history.
+
 ## Published AMD FSR beta — 2026-11-28
 
 The experimental application is published as [v0.2.0-beta.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.1), exact clean source `1cf15caa4c8e738b94e16c0395d5334eb1d84196`, executable SHA-256 `c73c6bd9795c6bfa85e507692d6444ebd6dc317ffb821da771b0cf0f82825f64`. Required validation passed: 71 selected Rust cases, seven synthetic launcher cases, nine explicit omissions. The optimized build, binary privacy scan and release inventory passed; the previous alpha remains available.
@@ -8,9 +18,9 @@ The exact optimized `fsr-check` passed on Radeon: PC upscaler 4.1.2, analytical 
 
 Signed PR #3 merged into `experiment/amd-preload` at `cc59daae94dffca258442dfb8c26e4d257a600f9`. Post-merge [CI run 46101648680](https://github.com/ByBogdy/victory-bogdy/actions/runs/46101648680) passed validation and the separate Spanish/English notification requests. Protected branches remain protected; signed API commits and reviewed PRs were used.
 
-Expanded preparation against the same final executable/profile found 34 supported carriers and eight oversized exclusions. Shader preparation completed with 25,782 cached containers and 203 unsupported; 83,585 previously recorded full PSOs were discovered and their preparation is in progress. Do not describe the whole catalog as warmed before completion. A stale local diagnostic consuming excessive memory was stopped before the successful optimized build; earlier FPS observations therefore need a fresh matched comparison. No global Windows or driver settings changed.
+Expanded preparation against the same final executable/profile found 34 supported carriers and eight oversized exclusions. It subsequently completed with the results in the current audit above; not all recipes produced a host pipeline. A stale local diagnostic consuming excessive memory was stopped before the successful optimized build; earlier FPS observations therefore need a fresh matched comparison. No global Windows or driver settings changed.
 
-Next: record the bounded actual-startup outcome, finish or explicitly checkpoint the resumable pipeline preparation, and compare the same gameplay scene with native FSR generation off/on. UI scene navigation remains unavailable in this session. No new gameplay FPS gain, generated-frame count or visual correctness is established.
+The later gameplay audit above supersedes this earlier initialization checkpoint. The bounded startup result remains in TEST_RESULTS. UI scene navigation and independent visual observation were unavailable; no isolated gameplay speedup, independent generated-frame count or visual correctness is established.
 
 ## Current AMD FSR development checkpoint — 2026-11-28
 

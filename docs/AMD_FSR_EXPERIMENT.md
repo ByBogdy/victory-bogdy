@@ -28,11 +28,13 @@ The source launcher supports:
 ./scripts/PLAY_AMD.ps1 -Executable $runtimeExe -GameDirectory $gameFolder -Console series-s -PerformanceProfile portable -FsrFrameGeneration -FsrQuality quality -SkipPreparation
 ```
 
-For a base-FPS comparison use `-FsrUpscale` instead of `-FsrFrameGeneration` and keep the same executable path, cache, scene and quality setting. `-FidelityFxDirectory` selects another SDK directory. Launch JSON records requests; runtime provider/swapchain/prepare counters determine actual activation. Do not call requested 2x interpolation doubled measured FPS.
+`-FsrUpscale` runs without generation, but that convenience profile requests texture budget 90 versus 80 with `-FsrFrameGeneration`; it is not an isolated generation comparison. For that comparison, keep generation available at startup and switch it off/on through F1 in the same session, holding executable path, budget, cache, scene/output and quality fixed. Use sufficiently long arms. `-FidelityFxDirectory` selects another SDK directory. Launch JSON records requests; runtime provider/swapchain/prepare counters determine actual activation. Do not call requested 2x interpolation doubled measured FPS.
 
 `victory-amd fsr-check --fidelityfx-dir SDK` probes the signed libraries and an upscaler context without loading title code or generating frames. The first development probe created provider 4.1.2 on the Radeon host and loaded the frame-generation DLLs, exit 0. The second probe selected analytical generator 3.1.6 and swapchain 3.1.7, also exit 0. Required validation passed 71 selected Rust tests and seven launcher cases, with nine explicit omissions. Rendering quality, successful interpolation and a gameplay FPS increase remain unverified.
 
 ## Reference survey and attribution
+
+Follow-up on 2026-11-28: [audit 003](reports/GAMEPLAY_AUDIT_003.md) records operator-reported gameplay at 15–16 FPS, captured base intervals at 13.0–15.2 FPS, actual PC upscale recording and generation-enabled presents. The inherited FSR displayed multiplier is nominal; generated throughput and visual correctness remain unverified. NVIDIA advanced one commit beyond the preceding survey to `63b902f`; the other six checked reference/SDK heads were unchanged. Its memory controls remain review candidates, with no new runtime defaults imported.
 
 A GitHub metadata search found 35 Rust VIctory-related candidates; this is broad discovery, not an exhaustive review of every fork. Focused source/profile inspection covered the following relevant paths. Repository README FPS claims are not local benchmark evidence.
 

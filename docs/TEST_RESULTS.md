@@ -1,5 +1,15 @@
 # Verified test record
 
+## 2026-11-28 — first gameplay/active-FSR observation, audit 003
+
+Same clean released artifact `1cf15caa4c8e738b94e16c0395d5334eb1d84196`, hash `c73c6bd9795c6bfa85e507692d6444ebd6dc317ffb821da771b0cf0f82825f64`; Series S/portable/native FSR quality/generation requested. The operator reports constant 15–16 FPS in gameplay. A read-only 60-second monitor ran 60.340 seconds and collected 45 process samples; eleven approximately five-second runtime FPS summaries within the timestamp span ranged 13.0–15.2, median 14.4. These are interval-summary statistics, not raw frame percentiles. The exact scene/camera was not observed and FG toggled briefly during the window.
+
+Actual PC upscale recording and generation-enabled presents now appear. Five generation summaries timestamped within the capture total 727 on/68 off/zero prepare failures; their windows do not exactly align with capture boundaries. The FSR display multiplier in source is nominal two while on, not independent generated-throughput telemetry. No 30 real FPS, proven doubling or image-correctness claim. Median host preparation 52.3 ms/frame, copy preparation 30.3 ms, readback 20.1 ms; nested/overlapping timing components must not be summed. Missing pipelines and deliberately omitted indirect/ray-tracing draws remain. No fatal ERROR/device-removal entries in the inspected run; operator closure returned 0. Details and sanitized memory/counter limitations: [audit 003](reports/GAMEPLAY_AUDIT_003.md).
+
+The overnight offline pass completed, exit 0: 25,782 shader containers cached/203 unsupported; 83,585 PSO recipes visited, 83,515 results including five without host pipelines, 70 isolated worker crashes; host library 3,160/3,160. A same-artifact direct-file-output diagnostic bypassed the earlier visible-console output stall and reached the reported session. It did not modify Windows settings and has not been shipped as a public launcher. No new application was built for this audit. Seven upstream heads/pins were checked; only NVIDIA changed since the preceding review. Required publication checks are recorded separately from runtime evidence.
+
+This documentation checkpoint passed `VALIDATE_SOURCE.ps1 -AllowDirty`: privacy/PowerShell parsing, fmt/check/clippy, 71 selected Rust tests and seven synthetic launcher cases; nine explicit omissions. Existing imported warnings remain. Runtime code, defaults and the released executable were not changed.
+
 ## 2026-11-28 — exact optimized AMD FSR artifact and publication
 
 Clean source `1cf15caa4c8e738b94e16c0395d5334eb1d84196`, Rust 1.98.1, Windows x64 MSVC/znver2. Optimized application build and ASCII/UTF-16 developer-path privacy scan passed. Executable SHA-256: `c73c6bd9795c6bfa85e507692d6444ebd6dc317ffb821da771b0cf0f82825f64`. Release asset digest matches. Package ZIP SHA-256: `d46759beb614d7556dbd980ade4db77ac33c9d64d324dbe5565617a275ef40f7`; inventory contains the application, manifest, licenses/notices and launcher/preparation/SDK-install helpers, without SDK DLLs, game files, caches, symbols or raw logs.
