@@ -4,13 +4,19 @@
 
 Runtime experimental para Windows x64 orientado a AMD, con créditos de origen, compilaciones trazables y resultados medidos.
 
+## Nueva candidata de texturas: beta.5
+
+**[Beta.5 experimental](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5)** incorpora una comprobación para evitar cargas CPU antiguas sobre texturas recién escritas por la GPU. Pasaron 89 pruebas Rust y 12 del lanzador, con nueve omisiones explícitas; compilación, SDK AMD, enlace sin ejecutar e icono comprobados. **Todavía no se ha probado jugando.** Conserva beta.4 como referencia preferida y compara la misma escena/calidad, con generación apagada. [Auditoría 007](docs/reports/GAMEPLAY_AUDIT_007.md).
+
+Con las tablas externas configuradas, beta.4 dio 19,1–20,3 FPS reales en doce intervalos finales, mediana 19,95, y terminó normalmente en una sesión corta. No demuestra estabilidad prolongada, texturas completas ni mejora aislada. La guía de abajo conserva beta.4 para esa referencia; la candidata beta.5 también necesita el ZIP completo y las mismas dependencias externas.
+
 ## Empieza aquí: ¿el EXE se abre y se cierra?
 
 **[Descarga el ZIP completo de beta.4](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.4/victory-bogdy-v0.2.0-beta.4-windows-x64-znver2.zip)** y extrae todo en una carpeta nueva. Deja juntos `victory-amd.exe`, `build-info.json`, los lanzadores `.cmd` y `scripts`. Conserva el EXE original del juego con su instalación completa. Arranca desde `PLAY_AMD_FSR.cmd` e indica la **carpeta del juego**, no la ruta hasta su EXE.
 
 El runtime abierto sin argumentos muestra la ayuda y termina con código 2; lo hemos reproducido con el binario exacto de beta.4. La ruta FSR/texturas documentada necesita PowerShell 7, el SDK AMD externo y tus tablas BCPack autorizadas externas. **[Guía fácil con carpetas y cinco pasos](docs/QUICK_START.es.md)** · [English guide](docs/QUICK_START.en.md).
 
-## Última aplicación y partida real — 28 de noviembre de 2026
+## Referencia beta.4 y partidas anteriores — 28 de noviembre de 2026
 
 **[Descargar v0.2.0-beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4)**. Extrae el ZIP completo y conserva build-info.json. Todas las versiones siguen publicadas como experimentales.
 
@@ -21,7 +27,7 @@ El runtime abierto sin argumentos muestra la ayuda y termina con código 2; lo h
 | beta.3 | Picos de 21–22 FPS y la mejor experiencia visual/estabilidad observada por el usuario | Primera captura recorriendo escenas: once intervalos base de 14,5–20,2, mediana 16,7. La segunda tuvo caídas y transiciones con muy pocos dibujos. La sesión acabó con parpadeos y crash tras unos 12 min 50 s |
 | beta.4 | El usuario reporta mucha mejora, alrededor de 20 FPS; cierre normal tras 4m41s, texturas que cargan tarde | Nueve intervalos no vacíos de 15,3–25,5, mediana 20,9, con carga variable; faltaba configurar tablas BCPack y hay cola limitada por tiempo. Sin texturas completas/estabilidad prolongada verificadas |
 
-**Son cargas y sesiones diferentes: no demuestran una mejora aislada, 20 FPS sostenidos ni estabilidad general.** El último cierre devuelve 0xC0000005. Se investiga la causa; que las texturas parpadearan antes no demuestra que lo provocaran. La siguiente build se probará como candidata a 15–20 FPS estables.
+**Son cargas y sesiones diferentes: no demuestran una mejora aislada, 20 FPS sostenidos ni estabilidad general.** Beta.3 acabó con 0xC0000005; las dos sesiones cortas posteriores de beta.4 terminaron normalmente. No se ha demostrado que desaparezca el fallo de sesiones más largas. Que las texturas parpadearan antes no demuestra la causa del cierre.
 
 El objetivo sigue siendo **30 FPS realmente renderizados y una imagen HD completa y estable**. Todavía no está conseguido. Persisten pipelines ausentes, pases indirectos/ray tracing omitidos, texturas incompletas y costes de CPU, copias y descriptores.
 
