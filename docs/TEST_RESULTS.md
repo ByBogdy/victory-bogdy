@@ -1,5 +1,11 @@
 # Verified test record
 
+## 2026-11-28 — beta.4 landing documentation
+
+This main update changes documentation only. The experimental application at exact source `a245251` passed its required 85 selected Rust/twelve launcher cases and nine explicit omissions; separate native AMD/WARP size/image cases, optimized build/privacy/probes/icon and bounded preparation results are attributed to that branch/application, not main's older code. Signed PR #10 proposal checks passed. No new gameplay/FPS/texture correctness result is inferred. The release manifest and asset digests identify the shipped application.
+
+Additional exact-artifact replay completed 70/70 recipes from the earlier failed-worker list on the actual hardware, each in its own process, zero host-pipeline refusals, crashes or timeouts. Maximum timeout was 180 seconds per child; the safety stop after three failures was not reached. Wall time about 4m49s. The original exclusion file's SHA-256 still matches its before-beta.4 backup; no global exclusion reset or title execution. This primes driver caches without claiming complete host-library persistence, image correctness, a new FPS result or a single cause for all earlier worker failures. Bounded preparation separately completed 512 used PSOs/zero refusals/crashes; all 33 selected carriers produced 25782 cached shaders/203 unsupported in 285 seconds.
+
 ## Current experimental application pointer — 2026-11-28
 
 README update records actual beta.3 results from experiment/amd-preload/f2b591d; it changes no runtime on main. Beta.3's required82 selected Rust/12 launcher cases and later changing-scene gameplay are distinct from validation of this older main branch. Operator peaks21–22 FPS, first capture14.5–20.2/median16.7 and later crash are described in both READMEs. No new application or gameplay gain is produced by these documentation changes.

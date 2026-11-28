@@ -1,5 +1,10 @@
 # Changelog
 
+## Beta.4 landing documentation — 2026-11-28
+
+- Point the English/Spanish landing pages to beta.4's exact compiled source/hash and verified compiler reproduction, visible identity and preparation results.
+- Preserve beta.3's separate gameplay/crash evidence and all unverified stability/FPS limits. No experimental runtime promotion to main.
+
 ## Current experimental README update — 2026-11-28
 
 - Updated English/Spanish landing documentation with beta.1/2/3 releases, actual FPS observations, texture/stability limits and beta.3's later crash.
