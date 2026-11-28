@@ -1,5 +1,13 @@
 # Project status
 
+## Beta.6 first gameplay and beta.7 texture source — 2026-11-28
+
+The operator ran beta.6 (`8b8eda1`) with the beta.4 settings: normal exit after about 274 seconds, exact caption observed, cinematics 23.4–27.2 base FPS, and a short 44-second in-world capture of 17.7–19.4 base FPS, median 18.6 at about 3,000 draws. That is not matched to beta.4's ~20.0 median, so no regression or improvement is claimed; the operator reports beta.6 as the steadiest so far. Discord accepted the title's activity with artwork and cleared it at exit; profile visibility is still to be confirmed visually. Saves were not exercised. See [audit 009](reports/GAMEPLAY_AUDIT_009.md).
+
+Measured bottleneck: one submitting thread at about 46.5 ms/frame while the card sits idle about 22.7 ms/frame, on a 6-core CPU at about 75% whole-machine use. Fork-recommended settings are already on in the portable profile. Quality-reducing presets are rejected. The operator's goal is gradual real-FPS progress toward 30 without any loss of texture or shader quality; 30 stable real FPS on this CPU is not established or promised.
+
+Beta.7 source branch `perf/amd-beta7` adapts VIctory-NVIDIA `71add4c` so small back-to-back textures and address-0 views no longer make one another stale; both regressions fail on beta.6 and pass after the change and now run in required validation. Required source validation passed. No beta.7 application, preparation or gameplay yet.
+
 ## Beta.6 AMD source checkpoint — 2026-11-28
 
 The operator requests beta.6 with steadier AMD FPS and correctly loaded, nonflickering textures; beta.4 remains their preferred observed reference. Beta.5 closed normally after about 244 seconds, but its changing-scene capture does not demonstrate a speedup:28 non-sparse intervals 12.5–25.8 base FPS, median 19.45, with substantially varying draw counts. Its stale-upload guard actually suppressed at least 16 claims; visual correctness remains unverified. See [audit 008](reports/GAMEPLAY_AUDIT_008.md).

@@ -1,5 +1,11 @@
 # Verified test record
 
+## 2026-11-28 — beta.6 gameplay and beta.7 texture-staleness regressions
+
+Beta.6 exact `8b8eda1`/`da81370…` gameplay, operator-closed, exit 0 after about 274 s. Capture A (180 s from loading) cinematic intervals 23.4–27.2 base FPS. Capture B in-world, only 44 s observed: nine intervals 17.7–19.4, median 18.6, ~3,000 draws; concurrent private analysis added CPU load. Generation OFF, 0 ERROR/device-removal lines. Presence: activity acknowledged with artwork during the title session and cleared at exit; profile visibility unconfirmed. No save write. Unmatched against beta.4; see [audit 009](reports/GAMEPLAY_AUDIT_009.md).
+
+Beta.7 source: `small_neighbours_stay` and `views_of_no_memory_take_no_place` fail on base `33bd8c6` (exit 101) and pass after the adapted NVIDIA `71add4c` change; all 66 `descriptor::` tests pass. Required source validation at `879c54d` passed (launcher 12 cases, presence suite, selected Rust cases); `810a6fc` adds both regressions to required validation and they pass there. No application build, native GPU gate or gameplay for beta.7 yet.
+
 ## 2026-11-28 — beta.6 optional Rich Presence
 
 Source `2f4c72f` passes required validation: 99 selected Rust/twelve launcher cases, eleven explicit omissions, plus the isolated local-pipe presence suite. The additional Rust cases verify title-only policy and explicit run-only CLI opt-out. Script integration tests exercise the same embedded invocation as the application and the standalone source helper: public application ID/image identity, fragmented READY, successful acknowledgement, rejected-image text fallback, PING/PONG, clearing after mock-title exit, unavailable/silent service, oversized/unknown-opcode rejection and absence of synthetic private user data in saved state. Tests never connect to real Discord or publish an actual activity.
