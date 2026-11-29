@@ -1,5 +1,9 @@
 # Changelog
 
+## Launcher 0.1.0 — 2026-11-29
+
+- New `launcher/` (Tauri): installs releases and betas from this repository after checking the ZIP against GitHub's SHA-256 digest and the EXE against its build manifest; F1-menu settings in the same file and allow-list; game folder and tables; starts a version's own `PLAY_AMD.ps1`; news, Discord and update notice. See `docs/LAUNCHER.md`.
+
 ## Beta.9 AMD — 2026-11-29 (released as v0.2.0-beta.9, source 128fa5b)
 
 - Leave read-only GPU pages out of shader write declarations (adapted from VIctory-NVIDIA PR #1014); split the retired-object queue in 16 by thread (PR #139).

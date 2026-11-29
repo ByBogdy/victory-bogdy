@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// VIctory Bogdy launcher front end. Everything shown from the network is set as text, never as HTML.
+const T = window.__TAURI__;
+const invoke = T.core.invoke;
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+
+const STRINGS = {
+  es: {
+    'nav.play': 'Jugar', 'nav.versions': 'Versiones', 'nav.settings': 'Ajustes', 'nav.news': 'Noticias',
+    'hero.sub': 'Port experimental para AMD', 'play.version': 'Versión', 'play.picture': 'Imagen', 'play.button': 'JUGAR',
+    'pic.1440': '1440p (escena 1080p) · recomendado', 'pic.native': '1440p nativo', 'pic.fsr': 'Series S + AMD FSR',
+    'pic.s': 'Series S sin FSR', 'pic.x': 'Series X (por defecto del juego)',
+    'versions.title': 'Versiones', 'versions.all': 'Todas', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
+    'versions.installed': 'Instaladas', 'versions.refresh': 'Actualizar', loading: 'Cargando…',
+    'settings.title': 'Ajustes', 'settings.folders': 'Carpetas', 'settings.game': 'Carpeta del juego (con game_scarlett_master.exe)',
+    'settings.tables': 'Tablas de texturas BCPack (tuyas, no incluidas)', pick: 'Elegir…',
+    'open.game': 'Abrir juego', 'open.versions': 'Abrir versiones', 'open.logs': 'Abrir registros',
+    'settings.picture': 'Imagen y texturas', 'settings.fsrq': 'Calidad AMD FSR', 'q.quality': 'Calidad', 'q.balanced': 'Equilibrado',
+    'q.performance': 'Rendimiento', 'settings.fg': 'Generación de fotogramas (Series S + FSR)', off: 'Apagada',
+    'settings.aniso': 'Filtrado de texturas', 'aniso.game': 'El del juego', 'aniso.16': '16x anisotrópico',
+    'settings.room': 'Espacio para texturas (% de la VRAM)', 'settings.reserve': 'Reserva de VRAM (MiB)',
+    'settings.game.h': 'Juego', 's.fps': 'FPS arriba', 's.panel': 'Panel de estadísticas', 's.full': 'Pantalla completa',
+    's.mouse': 'Capturar ratón', 's.ime': 'Teclado en inglés', 's.discord': 'Discord Rich Presence',
+    's.skip': 'Saltar preparación de shaders', reset: 'Recomendado', 'settings.note': 'Son los mismos ajustes que el menú F1 dentro del juego.',
+    'news.title': 'Noticias',
+    install: 'Instalar', installed: 'Instalada', remove: 'Quitar', notes: 'Notas de la versión', beta: 'BETA', release: 'RELEASE',
+    noZip: 'Sin paquete verificable', downloading: 'Descargando', extracting: 'Comprobando y descomprimiendo',
+    'chk.game': 'Carpeta del juego', 'chk.tables': 'Tablas de texturas', 'chk.pwsh': 'PowerShell 7', 'chk.version': 'Versión instalada',
+    noVersion: 'Instala una versión en «Versiones»', started: 'Arrancando el juego… se abre su consola.',
+    saved: 'Guardado', updateAvail: 'Hay un launcher nuevo: ', openReleases: 'Abrir descargas', removeAsk: '¿Quitar esta versión instalada?',
+    netErr: 'No se pudo contactar con GitHub: ', none: 'No hay versiones en esta lista.',
+  },
+  en: {
+    'nav.play': 'Play', 'nav.versions': 'Versions', 'nav.settings': 'Settings', 'nav.news': 'News',
+    'hero.sub': 'Experimental AMD port', 'play.version': 'Version', 'play.picture': 'Picture', 'play.button': 'PLAY',
+    'pic.1440': '1440p (1080p scene) · recommended', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR',
+    'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)',
+    'versions.title': 'Versions', 'versions.all': 'All', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
+    'versions.installed': 'Installed', 'versions.refresh': 'Refresh', loading: 'Loading…',
+    'settings.title': 'Settings', 'settings.folders': 'Folders', 'settings.game': 'Game folder (holding game_scarlett_master.exe)',
+    'settings.tables': 'BCPack texture tables (yours, not included)', pick: 'Choose…',
+    'open.game': 'Open game', 'open.versions': 'Open versions', 'open.logs': 'Open logs',
+    'settings.picture': 'Picture and textures', 'settings.fsrq': 'AMD FSR quality', 'q.quality': 'Quality', 'q.balanced': 'Balanced',
+    'q.performance': 'Performance', 'settings.fg': 'Frame generation (Series S + FSR)', off: 'Off',
+    'settings.aniso': 'Texture filtering', 'aniso.game': "The game's own", 'aniso.16': '16x anisotropic',
+    'settings.room': 'Room for textures (% of VRAM)', 'settings.reserve': 'VRAM reserve (MiB)',
+    'settings.game.h': 'Game', 's.fps': 'FPS at the top', 's.panel': 'Stats panel', 's.full': 'Fullscreen',
+    's.mouse': 'Capture the mouse', 's.ime': 'English keyboard', 's.discord': 'Discord Rich Presence',
+    's.skip': 'Skip shader preparation', reset: 'Recommended', 'settings.note': 'These are the same settings as the in-game F1 menu.',
+    'news.title': 'News',
+    install: 'Install', installed: 'Installed', remove: 'Remove', notes: 'Release notes', beta: 'BETA', release: 'RELEASE',
+    noZip: 'No verifiable package', downloading: 'Downloading', extracting: 'Checking and extracting',
+    'chk.game': 'Game folder', 'chk.tables': 'Texture tables', 'chk.pwsh': 'PowerShell 7', 'chk.version': 'Installed version',
+    noVersion: 'Install a version in "Versions"', started: 'Starting the game… its console opens.',
+    saved: 'Saved', updateAvail: 'A new launcher is available: ', openReleases: 'Open downloads', removeAsk: 'Remove this installed version?',
+    netErr: 'Could not reach GitHub: ', none: 'No versions in this list.',
+  },
+};
+let lang = (() => { try { return localStorage.getItem('lang') || 'es'; } catch { return 'es'; } })();
+const t = (k) => STRINGS[lang][k] ?? STRINGS.es[k] ?? k;
+
+let state = null;
+let releases = [];
+let filter = 'all';
+const busy = new Set();
+
+function applyLang() {
+  document.documentElement.lang = lang;
+  $$('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
+  $$('.lang button').forEach((b) => b.classList.toggle('active', b.dataset.lang === lang));
+  renderChecks(); renderReleases();
+}
+
+function toast(msg, kind = '') {
+  const el = $('#toast');
+  el.textContent = msg; el.className = `toast ${kind}`; el.hidden = false;
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => { el.hidden = true; }, 4500);
+}
+
+function show(view) {
+  $$('.nav[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+  $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
+  if (view === 'versions' && !releases.length) loadReleases();
+  if (view === 'news') loadNews();
+}
+
+function renderChecks() {
+  if (!state) return;
+  const box = $('#checks'); box.replaceChildren();
+  const items = [
+    [state.game_ok, 'chk.game', 'settings'], [state.tables_ok, 'chk.tables', 'settings'],
+    [state.pwsh_ok, 'chk.pwsh', null], [state.installed.length > 0, 'chk.version', 'versions'],
+  ];
+  for (const [ok, key, go] of items) {
+    const c = document.createElement('div');
+    c.className = `chip ${ok ? 'ok' : 'bad'}`;
+    c.append(document.createElement('i'), document.createTextNode(t(key)));
+    if (!ok && go) c.onclick = () => show(go);
+    box.append(c);
+  }
+  const sel = $('#play-version'); const keep = state.config.selected; sel.replaceChildren();
+  const tags = [...state.installed].reverse();
+  if (!tags.length) { const o = new Option(t('noVersion'), ''); sel.append(o); }
+  for (const tag of tags) sel.append(new Option(tag, tag));
+  if (tags.includes(keep)) sel.value = keep;
+  $('#btn-play').disabled = !(state.game_ok && state.pwsh_ok && tags.length);
+}
+
+function renderSettings() {
+  const s = state.settings;
+  $('#play-picture').value = s.VICTORY_MENU_PICTURE || '1080p-to-1440p';
+  $$('select[data-key]').forEach((el) => { el.value = s[el.dataset.key] ?? el.options[0].value; });
+  $$('input[type=checkbox][data-key]').forEach((el) => {
+    const v = s[el.dataset.key];
+    el.checked = v === undefined ? (el.dataset.key === 'VICTORY_FPS_LINE' || el.dataset.key === 'VICTORY_DISCORD_PRESENCE') : v === el.dataset.on;
+  });
+  $('#game-dir').value = state.config.game_dir; $('#tables-path').value = state.config.tables_path;
+  $('#skip-prep').checked = state.config.skip_preparation;
+  $('#texture-room').value = state.config.texture_room; $('#texture-room-v').textContent = `${state.config.texture_room} %`;
+  $('#texture-reserve').value = state.config.texture_reserve_mb; $('#texture-reserve-v').textContent = `${state.config.texture_reserve_mb} MiB`;
+  $('#launcher-version').textContent = `Launcher v${state.launcher_version}`;
+}
+
+function collectSettings() {
+  const out = { VICTORY_MENU_PICTURE: $('#play-picture').value };
+  $$('select[data-key]').forEach((el) => { out[el.dataset.key] = el.value; });
+  $$('input[type=checkbox][data-key]').forEach((el) => { out[el.dataset.key] = el.checked ? el.dataset.on : el.dataset.off; });
+  return out;
+}
+
+async function saveSettings() {
+  try { state = await invoke('save_settings', { settings: collectSettings() }); renderChecks(); }
+  catch (e) { toast(String(e), 'err'); }
+}
+
+async function saveConfig(patch) {
+  try { state = await invoke('save_config', { config: { ...state.config, ...patch } }); renderSettings(); renderChecks(); }
+  catch (e) { toast(String(e), 'err'); }
+}
+
+function renderReleases() {
+  const list = $('#release-list'); if (!list) return; list.replaceChildren();
+  const shown = releases.filter((r) => filter === 'all' || (filter === 'beta' && r.prerelease)
+    || (filter === 'release' && !r.prerelease) || (filter === 'installed' && state?.installed.includes(r.tag)));
+  if (!shown.length) { const d = document.createElement('div'); d.className = 'muted'; d.textContent = releases.length ? t('none') : t('loading'); list.append(d); return; }
+  for (const r of shown) {
+    const card = document.createElement('div'); card.className = 'panel release';
+    const left = document.createElement('div');
+    const h = document.createElement('h4'); h.textContent = r.name;
+    const meta = document.createElement('div'); meta.className = 'meta';
+    const b = document.createElement('span'); b.className = `badge ${r.prerelease ? 'beta' : 'rel'}`; b.textContent = r.prerelease ? t('beta') : t('release');
+    const inst = state.installed.includes(r.tag);
+    meta.append(b, document.createTextNode(r.tag), document.createTextNode(r.published ? new Date(r.published).toLocaleDateString(lang) : ''));
+    if (r.zip_size) meta.append(document.createTextNode(`${(r.zip_size / 1048576).toFixed(1)} MB`));
+    if (inst) { const i = document.createElement('span'); i.className = 'badge inst'; i.textContent = t('installed'); meta.append(i); }
+    left.append(h, meta);
+    const actions = document.createElement('div'); actions.className = 'actions';
+    if (inst) {
+      const rm = document.createElement('button'); rm.className = 'ghost'; rm.textContent = t('remove');
+      rm.onclick = async () => { if (!confirm(t('removeAsk'))) return; try { state = await invoke('uninstall_release', { tag: r.tag }); renderChecks(); renderReleases(); } catch (e) { toast(String(e), 'err'); } };
+      const pl = document.createElement('button'); pl.className = 'ghost'; pl.textContent = t('play.button');
+      pl.onclick = () => { $('#play-version').value = r.tag; saveConfig({ selected: r.tag }); show('play'); };
+      actions.append(rm, pl);
+    } else {
+      const ins = document.createElement('button'); ins.className = 'ghost'; ins.disabled = !r.installable || busy.has(r.tag);
+      ins.textContent = r.installable ? t('install') : t('noZip');
+      ins.onclick = () => install(r.tag, card);
+      actions.append(ins);
+    }
+    const bar = document.createElement('div'); bar.className = 'bar'; bar.id = `bar-${r.tag.replaceAll('.', '_')}`; bar.hidden = !busy.has(r.tag); bar.append(document.createElement('div'));
+    const det = document.createElement('details'); const sum = document.createElement('summary'); sum.textContent = t('notes');
+    const pre = document.createElement('pre'); pre.textContent = r.notes; det.append(sum, pre);
+    card.append(left, actions, bar, det);
+    list.append(card);
+  }
+}
+
+async function loadReleases() {
+  try { releases = await invoke('list_releases'); renderReleases(); }
+  catch (e) { toast(t('netErr') + e, 'err'); }
+}
+
+async function install(tag) {
+  busy.add(tag); renderReleases();
+  try { state = await invoke('install_release', { tag }); await saveConfig({ selected: tag }); toast(`${tag} ✓`, 'ok'); }
+  catch (e) { toast(String(e), 'err'); }
+  finally { busy.delete(tag); renderReleases(); renderChecks(); }
+}
+
+T.event.listen('install-progress', ({ payload }) => {
+  const bar = document.getElementById(`bar-${payload.tag.replaceAll('.', '_')}`); if (!bar) return;
+  bar.hidden = false;
+  const pct = payload.total ? Math.min(100, (payload.done / payload.total) * 100) : 0;
+  bar.firstChild.style.width = `${payload.stage === 'download' ? pct : 100}%`;
+  bar.title = payload.stage === 'download' ? `${t('downloading')} ${pct.toFixed(0)} %` : t('extracting');
+});
+
+async function loadNews() {
+  const box = $('#news'); box.textContent = t('loading');
+  try {
+    const text = await invoke('latest_news', { lang });
+    const [title, ...rest] = text.trim().split('\n');
+    const h = document.createElement('h1'); h.textContent = title;
+    const p = document.createElement('div'); p.textContent = rest.join('\n').trim();
+    box.replaceChildren(h, p);
+  } catch (e) { box.textContent = t('netErr') + e; }
+}
+
+async function checkUpdate() {
+  try {
+    const v = await invoke('launcher_update');
+    if (!v) return;
+    const el = $('#launcher-update'); el.hidden = false; el.replaceChildren(document.createTextNode(t('updateAvail') + v + ' '));
+    const b = document.createElement('button'); b.className = 'ghost'; b.textContent = t('openReleases');
+    b.onclick = () => invoke('open_link', { which: 'releases' }); el.append(b);
+  } catch { /* offline: nothing to say */ }
+}
+
+function wire() {
+  const win = T.window.getCurrentWindow();
+  $('#btn-min').onclick = () => win.minimize();
+  $('#btn-max').onclick = () => win.toggleMaximize();
+  $('#btn-close').onclick = () => win.close();
+  $$('.nav[data-view]').forEach((b) => { b.onclick = () => show(b.dataset.view); });
+  $('#btn-discord').onclick = () => invoke('open_link', { which: 'discord' });
+  $('#btn-github').onclick = () => invoke('open_link', { which: 'github' });
+  $$('.lang button').forEach((b) => { b.onclick = () => { lang = b.dataset.lang; try { localStorage.setItem('lang', lang); } catch {} applyLang(); }; });
+  $$('.tab').forEach((b) => { b.onclick = () => { filter = b.dataset.filter; $$('.tab').forEach((x) => x.classList.toggle('active', x === b)); renderReleases(); }; });
+  $('#btn-refresh').onclick = loadReleases;
+  $('#play-picture').onchange = saveSettings;
+  $$('select[data-key], input[type=checkbox][data-key]').forEach((el) => { el.onchange = saveSettings; });
+  $('#play-version').onchange = (e) => saveConfig({ selected: e.target.value });
+  $('#skip-prep').onchange = (e) => saveConfig({ skip_preparation: e.target.checked });
+  $('#texture-room').oninput = (e) => { $('#texture-room-v').textContent = `${e.target.value} %`; };
+  $('#texture-room').onchange = (e) => saveConfig({ texture_room: Number(e.target.value) });
+  $('#texture-reserve').oninput = (e) => { $('#texture-reserve-v').textContent = `${e.target.value} MiB`; };
+  $('#texture-reserve').onchange = (e) => saveConfig({ texture_reserve_mb: Number(e.target.value) });
+  $('#pick-game').onclick = async () => {
+    const dir = await T.dialog.open({ directory: true, title: t('settings.game') });
+    if (dir) { await saveConfig({ game_dir: dir }); if (!state.game_ok) toast('game_scarlett_master.exe ✗', 'err'); else toast(t('saved'), 'ok'); }
+  };
+  $('#pick-tables').onclick = async () => {
+    const f = await T.dialog.open({ title: t('settings.tables'), filters: [{ name: 'BCPack', extensions: ['bin'] }] });
+    if (f) { await saveConfig({ tables_path: f }); toast(t('saved'), 'ok'); }
+  };
+  $$('[data-folder]').forEach((b) => { b.onclick = () => invoke('open_folder', { which: b.dataset.folder }).catch((e) => toast(String(e), 'err')); });
+  $('#btn-reset').onclick = async () => {
+    try {
+      state = await invoke('save_settings', { settings: { VICTORY_MENU_PICTURE: '1080p-to-1440p', VICTORY_FPS_LINE: '1', VICTORY_PANEL: '0', VICTORY_ANISOTROPY: '', VICTORY_DISCORD_PRESENCE: '' } });
+      await saveConfig({ texture_room: 80, texture_reserve_mb: 3072, skip_preparation: false });
+      renderSettings(); toast(t('saved'), 'ok');
+    } catch (e) { toast(String(e), 'err'); }
+  };
+  $('#btn-play').onclick = async () => {
+    const tag = $('#play-version').value; if (!tag) return;
+    const btn = $('#btn-play'); btn.disabled = true;
+    try { await saveSettings(); await invoke('play', { tag }); toast(t('started'), 'ok'); }
+    catch (e) { toast(String(e), 'err'); }
+    finally { setTimeout(() => { btn.disabled = false; }, 4000); }
+  };
+}
+
+(async () => {
+  wire();
+  state = await invoke('get_state');
+  renderSettings(); applyLang();
+  checkUpdate();
+})();
