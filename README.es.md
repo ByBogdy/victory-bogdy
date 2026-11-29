@@ -10,8 +10,8 @@
 
 | | |
 | --- | --- |
-| **Última: [v0.2.0-beta.10](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.10)** | [ZIP completo (Windows x64, znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.10/victory-bogdy-v0.2.0-beta.10-windows-x64-znver2.zip) · código `508e461` · SHA-256 del EXE `268ead94…c12c` · SHA-256 del ZIP `fae7c755…ff69` |
-| Anteriores | [beta.9](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.9) · [beta.8.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1) · [beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) · [beta.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6) · [beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5) · [beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) · [todas](https://github.com/ByBogdy/victory-bogdy/releases) |
+| **Última: [v0.2.0-beta.11](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.11)** | [ZIP completo (Windows x64, znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.11/victory-bogdy-v0.2.0-beta.11-windows-x64-znver2.zip) · código `4dd0c9f` · SHA-256 del EXE `d917f07b…05fd` · SHA-256 del ZIP `831f663f…c0ac` |
+| Anteriores | [beta.10](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.10) · [beta.9](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.9) · [beta.8.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1) · [beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) · [beta.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6) · [beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5) · [beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) · [todas](https://github.com/ByBogdy/victory-bogdy/releases) |
 
 **Descarga solo desde la página de releases de este repositorio.** No existe ningún instalador oficial que incluya el juego ni ningún "launcher" oficial de terceros. Circulan organizaciones de GitHub con nombres parecidos, vídeos y webs que ofrecen paquetes "completos": considéralos inseguros.
 
@@ -23,7 +23,15 @@ El **[VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/releases)
 
 Todas las mediciones de esta página salen del PC del mantenedor: **AMD Ryzen 5 3600X** (6 núcleos / 12 hilos, Zen 2), **64 GB DDR4** (4×16 GB a 2666 MHz), **AMD Radeon RX 9060 XT 16 GB** (Adrenalin 26.11.2), SSD SATA, monitor OLED **2560×1440 a 240 Hz**, Windows 11 y PowerShell 7. Otro hardware no está probado; con CPU más rápidas (sobre todo X3D) este tipo de runtime va bastante mejor según otros usuarios.
 
-## Novedades de beta.10
+## Novedades de beta.11
+
+- **Texturas:** una textura ya no se da por cargada si le faltan los niveles que se ven de cerca (el negro de cerca y bien de lejos), y las texturas vecinas de una que se reescribe se vuelven a cargar en vez de quedarse en negro (de MTrv0/VIctory-AMD-UM).
+- **Datos y muestreo de texturas:** arreglos de BC7 y BCPack, una falta de memoria momentánea ya no descarta una textura pendiente, los samplers sin mipmaps y el filtrado anisotrópico eligen el nivel correcto, y se corrigen las lecturas de texturas en los shaders (a16/g16, d16) y las consultas de cubemaps (de Marvisak/VIctory, VIctory-NVIDIA y fixafail).
+- **CPU:** la recepción de resultados sale del hilo que limita los FPS. El traductor de shaders cambió, así que el primer arranque vuelve a preparar los shaders.
+
+**Observado (PC de pruebas, 1080p→1440p, 16x):** unos 18,5 FPS reales con 3.000-4.000 objetos por imagen (como la beta.10), 0 errores y sin superficies negras. Detalles: [notas de la release](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.11) · [auditoría 015](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_015_BETA11_SOURCE.md).
+
+## Beta.10 (anterior)
 
 - **Menos trabajo de CPU:** recortes de bloqueos y de trabajo en la traducción de listas, la comparación en la gráfica y el hilo de envío, reunidos de cinco ports públicos (VIctory-NVIDIA, RAZDA4A-XEN, VIctory-AMD-4K, VIctory-RDNA, foxhound) y de la guía RDNA de AMD. En el mismo sitio del bosque, el hilo que limita los FPS bajó de 37,1 a 33,1 ms por imagen.
 - **Zen 2:** las copias pequeñas ya no usan `rep movsb`, que arranca lento en esta CPU.
@@ -83,11 +91,12 @@ Resultados de sesiones del mantenedor en un solo PC. Las escenas cambian entre v
 | beta.7 | Texturas mucho mejores y sin bugs | 19,1–20,1 normal, 14–18 pesado |
 | beta.8.1 | Sin parpadeo en el bosque; 1440p; menú F1 | unos 16 con 3.000–5.000 objetos, 11–13 pesado (1080p→1440p) |
 | beta.9 | Ajustes de referencia de NVIDIA | 17–18 con 3.000–5.000 objetos (1080p→1440p) |
-| **beta.10** | **Recortes de cinco ports; hilo de envío en 33 ms** | 18,6 con 3.000–4.000 objetos, 17,4 con 4.000–5.000 (1080p→1440p) |
+| beta.10 | Recortes de cinco ports; hilo de envío en 33 ms | 18,6 con 3.000–4.000 objetos, 17,4 con 4.000–5.000 (1080p→1440p) |
+| **beta.11** | **Texturas correctas: sin negro de cerca, arreglos de BC7, BCPack y muestreo** | 18,5 con 3.000–4.000 objetos, 16,6 con 4.000–5.000 (1080p→1440p) |
 
 ## Limitaciones conocidas
 
-Aún no conseguido: 30 FPS reales, texturas HD completas, imagen sin parpadeos en todas las escenas, sesiones largas y guardar/cargar verificado. En una CPU de 6 núcleos el límite es un único hilo de envío (unos 33–55 ms por fotograma preparando) mientras la GPU espera; la beta.11 va a por la calidad de las texturas y más CPU. Según informes públicos, otras CPU de 6 núcleos sin X3D están en el mismo rango de 8–20 FPS. El cielo puede verse pixelado y borroso (en investigación). Los pases de ray tracing se omiten (no hay constructor de estructuras). Nada de esto baja la calidad para ganar FPS: se rechazan los presets que recortan LOD, sombras o resolución.
+Aún no conseguido: 30 FPS reales, texturas HD completas, imagen sin parpadeos en todas las escenas, sesiones largas y guardar/cargar verificado. En una CPU de 6 núcleos el límite es un único hilo de envío (unos 33–55 ms por fotograma preparando) mientras la GPU espera; la beta.12 va a por escenas más estables, más FPS y menos CPU. Según informes públicos, otras CPU de 6 núcleos sin X3D están en el mismo rango de 8–20 FPS. El cielo puede verse pixelado y borroso (en investigación). Los pases de ray tracing se omiten (no hay constructor de estructuras). Nada de esto baja la calidad para ganar FPS: se rechazan los presets que recortan LOD, sombras o resolución.
 
 ## Discord Rich Presence
 
