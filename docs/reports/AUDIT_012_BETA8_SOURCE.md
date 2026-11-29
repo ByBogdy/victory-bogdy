@@ -1,0 +1,44 @@
+# Audit 012 — beta.8 source: CPU, forest flicker, 1440p and the AMD settings menu
+
+2026-11-29. Source-level record; no title assets, tables, private logs or machine identifiers. Beta.7 gameplay that motivated it: [audit 011](GAMEPLAY_AUDIT_011.md).
+
+## Why these changes
+
+Beta.7 in-world stays CPU-bound: one submitting thread at about 46–59 ms/frame while the card waits about 22 ms/frame, on a 6-core Zen 2 CPU. Refreshing host copies from title memory alone costs about 15–19 ms/frame there. The operator's priorities for beta.8: lower CPU use for more real FPS, fix the forest texture flicker, an official 1440p option, and an AMD-only settings menu that can change and save the picture. At the forest flicker moments of the beta.7 1440p session the runtime made about 590–650 null raw twins of buffer views per frame, while texture uploads were idle (0 due, 0 re-uploads).
+
+## Changes
+
+| Change | Origin (GPL-3.0-or-later) | Evidence |
+| --- | --- | --- |
+| Misaligned buffer views made in the per-thread list-view slots get their raw twin moved instead of nulled | crossducking/RAZDA4A-XEN `75333d7` (VIctory-9060xt-v13 LIST_RAW_TWINS_FIX) | Native RX 9060 XT regression `a_raw_twin_in_a_list_slot_is_moved_not_nulled` failed before, passes after; another thread's slots are refused |
+| Gray stand-in for a texture not yet uploaded has alpha 0x7F: alpha-tested leaves discard instead of drawing gray quads | elaboratecl `94a1aedfcf` | Compile-time check under one half; opaque surfaces ignore alpha |
+| Pending-shader-write checks skip their lock when nothing is pending (`has_pending`) | heayr/victory_patch `611101b60` (that part only) | `has_pending_follows_what_pending_holds`; flag updated under the lock at both change sites |
+| `wide()` counts finished jobs with an atomic, waits on a condition variable | heayr/victory_patch `cd8a1f636` (wide part only) | `all_jobs_run_before_wide_returns`, the 36 shadow tests |
+| Refresh and put-back compares run 32 bytes at a time (existing AVX2 `word_runs`) | VIctory-NVIDIA `a296b0560c`, `260e446162` | Equivalence test, now also on an unaligned start |
+| `-Picture 1080p-to-1440p` / `native-1440p` launcher option and `PLAY_AMD_1440P.cmd` | Runtime switches ported earlier from DexNom | Launcher tests: both modes reach the runtime alone; Series S and PC FSR combinations refused |
+| AMD F1 settings menu saved to `%LOCALAPPDATA%\VIctoryBogdy\amd-settings.txt`, applied by the launcher from an allow-list; restart closes the game like its window's close button | This project | Menu tests 6, launcher tests 27, including the restart line run exactly as the menu runs it |
+
+The menu lists only what this AMD build does: picture (Series S + AMD FSR, Series S without PC FSR, Series X 1080p→1440p, Series X native 1440p, Series X game default), AMD FSR quality, AMD frame generation off/2X (live when the run has it ready), FPS line and stats panel (live), fullscreen, mouse capture, English keyboard and Discord presence. DLSS, the MFG Unlocker mod line, the shader-preload line and the NVIDIA repository link are gone. "Save and restart" asks for a second Enter, then posts the close to the title's own window, so the title is suspended and can save and the pipeline cache is kept (the replaced menu ended the process at once). Progress after the game's last save is still lost, as with any close; the menu says so.
+
+## Reviews
+
+An independent correctness and security review of the whole diff found the Rust changes correct (memory ordering of `has_pending`, no lost wakeup in `wide()`, `word_runs` bounds and equivalence, `may_move_raw` thread scoping, stand-in bounds) and reproduced one high-severity launcher defect, fixed before any build:
+
+- From a double-clicked `.cmd`, `-GameDirectory` is bound to an empty string. The restart ran through Windows PowerShell 5.1, which drops empty arguments to programs, so the relaunch stopped on a missing argument after the game had closed. A quoted folder with a space and a final `\` was split the same way. Now the launcher hands the menu its PowerShell 7 (`VICTORY_MENU_SHELL`), passes the folder and runtime it actually found, skips empty values and one-start-only switches, and doubles every character PowerShell reads as a single quote, typographic ones included.
+- Medium: a second confirmed restart could start a second waiting console (two games). Now one restart per run.
+- Medium: the close could go to a window of ours that is not the title's. Now only the hooked title window.
+- Low: what the menu showed for a plain start (no PC FSR), frame generation saved alone, settings read case-insensitively. Fixed.
+
+Kept on purpose: the warm-up restart and `victory-settings.txt` fallbacks serve the `victory play` entry point, which our launchers do not use.
+
+## Reviewed and not adopted
+
+- A lock-free `has_ranged`: under 0.2 ms/frame of uncontended locks at best.
+- Moving `nothing_new` checks onto the submitting thread, and helper-thread moves on 6 cores: measured as no gain or worse in other forks.
+- Replacing the title's own upscaler network with TAA for FPS: lowers quality.
+- A Series S picture row down to 540p: lowers quality.
+- Binary-only fixes from other forks: never used.
+
+## Watched in the next gameplay test
+
+Same scene and settings as beta.7 (generation off, texture room 80, reserve 3,072 MiB): null raw twins per frame (expected near 0), forest flicker, real FPS, submitting-thread ms, the F1 menu's save and save-and-restart. No FPS gain, flicker-free image, complete HD textures or 30 real FPS is claimed before that test.

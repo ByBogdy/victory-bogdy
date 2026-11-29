@@ -1,5 +1,14 @@
 # Verified test record
 
+## 2026-11-29 — beta.8 source regressions and reviews
+
+- `a_raw_twin_in_a_list_slot_is_moved_not_nulled` (native, RX 9060 XT): failed before the list-slot change, passes after.
+- `has_pending_follows_what_pending_holds`, `all_jobs_run_before_wide_returns` and the 36 shadow tests pass; `word_runs_are_the_dword_runs` also covers an unaligned start.
+- Menu: 6 tests (every line fits and has its letters, the link stays under the note, the restart waits for the process and quotes the launcher, every value the menu saves is one the launcher allows). Title-window selection tests pass.
+- Launcher: 27 synthetic cases (13 new: both 1440p modes, refused combinations, saved settings with an allow-list, `-IgnoreSavedSettings`, missing SDK fallback, frame generation saved alone, and the restart line run exactly as the menu runs it with an empty `-GameDirectory` and a log folder ending in `\`).
+- Required source validation passes. Independent review: Rust changes correct; one high and two medium launcher/menu restart defects reproduced and fixed (audit 012).
+
+No beta.8 application build, preparation or gameplay yet.
 ## 2026-11-28 — beta.7 application, preparation and gameplay
 
 - Clean optimized build of signed `4cc8ccb` (Rust 1.98.1, znver2, 74 s), executable SHA-256 `c85b30b9…1079`, source paths remapped. Signed PR #18 CI passed for push and pull request; merged as `48d2959`; post-merge validation and the separate 0023 ES/EN notifications succeeded.

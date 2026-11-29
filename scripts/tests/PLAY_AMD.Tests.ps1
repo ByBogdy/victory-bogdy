@@ -27,10 +27,26 @@ if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'flood.marker')) {
     NoWait=[Environment]::GetEnvironmentVariable('VICTORY_TEXTURE_NO_WAIT','Process')
     Sentinel=[Environment]::GetEnvironmentVariable('VICTORY_TEST_SENTINEL','Process')
     Presence=[Environment]::GetEnvironmentVariable('VICTORY_DISCORD_PRESENCE','Process')
+    Render1080p=[Environment]::GetEnvironmentVariable('VICTORY_RENDER_1080P','Process')
+    Native1440p=[Environment]::GetEnvironmentVariable('VICTORY_NATIVE_1440P','Process')
+    Panel=[Environment]::GetEnvironmentVariable('VICTORY_PANEL','Process')
+    FpsLine=[Environment]::GetEnvironmentVariable('VICTORY_FPS_LINE','Process')
+    Evil=[Environment]::GetEnvironmentVariable('VICTORY_EVIL','Process')
+    MenuFile=[Environment]::GetEnvironmentVariable('VICTORY_MENU_FILE','Process')
+    MenuArgs=[Environment]::GetEnvironmentVariable('VICTORY_MENU_ARGS','Process')
+    MenuPlay=[Environment]::GetEnvironmentVariable('VICTORY_MENU_PLAY','Process')
+    MenuPicture=[Environment]::GetEnvironmentVariable('VICTORY_MENU_PICTURE','Process')
+    MenuFramegen=[Environment]::GetEnvironmentVariable('VICTORY_MENU_FRAMEGEN','Process')
+    MenuShell=[Environment]::GetEnvironmentVariable('VICTORY_MENU_SHELL','Process')
+    GameDir=[Environment]::GetEnvironmentVariable('VICTORY_GAME_DIR','Process')
     Arguments=@($args)
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'observed.json')
 exit 0
 '@ | Set-Content -LiteralPath $runtime -Encoding utf8
+    # Never the player's own saved F1 settings: every case below starts without a settings file.
+    $launcherScript=$launcher
+    $noSettings=Join-Path $scratch 'no-settings.txt'
+    $launcher={ & $launcherScript -SettingsFile $noSettings @args }
     $manifestPath=Join-Path $scratch 'build-info.json'
     $manifest=@{executable='mock-runtime.ps1';sha256=(Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash.ToLowerInvariant();sourceCommit=('1'*40);sourceDirty=$false}
     $manifest | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
@@ -125,7 +141,67 @@ exit 0
     Assert ('--no-discord-presence' -in $observed.Arguments -and $observed.Presence -eq '0') 'The player''s own presence opt-out was dropped by the launcher.'
     Assert ($env:VICTORY_DISCORD_PRESENCE -eq '0') 'Inherited presence opt-out was not restored.'
     [Environment]::SetEnvironmentVariable('VICTORY_DISCORD_PRESENCE',$null,'Process')
-    Write-Output 'LAUNCHER_TESTS: 14 cases passed; synthetic runtime only, no title or DLL execution.'
+    # Series X 1440p picture: the title's own output; the switch reaches the runtime, and only alone.
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'picture') -SkipPreparation -Console series-x -Picture 1080p-to-1440p
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    $pic=Get-ChildItem -LiteralPath (Join-Path $scratch 'picture') -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
+    Assert ($observed.Render1080p -eq '1' -and !$observed.Native1440p -and $pic.Picture -eq '1080p-to-1440p' -and $pic.LauncherOverrides.VICTORY_RENDER_1080P -eq '1' -and '--console' -in $observed.Arguments -and 'series-x' -in $observed.Arguments) '1080p-to-1440p did not reach the runtime or its metadata.'
+    Assert (!$env:VICTORY_RENDER_1080P) 'The picture switch leaked into the caller environment.'
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'picture-native') -SkipPreparation -Console series-x -Picture native-1440p
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ($observed.Native1440p -eq '1' -and !$observed.Render1080p) 'native-1440p did not reach the runtime alone.'
+    $rejected=$false
+    try{& $launcher -Executable $runtime -GameDirectory $scratch -SkipPreparation -Console series-s -Picture 1080p-to-1440p}catch{$rejected=$_.Exception.Message -like '*needs -Console series-x*'}
+    Assert $rejected 'A 1440p picture was accepted with the Series S profile.'
+    $rejected=$false
+    try{& $launcher -Executable $runtime -GameDirectory $scratch -SkipPreparation -Console series-x -Picture 1080p-to-1440p -FsrUpscale -FidelityFxDirectory $sdk}catch{$rejected=$_.Exception.Message -like '*PC FSR switches off*'}
+    Assert $rejected 'A 1440p picture was accepted together with PC FSR.'
+    # F1 menu: its saved file applies over this launcher's choices, allowed keys and values only.
+    $menuFile=Join-Path $scratch 'amd-settings.txt'
+    [IO.File]::WriteAllLines($menuFile,@('# saved by the menu','VICTORY_MENU_PICTURE=1080p-to-1440p','VICTORY_PANEL=1','VICTORY_FPS_LINE=maybe','VICTORY_EVIL=1','VICTORY_DISCORD_PRESENCE='))
+    [Environment]::SetEnvironmentVariable('VICTORY_DISCORD_PRESENCE','0','Process')
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'menu') -SkipPreparation -SettingsFile $menuFile
+    [Environment]::SetEnvironmentVariable('VICTORY_DISCORD_PRESENCE',$null,'Process')
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ($observed.Render1080p -eq '1' -and 'series-x' -in $observed.Arguments -and $observed.Panel -eq '1' -and $observed.FpsLine -eq '1' -and !$observed.Evil -and !$observed.Presence -and '--no-discord-presence' -notin $observed.Arguments -and $observed.MenuFile -eq $menuFile -and $observed.MenuPicture -eq '1080p-to-1440p') 'The saved menu settings were not applied as allowed.'
+    Assert ($observed.MenuArgs -like "*-File '$launcherScript'*" -and $observed.MenuArgs -like '*-SkipPreparation*' -and $observed.MenuArgs -like "*-SettingsFile '$menuFile'*" -and (Test-Path -LiteralPath $observed.MenuPlay -PathType Leaf)) 'The menu cannot start this launcher again.'
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'menu-ignored') -SkipPreparation -SettingsFile $menuFile -IgnoreSavedSettings
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert (!$observed.Render1080p -and 'series-s' -in $observed.Arguments -and $observed.Panel -eq '0') '-IgnoreSavedSettings still applied the saved menu settings.'
+    [IO.File]::WriteAllLines($menuFile,@('VICTORY_MENU_PICTURE=series-s-fsr','VICTORY_MENU_FRAMEGEN=2'))
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'menu-sdk') -SkipPreparation -SettingsFile $menuFile -FidelityFxDirectory $sdk
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ('series-s' -in $observed.Arguments -and '--fsr-framegen' -in $observed.Arguments -and '--framegen-start-off' -notin $observed.Arguments -and $observed.MenuFramegen -eq '2') 'Series S + AMD FSR with 2X frame generation was not started from the menu file.'
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'menu-nosdk') -SkipPreparation -SettingsFile $menuFile -FidelityFxDirectory (Join-Path $scratch 'no-sdk') 3>$null
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ('series-s' -in $observed.Arguments -and '--fsr-framegen' -notin $observed.Arguments -and '--fsr-upscale' -notin $observed.Arguments) 'A menu-only FSR choice without the AMD PC SDK did not fall back to Series S without PC FSR.'
+    # A plain start shows its own picture (Series S without PC FSR), the FPS line on and the panel off.
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'menu-plain') -SkipPreparation -SettingsFile $noSettings
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ($observed.MenuPicture -eq 'series-s' -and $observed.FpsLine -eq '1' -and $observed.Panel -eq '0' -and $observed.MenuFramegen -eq '0') 'A plain start does not show what it runs.'
+    # Frame generation saved alone applies where it can run; a hand-edited upper-case value is ignored.
+    [IO.File]::WriteAllLines($menuFile,@('VICTORY_MENU_FRAMEGEN=2','VICTORY_MENU_FSR_QUALITY=BALANCED'))
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'menu-fg') -SkipPreparation -SettingsFile $menuFile -FsrFrameGeneration -FrameGenerationStartOff -FidelityFxDirectory $sdk
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ('--fsr-framegen' -in $observed.Arguments -and '--framegen-start-off' -notin $observed.Arguments -and 'BALANCED' -notin $observed.Arguments -and 'quality' -in $observed.Arguments) 'Saved frame generation alone was not applied, or an upper-case value was taken.'
+    # The menu's restart, run as the menu runs it: its PowerShell 7 shell with "& 'play' args".
+    # A double-clicked .cmd binds -GameDirectory to '' (Windows PowerShell 5.1 dropped it), and a
+    # log folder with a space and a final '\' was split; the restart must not ignore what it saved.
+    [IO.File]::WriteAllLines($menuFile,@('VICTORY_PANEL=1'))
+    $spaced=(Join-Path $scratch 'log dir') + '\'
+    $env:VICTORY_GAME_DIR=$scratch
+    try {
+        & $launcherScript -Executable $runtime -GameDirectory '' -LogDirectory $spaced -SkipPreparation -SettingsFile $menuFile -IgnoreSavedSettings
+        $first=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert ($first.Panel -eq '0' -and $first.MenuArgs -notlike '*-IgnoreSavedSettings*' -and $first.MenuArgs -like "*-GameDirectory '$scratch'*" -and $first.MenuShell -and (Test-Path -LiteralPath $first.MenuShell -PathType Leaf)) 'The restart arguments are not those of this start.'
+        Remove-Item -LiteralPath (Join-Path $scratch 'observed.json')
+        $line="& '" + $first.MenuPlay.Replace("'","''") + "' " + $first.MenuArgs
+        & $first.MenuShell -NoProfile -ExecutionPolicy Bypass -Command $line | Out-Null
+        Assert ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath (Join-Path $scratch 'observed.json'))) 'The menu''s restart line did not start the launcher again.'
+        $again=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert ($again.Panel -eq '1' -and $again.GameDir -eq $first.GameDir -and @(Get-ChildItem -LiteralPath $spaced -Filter '*.launch.json').Count -eq 2) 'The restarted launcher lost its folders or the saved settings.'
+    } finally { $env:VICTORY_GAME_DIR=$null }
+    Write-Output 'LAUNCHER_TESTS: 27 cases passed; synthetic runtime only, no title or DLL execution.'
 } finally {
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
     $resolved=[IO.Path]::GetFullPath($scratch)
