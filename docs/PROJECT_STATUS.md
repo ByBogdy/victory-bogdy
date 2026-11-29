@@ -1,5 +1,11 @@
 # Project status
 
+## Beta.10 AMD released — 2026-11-29
+
+[v0.2.0-beta.10](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.10): signed source `508e461c15d74f084e1cc87fe0cd3adeeb854db3`, executable SHA-256 `268ead94b103b4294371f30b14d8642e3f43e5e7fb3871373198c7d9fb80c12c`, ZIP SHA-256 `fae7c755db1716849d71c60d094f3155a46d10592857e2c45f9d3daa6f44ff69`; all assets verified against the server's digests.
+
+Beta.10 cuts locks and work in list translation, the card compare path and the submitting thread (from VIctory-NVIDIA, RAZDA4A-XEN, VIctory-AMD-4K, VIctory-RDNA and foxhound, plus AMD's RDNA guidance) and avoids `rep movsb` for small copies on Zen 2. Same forest area: submitting thread 37.1 → 33.1 ms per frame, 18.6 / 17.4 base FPS at 3–4k / 4–5k draws, 0 errors. Next: beta.11 — texture quality (black surfaces at the texture room, sharpness), the sky and more CPU. Audit: [014](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_014_BETA10_SOURCE.md).
+
 ## Beta.9 AMD released — 2026-11-29
 
 [v0.2.0-beta.9](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.9): signed source `d80255b6a37cbe981f0b7e88ee052e11f3952230`, executable SHA-256 `91ad1e8539bd40871e24609724dd29154f35bd282373a29aa8f0f147eebec338`, ZIP SHA-256 `db942e9d31ba7b48c3c3991b37d2510d2cdc3369afd505f59b3895a045dba13e`; all five assets verified against the server's digests.

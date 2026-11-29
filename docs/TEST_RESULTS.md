@@ -1,5 +1,9 @@
 # Verified test record
 
+## 2026-11-29 — beta.10 application release
+
+Required source validation, 489 `victory-gpu` and 190 `victory-hle` library tests and 31 launcher cases pass; independent review of every ported change found no correctness bug. Signed PR #29 passed CI and was merged; the release is built from signed `508e461` and its assets were verified against server digests. Same-place sessions and the release confirmation: [audit 014](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_014_BETA10_SOURCE.md).
+
 ## 2026-11-29 — beta.9 application release
 
 Required source validation and 466 `victory-gpu` library tests pass on the release tree; launcher 30 cases. Exact-executable probes and used-pipeline preparation pass. Signed PRs #25 and #26 passed CI and were merged; the release is built from signed `d80255b` (executable `91ad1e85…c338`, runtime identical to the played `128fa5b`); release assets verified against server digests. Launcher 0.1.0 (PR #27): 2 tests; installs and starts releases on the test PC. Confirmation session: submitting thread 37.1 ms median, 17.8 / 17.0 base FPS at 3,000–3,999 / 4,000–4,999 draws, 0 errors, 0 device removals. Details: [audit 013](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_013_BETA9_SOURCE.md).
