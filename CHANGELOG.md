@@ -1,6 +1,8 @@
 # Changelog
 
-## Beta.8.1 AMD — 2026-11-29 (source candidate)
+## Beta.8.1 AMD — 2026-11-29 (released as v0.2.0-beta.8.1, source 55a367e)
+
+- Record beta.8.1 gameplay in audit 012 (no forest flicker seen, 0 null raw twins, save-and-restart verified); add beta.8.1 release notes; correct two native `indirect` test expectations to the default budget rule and add them to required validation.
 
 - Release build with fat LTO and one codegen unit.
 - Skip gathering ahead ranges when the submission's asking stands; read the ambient specular alpha switch once.
