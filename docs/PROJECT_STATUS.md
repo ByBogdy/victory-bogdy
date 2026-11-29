@@ -1,5 +1,11 @@
 # Project status
 
+## Beta.11 AMD released — 2026-11-29
+
+[v0.2.0-beta.11](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.11): signed source `4dd0c9f54aae9d1bdcb2aab30466b1687dd44ff0`, executable SHA-256 `d917f07b7e126feddc351dec4d0b629ca343f0cca0592058ce725257536605fd`, ZIP SHA-256 `831f663f8ebfa477651e202cf843d5b7fcf1fce1e666f49423815afe67b3c0ac`; all assets verified against the server's digests.
+
+Beta.11 fixes texture correctness (slots counted as uploaded without their near levels, blanked neighbours, BC7/packed RGB footprints, BCPack lanes, out-of-memory drops) and shader sampling (no-mip LOD, anisotropic point mips, a16/g16, d16, cube queries). Confirmation session: 18.5 base FPS at 3,000–3,999 draws, 16.6 at 4,000–4,999, 0 errors, no black surfaces reported. Next: beta.12 — steadier cutscenes (target 30 FPS), more FPS, less CPU, the sky. Audit: [015](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_015_BETA11_SOURCE.md).
+
 ## Beta.10 AMD released — 2026-11-29
 
 [v0.2.0-beta.10](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.10): signed source `508e461c15d74f084e1cc87fe0cd3adeeb854db3`, executable SHA-256 `268ead94b103b4294371f30b14d8642e3f43e5e7fb3871373198c7d9fb80c12c`, ZIP SHA-256 `fae7c755db1716849d71c60d094f3155a46d10592857e2c45f9d3daa6f44ff69`; all assets verified against the server's digests.
