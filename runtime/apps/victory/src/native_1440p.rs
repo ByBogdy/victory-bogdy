@@ -255,6 +255,7 @@ mod tests {
         for native in [false, true] {
             for mode in [
                 Mode::Dlaa,
+                Mode::UltraQuality,
                 Mode::Quality,
                 Mode::Balanced,
                 Mode::Performance,

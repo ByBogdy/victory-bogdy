@@ -64,6 +64,10 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// A pixel program of the title's full-screen blur (menus over the scene:
+    /// the weapon wheel), [`crate::streamline::fsr::is_screen_blur`].
+    #[cfg(windows)]
+    pub(crate) blur: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -119,6 +123,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute")
                     .then(|| crate::ambient::role(bytes))
                     .flatten(),
+                // From trustno1-coder/VIctory-NVIDIA PR #2746 (4d32a155): the menu blur, by name.
+                #[cfg(windows)]
+                blur: stage == "pixel" && crate::streamline::fsr::is_screen_blur(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -341,8 +348,9 @@ pub(crate) fn builder_rests(why: &'static str) {
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    // (`VICTORY_BVH_BUILDER=1`, or `VICTORY_RT_NATIVE=1`, which asks for it;
+    // From BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc.)
+    if !crate::memory::builder_asked() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());

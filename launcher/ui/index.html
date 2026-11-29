@@ -61,6 +61,7 @@
             <select id="play-picture">
               <option value="1080p-to-1440p" data-i18n="pic.1440">1440p (escena 1080p) · recomendado</option>
               <option value="native-1440p" data-i18n="pic.native">1440p nativo</option>
+              <option value="1080p-fsr" data-i18n="pic.1080fsr">1440p (escena 1080p) + AMD FSR (+FG)</option>
               <option value="series-s-fsr" data-i18n="pic.fsr">Series S + AMD FSR</option>
               <option value="series-s" data-i18n="pic.s">Series S sin FSR</option>
               <option value="series-x" data-i18n="pic.x">Series X (por defecto del juego)</option>
@@ -137,6 +138,10 @@
               <button class="ghost" id="btn-reset" data-i18n="reset">Recomendado</button>
             </div>
             <p class="muted small" data-i18n="settings.note">Son los mismos ajustes que el menú F1 dentro del juego.</p>
+            <label class="switch" style="margin-top:14px"><input type="checkbox" id="ray-tracing"><span></span><b data-i18n="s.rt">Ray tracing (experimental)</b></label>
+            <p class="muted small" data-i18n="settings.rtnote">Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.</p>
+            <p class="muted small" id="rt-wins" data-i18n="settings.rtwins" hidden>El ray tracing está activado: el modo de prueba no se usa.</p>
+            <p class="muted small" id="rt-missing" data-i18n="settings.rtmissing" hidden>La versión elegida no tiene ray tracing: arranca sin él.</p>
             <div class="field" style="margin-top:14px"><label data-i18n="settings.exp">Modo de prueba (avanzado)</label>
               <select id="experiment"><option value="" data-i18n="exp.none">Ninguno (recomendado)</option></select></div>
             <p class="muted small" data-i18n="settings.expnote">Activa un conjunto de opciones de la versión elegida para comparar rendimiento. Déjalo en «Ninguno» para jugar normal.</p>

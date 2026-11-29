@@ -787,6 +787,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         let j = journal();
         return Some((next_asking(), of(&j)));
     }
+    // From trustno1-coder/VIctory-NVIDIA #2745 (b36fff9e): asked unguarded,
+    // view memory read-only by our hand keeps no written pages: the kernel
+    // refuses the asking, and the answer is `None` without it. Textures in
+    // view memory ask so before asking guarded (361 refused askings a frame
+    // upstream). `VICTORY_UNGUARDED_VIEW_SKIP=0`: asked as before.
+    if !guarded && light() && unguarded_view_skip() && PROTECTED.any(first, last) {
+        return None;
+    }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
@@ -845,6 +853,139 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
+}
+
+/// Whether [`writes`] answers an unguarded asking about guarded view memory
+/// without the kernel (`VICTORY_UNGUARDED_VIEW_SKIP=0`: it asks, and is
+/// refused, as before). The same answer either way: such memory is not
+/// write-watched.
+fn unguarded_view_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNGUARDED_VIEW_SKIP").is_none_or(|v| v != "0"))
+}
+
+/// Whether a fault on a block another thread is opening waits with
+/// [`wait_open_done`] (`VICTORY_OPEN_WAIT_FAST=1`; off by default: the
+/// clock-read spin of 100 us, as before).
+fn open_wait_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPEN_WAIT_FAST").is_some_and(|v| v == "1"))
+}
+
+/// How [`wait_open_done`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenWait {
+    /// The opening thread's change of protection is done.
+    Done,
+    /// The block is no longer being opened, and not marked done.
+    Cleared,
+    /// Still opening after the longest wait.
+    TimedOut,
+}
+
+/// Rounds of 64 pauses before the clock is first read.
+const OPEN_FAST_SPINS: usize = 8;
+/// The longest wait, in microseconds.
+const OPEN_LONGEST_US: u128 = 2_000;
+
+/// Waits for another thread's opening of a block (`OPENING`, then
+/// `OPEN_DONE`): a short spin with no clock read, then the processor given
+/// up between looks for up to [`OPEN_LONGEST_US`]. (From
+/// trustno1-coder/VIctory-NVIDIA #2814, 789d1ed0.)
+fn wait_open_done(is_opening: impl FnMut() -> bool, is_done: impl FnMut() -> bool) -> OpenWait {
+    wait_open_done_with(OPEN_FAST_SPINS, OPEN_LONGEST_US, is_opening, is_done)
+}
+
+fn wait_open_done_with(
+    fast_spins: usize,
+    longest_us: u128,
+    mut is_opening: impl FnMut() -> bool,
+    mut is_done: impl FnMut() -> bool,
+) -> OpenWait {
+    if !is_opening() {
+        return OpenWait::Cleared;
+    }
+    if is_done() {
+        return OpenWait::Done;
+    }
+    for _ in 0..fast_spins {
+        for _ in 0..64 {
+            std::hint::spin_loop();
+        }
+        if !is_opening() {
+            return OpenWait::Cleared;
+        }
+        if is_done() {
+            return OpenWait::Done;
+        }
+    }
+    let began = std::time::Instant::now();
+    loop {
+        if !is_opening() {
+            return OpenWait::Cleared;
+        }
+        if is_done() {
+            return OpenWait::Done;
+        }
+        if began.elapsed().as_micros() >= longest_us {
+            return OpenWait::TimedOut;
+        }
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(test)]
+mod open_wait_tests {
+    use super::{OpenWait, wait_open_done_with};
+
+    #[test]
+    fn wait_open_done_covers_immediate_fast_spin_yield_cleared_and_timeout() {
+        assert_eq!(
+            wait_open_done_with(8, 1_000, || false, || true),
+            OpenWait::Cleared
+        );
+        assert_eq!(
+            wait_open_done_with(8, 1_000, || true, || true),
+            OpenWait::Done
+        );
+        let mut checks = 0usize;
+        let res = wait_open_done_with(
+            8,
+            1_000,
+            || true,
+            || {
+                checks += 1;
+                checks >= 4
+            },
+        );
+        assert_eq!(res, OpenWait::Done);
+        let mut polls = 0usize;
+        let res = wait_open_done_with(
+            2,
+            10_000,
+            || true,
+            || {
+                polls += 1;
+                polls >= 6
+            },
+        );
+        assert_eq!(res, OpenWait::Done);
+        let mut open_polls = 0usize;
+        let res = wait_open_done_with(
+            2,
+            10_000,
+            || {
+                open_polls += 1;
+                open_polls < 5
+            },
+            || false,
+        );
+        assert_eq!(res, OpenWait::Cleared);
+        assert_eq!(
+            wait_open_done_with(1, 500, || true, || false),
+            OpenWait::TimedOut
+        );
+    }
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -3538,7 +3679,32 @@ pub(crate) fn install() {
                 // after the first 100 microseconds.
                 const LONGEST: u128 = 2_000;
                 const MOST: u32 = 8;
-                while OPENING.any(block, block + 1) {
+                // From trustno1-coder/VIctory-NVIDIA #2814 (789d1ed0): a
+                // short spin with no clock read (8 x 64 pauses), then the
+                // processor given up between looks for up to 2 ms
+                // (`VICTORY_OPEN_WAIT_FAST=1`; off: as below).
+                if open_wait_fast() {
+                    if matches!(
+                        wait_open_done(
+                            || OPENING.any(block, block + 1),
+                            || OPEN_DONE.any(block, block + 1),
+                        ),
+                        OpenWait::Done
+                    ) && ours.is_none()
+                        && again(at, MOST)
+                    {
+                        #[cfg(feature = "diagnostics")]
+                        crate::faultbook::note(
+                            crate::faultbook::What::Open,
+                            block,
+                            began.elapsed().as_nanos() as usize,
+                            0,
+                        );
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                }
+                // (The fast wait looked already: the loop below is skipped.)
+                while !open_wait_fast() && OPENING.any(block, block + 1) {
                     if OPEN_DONE.any(block, block + 1) {
                         if ours.is_none() && again(at, MOST) {
                             #[cfg(feature = "diagnostics")]
@@ -4329,6 +4495,56 @@ mod tests {
             unsafe { (at as *mut u8).write_volatile(1) };
         }
         assert_eq!(refresh(), [early / PAGE, late / PAGE]);
+    }
+
+    /// Guarded view memory asked about unguarded is not write-watched: the
+    /// answer is `None` (the kernel is not asked); asked guarded, it is
+    /// answered as before. (From trustno1-coder/VIctory-NVIDIA #2745.)
+    #[test]
+    fn guarded_view_memory_asked_unguarded_asks_no_kernel() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            UnmapViewOfFile,
+        };
+        const SIZE: usize = 2 * BLOCK;
+        struct View(MEMORY_MAPPED_VIEW_ADDRESS);
+        impl Drop for View {
+            fn drop(&mut self) {
+                title_memory_unmapping(self.0.Value as usize, SIZE);
+                // SAFETY: our view is still mapped.
+                unsafe { UnmapViewOfFile(self.0) };
+            }
+        }
+        // SAFETY: a new committed pagefile section; the view keeps it after
+        // the handle closes.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+            assert!(!view.Value.is_null());
+            View(view)
+        };
+        let start = view.0.Value as usize;
+        // Taken once: its blocks are read-only by our hand from here on.
+        assert!(writes(start, start + SIZE, true).is_some());
+        assert!(guarded(start, start + SIZE));
+        assert!(
+            writes(start, start + SIZE, false).is_none(),
+            "not write-watched"
+        );
+        assert!(
+            writes(start, start + SIZE, true).is_some(),
+            "guarded, as before"
+        );
+        drop(view);
     }
 
     /// A range of view memory whose first block is not mapped is a view

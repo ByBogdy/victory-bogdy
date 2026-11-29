@@ -1862,6 +1862,7 @@ impl State {
         &self,
         list: &HostList,
         t: &crate::pipeline::Translated,
+        hash: &str,
         compute: bool,
         use_: crate::memory::Use,
     ) -> Option<crate::memory::Ready> {
@@ -1896,8 +1897,55 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
+        // From BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc: the builder's
+        // LoadInstances names its instance descriptions in its root
+        // constants (`memory::Instances`); ReloadTriangles (its structure and
+        // geometry descriptions: root views 4 and 5) and LoadTriangles (its
+        // vertex and index buffers: root views 5 and 6) their geometry
+        // (`memory::known`, `VICTORY_BVH_AHEAD`). Nothing changes while the
+        // switches that read them are off.
+        let instances = (hash == crate::memory::LOAD_INSTANCES)
+            .then(|| {
+                t.used
+                    .iter()
+                    .filter(|u| u.root == RootType::Constants)
+                    .find_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
+                        Some(Root::Constants(values)) => {
+                            crate::memory::Instances::from_constants(values)
+                        }
+                        _ => None,
+                    })
+            })
+            .flatten();
+        let view = |slot: usize| match self.roots_ref(compute).get(slot) {
+            Some(&Root::View(address)) => Some(address),
+            _ => None,
+        };
+        let inputs = if hash == crate::memory::RELOAD_TRIANGLES {
+            view(4)
+                .zip(view(5))
+                .map(|(structure, descriptions)| crate::memory::Inputs::Reload {
+                    structure,
+                    descriptions,
+                })
+        } else if hash == crate::memory::LOAD_TRIANGLES {
+            // (Its root constants are slot 8's: 6, 7, 8 and 12 of them.)
+            let words = match self.roots_ref(compute).get(8) {
+                Some(Root::Constants(values)) => {
+                    [6, 7, 8, 12].map(|k| values.get(k).copied().unwrap_or(0))
+                }
+                _ => [0; 4],
+            };
+            view(5).map(|vertices| crate::memory::Inputs::Load {
+                vertices,
+                indices: view(6).unwrap_or(0),
+                words,
+            })
+        } else {
+            None
+        };
         crate::memory::ready(
-            list, heap, &addresses, &written, &constants, use_, t.threads,
+            list, heap, &addresses, &written, &constants, use_, t.threads, instances, inputs,
         )
     }
 
@@ -2029,6 +2077,15 @@ impl State {
         if !compute && sky_samplers() {
             self.sampler_census(p);
         }
+        // From trustno1-coder/VIctory-NVIDIA PR #2746 (4d32a155): the title's
+        // full-screen blur behind a menu is drawn; FSR 3 frame generation is
+        // told (only while its swap chain is ours).
+        if !compute
+            && crate::streamline::fsr::live_swap_chain()
+            && p.stages.iter().any(|s| s.shader.blur)
+        {
+            crate::streamline::fsr::note_screen_blur();
+        }
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
@@ -2145,7 +2202,8 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
+                let Some(ready) = self.memory_ready(list, &t, &stage.shader.hash, compute, use_)
+                else {
                     once!(
                         "a shader that reads title memory by address without a view heap to hold its views: the draw is dropped"
                     );
@@ -2367,6 +2425,9 @@ impl State {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
                 return None;
             }
+            // From crossducking/RAZDA4A-XEN d0bbec96: a root view writes the
+            // copy too (`VICTORY_SAFE_DIFF_SEND`).
+            s.note_uav_view();
             Some(s)
         };
         let pipeline = self.pipeline;
@@ -4210,6 +4271,10 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        // (`VICTORY_BVH_ORDER=1`; from BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc.)
+        if crate::pipeline::is_builder(self.pipeline as This) {
+            crate::memory::order_after(list);
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -6188,6 +6253,10 @@ impl State {
                 };
                 if kind == MESH {
                     self.mesh_scissor(list, false);
+                }
+                // (`VICTORY_BVH_ORDER=1`; from BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc.)
+                if kind == DISPATCH && crate::pipeline::is_builder(self.pipeline as This) {
+                    crate::memory::order_after(list);
                 }
                 let mut run = list.indirect_run();
                 match run.as_mut() {

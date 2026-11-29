@@ -274,6 +274,9 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    xma.enabled = (0..(counts[4] as usize).div_ceil(64))
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
+        .collect();
     S_OK
 }
 
@@ -311,6 +314,14 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // voice); keep decoder state there if a title's seams turn out audible.
 
 use victory_formats::xma;
+
+/// `VICTORY_XMA_FAST=1` (off by default): the decoding pass goes by the
+/// enabled voices' bits ([`Xma::enabled`]), as the decoder's quicker code
+/// reading does in `victory_formats::xma`.
+fn xma_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_FAST").is_some_and(|v| v == "1"))
+}
 
 const ENABLE_XMA: u32 = 5;
 const ENABLE_XMAS: u32 = 6;
@@ -357,12 +368,18 @@ struct Xma {
     /// so a command for one voice never waits for others to decode (the
     /// title sends them from its time-critical mixer thread).
     voices: Vec<Mutex<Option<Voice>>>,
+    /// Of the voices, those enabled, a bit each: with `VICTORY_XMA_FAST=1`
+    /// the decoding pass looks at those alone, and not at a voice whose
+    /// output has no room, without taking every voice's lock. (From
+    /// crossducking/RAZDA4A-XEN 6dcc3202.)
+    enabled: Vec<std::sync::atomic::AtomicU64>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         voices: Vec::new(),
+        enabled: Vec::new(),
     };
 }
 
@@ -439,6 +456,9 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        if let Some(word) = self.enabled.get(index as usize >> 6) {
+            word.fetch_or(1u64 << (index & 63), std::sync::atomic::Ordering::Release);
+        }
         drop(slot);
         wake_decoder();
     }
@@ -447,9 +467,17 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
-        let Some(voice) = lock(&self.voices[index as usize]).take() else {
+        let mut slot = lock(&self.voices[index as usize]);
+        let Some(voice) = slot.take() else {
             return;
         };
+        if let Some(word) = self.enabled.get(index as usize >> 6) {
+            word.fetch_and(
+                !(1u64 << (index & 63)),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+        drop(slot);
         let t = &voice.trace;
         tracing::debug!(
             index,
@@ -496,6 +524,31 @@ impl Xma {
     fn pump(&self) {
         let start = Instant::now();
         let mut active = 0;
+        if xma_fast() {
+            for (w, word) in self.enabled.iter().enumerate() {
+                let mut bits = word.load(std::sync::atomic::Ordering::Acquire);
+                while bits != 0 {
+                    let index = w as u32 * 64 + bits.trailing_zeros();
+                    bits &= bits - 1;
+                    let Some(context) = self.context(index) else {
+                        continue;
+                    };
+                    // No room in its output: `pump` would do nothing.
+                    if context.field(1, 31, 1) == 0 {
+                        continue;
+                    }
+                    if let Some(voice) = &mut *lock(&self.voices[index as usize]) {
+                        pump(context, voice);
+                        active += 1;
+                    }
+                }
+            }
+            let took = start.elapsed();
+            if took.as_millis() >= 4 {
+                tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            }
+            return;
+        }
         for index in 0..self.voices.len() as u32 {
             if let (Some(context), Some(voice)) = (
                 self.context(index),

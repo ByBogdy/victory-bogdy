@@ -19,7 +19,7 @@ const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The F1 menu's keys and values, exactly as `scripts/PLAY_AMD.ps1` accepts them.
 const MENU_ALLOWED: &[(&str, &[&str])] = &[
-    ("VICTORY_MENU_PICTURE", &["series-s-fsr", "series-s", "1080p-to-1440p", "native-1440p", "series-x"]),
+    ("VICTORY_MENU_PICTURE", &["series-s-fsr", "series-s", "1080p-to-1440p", "native-1440p", "series-x", "1080p-fsr"]),
     ("VICTORY_MENU_FSR_QUALITY", &["quality", "balanced", "performance"]),
     ("VICTORY_MENU_FRAMEGEN", &["0", "2"]),
     ("VICTORY_FPS_LINE", &["0", "1"]),
@@ -76,6 +76,60 @@ pub struct Config {
     /// A named comparison set of the version's own launcher script
     /// (`-Experiment`); empty: none.
     experiment: String,
+    /// Ray tracing (experimental, off by default): the version's `rt-lite`
+    /// set, over the test mode above.
+    ray_tracing: bool,
+    /// Ray tracing starts prepared so far, by version (kept by the launcher,
+    /// not by the settings page).
+    rt_prepared: BTreeMap<String, u32>,
+}
+
+/// The comparison set the ray tracing option starts.
+const RT_SET: &str = "rt-lite";
+/// Ray tracing starts that prepare first, whatever "skip preparation" says:
+/// the first prepares the set's shaders, the second the ray tracing
+/// pipelines the first run recorded (a run without the set never makes them).
+const RT_PREPARED_STARTS: u32 = 2;
+
+/// The release script's arguments for a picture of the F1 menu (or the launcher).
+fn picture_args(picture: &str, script_text: &str) -> Vec<String> {
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    match picture {
+        // The 1080p scene upscaled to 1440p by AMD FSR (frame generation as saved: VICTORY_MENU_FRAMEGEN).
+        "1080p-fsr" if script_text.contains("'1080p-fsr'") => {
+            v(&["-Console", "series-x", "-Picture", "1080p-fsr", "-FsrFrameGeneration", "-FrameGenerationStartOff"])
+        }
+        // An older script: the Series X default.
+        "1080p-fsr" => v(&["-Console", "series-x"]),
+        "1080p-to-1440p" | "native-1440p" if script_text.contains("'1080p-to-1440p'") => {
+            v(&["-Console", "series-x", "-Picture", picture])
+        }
+        "series-x" | "1080p-to-1440p" | "native-1440p" => v(&["-Console", "series-x"]),
+        "series-s" => v(&["-Console", "series-s"]),
+        _ => v(&["-Console", "series-s", "-FsrFrameGeneration", "-FrameGenerationStartOff"]),
+    }
+}
+
+/// What a start adds after its picture: preparation and comparison set.
+/// Returns the arguments and whether it is a ray tracing start that prepares.
+fn mode_args(config: &Config, tag: &str, script_text: &str) -> (Vec<String>, bool) {
+    let sets = experiments_of(script_text);
+    let rt = config.ray_tracing && sets.iter().any(|s| s == RT_SET);
+    // A script that prepares with the start's own set (PLAY_AMD.ps1 -> PREPARE_AMD.ps1 -RuntimeSwitches).
+    let prepares_set = script_text.contains("RuntimeSwitches");
+    let rt_prepare = rt && prepares_set && config.rt_prepared.get(tag).copied().unwrap_or(0) < RT_PREPARED_STARTS;
+    let mut args = Vec::new();
+    if config.skip_preparation && !rt_prepare {
+        args.push("-SkipPreparation".to_string());
+    }
+    if rt {
+        // Ray tracing wins over the test mode.
+        args.extend(["-Experiment".to_string(), RT_SET.to_string()]);
+    } else if !config.experiment.is_empty() && sets.contains(&config.experiment) {
+        // Only a set this version's own script names: anything else is dropped.
+        args.extend(["-Experiment".to_string(), config.experiment.clone()]);
+    }
+    (args, rt_prepare)
 }
 
 /// The `-Experiment` names a version's `scripts/PLAY_AMD.ps1` accepts (its
@@ -232,6 +286,8 @@ fn save_config(config: Config) -> Result<State, String> {
     }
     c.texture_room = c.texture_room.clamp(50, 97);
     c.texture_reserve_mb = c.texture_reserve_mb.min(8192);
+    // The launcher's own count, never the page's copy.
+    c.rt_prepared = read_config().rt_prepared;
     write_atomic(&config_file()?, serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?.as_bytes())?;
     Ok(get_state())
 }
@@ -472,8 +528,9 @@ fn uninstall_release(tag: String) -> Result<State, String> {
     Ok(get_state())
 }
 
+/// Starts the version; `true` when it is a ray tracing start that prepares first.
 #[tauri::command]
-fn play(tag: String) -> Result<(), String> {
+fn play(tag: String) -> Result<bool, String> {
     use std::os::windows::process::CommandExt;
     if !valid_tag(&tag) {
         return Err("invalid version".into());
@@ -509,26 +566,9 @@ fn play(tag: String) -> Result<(), String> {
         config.texture_reserve_mb.min(8192).to_string(),
         "-NoConsole".into(),
     ];
-    match picture.as_str() {
-        "1080p-to-1440p" | "native-1440p" if script_text.contains("'1080p-to-1440p'") => {
-            args.extend(["-Console".into(), "series-x".into(), "-Picture".into(), picture.clone()]);
-        }
-        "series-x" | "1080p-to-1440p" | "native-1440p" => args.extend(["-Console".into(), "series-x".into()]),
-        "series-s" => args.extend(["-Console".into(), "series-s".into()]),
-        _ => args.extend([
-            "-Console".into(),
-            "series-s".into(),
-            "-FsrFrameGeneration".into(),
-            "-FrameGenerationStartOff".into(),
-        ]),
-    }
-    if config.skip_preparation {
-        args.push("-SkipPreparation".into());
-    }
-    // Only a set this version's own script names: anything else is dropped.
-    if !config.experiment.is_empty() && experiments_of(&script_text).contains(&config.experiment) {
-        args.extend(["-Experiment".into(), config.experiment.clone()]);
-    }
+    args.extend(picture_args(&picture, &script_text));
+    let (mode, rt_prepare) = mode_args(&config, &tag, &script_text);
+    args.extend(mode);
     let mut cmd = std::process::Command::new(shell);
     cmd.args(&args).current_dir(&dir).env("NoDefaultCurrentDirectoryInExePath", "1");
     if let Some(t) = tables_path(&config) {
@@ -537,7 +577,12 @@ fn play(tag: String) -> Result<(), String> {
     // A console of its own, as the release's .cmd launchers have: what the start says stays readable.
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
     cmd.creation_flags(CREATE_NEW_CONSOLE).spawn().map_err(|e| e.to_string())?;
-    Ok(())
+    if rt_prepare {
+        let mut c = read_config();
+        *c.rt_prepared.entry(tag).or_insert(0) += 1;
+        write_atomic(&config_file()?, serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?.as_bytes())?;
+    }
+    Ok(rt_prepare)
 }
 
 #[tauri::command]
@@ -685,6 +730,46 @@ mod tests {
         assert!(sets.contains(&"fewer-threads".to_string()), "{sets:?}");
         assert!(!sets.contains(&"none".to_string()));
         assert!(experiments_of("param([string]$GameDirectory)").is_empty());
+    }
+
+    #[test]
+    fn pictures_map_to_the_script_arguments() {
+        let script = include_str!("../../../scripts/PLAY_AMD.ps1");
+        assert_eq!(
+            picture_args("1080p-fsr", script),
+            ["-Console", "series-x", "-Picture", "1080p-fsr", "-FsrFrameGeneration", "-FrameGenerationStartOff"]
+        );
+        // A script without the picture: the Series X default, never an argument it would refuse.
+        let old = "[ValidateSet('default','1080p-to-1440p','native-1440p')][string]$Picture='default'";
+        assert_eq!(picture_args("1080p-fsr", old), ["-Console", "series-x"]);
+        assert_eq!(picture_args("1080p-to-1440p", script), ["-Console", "series-x", "-Picture", "1080p-to-1440p"]);
+        assert_eq!(picture_args("series-s-fsr", script), ["-Console", "series-s", "-FsrFrameGeneration", "-FrameGenerationStartOff"]);
+        assert_eq!(picture_args("series-s", script), ["-Console", "series-s"]);
+    }
+
+    #[test]
+    fn ray_tracing_wins_and_prepares_its_first_starts() {
+        let script = include_str!("../../../scripts/PLAY_AMD.ps1");
+        assert!(experiments_of(script).contains(&RT_SET.to_string()));
+        let tag = "v0.2.0-beta.12";
+        let mut c = Config { skip_preparation: true, experiment: "cap-20".into(), ..Default::default() };
+        // Off: the test mode and the saved preparation choice, as before.
+        assert_eq!(mode_args(&c, tag, script), (vec!["-SkipPreparation".to_string(), "-Experiment".into(), "cap-20".into()], false));
+        // On: rt-lite over the test mode, prepared on its first two starts of a version.
+        c.ray_tracing = true;
+        assert_eq!(mode_args(&c, tag, script), (vec!["-Experiment".to_string(), RT_SET.into()], true));
+        c.rt_prepared.insert(tag.into(), 1);
+        assert!(mode_args(&c, tag, script).1);
+        c.rt_prepared.insert(tag.into(), RT_PREPARED_STARTS);
+        assert_eq!(mode_args(&c, tag, script), (vec!["-SkipPreparation".to_string(), "-Experiment".into(), RT_SET.into()], false));
+        // Another version prepares again.
+        assert!(mode_args(&c, "v0.2.0-beta.13", script).1);
+        // Without "skip preparation" every start prepares anyway.
+        c.skip_preparation = false;
+        assert_eq!(mode_args(&c, tag, script).0, ["-Experiment", RT_SET]);
+        // A version without the set: no ray tracing, the test mode instead.
+        let old = "[ValidateSet('none','cap-20')][string]$Experiment='none'";
+        assert_eq!(mode_args(&c, "v0.2.0-beta.11", old), (vec!["-Experiment".to_string(), "cap-20".into()], false));
     }
 
     #[test]

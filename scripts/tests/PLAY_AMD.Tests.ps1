@@ -17,6 +17,19 @@ try {
     @'
 param([string]$Verb,[string]$Image)
 if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'fail.marker')) { exit 7 }
+# The preparation (PREPARE_AMD.ps1 'preload'): what it was asked and with which switches, apart from the run.
+if($Verb -eq 'preload') {
+    [ordered]@{
+        Verb=$Verb
+        SeamLoads=[Environment]::GetEnvironmentVariable('VICTORY_SEAM_LOADS','Process')
+        EarlyDepth=[Environment]::GetEnvironmentVariable('VICTORY_EARLY_DEPTH','Process')
+        RtNative=[Environment]::GetEnvironmentVariable('VICTORY_RT_NATIVE','Process')
+        BvhHeld=[Environment]::GetEnvironmentVariable('VICTORY_BVH_HELD_MB','Process')
+        Sentinel=[Environment]::GetEnvironmentVariable('VICTORY_TEST_SENTINEL','Process')
+        Arguments=@($args)
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'prepared.json')
+    exit 0
+}
 if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'flood.marker')) {
     [Console]::Out.Write(('o'*131072))
     [Console]::Error.Write(('e'*131072))
@@ -161,6 +174,15 @@ exit 0
     $rejected=$false
     try{& $launcher -Executable $runtime -GameDirectory $scratch -SkipPreparation -Console series-x -Picture 1080p-to-1440p -FsrUpscale -FidelityFxDirectory $sdk}catch{$rejected=$_.Exception.Message -like '*PC FSR switches off*'}
     Assert $rejected 'A 1440p picture was accepted together with PC FSR.'
+    # 1080p-fsr: the 1080p scene upscaled to the 1440p output by PC FSR at its own 1.33x scale.
+    & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'picture-fsr') -SkipPreparation -Console series-x -Picture 1080p-fsr -FidelityFxDirectory $sdk
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    $qualityAt=[Array]::IndexOf(@($observed.Arguments),'--fsr-quality')
+    Assert ('series-x' -in $observed.Arguments -and '--fsr-upscale' -in $observed.Arguments -and '--fsr-framegen' -notin $observed.Arguments -and $qualityAt -ge 0 -and $observed.Arguments[$qualityAt+1] -eq 'ultra-quality' -and $observed.Render1080p -eq '1' -and !$observed.Native1440p -and $observed.MenuPicture -eq '1080p-fsr') '1080p-fsr did not start Series X with PC FSR at ultra-quality and the 1440p output.'
+    Assert (!$env:VICTORY_RENDER_1080P) 'The 1080p-fsr picture switch leaked into the caller environment.'
+    $rejected=$false
+    try{& $launcher -Executable $runtime -GameDirectory $scratch -SkipPreparation -Console series-s -Picture 1080p-fsr -FidelityFxDirectory $sdk}catch{$rejected=$_.Exception.Message -like '*needs -Console series-x*'}
+    Assert $rejected '1080p-fsr was accepted with the Series S profile.'
     # F1 menu: its saved file applies over this launcher's choices, allowed keys and values only.
     $menuFile=Join-Path $scratch 'amd-settings.txt'
     [IO.File]::WriteAllLines($menuFile,@('# saved by the menu','VICTORY_MENU_PICTURE=1080p-to-1440p','VICTORY_PANEL=1','VICTORY_FPS_LINE=maybe','VICTORY_EVIL=1','VICTORY_DISCORD_PRESENCE='))
@@ -180,6 +202,15 @@ exit 0
     & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'menu-nosdk') -SkipPreparation -SettingsFile $menuFile -FidelityFxDirectory (Join-Path $scratch 'no-sdk') 3>$null
     $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
     Assert ('series-s' -in $observed.Arguments -and '--fsr-framegen' -notin $observed.Arguments -and '--fsr-upscale' -notin $observed.Arguments) 'A menu-only FSR choice without the AMD PC SDK did not fall back to Series S without PC FSR.'
+    # The menu's 1080p-fsr with 2X frame generation saved: FG starts on, whatever FSR quality was saved.
+    [IO.File]::WriteAllLines($menuFile,@('VICTORY_MENU_PICTURE=1080p-fsr','VICTORY_MENU_FRAMEGEN=2','VICTORY_MENU_FSR_QUALITY=performance'))
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'menu-1080fsr') -SkipPreparation -SettingsFile $menuFile -FidelityFxDirectory $sdk
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ('series-x' -in $observed.Arguments -and '--fsr-framegen' -in $observed.Arguments -and '--framegen-start-off' -notin $observed.Arguments -and 'ultra-quality' -in $observed.Arguments -and 'performance' -notin $observed.Arguments -and $observed.Render1080p -eq '1' -and $observed.MenuPicture -eq '1080p-fsr' -and $observed.MenuFramegen -eq '2') 'The menu''s 1080p-fsr with 2X frame generation was not started as saved.'
+    # Without the AMD PC SDK the menu's 1080p-fsr falls back to the title's own 1080p-to-1440p.
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'menu-1080fsr-nosdk') -SkipPreparation -SettingsFile $menuFile -FidelityFxDirectory (Join-Path $scratch 'no-sdk') 3>$null
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ('series-x' -in $observed.Arguments -and '--fsr-framegen' -notin $observed.Arguments -and '--fsr-upscale' -notin $observed.Arguments -and $observed.Render1080p -eq '1' -and $observed.MenuPicture -eq '1080p-to-1440p') 'A menu-only 1080p-fsr without the AMD PC SDK did not fall back to the title''s 1080p-to-1440p.'
     # A plain start shows its own picture (Series S without PC FSR), the FPS line on and the panel off.
     & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'menu-plain') -SkipPreparation -SettingsFile $noSettings
     $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
@@ -233,8 +264,48 @@ exit 0
         Assert ($observed.ThinThreads -eq '6' -and !$observed.RoSkip -and !$observed.CardAwake) '-Experiment fewer-threads did not reach the runtime alone.'
         $failed=$false; try { & $launcherScript -Executable $runtime -GameDirectory $scratch -SkipPreparation -SettingsFile $noSettings -Experiment 'VICTORY_EVIL' } catch { $failed=$true }
         Assert $failed 'An unknown comparison set was accepted.'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'exp-thin4') -SkipPreparation -SettingsFile $noSettings -Experiment pool-thin4
+        $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert ($observed.ThinThreads -eq '4' -and !$observed.RoSkip -and !$observed.CardAwake) '-Experiment pool-thin4 did not reach the runtime alone.'
+        # Every named set (but none) has its own switches: a name without them would compare nothing.
+        $ast=[Management.Automation.Language.Parser]::ParseFile($launcherScript,[ref]$null,[ref]$null)
+        $names=@($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Experiment' } | ForEach-Object { $_.Attributes } | Where-Object { $_.TypeName.Name -eq 'ValidateSet' } | ForEach-Object { $_.PositionalArguments.Value })
+        $definition=$ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-ExperimentSwitches' },$true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+        $empty=@($names | Where-Object { $_ -ne 'none' -and (Get-ExperimentSwitches $_).Count -eq 0 })
+        Assert ($names.Count -gt 30 -and (Get-ExperimentSwitches 'none').Count -eq 0 -and $empty.Count -eq 0) ('A comparison set has no switches: ' + ($empty -join ', '))
     } finally { $env:VICTORY_PLACED_ORDER=$null }
-    Write-Output 'LAUNCHER_TESTS: 31 cases passed; synthetic runtime only, no title or DLL execution.'
+    # Preparation before the run takes the start's comparison set: 'rt' changes the shader cache key and
+    # the ray tracing sets record pipelines a run without them never makes (the black first RT start).
+    [IO.File]::WriteAllText((Join-Path $scratch 'shaders.rpf'),'Synthetic fixture; never read.')
+    $prepared=Join-Path $scratch 'prepared.json'
+    $env:VICTORY_SEAM_LOADS='inherited'
+    try {
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-rt') -SettingsFile $noSettings -Experiment rt | Out-Null
+        $prep=Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json
+        $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert ($prep.Verb -eq 'preload' -and $prep.SeamLoads -eq '1' -and $prep.EarlyDepth -eq '0' -and $prep.RtNative -eq '1' -and !$prep.Sentinel -and '--shader-jobs' -in $prep.Arguments -and $observed.Verb -eq 'run') '-Experiment rt was not prepared with its own switches before the run.'
+        Assert ($env:VICTORY_SEAM_LOADS -eq 'inherited' -and !$env:VICTORY_RT_NATIVE -and !$env:VICTORY_EARLY_DEPTH -and $env:VICTORY_TEST_SENTINEL -eq 'keep') 'The preparation switches leaked into, or lost, the caller environment.'
+        Assert (@(Get-ChildItem -LiteralPath (Join-Path $scratch 'prep-rt') -Filter '*-inputs.json').Count -eq 1) 'The preparation record did not go to the start''s own log folder.'
+        Remove-Item -LiteralPath $prepared
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-rtlite') -SettingsFile $noSettings -Experiment rt-lite | Out-Null
+        $prep=Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json
+        Assert ($prep.RtNative -eq '1' -and $prep.BvhHeld -eq '1536' -and !$prep.SeamLoads -and !$prep.EarlyDepth) '-Experiment rt-lite was not prepared with its own switches alone.'
+        Remove-Item -LiteralPath $prepared
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-none') -SettingsFile $noSettings | Out-Null
+        $prep=Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json
+        Assert ($prep.Verb -eq 'preload' -and !$prep.SeamLoads -and !$prep.RtNative -and !$prep.EarlyDepth) 'A start without -Experiment prepared with a switch (or the caller''s own).'
+        Remove-Item -LiteralPath $prepared
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-skip') -SkipPreparation -SettingsFile $noSettings -Experiment rt | Out-Null
+        Assert (!(Test-Path -LiteralPath $prepared)) '-SkipPreparation still prepared.'
+    } finally { $env:VICTORY_SEAM_LOADS=$null }
+    $prepareScript=Join-Path (Split-Path $launcherScript -Parent) 'PREPARE_AMD.ps1'
+    foreach($bad in @(@{VICTORY_HOME='x'},@{PATH='x'},@{VICTORY_RT_NATIVE="1`nVICTORY_EVIL=1"})) {
+        $rejected=$false
+        try { & $prepareScript -Executable $runtime -GameDirectory $scratch -RuntimeSwitches $bad -Diagnostic | Out-Null } catch { $rejected=$_.Exception.Message -like '*not accepted*' }
+        Assert $rejected 'PREPARE_AMD accepted a runtime switch outside the VICTORY_ one-line set.'
+    }
+    Write-Output 'LAUNCHER_TESTS: 42 cases passed; synthetic runtime only, no title or DLL execution.'
 } finally {
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
     $resolved=[IO.Path]::GetFullPath($scratch)

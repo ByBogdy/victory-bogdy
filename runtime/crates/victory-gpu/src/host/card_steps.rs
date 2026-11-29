@@ -371,6 +371,23 @@ enum Does {
     Run,
 }
 
+/// `VICTORY_PLAN_LEAN=1`: [`plan`] looks at less for the same plan (off by
+/// default).
+fn plan_lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PLAN_LEAN_TEST.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLAN_LEAN").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice of [`plan_lean`] on its thread.
+    static PLAN_LEAN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 fn meet(a: (usize, usize), b: (usize, usize)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
@@ -418,7 +435,19 @@ fn plan(
         }
         _ => Ok(()),
     };
+    // From trustno1-coder/VIctory-NVIDIA #2812 (192a15a3, after
+    // readmet3xt-lab/foxhound 6c67166d, PR #36 by Dilim0n): with
+    // `VICTORY_PLAN_LEAN=1` the same plan with less looked at: the taken
+    // steps counted as they are taken, the bytes read kept only where a copy
+    // or a copy at its place can meet them (a fill writes nothing), no
+    // search for more where nothing is written and no copy can be found,
+    // and the ranges behind joined once before each look instead of at
+    // every taken write.
+    let lean = plan_lean();
+    let has_copy = lean && does.iter().any(|d| matches!(d, Does::Copy { .. }));
+    let has_placed = lean && does.iter().any(|d| matches!(d, Does::Placed { .. }));
     let mut taken = vec![false; does.len()];
+    let mut taken_count = 0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
     for (i, d) in does.iter().enumerate() {
@@ -435,21 +464,37 @@ fn plan(
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
-            taken[i] = true;
+            if !taken[i] {
+                taken[i] = true;
+                taken_count += 1;
+            }
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
                 }
-                reads.push(r);
+                if !lean || has_copy || has_placed {
+                    reads.push(r);
+                }
                 writes.push(w);
             }
         }
-        join_ranges(&mut read, reads);
+        if !lean || !reads.is_empty() {
+            join_ranges(&mut read, reads);
+        }
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        let count = if lean {
+            taken_count
+        } else {
+            taken.iter().filter(|t| **t).count()
+        };
+        if count > MOST {
             return Err("too many steps depend on it");
+        }
+        // (Only a copy writes: with none, nothing more can be found.)
+        if lean && written.is_empty() && !has_copy {
+            continue;
         }
         for (i, d) in does.iter().enumerate() {
             // A fill that cannot be taken is looked at below.
@@ -466,7 +511,7 @@ fn plan(
     // A copy at its place in a list comes after what is done in front of all
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
-    for (p, d) in does.iter().enumerate() {
+    for (p, d) in does.iter().enumerate().filter(|_| !lean || has_placed) {
         if let Does::Placed { dst, src, len } = *d
             && (touched(&read, (dst, dst + len))
                 || touched(&written, (dst, dst + len))
@@ -489,14 +534,28 @@ fn plan(
     // What stays on the CPU and reads what an earlier taken copy writes
     // would read it too early.
     let mut behind: Vec<(usize, usize)> = Vec::new();
-    for (i, d) in does.iter().enumerate() {
+    // (`lean`: the taken writes gathered, and joined before the next look;
+    // nothing to look for where nothing taken writes.)
+    let mut pending: Vec<(usize, usize)> = Vec::new();
+    for (i, d) in does
+        .iter()
+        .enumerate()
+        .filter(|_| !lean || !written.is_empty())
+    {
         if taken[i] {
             if let Some((_, w)) = reads_writes(d)
                 && w.0 < w.1
             {
-                join_ranges(&mut behind, [w]);
+                if lean {
+                    pending.push(w);
+                } else {
+                    join_ranges(&mut behind, [w]);
+                }
             }
             continue;
+        }
+        if !pending.is_empty() && matches!(d, Does::Read { .. } | Does::Fill { .. }) {
+            join_ranges(&mut behind, std::mem::take(&mut pending));
         }
         match *d {
             Does::Read { from, to, .. } if touched(&behind, (from, to)) => {
@@ -522,19 +581,18 @@ fn plan(
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> = if writes {
-            Box::new(0..out.len())
-        } else {
-            Box::new(copies.iter().copied())
-        };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+        let mut look = |(j, at): (usize, u32)| {
+            if let Some((jr, jw)) = reads_writes(&does[j])
+                && at >= level
+                && (meet(jw, r) || meet(jw, w) || meet(jr, w))
+            {
                 level = at + 1;
             }
+        };
+        if writes {
+            out.iter().copied().for_each(&mut look);
+        } else {
+            copies.iter().for_each(|&k| look(out[k]));
         }
         if writes {
             copies.push(out.len());
@@ -1362,6 +1420,61 @@ mod tests {
     /// Whatever the steps, done level by level (in a level every read
     /// before every write) they read and leave what they read and leave one
     /// after the other, the CPU's steps ahead of all of them.
+    /// `VICTORY_PLAN_LEAN=1` plans what the plan without it does, with the
+    /// same reason for a refusal and the same step in the way, for random
+    /// steps of every kind, in both stages and both orders.
+    #[test]
+    fn the_lean_plan_is_the_plan() {
+        let mut seed = 777u32;
+        let mut random = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        for round in 0..20_000 {
+            let does: Vec<Does> = (0..1 + random(12))
+                .map(|_| {
+                    let (at, other, len) = (
+                        random(60) as usize,
+                        random(60) as usize,
+                        1 + random(8) as usize,
+                    );
+                    let asked = random(3) == 0;
+                    match random(11) {
+                        0..3 => copy(at, other, len, asked),
+                        3..5 => fill(at, len, asked),
+                        5 => stuck(at, len),
+                        6 => Does::Placed {
+                            dst: at,
+                            src: other,
+                            len,
+                        },
+                        7 => Does::Refresh {
+                            shadow: 1,
+                            from: at,
+                            to: at + len,
+                        },
+                        8 if random(8) == 0 => Does::Run,
+                        _ => Does::Read {
+                            from: at,
+                            to: at + len,
+                            asked: random(10) == 0,
+                        },
+                    }
+                })
+                .collect();
+            let stage = 1 + random(2);
+            let by_order = random(2) == 0;
+            let run = |lean| {
+                PLAN_LEAN_TEST.set(Some(lean));
+                let mut behind = None;
+                let got = plan(&does, stage, by_order, &mut behind);
+                PLAN_LEAN_TEST.set(None);
+                (got, behind)
+            };
+            assert_eq!(run(true), run(false), "round {round}: {does:?}");
+        }
+    }
+
     #[test]
     fn levels_do_what_the_order_does() {
         let mut seed = 12345u32;

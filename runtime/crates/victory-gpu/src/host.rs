@@ -892,7 +892,12 @@ fn worked() -> u64 {
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
 fn stood(since: std::time::Instant) {
-    CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let us = since.elapsed().as_micros() as u64;
+    CARD_CLOCK_US[2].fetch_add(us, Ordering::Relaxed);
+    // From trustno1-coder/VIctory-NVIDIA #2697 (60864dd6): the share of the
+    // frame waited is what `VICTORY_AHEAD_ADMIT` looks at (nothing counted
+    // unless it is on).
+    crate::texture::ahead::submit_waited(us);
 }
 
 /// What [`CARD_CLOCK_US`] is measured with.
@@ -1311,6 +1316,19 @@ impl Host {
     }
 }
 
+/// The host adapter's PCI vendor and device ids, `None` without a host
+/// device or adapter.
+// From nazesaria/VIctory 3b80921 (via PastiiJay/klbf-lab 7837a7d): Host::adapter_ids.
+pub(crate) fn adapter_ids() -> Option<(u32, u32)> {
+    static IDS: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    *IDS.get_or_init(|| {
+        let adapter = host()?.adapter.as_ref()?;
+        // SAFETY: a plain adapter query.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        Some((desc.VendorId, desc.DeviceId))
+    })
+}
+
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
 /// Reject it before creating a device in diagnostics' software-only mode.
 pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
@@ -1567,7 +1585,11 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// (By `AddressHash`, as in trustno1-coder/VIctory-NVIDIA #2813,
+    /// f813e4cf, after readmet3xt-lab/foxhound 6c67166d: the same entries.)
+    twins: Mutex<
+        std::collections::HashMap<usize, TwinUse, std::hash::BuildHasherDefault<AddressHash>>,
+    >,
     /// The list that runs those transitions just before this one: taken
     /// from [`PRELUDES`] when a submission of the list first needs one, given
     /// back when the list is reset (every submission of it has run).
@@ -1795,8 +1817,12 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
-type States =
-    std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+/// (By `AddressHash`, as in trustno1-coder/VIctory-NVIDIA #2813.)
+type States = std::collections::HashMap<
+    usize,
+    (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    std::hash::BuildHasherDefault<AddressHash>,
+>;
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -3091,8 +3117,9 @@ struct Deferred {
     /// wrote title memory (source, bytes): its host address.
     filled:
         std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
-    /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    /// Textures whose contents the list brings up to date (by `AddressHash`,
+    /// as in trustno1-coder/VIctory-NVIDIA #2813).
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -4932,10 +4959,23 @@ mod card_steps;
 mod font;
 pub(crate) mod indirects;
 mod menu;
+mod pace;
 mod panel;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
+
+/// Everything recorded in `list` so far is done, and seen, before what
+/// follows (`place`'s barrier; after the structure builder's dispatches,
+/// `VICTORY_BVH_ORDER`, `crate::memory::order_after`; from
+/// BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc).
+///
+/// # Safety
+/// An open list.
+pub(crate) unsafe fn wait_for_recorded(host: &Host, list: &ID3D12GraphicsCommandList) {
+    // SAFETY: the caller's.
+    unsafe { place::wait_for_all(host, list) }
+}
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 #[cfg(feature = "diagnostics")]
@@ -7308,6 +7348,24 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
+        // What by-address memory stored into its arenas and directory at
+        // this submission's steps, after the refresh in front of them, goes
+        // into the CPU side now, before the sends take it from there
+        // (`VICTORY_MEMORY_LAND_SENT=1`; empty without it; from
+        // BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc). Bytes go title
+        // memory -> arena -> CPU side -> send memory -> card: no hop is
+        // added, the next submission's refresh of these pages moves here.
+        // Without refreshes in front the flush above did it already.
+        let landed = crate::memory::landed();
+        if refresh_front() {
+            for (shadow, from, to) in landed {
+                let started = std::time::Instant::now();
+                let copied = shadow.update(from, to - from);
+                PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+                crate::memory::landed_read(copied);
+            }
+        }
         crate::watch::ask_once_end();
         split.part(2);
         stage.next("submit: snapshots");
@@ -10009,6 +10067,12 @@ fn refresh_front() -> bool {
         && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
 }
 
+/// [`refresh_front`], for the memory by address's counters
+/// (`VICTORY_BVH_LATE`).
+pub(crate) fn refreshes_in_front() -> bool {
+    refresh_front()
+}
+
 /// Per copy what is refreshed in front of a submission's steps, as
 /// [`written_spans`]'s but of all copies, up to the copy's first write by
 /// shaders in each part of the submission (`Touch::Part`: another begins).
@@ -11197,6 +11261,31 @@ struct Presenter {
     presents_tearing: bool,
     /// A refused present was logged.
     present_refused: bool,
+    /// The swap chain's frame latency waitable object (`VICTORY_FRAME_LATENCY`,
+    /// [`pace::frame_latency`]), as an address; `None`: made without one.
+    latency_object: Option<usize>,
+    /// The swap chain was made with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`.
+    latency_flag: bool,
+}
+
+impl Presenter {
+    /// The swap chain's flags, as it was made with them (for ResizeBuffers).
+    fn flags(&self) -> DXGI_SWAP_CHAIN_FLAG {
+        let mut flags = chain_flags(self.tearing);
+        if self.latency_flag {
+            flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        }
+        flags
+    }
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if let Some(object) = self.latency_object.take() {
+            // SAFETY: the waitable object the swap chain gave us; ours to close.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(HANDLE(object as *mut _)) };
+        }
+    }
 }
 
 /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
@@ -11950,7 +12039,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
+                    .ResizeBuffers(BUFFERS, width, height, format, p.flags())
             };
             match resized {
                 Ok(()) => {
@@ -12201,6 +12290,16 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            // Even frame pacing (`VICTORY_FRAME_LATENCY`, `VICTORY_FPS_CAP`;
+            // both off unless asked for): one latency wait per Present.
+            if let Some(object) = p.latency_object {
+                let _waiting = crate::timeline::span("the swap chain's frame latency wait");
+                pace::wait_latency(object);
+            }
+            if pace::cap_interval().is_some() {
+                let _waiting = crate::timeline::span("the frame cap");
+                pace::before_present();
+            }
             let mut showing = crate::timeline::span("the host's Present");
             // Frame generation: the frame's markers, constants and tags.
             let presenting = crate::streamline::present_begins(
@@ -12288,6 +12387,17 @@ impl Host {
             // FSR 3 frame generation (where DLSS Frame Generation does not
             // run): FidelityFX's frame interpolation swap chain.
             let fsr = crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &desc);
+            // `VICTORY_FRAME_LATENCY=<n>`: a frame latency waitable object
+            // (not on FidelityFX's swap chain, which paces its own presents).
+            let latency = pace::frame_latency().filter(|_| fsr.is_none());
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Flags: if latency.is_some() {
+                    desc.Flags | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32
+                } else {
+                    desc.Flags
+                },
+                ..desc
+            };
             // With frame generation, through Streamline's factory proxy and
             // on its queue proxy: the swap chain is its proxy.
             let proxied = if fsr.is_some() {
@@ -12300,6 +12410,7 @@ impl Host {
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            let fsr_made = fsr.is_some();
             let swap_chain = if let Some(swap_chain) = fsr {
                 swap_chain
             } else {
@@ -12329,6 +12440,23 @@ impl Host {
                     ),
                 }
             };
+            let latency_object = latency.and_then(|n| {
+                let chain = swap_chain.cast::<IDXGISwapChain2>().ok()?;
+                if let Err(e) = chain.SetMaximumFrameLatency(n) {
+                    tracing::warn!(error = %e, n, "the swap chain's frame latency was not set");
+                }
+                let object = chain.GetFrameLatencyWaitableObject();
+                (!object.is_invalid()).then_some(object.0 as usize)
+            });
+            tracing::info!(
+                buffers = BUFFERS,
+                sync_interval = 0,
+                tearing,
+                frame_generation_chain = fsr_made,
+                frame_latency = ?latency,
+                waitable = latency_object.is_some(),
+                "swap chain: flip discard (VICTORY_FRAME_LATENCY=<n>: a frame latency waitable object; unset: none, DXGI's default)"
+            );
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -12349,6 +12477,8 @@ impl Host {
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,
+                latency_object,
+                latency_flag: latency.is_some(),
             })
         }
     }

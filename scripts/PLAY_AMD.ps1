@@ -5,21 +5,26 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     [switch]$SkipPreparation, [switch]$TextureNoWait,
     [ValidateSet('baseline','portable')][string]$PerformanceProfile='baseline',
     [switch]$FsrUpscale, [switch]$FsrFrameGeneration,
-    [ValidateSet('quality','balanced','performance')][string]$FsrQuality='quality',
+    [ValidateSet('quality','balanced','performance','ultra-quality')][string]$FsrQuality='quality',
     [string]$FidelityFxDirectory,
     [switch]$FrameGenerationStartOff,
     [ValidateRange(50,97)][Nullable[int]]$TextureRoomPercent,
     [ValidateRange(0,8192)][Nullable[int]]$TextureTargetReserveMB,
     [ValidateSet('profile','direct')][string]$RecordingMode='profile',
     [switch]$AllowTearing, [switch]$NoConsole, [switch]$NoDiscordPresence,
-    # Series X picture: the title's own 2560x1440 output, its scene drawn at 1920x1080 or at 1440p.
-    [ValidateSet('default','1080p-to-1440p','native-1440p')][string]$Picture='default',
+    # Series X picture: the title's own 2560x1440 output, its scene drawn at 1920x1080 or at 1440p;
+    # 1080p-fsr: the 1080p scene upscaled to 1440p by AMD's PC FSR (1.33x), frame generation optional.
+    [ValidateSet('default','1080p-to-1440p','native-1440p','1080p-fsr')][string]$Picture='default',
     # The F1 menu's saved choices (applied over this launcher's own unless -IgnoreSavedSettings).
     [string]$SettingsFile, [switch]$IgnoreSavedSettings,
     # Texture filtering: the title's own, or 16x where the title already filters anisotropically.
     [ValidateSet('title','16')][string]$Anisotropy='title',
     # Comparison runs only: a fixed, named set of runtime switches (see docs/PERFORMANCE_EXPERIMENTS.md).
-    [ValidateSet('none','ro-off','beta8-defaults','fewer-threads','listed-batch','beta10-extra','fault-ask-old','sky-log','force-linear','stale-off','stale-old','textures-extra','sky-sharp')][string]$Experiment='none')
+    # (No comments inside this ValidateSet: the AMD launcher reads its names from the text.)
+    [ValidateSet('none','ro-off','beta8-defaults','fewer-threads','listed-batch','beta10-extra','fault-ask-old','sky-log','force-linear','stale-off','stale-old','textures-extra','sky-sharp',
+        'cutscene-24','cap-20','cap-30','latency-2','room-real','early-list-old','rdna4-cull-keep','plane-pin-old','head-map-old',
+        'pool-pipelines4','pool-thin4','pool-under3','pool-land2','cpu-exact','watch-gaps','safe-diff-send','ccd-near','ccd-far','unguarded-old',
+        'fsr-spin','fg-blur-off','fg-hud-off','fsr1080-bias','rt','rt-lite','fidelity-extra')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # Named comparison sets; nothing else from the caller's environment reaches the runtime.
@@ -38,6 +43,38 @@ function Get-ExperimentSwitches([string]$Name) {
         'listed-batch' { return [ordered]@{ VICTORY_LISTED_BATCH = '1' } }
         'fewer-threads' { return [ordered]@{ VICTORY_THIN_THREADS = '6'; VICTORY_PIPELINE_WORKERS = '4'; VICTORY_DSTORAGE_WORKERS = '6' } }
         'beta8-defaults' { return [ordered]@{ VICTORY_CARD_AWAKE = '1'; VICTORY_PLACED_ORDER = '0'; VICTORY_FAULT_UNLOCKED = '0'; VICTORY_PASSES_HOT = '0'; VICTORY_TEXSPK_PASS_MS = '0' } }
+        # beta12: frame pacing and caps.
+        'cutscene-24' { return [ordered]@{ VICTORY_FPS_CAP = '24' } }
+        'cap-20' { return [ordered]@{ VICTORY_FPS_CAP = '20' } }
+        'cap-30' { return [ordered]@{ VICTORY_FPS_CAP = '30' } }
+        'latency-2' { return [ordered]@{ VICTORY_FRAME_LATENCY = '2' } }
+        # beta12: the earlier behaviour of a default changed in this version, or an opt-in check.
+        'room-real' { return [ordered]@{ VICTORY_ROOM_REAL = '1' } }
+        'early-list-old' { return [ordered]@{ VICTORY_EARLY_LIST = '1' } }
+        'rdna4-cull-keep' { return [ordered]@{ VICTORY_RDNA4_CULL_SKIP = '0' } }
+        'plane-pin-old' { return [ordered]@{ VICTORY_PLANE_PIN = '1' } }
+        'head-map-old' { return [ordered]@{ VICTORY_HEAD_MAP_EARLY = '0' } }
+        # beta12: worker pools and CPU placement.
+        'pool-pipelines4' { return [ordered]@{ VICTORY_PIPELINE_WORKERS = '4' } }
+        'pool-thin4' { return [ordered]@{ VICTORY_THIN_THREADS = '4' } }
+        'pool-under3' { return [ordered]@{ VICTORY_UNDER_THREADS = '3' } }
+        'pool-land2' { return [ordered]@{ VICTORY_LAND_THREADS = '2' } }
+        'cpu-exact' { return [ordered]@{ VICTORY_PLAN_LEAN = '1'; VICTORY_XMA_FAST = '1'; VICTORY_OPEN_WAIT_FAST = '1' } }
+        'watch-gaps' { return [ordered]@{ VICTORY_GAPS_ONE_ASK = '1' } }
+        'safe-diff-send' { return [ordered]@{ VICTORY_SAFE_DIFF_SEND = '1' } }
+        'ccd-near' { return [ordered]@{ VICTORY_CCD_PLACE = 'near' } }
+        'ccd-far' { return [ordered]@{ VICTORY_CCD_PLACE = 'far' } }
+        'unguarded-old' { return [ordered]@{ VICTORY_UNGUARDED_VIEW_SKIP = '0' } }
+        # beta12: AMD FSR and frame generation.
+        'fsr-spin' { return [ordered]@{ VICTORY_FSR_PACING = 'spin' } }
+        'fg-blur-off' { return [ordered]@{ VICTORY_FG_BLUR_RESET = '0' } }
+        'fg-hud-off' { return [ordered]@{ VICTORY_FRAMEGEN_HUDLESS = '0' } }
+        'fsr1080-bias' { return [ordered]@{ VICTORY_UPSCALE_LOD_BIAS = '-0.4' } }
+        # Ray tracing (BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc, opt-in): the full recipe, a lighter
+        # one with the held-pages cap for 16 GB cards, and the opt-in texture fidelity switches.
+        'rt' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_REHYDRATE_INPUTS = '1'; VICTORY_RT_INPUTS = '1'; VICTORY_BVH_AHEAD = '1'; VICTORY_SEAM_LOADS = '1'; VICTORY_D3D12_DRED = '0'; VICTORY_EARLY_DEPTH = '0' } }
+        'rt-lite' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0' } }
+        'fidelity-extra' { return [ordered]@{ VICTORY_COMPUTE_LOD = '1'; VICTORY_CUBE_ARRAYS = '1' } }
         default { return [ordered]@{} }
     }
 }
@@ -45,7 +82,7 @@ $launchParameters = @{} + $PSBoundParameters
 if (!$SettingsFile) { $SettingsFile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy/amd-settings.txt' }
 # Only these keys and values are taken from the menu's file; anything else in it is ignored.
 $menuAllowed = [ordered]@{
-    VICTORY_MENU_PICTURE = @('series-s-fsr','series-s','1080p-to-1440p','native-1440p','series-x')
+    VICTORY_MENU_PICTURE = @('series-s-fsr','series-s','1080p-to-1440p','native-1440p','series-x','1080p-fsr')
     VICTORY_MENU_FSR_QUALITY = @('quality','balanced','performance')
     VICTORY_MENU_FRAMEGEN = @('0','2')
     VICTORY_FPS_LINE = @('0','1'); VICTORY_PANEL = @('0','1')
@@ -67,16 +104,22 @@ switch ($menuSaved['VICTORY_MENU_PICTURE']) {
     'series-s' { $Console = 'series-s'; $Picture = 'default'; $FsrUpscale = $false; $FsrFrameGeneration = $false; $FrameGenerationStartOff = $false }
     { $_ -in '1080p-to-1440p','native-1440p' } { $Console = 'series-x'; $Picture = $_; $FsrUpscale = $false; $FsrFrameGeneration = $false; $FrameGenerationStartOff = $false }
     'series-x' { $Console = 'series-x'; $Picture = 'default'; $FsrUpscale = $false; $FsrFrameGeneration = $false; $FrameGenerationStartOff = $false }
+    '1080p-fsr' { $Console = 'series-x'; $Picture = '1080p-fsr'; $FsrUpscale = $false; $FsrFrameGeneration = $true; $FrameGenerationStartOff = ($menuSaved['VICTORY_MENU_FRAMEGEN'] -ne '2') }
 }
 # Frame generation alone (the picture unchanged): on or off at the start where it can run.
 if ($menuSaved.Contains('VICTORY_MENU_FRAMEGEN') -and $FsrFrameGeneration) { $FrameGenerationStartOff = $menuSaved['VICTORY_MENU_FRAMEGEN'] -ne '2' }
 if ($menuSaved.Contains('VICTORY_ANISOTROPY')) { $Anisotropy = $(if ($menuSaved['VICTORY_ANISOTROPY'] -eq '16') { '16' } else { 'title' }) }
 if ($menuSaved.Contains('VICTORY_MENU_FSR_QUALITY')) { $FsrQuality = $menuSaved['VICTORY_MENU_FSR_QUALITY'] }
 if ($menuSaved.Count) { Write-Host ('F1 menu settings applied: ' + (@($menuSaved.Keys | ForEach-Object { $_ + '=' + $menuSaved[$_] }) -join ', ') + '. Use -IgnoreSavedSettings to start without them.') }
+# The 1080p scene upscaled by PC FSR picks its own scale (1.33x: 1920x1080 to 2560x1440).
+if ($Picture -eq '1080p-fsr') {
+    if (!$FsrUpscale -and !$FsrFrameGeneration) { $FsrUpscale = $true }
+    $FsrQuality = 'ultra-quality'
+}
 if ($FrameGenerationStartOff -and !$FsrFrameGeneration) { throw 'FrameGenerationStartOff requires FsrFrameGeneration.' }
 if ($Picture -ne 'default') {
     if ($Console -ne 'series-x') { throw 'A 1440p picture needs -Console series-x.' }
-    if ($FsrUpscale -or $FsrFrameGeneration) { throw 'A 1440p picture uses the title''s own temporal upscaling; leave the PC FSR switches off.' }
+    if ($Picture -ne '1080p-fsr' -and ($FsrUpscale -or $FsrFrameGeneration)) { throw 'A 1440p picture uses the title''s own temporal upscaling; leave the PC FSR switches off.' }
 }
 
 function Invoke-DirectRuntime([string]$Program,[string[]]$RuntimeArguments,[string]$StderrLog) {
@@ -129,7 +172,15 @@ if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
     }
 }
 if (!$InspectOnly -and !$SkipPreparation -and $CacheProfile -eq 'amd-preload-v1') {
-    & (Join-Path $PSScriptRoot 'PREPARE_AMD.ps1') -Executable $Executable -GameDirectory $folder.FullName -PerformanceProfile $PerformanceProfile
+    # Prepared with this start's comparison set: 'rt' changes the shader cache key (VICTORY_SEAM_LOADS,
+    # VICTORY_EARLY_DEPTH) and the ray tracing sets make pipelines a run without them never records,
+    # so a set prepared without its switches would make them during play instead.
+    $prepareArgs = @{ Executable = $Executable; GameDirectory = $folder.FullName; PerformanceProfile = $PerformanceProfile }
+    $experimentSwitches = Get-ExperimentSwitches $Experiment
+    if ($experimentSwitches.Count) { $prepareArgs['RuntimeSwitches'] = $experimentSwitches }
+    # A start given its own log folder keeps the preparation log there too.
+    if ($LogDirectory) { $prepareArgs['LogDirectory'] = $LogDirectory }
+    & (Join-Path $PSScriptRoot 'PREPARE_AMD.ps1') @prepareArgs
 }
 if ($FsrUpscale -or $FsrFrameGeneration) {
     if (!$FidelityFxDirectory) { $FidelityFxDirectory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy/providers/fidelityfx-v2.4.0' }
@@ -138,9 +189,14 @@ if ($FsrUpscale -or $FsrFrameGeneration) {
     foreach ($name in $required) {
         if (!(Test-Path -LiteralPath (Join-Path $FidelityFxDirectory $name) -PathType Leaf)) {
             # Asked by the F1 menu alone (not by this start's own switches): start without PC FSR.
-            if ($menuSaved['VICTORY_MENU_PICTURE'] -eq 'series-s-fsr' -and !$launchParameters.ContainsKey('FsrUpscale') -and !$launchParameters.ContainsKey('FsrFrameGeneration')) {
-                Write-Warning 'The F1 menu asked for AMD FSR, but the AMD PC SDK is missing (scripts/INSTALL_AMD_FSR.ps1). Starting Series S without PC FSR.'
+            if ($menuSaved['VICTORY_MENU_PICTURE'] -in 'series-s-fsr','1080p-fsr' -and !$launchParameters.ContainsKey('FsrUpscale') -and !$launchParameters.ContainsKey('FsrFrameGeneration')) {
+                Write-Warning 'The F1 menu asked for AMD FSR, but the AMD PC SDK is missing (scripts/INSTALL_AMD_FSR.ps1). Starting without PC FSR.'
                 $FsrUpscale = $false; $FsrFrameGeneration = $false; $FrameGenerationStartOff = $false
+                # The title's own 1080p-to-1440p instead of the PC FSR one.
+                if ($Picture -eq '1080p-fsr') {
+                    $Picture = '1080p-to-1440p'
+                    $FsrQuality = $(if ($menuSaved.Contains('VICTORY_MENU_FSR_QUALITY')) { $menuSaved['VICTORY_MENU_FSR_QUALITY'] } else { 'quality' })
+                }
                 break
             }
             throw 'AMD PC SDK is missing. Run scripts/INSTALL_AMD_FSR.ps1 or pass -FidelityFxDirectory.'
@@ -172,6 +228,8 @@ try {
     switch ($Picture) {
         '1080p-to-1440p' { $env:VICTORY_RENDER_1080P = '1' }
         'native-1440p' { $env:VICTORY_NATIVE_1440P = '1' }
+        # The 1440p output; the scene size comes from --fsr-quality ultra-quality (VICTORY_DLSS_MODE).
+        '1080p-fsr' { $env:VICTORY_RENDER_1080P = '1' }
     }
     # The F1 menu: where it saves, what it shows as this start's choices, the saved display
     # switches, and how it starts this launcher again with the same arguments.
@@ -236,6 +294,7 @@ try {
             $o = @{}
             if ($TextureNoWait) { $o['VICTORY_TEXTURE_NO_WAIT'] = '1' }
             if ($Picture -eq '1080p-to-1440p') { $o['VICTORY_RENDER_1080P'] = '1' }
+            if ($Picture -eq '1080p-fsr') { $o['VICTORY_RENDER_1080P'] = '1' }
             if ($Picture -eq 'native-1440p') { $o['VICTORY_NATIVE_1440P'] = '1' }
             if ($Anisotropy -eq '16') { $o['VICTORY_ANISOTROPY'] = '16' }
             foreach ($pair in (Get-ExperimentSwitches $Experiment).GetEnumerator()) { $o[$pair.Key] = $pair.Value }

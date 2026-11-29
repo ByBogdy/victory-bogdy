@@ -1,5 +1,10 @@
 # Verified test record
 
+## 2026-11-29 — beta.12 source and sessions (executable `435105b7…ff5b`, local `3949086`)
+
+- Required source validation passes; `victory-gpu` 558, `victory-hle` 196, `victory-shader` 302 (intermittent only in parallel, passes rerun), `victory-formats` 41 library tests pass; launcher script 42 cases after the preparation change (scripts only, runtime unchanged); launcher app 6 tests. Exact-executable probes and used-pipeline preparation pass (25,782 shaders, 203 untranslatable).
+- Same-mode sessions (Series S + FSR quality + FG x2, room 80 %, same cutscene and forest), 0 errors and 0 device removals each: as built (submitting thread 36.4 ms; beta.11 40.2), `rt-lite` (first start made about 1,000 ray tracing pipelines during play), `rt` prepared beforehand (none made during play; 89.7 % of the card budget). Details in [audit 016](reports/AUDIT_016_BETA12_SOURCE.md).
+
 ## 2026-11-29 — beta.11 source and sessions (executable `44e5ab3a…69ff`, local `8bbeb05`)
 
 - Required source validation passes; `victory-gpu` 510, `victory-hle` 191, `victory-shader` 294, `victory-formats` 39 library tests pass; launcher 31 cases; independent review: no blocking bug (follow-up applied: the anisotropic point-mip check never opens the device itself).

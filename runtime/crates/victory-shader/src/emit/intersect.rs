@@ -170,6 +170,7 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
+                self.fault_kind = crate::emit::FaultKind::Node;
                 let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
                 NodeAt::Memory {
                     handle,
@@ -269,6 +270,7 @@ impl<'a> Lower<'a> {
             NodeAt::Memory { low, high, .. } => {
                 let (low, high) = self.address_plus(low, high, 64);
                 // Every lane in this block runs the instruction.
+                self.fault_kind = crate::emit::FaultKind::NodeSecondHalf;
                 let (handle, byte, mapped) = self.bvh_memory(low, high, None);
                 NodeAt::Memory {
                     handle,

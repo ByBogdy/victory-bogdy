@@ -281,7 +281,13 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
+///
+/// The flags (0), the depth filter (4), the secondary bias (12), the
+/// anisotropy's bias and threshold (14, 15) and the tuning words (21-26) have
+/// no field in the host's description: each set of them the title uses is
+/// reported once ([`unheld`]).
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    unheld(words);
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -297,6 +303,41 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+}
+
+/// Reports, once each, the sets of words of a console sampler description
+/// the host's has no field for (see [`console`]); at most 64 sets, so that a
+/// picture that differs there is not taken for the title's. From
+/// fixafail/VIctory-FixaFail-Fidelity 086d6407 (A3.4k, A3.4i): a log line,
+/// nothing else (`VICTORY_SAMPLER_WORDS_LOG=0`: none).
+fn unheld(words: &[u32; 27]) {
+    use std::sync::Mutex;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_WORDS_LOG").is_none_or(|v| v != "0")) {
+        return;
+    }
+    static SEEN: Mutex<Vec<[u32; 12]>> = Mutex::new(Vec::new());
+    let set = [
+        words[0], words[4], words[12], words[14], words[15], words[16], words[21], words[22],
+        words[23], words[24], words[25], words[26],
+    ];
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= 64 || seen.contains(&set) {
+        return;
+    }
+    seen.push(set);
+    drop(seen);
+    tracing::info!(
+        flags = format_args!("{:#x}", words[0]),
+        depth_filter = words[4],
+        second_bias = f32::from_bits(words[12]),
+        anisotropy_bias = f32::from_bits(words[14]),
+        anisotropy_threshold = f32::from_bits(words[15]),
+        compare = words[16],
+        never_or_always = matches!(words[16], 1 | 8),
+        tuning = ?&words[21..27],
+        "a console sampler's words the host's description has no field for (each set once; a never/always compare makes a plain sampler)"
+    );
 }
 
 #[cfg(test)]

@@ -5244,6 +5244,28 @@ macro_rules! once {
 }
 
 /// A view description from its words, with the format as the host has it.
+/// With `VICTORY_CUBE_ARRAYS=1` (`victory_shader::emit::cube_arrays`): a cube
+/// view as the cube array of one cube it is to translated programs, which
+/// then declare every cube a cube array. Other views, and every view without
+/// the switch, are left as they are. From fixafail/VIctory-FixaFail-Fidelity
+/// 865614e2 (A2.11-C).
+fn cube_as_array(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC) {
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURECUBE || !victory_shader::emit::cube_arrays()
+    {
+        return;
+    }
+    // SAFETY: the cube member of a cube view's union.
+    let cube = unsafe { desc.Anonymous.TextureCube };
+    desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+    desc.Anonymous.TextureCubeArray = D3D12_TEXCUBE_ARRAY_SRV {
+        MostDetailedMip: cube.MostDetailedMip,
+        MipLevels: cube.MipLevels,
+        First2DArrayFace: 0,
+        NumCubes: 1,
+        ResourceMinLODClamp: cube.ResourceMinLODClamp,
+    };
+}
+
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
@@ -5752,6 +5774,9 @@ fn buffer_uav(
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
     }
+    // (`VICTORY_SAFE_DIFF_SEND`, crossducking/RAZDA4A-XEN 6dcc3202: a copy
+    // shaders may write through a view is never sent by changed dwords.)
+    shadow.note_uav_view();
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     let element = if buffer.StructureByteStride > 0 {
@@ -6119,6 +6144,12 @@ fn make_twinned(
                         u32::from(unsafe { texture.GetDesc() }.MipLevels)
                     });
                     from_base(desc, copy.base, fit);
+                }
+                // Translated programs read cubes as cube arrays with
+                // `VICTORY_CUBE_ARRAYS=1` (their face operand carries the
+                // slice): a title's cube view becomes an array of one.
+                if let Some(desc) = &mut desc {
+                    cube_as_array(desc);
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -6829,6 +6860,9 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let mut desc = srv_desc(&w);
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    // (`VICTORY_CUBE_ARRAYS=1`: a cube's null view a cube array's, as its
+    // programs declare it.)
+    cube_as_array(&mut desc);
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device
@@ -8825,10 +8859,23 @@ impl ListedCopies {
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 );
             } else {
+                // Destinations that follow one another are one range of
+                // that many (crossducking/RAZDA4A-XEN 6dcc3202, "batched
+                // CopyDescriptors"): fewer ranges for the runtime to walk,
+                // the same descriptors in the same slots.
+                static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let step = *STEP.get_or_init(|| {
+                    host.device
+                        .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                        as usize
+                });
+                let mut starts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); LISTED_COPIES];
+                let mut sizes = [0u32; LISTED_COPIES];
+                let ranges = dest_ranges(&self.to[..n], step, &mut starts, &mut sizes);
                 host.device.CopyDescriptors(
-                    n as u32,
-                    self.to.as_ptr(),
-                    None,
+                    ranges as u32,
+                    starts.as_ptr(),
+                    Some(sizes.as_ptr()),
                     n as u32,
                     self.from.as_ptr(),
                     None,
@@ -8842,6 +8889,52 @@ impl ListedCopies {
 impl Drop for ListedCopies {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+/// The destination ranges of copies to `to` (one descriptor each): runs of
+/// handles `step` apart become one range of that many, in `starts` and
+/// `sizes`. Returns how many ranges; their sizes add up to `to.len()`.
+fn dest_ranges(
+    to: &[D3D12_CPU_DESCRIPTOR_HANDLE],
+    step: usize,
+    starts: &mut [D3D12_CPU_DESCRIPTOR_HANDLE],
+    sizes: &mut [u32],
+) -> usize {
+    let mut ranges = 0;
+    let mut first = 0;
+    while first < to.len() {
+        let mut run = 1;
+        while first + run < to.len() && to[first + run].ptr == to[first].ptr + run * step {
+            run += 1;
+        }
+        starts[ranges] = to[first];
+        sizes[ranges] = run as u32;
+        ranges += 1;
+        first += run;
+    }
+    ranges
+}
+
+#[cfg(test)]
+mod dest_range_tests {
+    use super::*;
+
+    #[test]
+    fn following_destinations_are_one_range() {
+        let h = |ptr| D3D12_CPU_DESCRIPTOR_HANDLE { ptr };
+        let to = [h(100), h(132), h(164), h(400), h(68), h(100)];
+        let mut starts = [h(0); 8];
+        let mut sizes = [0u32; 8];
+        let n = dest_ranges(&to, 32, &mut starts, &mut sizes);
+        assert_eq!(n, 3);
+        assert_eq!(
+            starts[..n].iter().map(|s| s.ptr).collect::<Vec<_>>(),
+            [100, 400, 68]
+        );
+        assert_eq!(sizes[..n], [3, 1, 2]);
+        assert_eq!(sizes[..n].iter().sum::<u32>() as usize, to.len());
+        assert_eq!(dest_ranges(&[], 32, &mut starts, &mut sizes), 0);
     }
 }
 

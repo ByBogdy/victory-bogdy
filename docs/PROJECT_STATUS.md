@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.12 AMD — 2026-11-29
+
+Sky pipelines made at first use (banded sky), RDNA 4 meshlet culls left out (cutscene device loss), heads' skin map made at creation, FSR 3 frame generation presenter sleeping instead of spinning, menu-blur history restart, write-watch and lock cuts, exact shader fixes; new `1080p-fsr` picture; opt-in ray tracing (`rt-lite`, `rt`) with preparation using the set's switches; launcher 0.1.2 with a ray tracing option, off by default. Same mode as beta.11 (Series S + FSR quality + FG x2): cutscenes 24–26 base FPS (22–25), 18.3 / 17.9 at 2–4k draws (17.3 / 17.2), heavy load about the same, submitting thread 36.4 ms (40.2), 0 errors; operator: best beta so far, better textures. Ray tracing costs about 5 FPS; `rt` full fills 89.7 % of the card budget. 30 real FPS not reached. See [audit 016](reports/AUDIT_016_BETA12_SOURCE.md).
+
 ## Beta.11 AMD — 2026-11-29
 
 Texture correctness fixes on by default: slots count as uploaded only when their levels are staged, neighbouring textures re-upload instead of blanking, BC7/packed RGB footprints, BCPack lanes, out-of-memory retry, sampler LOD for no-mip filters, anisotropic point mips, shader a16/g16 and d16 fixes, cube queries; landings off the submitting thread. Sessions: 0 errors, no black surfaces reported, 14–16 FPS in heavy areas; the operator saw no visual difference against the opt-in texture set. The sky question moves to beta.12. See [audit 015](reports/AUDIT_015_BETA11_SOURCE.md).

@@ -79,7 +79,7 @@ const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
     // The launcher's own choices.
-    Item { var: PICTURE, label: "PICTURE", values: &[("series-s-fsr", "SERIES S + AMD FSR"), ("series-s", "SERIES S (NO PC FSR)"), ("1080p-to-1440p", "SERIES X 1080P TO 1440P"), ("native-1440p", "SERIES X NATIVE 1440P"), ("series-x", "SERIES X (GAME DEFAULT)")], live: false },
+    Item { var: PICTURE, label: "PICTURE", values: &[("series-s-fsr", "SERIES S + AMD FSR"), ("series-s", "SERIES S (NO PC FSR)"), ("1080p-to-1440p", "SERIES X 1080P TO 1440P"), ("1080p-fsr", "SERIES X 1080P + AMD FSR TO 1440P"), ("native-1440p", "SERIES X NATIVE 1440P"), ("series-x", "SERIES X (GAME DEFAULT)")], live: false },
     Item { var: "VICTORY_MENU_FSR_QUALITY", label: "AMD FSR (SERIES S)", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE")], live: false },
     // AMD FSR 3 frame generation (Series S picture only); generated frames are not real FPS.
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GEN (SERIES S + FSR)", values: &[("0", "OFF"), ("2", "2X")], live: false },

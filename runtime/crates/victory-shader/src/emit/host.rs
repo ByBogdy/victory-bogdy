@@ -1327,7 +1327,20 @@ impl Host {
                     View::Texture(..) | View::Cube(..) => {
                         let (w, h, mut texels, faces, mips) = match *v {
                             View::Texture(w, h, t) => (w, h, t, 1, 1),
-                            View::Cube(n, mips, t) => (n, n, t, 6, mips),
+                            // (With `VICTORY_CUBE_ARRAYS` as many cubes as the
+                            // texels hold, fixafail 865614e2; else one.)
+                            View::Cube(n, mips, t) => {
+                                let cubes = if super::cube_arrays() {
+                                    let per_cube: u32 = 6
+                                        * (0..u32::from(mips))
+                                            .map(|m| (n >> m).max(1).pow(2))
+                                            .sum::<u32>();
+                                    (t.len() as u32 / per_cube).max(1)
+                                } else {
+                                    1
+                                };
+                                (n, n, t, 6 * cubes, mips)
+                            }
                             _ => unreachable!(),
                         };
                         let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
@@ -1377,20 +1390,37 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         )]);
-                        let cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
-                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                TextureCube: D3D12_TEXCUBE_SRV {
-                                    MipLevels: u32::from(mips),
-                                    ..Default::default()
+                        let cube = if super::cube_arrays() {
+                            // A cube array, as the runtime makes every title cube
+                            // view with `VICTORY_CUBE_ARRAYS=1`.
+                            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                                        MipLevels: u32::from(mips),
+                                        NumCubes: faces / 6,
+                                        ..Default::default()
+                                    },
                                 },
-                            },
+                            }
+                        } else {
+                            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    TextureCube: D3D12_TEXCUBE_SRV {
+                                        MipLevels: u32::from(mips),
+                                        ..Default::default()
+                                    },
+                                },
+                            }
                         };
                         dev.CreateShaderResourceView(
                             &tex,
-                            (faces == 6).then_some(&cube as *const _),
+                            (faces >= 6).then_some(&cube as *const _),
                             at,
                         );
                         keep.push(tex);

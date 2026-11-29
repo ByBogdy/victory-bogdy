@@ -1300,6 +1300,22 @@ fn record_upload(
     }
 }
 
+/// Whether uploads of linear planes the CPU writes always read under the
+/// runtime's mapping lock (`VICTORY_PLANE_PIN=1`, as before); else they try
+/// without it first ([`fill_plane`]).
+// From readmet3xt-lab/foxhound 4349ab5: VICTORY_PLANE_PIN (unset: lock-free first read).
+fn plane_pin() -> bool {
+    static PIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PIN.get_or_init(|| {
+        let pin = std::env::var_os("VICTORY_PLANE_PIN").is_some_and(|v| v == "1");
+        tracing::info!(
+            pin,
+            "linear plane uploads: read without the mapping lock first unless VICTORY_PLANE_PIN=1"
+        );
+        pin
+    })
+}
+
 fn fill_plane(
     layout: &victory_formats::texture::Layout,
     at: usize,
@@ -1308,15 +1324,37 @@ fn fill_plane(
     bytes: usize,
     pitch: usize,
 ) {
-    let _pin = crate::watch::title_memory_reading();
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
     let mip = &layout.mips[0];
-    if mip.offset == 0
+    let straight = mip.offset == 0
         && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
-        && bytes <= len
-        && crate::host::read_into(at as *const _, out)
-    {
+        && bytes <= len;
+    // From readmet3xt-lab/foxhound 4349ab5: first without the runtime's lock
+    // on its mappings. `crate::host::read_into` cannot fault (the kernel's
+    // read, or the safe copy): a read that has every page is the plane's
+    // bytes whether a mapping changes meanwhile or not (a page that stays
+    // shows the same memory after the change), and one that misses a page
+    // fails and is made again below, with the lock. The submitting thread
+    // waited for that lock here behind the title's XMemMapPhysicalPages, 85
+    // to 375 calls a frame while a scene streams in: 19 waits and 4.9 ms a
+    // frame (foxhound, a cutscene). `VICTORY_PLANE_PIN=1`: always with the
+    // lock, as before.
+    if !plane_pin() {
+        let read = if straight {
+            crate::host::read_into(at as *const _, out)
+        } else {
+            with_read(len, |read| {
+                crate::host::read_into(at as *const _, read)
+                    && layout.detile(read, 0, 0, out, pitch, bytes).is_ok()
+            })
+        };
+        if read {
+            return;
+        }
+    }
+    let _pin = crate::watch::title_memory_reading();
+    if straight && crate::host::read_into(at as *const _, out) {
         return;
     }
     with_read(len, |read| {
