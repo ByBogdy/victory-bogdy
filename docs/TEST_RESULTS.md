@@ -1,5 +1,9 @@
 # Verified test record
 
+## 2026-11-29 — beta.12 application release and launcher 0.1.2
+
+Required source validation and 1,097 runtime library tests pass (`victory-gpu` 558, `victory-hle` 196, `victory-shader` 302, `victory-formats` 41); launcher script 42 cases; launcher 6 tests. Signed PR #34 passed CI and was merged; the release and the launcher are built from signed `c911af0` and their assets were verified against server digests. Gameplay sessions on the test PC with the tested build: normal, rt-lite and rt, 0 errors. Details: [audit 016](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_016_BETA12_SOURCE.md).
+
 ## 2026-11-29 — beta.11 application release
 
 Required source validation and 1,034 library tests pass (`victory-gpu` 510, `victory-hle` 191, `victory-shader` 294, `victory-formats` 39); launcher 31 cases; independent review: no blocking bug. Signed PR #31 passed CI and was merged; the release is built from signed `4dd0c9f` and its assets were verified against server digests. Confirmation session with that executable: 18.5 / 16.6 base FPS at 3–4k / 4–5k draws, 0 errors. Details: [audit 015](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_015_BETA11_SOURCE.md).

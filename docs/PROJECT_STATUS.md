@@ -1,5 +1,11 @@
 # Project status
 
+## Beta.12 AMD and launcher 0.1.2 released — 2026-11-29
+
+[v0.2.0-beta.12](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.12): signed source `c911af088e3bacde56e3ac8b67b518491af4ada4`, executable SHA-256 `d598fa81e53cd8ba02779b8b0a62071c873d18b331adbd5091d63a4f11d87eb6`, ZIP SHA-256 `735d2d5acc55919dd57689e82b2a14e7e6382d9be6178be5fc180763c0d931f0`; all assets verified against the server's digests. [Launcher 0.1.2](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.2) adds the 1080p + AMD FSR picture and an optional ray tracing switch.
+
+Beta.12 brings sky, cutscene, CPU and FSR frame generation changes from many public forks, shader/texture fixes and opt-in ray tracing (BackseatDrivers-Unbound/VIctory-AMD-RT). Same mode as beta.11 (Series S + FSR + FG x2): cutscenes 24–26 FPS (22–25), 17.9 at 3,000–3,999 draws (17.2), submitting thread 36.4 ms (40.2), 0 errors. Ray tracing (rt-lite) costs about 5 FPS. Next: beta.13 — more FPS, less CPU, lighter ray tracing. Audit: [016](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_016_BETA12_SOURCE.md).
+
 ## Beta.11 AMD released — 2026-11-29
 
 [v0.2.0-beta.11](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.11): signed source `4dd0c9f54aae9d1bdcb2aab30466b1687dd44ff0`, executable SHA-256 `d917f07b7e126feddc351dec4d0b629ca343f0cca0592058ce725257536605fd`, ZIP SHA-256 `831f663f8ebfa477651e202cf843d5b7fcf1fce1e666f49423815afe67b3c0ac`; all assets verified against the server's digests.
