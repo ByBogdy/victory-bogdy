@@ -2,7 +2,7 @@
 
 ## Beta.9 AMD release — 2026-11-29
 
-Read-only GPU pages are no longer declared shader-writable (adapted from VIctory-NVIDIA PR #1014), the retired-object queue is split by thread (PR #139), and the launcher can run named comparison sets. One executable was played three times in the same forest area: the NVIDIA reference's defaults gave the lowest submitting-thread time (37.6 ms median against 41.2) and the best heavy-load intervals, and are beta.9's portable defaults; PR #1014 itself is about neutral on this machine. Released as `v0.2.0-beta.9` from `128fa5b` (executable `f8ce6751…b993`) after a confirmation session (submitting thread 37.1 ms, 17.0–17.8 base FPS at 3,000–4,999 draws, 0 errors). 30 real FPS not reached. Next: beta.10 (list-translation lock cuts, Zen 2 items, sky). See [audit 013](reports/AUDIT_013_BETA9_SOURCE.md).
+Read-only GPU pages are no longer declared shader-writable (adapted from VIctory-NVIDIA PR #1014), the retired-object queue is split by thread (PR #139), and the launcher can run named comparison sets. One executable was played three times in the same forest area: the NVIDIA reference's defaults gave the lowest submitting-thread time (37.6 ms median against 41.2) and the best heavy-load intervals, and are beta.9's portable defaults; PR #1014 itself is about neutral on this machine. Released as `v0.2.0-beta.9` from signed `d80255b` (executable `91ad1e85…c338`; runtime identical to the played `128fa5b`, executable `f8ce6751…b993`) after a confirmation session (submitting thread 37.1 ms, 17.0–17.8 base FPS at 3,000–4,999 draws, 0 errors). 30 real FPS not reached. Next: beta.10 (list-translation lock cuts, Zen 2 items, sky). See [audit 013](reports/AUDIT_013_BETA9_SOURCE.md).
 
 ## Beta.8.1 AMD release — 2026-11-29
 
