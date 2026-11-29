@@ -1,0 +1,15 @@
+{
+  "name": "victory-bogdy-launcher",
+  "private": true,
+  "version": "0.1.0",
+  "description": "VIctory Bogdy launcher: install, configure and start the AMD port's releases.",
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build --no-bundle"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.9.4"
+  }
+}

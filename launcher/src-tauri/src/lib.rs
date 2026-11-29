@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! VIctory Bogdy launcher: lists the project's GitHub releases, installs one
+//! after checking its SHA-256 against GitHub's own digest and its build
+//! manifest, keeps the F1 menu's settings file, and starts the release's own
+//! PowerShell launcher. It never ships or downloads game files.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Emitter};
+
+const REPO: &str = "ByBogdy/victory-bogdy";
+const DISCORD: &str = "https://discord.gg/Q2qbVBvW9c";
+const GITHUB: &str = "https://github.com/ByBogdy/victory-bogdy";
+const USER_AGENT: &str = "VIctoryBogdyLauncher/0.1";
+const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The F1 menu's keys and values, exactly as `scripts/PLAY_AMD.ps1` accepts them.
+const MENU_ALLOWED: &[(&str, &[&str])] = &[
+    ("VICTORY_MENU_PICTURE", &["series-s-fsr", "series-s", "1080p-to-1440p", "native-1440p", "series-x"]),
+    ("VICTORY_MENU_FSR_QUALITY", &["quality", "balanced", "performance"]),
+    ("VICTORY_MENU_FRAMEGEN", &["0", "2"]),
+    ("VICTORY_FPS_LINE", &["0", "1"]),
+    ("VICTORY_PANEL", &["0", "1"]),
+    ("VICTORY_FULLSCREEN", &["", "1"]),
+    ("VICTORY_MOUSE_CAPTURE", &["", "1"]),
+    ("VICTORY_IME_ENGLISH", &["", "1"]),
+    ("VICTORY_DISCORD_PRESENCE", &["", "0"]),
+    ("VICTORY_ANISOTROPY", &["", "16"]),
+];
+
+fn local_app_data() -> Result<PathBuf, String> {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or_else(|| "LOCALAPPDATA is not set".into())
+}
+fn launcher_dir() -> Result<PathBuf, String> {
+    Ok(local_app_data()?.join("VIctoryBogdy").join("launcher"))
+}
+fn versions_dir() -> Result<PathBuf, String> {
+    Ok(launcher_dir()?.join("versions"))
+}
+fn settings_file() -> Result<PathBuf, String> {
+    Ok(local_app_data()?.join("VIctoryBogdy").join("amd-settings.txt"))
+}
+fn config_file() -> Result<PathBuf, String> {
+    Ok(launcher_dir()?.join("config.json"))
+}
+fn default_tables() -> Result<PathBuf, String> {
+    Ok(local_app_data()?.join("VIctoryBogdy").join("providers").join("format-tables").join("bcpack-tables.bin"))
+}
+
+/// A release tag such as `v0.2.0-beta.9`: digits, dots, one dash part of letters, digits and dots.
+fn valid_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('v') else { return false };
+    let (core, pre) = match rest.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (rest, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        && pre.is_none_or(|p| !p.is_empty() && p.len() <= 32 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'))
+        && tag.len() <= 48
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct Config {
+    game_dir: String,
+    tables_path: String,
+    selected: String,
+    skip_preparation: bool,
+    texture_room: u32,
+    texture_reserve_mb: u32,
+}
+
+fn read_config() -> Config {
+    let mut c: Config = config_file()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if c.texture_room == 0 {
+        c.texture_room = 80;
+    }
+    if c.texture_reserve_mb == 0 {
+        c.texture_reserve_mb = 3072;
+    }
+    c
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn read_settings() -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(text) = settings_file().and_then(|p| std::fs::read_to_string(p).map_err(|e| e.to_string())) else {
+        return out;
+    };
+    for line in text.lines().take(200) {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        if let Some((_, allowed)) = MENU_ALLOWED.iter().find(|(key, _)| *key == k) {
+            if allowed.contains(&v) {
+                out.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    out
+}
+
+#[derive(Serialize)]
+pub struct State {
+    launcher_version: &'static str,
+    config: Config,
+    settings: BTreeMap<String, String>,
+    installed: Vec<String>,
+    game_ok: bool,
+    tables_ok: bool,
+    pwsh_ok: bool,
+    discord: &'static str,
+    github: &'static str,
+}
+
+fn installed_tags() -> Vec<String> {
+    let mut tags: Vec<String> = versions_dir()
+        .ok()
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|t| valid_tag(t))
+        .filter(|t| versions_dir().map(|d| d.join(t).join("victory-amd.exe").is_file()).unwrap_or(false))
+        .collect();
+    tags.sort();
+    tags
+}
+
+fn game_ok(dir: &str) -> bool {
+    !dir.is_empty() && Path::new(dir).join("game_scarlett_master.exe").is_file()
+}
+
+fn tables_path(c: &Config) -> Option<PathBuf> {
+    if !c.tables_path.is_empty() && Path::new(&c.tables_path).is_file() {
+        return Some(PathBuf::from(&c.tables_path));
+    }
+    default_tables().ok().filter(|p| p.is_file())
+}
+
+/// The installed PowerShell 7, by absolute path from PATH (never the current folder).
+fn pwsh() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("pwsh.exe"))
+        .find(|p| p.is_file())
+}
+
+#[tauri::command]
+fn get_state() -> State {
+    let config = read_config();
+    State {
+        launcher_version: LAUNCHER_VERSION,
+        game_ok: game_ok(&config.game_dir),
+        tables_ok: tables_path(&config).is_some(),
+        pwsh_ok: pwsh().is_some(),
+        settings: read_settings(),
+        installed: installed_tags(),
+        config,
+        discord: DISCORD,
+        github: GITHUB,
+    }
+}
+
+#[tauri::command]
+fn save_config(config: Config) -> Result<State, String> {
+    let mut c = config;
+    if !c.selected.is_empty() && !valid_tag(&c.selected) {
+        return Err("invalid version".into());
+    }
+    c.texture_room = c.texture_room.clamp(50, 97);
+    c.texture_reserve_mb = c.texture_reserve_mb.min(8192);
+    write_atomic(&config_file()?, serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?.as_bytes())?;
+    Ok(get_state())
+}
+
+#[tauri::command]
+fn save_settings(settings: BTreeMap<String, String>) -> Result<State, String> {
+    let mut text = String::from("# Saved by the F1 menu or the VIctory Bogdy launcher; applied at every start (an empty value: unset).\n");
+    for (key, allowed) in MENU_ALLOWED {
+        if let Some(v) = settings.get(*key) {
+            if !allowed.contains(&v.as_str()) {
+                return Err(format!("{key}: value not allowed"));
+            }
+            text.push_str(&format!("{key}={v}\n"));
+        }
+    }
+    write_atomic(&settings_file()?, text.as_bytes())?;
+    Ok(get_state())
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    size: u64,
+    digest: Option<String>,
+    browser_download_url: String,
+}
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    name: Option<String>,
+    prerelease: bool,
+    draft: bool,
+    published_at: Option<String>,
+    body: Option<String>,
+    html_url: String,
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct ReleaseInfo {
+    tag: String,
+    name: String,
+    prerelease: bool,
+    published: String,
+    notes: String,
+    url: String,
+    zip_size: u64,
+    installable: bool,
+    installed: bool,
+}
+
+fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .https_only(true)
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+async fn fetch_releases() -> Result<Vec<GhRelease>, String> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
+    let r = client()?
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("GitHub answered {}", r.status()));
+    }
+    r.json().await.map_err(|e| e.to_string())
+}
+
+fn zip_asset<'a>(r: &'a GhRelease) -> Option<&'a GhAsset> {
+    r.assets.iter().find(|a| {
+        a.name.starts_with(&format!("victory-bogdy-{}-windows-x64-", r.tag_name))
+            && a.name.ends_with(".zip")
+            && a.digest.as_deref().is_some_and(|d| d.starts_with("sha256:") && d.len() == 71)
+    })
+}
+
+#[tauri::command]
+async fn list_releases() -> Result<Vec<ReleaseInfo>, String> {
+    let installed = installed_tags();
+    Ok(fetch_releases()
+        .await?
+        .into_iter()
+        .filter(|r| !r.draft && valid_tag(&r.tag_name))
+        .map(|r| {
+            let zip = zip_asset(&r);
+            ReleaseInfo {
+                installed: installed.contains(&r.tag_name),
+                installable: zip.is_some(),
+                zip_size: zip.map_or(0, |a| a.size),
+                name: r.name.clone().unwrap_or_else(|| r.tag_name.clone()),
+                published: r.published_at.clone().unwrap_or_default(),
+                notes: r.body.clone().unwrap_or_default().chars().take(6000).collect(),
+                url: r.html_url.clone(),
+                prerelease: r.prerelease,
+                tag: r.tag_name,
+            }
+        })
+        .collect())
+}
+
+#[derive(Serialize, Clone)]
+struct Progress {
+    tag: String,
+    stage: &'static str,
+    done: u64,
+    total: u64,
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+#[tauri::command]
+async fn install_release(app: AppHandle, tag: String) -> Result<State, String> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    if !valid_tag(&tag) {
+        return Err("invalid version".into());
+    }
+    let releases = fetch_releases().await?;
+    let release = releases.iter().find(|r| r.tag_name == tag).ok_or("release not found")?;
+    let asset = zip_asset(release).ok_or("this release has no verifiable ZIP")?;
+    if !asset.browser_download_url.starts_with("https://github.com/") {
+        return Err("unexpected download address".into());
+    }
+    let expected = asset.digest.as_deref().unwrap_or_default().trim_start_matches("sha256:").to_ascii_lowercase();
+    let root = versions_dir()?;
+    tokio::fs::create_dir_all(&root).await.map_err(|e| e.to_string())?;
+    let zip_path = root.join(format!("{tag}.zip.part"));
+    let resp = client()?.get(&asset.browser_download_url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("download answered {}", resp.status()));
+    }
+    let total = resp.content_length().unwrap_or(asset.size);
+    let mut file = tokio::fs::File::create(&zip_path).await.map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut done = 0u64;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        hasher.update(&chunk);
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        done += chunk.len() as u64;
+        let _ = app.emit("install-progress", Progress { tag: tag.clone(), stage: "download", done, total });
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+    if hex::encode(hasher.finalize()) != expected {
+        let _ = std::fs::remove_file(&zip_path);
+        return Err("the download does not match GitHub's SHA-256: nothing was installed".into());
+    }
+    let _ = app.emit("install-progress", Progress { tag: tag.clone(), stage: "extract", done: 0, total: 1 });
+    let staging = root.join(format!("{tag}.staging"));
+    let final_dir = root.join(&tag);
+    let zp = zip_path.clone();
+    let st = staging.clone();
+    tauri::async_runtime::spawn_blocking(move || extract(&zp, &st))
+        .await
+        .map_err(|e| e.to_string())??;
+    let _ = std::fs::remove_file(&zip_path);
+    // The executable must be the one its build manifest names.
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(staging.join("build-info.json")).map_err(|_| "the release has no build manifest")?,
+    )
+    .map_err(|e| e.to_string())?;
+    let want = manifest.get("sha256").and_then(|v| v.as_str()).unwrap_or_default().to_ascii_lowercase();
+    let got = sha256_file(&staging.join("victory-amd.exe"))?;
+    if want.len() != 64 || got != want {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("the executable does not match its build manifest: nothing was installed".into());
+    }
+    if final_dir.exists() {
+        std::fs::remove_dir_all(&final_dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&staging, &final_dir).map_err(|e| e.to_string())?;
+    let _ = app.emit("install-progress", Progress { tag: tag.clone(), stage: "done", done: 1, total: 1 });
+    Ok(get_state())
+}
+
+/// Extracts every entry under `to`; a name that would leave the folder is refused.
+fn extract(zip_path: &Path, to: &Path) -> Result<(), String> {
+    if to.exists() {
+        std::fs::remove_dir_all(to).map_err(|e| e.to_string())?;
+    }
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    let f = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
+    if archive.len() > 512 {
+        return Err("unexpected archive".into());
+    }
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = entry.enclosed_name() else {
+            return Err("unsafe path in the archive".into());
+        };
+        let out = to.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(p) = out.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let mut w = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut w).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn uninstall_release(tag: String) -> Result<State, String> {
+    if !valid_tag(&tag) {
+        return Err("invalid version".into());
+    }
+    let dir = versions_dir()?.join(&tag);
+    if dir.is_dir() {
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    Ok(get_state())
+}
+
+#[tauri::command]
+fn play(tag: String) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if !valid_tag(&tag) {
+        return Err("invalid version".into());
+    }
+    let config = read_config();
+    if !game_ok(&config.game_dir) {
+        return Err("choose the folder that holds game_scarlett_master.exe first".into());
+    }
+    let dir = versions_dir()?.join(&tag);
+    let exe = dir.join("victory-amd.exe");
+    let script = dir.join("scripts").join("PLAY_AMD.ps1");
+    if !exe.is_file() || !script.is_file() {
+        return Err("this version is not installed".into());
+    }
+    let shell = pwsh().ok_or("PowerShell 7 is required")?;
+    let script_text = std::fs::read_to_string(&script).unwrap_or_default();
+    let picture = read_settings().get("VICTORY_MENU_PICTURE").cloned().unwrap_or_else(|| "1080p-to-1440p".into());
+    let mut args: Vec<String> = vec![
+        "-NoProfile".into(),
+        "-ExecutionPolicy".into(),
+        "RemoteSigned".into(),
+        "-File".into(),
+        script.display().to_string(),
+        "-Executable".into(),
+        exe.display().to_string(),
+        "-GameDirectory".into(),
+        config.game_dir.clone(),
+        "-PerformanceProfile".into(),
+        "portable".into(),
+        "-TextureRoomPercent".into(),
+        config.texture_room.clamp(50, 97).to_string(),
+        "-TextureTargetReserveMB".into(),
+        config.texture_reserve_mb.min(8192).to_string(),
+        "-NoConsole".into(),
+    ];
+    match picture.as_str() {
+        "1080p-to-1440p" | "native-1440p" if script_text.contains("'1080p-to-1440p'") => {
+            args.extend(["-Console".into(), "series-x".into(), "-Picture".into(), picture.clone()]);
+        }
+        "series-x" | "1080p-to-1440p" | "native-1440p" => args.extend(["-Console".into(), "series-x".into()]),
+        "series-s" => args.extend(["-Console".into(), "series-s".into()]),
+        _ => args.extend([
+            "-Console".into(),
+            "series-s".into(),
+            "-FsrFrameGeneration".into(),
+            "-FrameGenerationStartOff".into(),
+        ]),
+    }
+    if config.skip_preparation {
+        args.push("-SkipPreparation".into());
+    }
+    let mut cmd = std::process::Command::new(shell);
+    cmd.args(&args).current_dir(&dir).env("NoDefaultCurrentDirectoryInExePath", "1");
+    if let Some(t) = tables_path(&config) {
+        cmd.env("VICTORY_BCPACK_TABLES", t);
+    }
+    // A console of its own, as the release's .cmd launchers have: what the start says stays readable.
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    cmd.creation_flags(CREATE_NEW_CONSOLE).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_link(app: AppHandle, which: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = match which.as_str() {
+        "discord" => DISCORD.to_string(),
+        "github" => GITHUB.to_string(),
+        "releases" => format!("{GITHUB}/releases"),
+        _ => return Err("unknown link".into()),
+    };
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_folder(app: AppHandle, which: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let path = match which.as_str() {
+        "versions" => versions_dir()?,
+        "logs" => local_app_data()?.join("VIctoryBogdy").join("amd-preload-v1").join("logs"),
+        "game" => PathBuf::from(read_config().game_dir),
+        _ => return Err("unknown folder".into()),
+    };
+    std::fs::create_dir_all(&path).ok();
+    app.opener().open_path(path.display().to_string(), None::<&str>).map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+struct GhContent {
+    name: String,
+    download_url: Option<String>,
+}
+
+/// The newest notice the project posted to Discord (docs/updates/NNNN.<lang>.md).
+#[tauri::command]
+async fn latest_news(lang: String) -> Result<String, String> {
+    let lang = if lang == "en" { "en" } else { "es" };
+    let mut best = String::new();
+    for branch in ["experiment/amd-preload", "main"] {
+        let url = format!("https://api.github.com/repos/{REPO}/contents/docs/updates?ref={branch}");
+        let Ok(r) = client()?.get(url).header("Accept", "application/vnd.github+json").send().await else { continue };
+        let Ok(list) = r.json::<Vec<GhContent>>().await else { continue };
+        let suffix = format!(".{lang}.md");
+        if let Some(item) = list
+            .iter()
+            .filter(|c| c.name.len() == 4 + suffix.len() && c.name.ends_with(&suffix) && c.name[..4].chars().all(|ch| ch.is_ascii_digit()))
+            .max_by(|a, b| a.name.cmp(&b.name))
+        {
+            if item.name > best {
+                best = item.name.clone();
+                if let Some(u) = &item.download_url {
+                    if u.starts_with("https://raw.githubusercontent.com/") {
+                        if let Ok(t) = client()?.get(u).send().await {
+                            if let Ok(text) = t.text().await {
+                                best = format!("{}\n{}", item.name, text.chars().take(4000).collect::<String>());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if best.is_empty() {
+        Err("no news".into())
+    } else {
+        Ok(best.split_once('\n').map(|(_, t)| t.to_string()).unwrap_or(best))
+    }
+}
+
+/// A newer launcher on the releases page (tags `launcher-vX.Y.Z`), if any.
+#[tauri::command]
+async fn launcher_update() -> Result<Option<String>, String> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
+    let list: Vec<serde_json::Value> = client()?
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let parse = |v: &str| -> Option<(u32, u32, u32)> {
+        let mut it = v.split('.').map(|p| p.parse::<u32>().ok());
+        Some((it.next()??, it.next()??, it.next()??))
+    };
+    let mine = parse(LAUNCHER_VERSION);
+    let newest = list
+        .iter()
+        .filter_map(|r| r.get("tag_name")?.as_str()?.strip_prefix("launcher-v").map(str::to_string))
+        .filter_map(|v| parse(&v).map(|p| (p, v)))
+        .max_by_key(|(p, _)| *p);
+    Ok(newest.filter(|(p, _)| Some(*p) > mine).map(|(_, v)| v))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            save_config,
+            save_settings,
+            list_releases,
+            install_release,
+            uninstall_release,
+            play,
+            open_link,
+            open_folder,
+            latest_news,
+            launcher_update
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running the launcher");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_are_checked() {
+        assert!(valid_tag("v0.2.0-beta.9"));
+        assert!(valid_tag("v0.2.0-beta.8.1"));
+        assert!(valid_tag("v1.0.0"));
+        assert!(!valid_tag("v0.2.0-beta.9/../x"));
+        assert!(!valid_tag("launcher-v0.1.0"));
+        assert!(!valid_tag("v0.2"));
+        assert!(!valid_tag("v0.2.0-"));
+    }
+
+    #[test]
+    fn menu_values_match_the_launcher_script() {
+        let script = include_str!("../../../scripts/PLAY_AMD.ps1");
+        for (key, values) in MENU_ALLOWED {
+            assert!(script.contains(key), "{key} missing from PLAY_AMD.ps1");
+            for v in values.iter().filter(|v| !v.is_empty()) {
+                assert!(script.contains(&format!("'{v}'")), "{key}={v} not accepted by PLAY_AMD.ps1");
+            }
+        }
+    }
+}
