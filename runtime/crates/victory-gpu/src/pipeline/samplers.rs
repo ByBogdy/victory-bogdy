@@ -163,7 +163,7 @@ pub(crate) fn know(samplers: &[StaticSampler]) {
     sync(&host.device, &words);
 }
 
-fn aniso_point_mip(device: &ID3D12Device) -> bool {
+pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
@@ -190,12 +190,12 @@ fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
         u,
         v,
         w,
-        s.mip_lod_bias.to_bits(),
+        crate::sampler::upscale_bias(filter, crate::sampler::static_bias(s.mip_lod_bias)).to_bits(),
         crate::sampler::raised_anisotropy(filter, s.max_anisotropy),
         s.comparison,
         s.border,
         s.min_lod.to_bits(),
-        s.max_lod.to_bits(),
+        crate::sampler::static_max_lod(s.min_lod, s.max_lod).to_bits(),
     ]
 }
 

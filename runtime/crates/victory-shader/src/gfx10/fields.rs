@@ -822,9 +822,44 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
+    // GFX10.3: a16 packs the coordinates, LOD and clamp; the derivatives are
+    // 16-bit only in the `_g16` opcodes, whatever a16 says (they were packed
+    // with a16, GFX10.1's way: 3 address dwords instead of 5 for a 2D
+    // `image_sample_d`, fixafail/VIctory-FixaFail-Fidelity docs/audit/register.md A2.4).
+    let derivs = if name.contains("_g16") {
+        derivs.div_ceil(2)
     } else {
-        whole + 2 * derivs + packed
+        derivs
+    };
+    let packed = if a16 { packed.div_ceil(2) } else { packed };
+    whole + 2 * derivs + packed
+}
+
+#[cfg(test)]
+mod image_address_tests {
+    /// GFX10.3: a16 packs coordinates, LOD and clamp; derivatives are 16-bit
+    /// in the `_g16` opcodes only (fixafail/VIctory-FixaFail-Fidelity docs/audit/register.md A2.4). 2D (dim 1):
+    /// two derivatives per direction, two coordinates.
+    #[test]
+    fn a16_packs_coordinates_and_g16_the_derivatives() {
+        use super::image_addr_dwords as dwords;
+        assert_eq!(dwords("image_sample_d", 1, false), 6);
+        assert_eq!(
+            dwords("image_sample_d", 1, true),
+            5,
+            "a16: the derivatives stay 32-bit"
+        );
+        assert_eq!(
+            dwords("image_sample_d_g16", 1, false),
+            4,
+            "g16: the derivatives packed"
+        );
+        assert_eq!(dwords("image_sample_d_g16", 1, true), 3);
+        assert_eq!(
+            dwords("image_sample_d_cl", 2, true),
+            8,
+            "3D: 6 derivative dwords, 3 coordinates and the clamp packed in 2"
+        );
+        assert_eq!(dwords("image_sample_l", 1, true), 2);
     }
 }

@@ -650,6 +650,11 @@ pub(crate) fn flip_now() {
 pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Slots left showing another texture after their swap was lost
+/// (`VICTORY_KEPT_SWEEP`, off unless set).
+mod kept;
+pub(crate) use kept::kept_line;
+
 /// The key of the record at `handle`, a view's descriptor slot; 0: none.
 fn record_key(handle: u64) -> u64 {
     // SAFETY: the handle is a descriptor slot in title memory.
@@ -770,6 +775,19 @@ pub(crate) enum Rule {
     /// Never; a view that would be stale under [`Rule::Overlap`] is left
     /// out of the spans instead. `VICTORY_STALE_TEXTURES=0`, as before.
     Never,
+    /// As [`Rule::Start`], but a stale slot is not made null: it is made
+    /// due, as one whose memory changed under it, and the texture pass
+    /// brings it up to date from title memory as its own view describes it
+    /// (what the console shows through it). Its host slot shows what it
+    /// showed until then, and it is left out of the spans, which the newer
+    /// view holds. A null slot reads zeros: black until the title writes the
+    /// slot again, and nothing else makes again a slot that shaders pick by
+    /// index (it was out of the queue too). In the run of MTrv0/VIctory-AMD-UM
+    /// 0074263a all 18,057 slots [`Rule::Start`] made null that had memory
+    /// were neighbours packed within one 4 KiB block, textures of their own
+    /// the title still read (black flags, walls, clothes, road details).
+    /// The default; `VICTORY_STALE_TEXTURES=start`: made null, as before.
+    Due,
 }
 
 /// The first bytes of a placed texture that are its own under
@@ -839,7 +857,7 @@ impl Spans {
         let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
+            Rule::Start | Rule::Due => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
                 .filter(|&(&at, span)| heads_meet(at, span.0, start, end))
@@ -1051,20 +1069,30 @@ pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// When a view the title writes makes older views of other memory stale
-/// ([`Rule`]): where it starts in the block of their smallest levels, by
-/// default; `VICTORY_STALE_TEXTURES=0`: never, as before;
-/// `VICTORY_STALE_TEXTURES=overlap`: wherever their spans overlap, the rule
-/// until run 188.
+/// ([`Rule`]), and what becomes of their slots: where it starts in the block
+/// of their smallest levels, and the slots are brought up to date from title
+/// memory ([`Rule::Due`]), by default; `VICTORY_STALE_TEXTURES=start`: the
+/// same verdicts with the slots made null (the default until beta11);
+/// `VICTORY_STALE_TEXTURES=0`: never; `VICTORY_STALE_TEXTURES=overlap`:
+/// wherever their spans overlap, the rule until run 188.
 fn stale_rule() -> Rule {
     static RULE: std::sync::OnceLock<Rule> = std::sync::OnceLock::new();
-    *RULE.get_or_init(
-        || match std::env::var("VICTORY_STALE_TEXTURES").as_deref() {
-            Ok("0") => Rule::Never,
-            Ok("overlap") => Rule::Overlap,
-            _ => Rule::Start,
-        },
-    )
+    *RULE.get_or_init(|| rule_named(std::env::var("VICTORY_STALE_TEXTURES").ok().as_deref()))
 }
+
+/// [`stale_rule`] from the switch's text.
+fn rule_named(text: Option<&str>) -> Rule {
+    match text {
+        Some("0") => Rule::Never,
+        Some("overlap") => Rule::Overlap,
+        Some("start") => Rule::Start,
+        _ => Rule::Due,
+    }
+}
+
+/// Since the start: slots a newer view made stale that [`Rule::Due`] made
+/// due in place of null.
+pub(crate) static STALE_DUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`, or is
 /// about to write it through the kernel (`crate::watch`): the placed
@@ -1666,6 +1694,32 @@ mod parked_recheck_tests {
         assert!(q.parked.by_slot.is_empty());
     }
 
+    /// `VICTORY_RECHECK_LAST` (#1562): a slot looked at again for blind
+    /// writes goes after never-uploaded ones and only in what is left of the
+    /// pass; off, the order is as before (rechecks first).
+    #[test]
+    fn rechecks_wait_behind_fresh_slots_only_when_asked() {
+        let mut q = TextureQueue::default();
+        let checked = rechecked(&mut q, 5, 10);
+        q.written(6, 1, 1, false);
+        let fresh = q.writes;
+        q.written(7, 2, 2, false);
+        let fresher = q.writes;
+        let (before, known) = q.due_and_census(10).0.ordered_with(10, false);
+        assert_eq!(before, [(5, checked), (7, fresher), (6, fresh)]);
+        assert!(known[0].is_some() && known[1].is_none());
+        let (after, known) = q.due_and_census(10).0.ordered_with(10, true);
+        assert_eq!(after, [(7, fresher), (6, fresh), (5, checked)]);
+        assert_eq!(
+            (known[0], known[2]),
+            (None, Some((0x10_0000, 4096, 77, 5, 0)))
+        );
+        // A pass of two: the recheck waits for the next one.
+        let (two, known) = q.due_and_census(10).0.ordered_with(2, true);
+        assert_eq!(two, [(7, fresher), (6, fresh)]);
+        assert_eq!(known.len(), 2);
+    }
+
     /// A parked slot written again, changed or taken out is never given back
     /// as it was parked; a write the queue may hold already ("seen") keeps it.
     #[test]
@@ -1822,6 +1876,18 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_with(max, recheck_last())
+    }
+
+    /// [`Due::ordered`]; `recheck_last`: the slots uploaded whole and only
+    /// looked at again for blind writes (those with a [`Checked`] record) go
+    /// after the never-uploaded ones, in what is left of `max`
+    /// (`VICTORY_RECHECK_LAST`, after VIctory-NVIDIA PR #1562).
+    fn ordered_with(
+        self,
+        max: usize,
+        recheck_last: bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         let Due {
             mut again,
             mut fresh,
@@ -1829,6 +1895,13 @@ impl Due {
         // By the number of the write, counted over the run.
         again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
         fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        let recheck: Vec<(u64, u32, u64, Option<Checked>)> = if recheck_last {
+            let (recheck, rest): (Vec<_>, Vec<_>) = again.into_iter().partition(|a| a.3.is_some());
+            again = rest;
+            recheck
+        } else {
+            Vec::new()
+        };
         let mut order: Vec<(u32, u64)> = again
             .iter()
             .map(|&(_, index, write, _)| (index, write))
@@ -1845,8 +1918,22 @@ impl Due {
         }
         order.truncate(max);
         known.resize(order.len(), None);
+        // (Empty unless `recheck_last`: still by the write, newest first.)
+        for &(_, index, write, checked) in recheck.iter().take(max.saturating_sub(order.len())) {
+            order.push((index, write));
+            known.push(checked);
+        }
         (order, known)
     }
+}
+
+/// `VICTORY_RECHECK_LAST=1` (off by default): slots looked at again only for
+/// blind writes are served after the slots never uploaded ([`Due::ordered`]),
+/// not before them. VIctory-NVIDIA PR #1562 (mikael-jarvinen, 8b4b42b7,
+/// GPL-3.0) makes this the only order; here it is a switch.
+fn recheck_last() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_LAST").is_some_and(|v| v == "1"))
 }
 
 impl TextureQueue {
@@ -2147,9 +2234,10 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 =
 /// Bytes per element and typed integer format bits of a buffer view, decoded
 /// in a single pass over the view descriptor; `(None, 0)` if not a buffer view.
 fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
-    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     let Some((stride, raw, format)) = view_elements(view) else {
-        return (None, 0);
+        // A texture view: no stride, but its integer kind, which 16-bit (d16)
+        // image reads need to keep their bits (fixafail/VIctory-FixaFail-Fidelity docs/audit/register.md A2.9b).
+        return (None, texture_view_format(view).map_or(0, integer_kind));
     };
     let bytes = if stride > 0 {
         stride
@@ -2159,15 +2247,40 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
     };
     let kind = if stride == 0 && !raw {
-        match format {
-            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
-            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
-            _ => 0,
-        }
+        integer_kind(format)
     } else {
         0
     };
     (Some(bytes), kind)
+}
+
+/// The [`victory_shader::emit::VIEW_INTEGER`] / `VIEW_SIGNED` bits of a DXGI format.
+fn integer_kind(format: u32) -> u32 {
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    }
+}
+
+/// The format of a texture view with a description (not a buffer view).
+fn texture_view_format(view: &View) -> Option<u32> {
+    const BUFFER: u32 = 1;
+    let (words, unordered): (&[u32; 10], bool) = match view {
+        View::Shader(_, Some(d)) if d[1] != BUFFER => (d, false),
+        View::Unordered(_, _, Some(d)) if d[1] != BUFFER => (d, true),
+        View::Placed(unordered, resource, d) if resource[0] != BUFFER => {
+            (d[..10].try_into().ok()?, *unordered)
+        }
+        _ => return None,
+    };
+    // (the format is the first member of both descriptions)
+    Some(if unordered {
+        uav_desc(words).Format.0 as u32
+    } else {
+        srv_desc(words).Format.0 as u32
+    })
 }
 
 /// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
@@ -3477,10 +3590,13 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same => true,
-                kin => kin.kept(keep_shown()),
-            });
+            let other = old.as_ref().map(|old| kin(old, &view));
+            let kept = other.is_some_and(|kin| kin == Kin::Same || kin.kept(keep_shown()));
+            if shown != 0 && kept && matches!(other, Some(Kin::Moved | Kin::Other)) {
+                // It goes on showing another texture: until a flip, which
+                // may never come (`VICTORY_KEPT_SWEEP`).
+                self.hold_kept(index, handle, key);
+            }
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -3695,6 +3811,7 @@ impl HostHeap {
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        self.sweep_kept();
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
             let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3736,6 +3853,12 @@ impl HostHeap {
             else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
+                kept::flip_lost(
+                    f.heap,
+                    f.index,
+                    f.key,
+                    "its record was written again or went",
+                );
                 continue;
             };
             // Its memory went meanwhile: the texture pass finds that.
@@ -3746,10 +3869,20 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
+                    kept::flip_lost(
+                        f.heap,
+                        f.index,
+                        f.key,
+                        "its memory was unmapped by the swap",
+                    );
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            let made = make(&view, self.at(f.index));
+            if made.is_none() {
+                kept::flip_unmade(f.heap, f.index, f.key);
+            }
+            if let Some(kept) = made {
                 #[cfg(feature = "diagnostics")]
                 note_before(
                     f.index,
@@ -4142,6 +4275,22 @@ impl HostHeap {
                     Vec::new()
                 }
             }
+        };
+        let stale: Vec<(u32, u64)> = if !stale.is_empty() && stale_rule() == Rule::Due {
+            // Made due, not null (`Rule::Due`): brought up to date by the
+            // texture pass from what its own view describes; until then it
+            // shows what it did. Nothing is handed back to be made null.
+            use std::sync::atomic::Ordering::Relaxed;
+            STALE[0].fetch_add(stale.len() as u64, Relaxed);
+            STALE_DUE.fetch_add(stale.len() as u64, Relaxed);
+            let frame = crate::frame::current();
+            let mut textures = self.queue(super::queue_site::STALE);
+            for &(slot, _) in &stale {
+                textures.changed(slot, frame, frame);
+            }
+            Vec::new()
+        } else {
+            stale
         };
         if !stale.is_empty() {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -4832,6 +4981,13 @@ impl HostHeap {
                     let kept = kin.kept(keep_shown());
                     rewritten(kin, kept);
                     if kept {
+                        // Until the texture pass makes the new one, which
+                        // may not be soon (`VICTORY_KEPT_SWEEP`). (Not one of
+                        // another size: the same texture streamed, whose
+                        // smaller one may stand for it while the card is full.)
+                        if matches!(kin, Kin::Moved | Kin::Other) {
+                            self.hold_kept(index, handle, key);
+                        }
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some(view);
@@ -4861,10 +5017,12 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| match kin(&old, &view) {
-                    Kin::Same => true,
-                    kin => kin.kept(keep_shown()),
-                });
+                let other = old.as_ref().map(|old| kin(old, &view));
+                let kept = other.is_some_and(|kin| kin == Kin::Same || kin.kept(keep_shown()));
+                if shown != 0 && kept && matches!(other, Some(Kin::Moved | Kin::Other)) {
+                    // Another texture until the flip below (`VICTORY_KEPT_SWEEP`).
+                    self.hold_kept(index, handle, key);
+                }
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -5955,7 +6113,12 @@ fn make_twinned(
                 if copy.base > 0
                     && let Some(desc) = &mut desc
                 {
-                    from_base(desc, copy.base);
+                    // (`VICTORY_SMALL_WHEN_FULL`: never past the copy's levels.)
+                    let fit = crate::resource::small_when_full().then(|| {
+                        // SAFETY: a plain query of a live texture.
+                        u32::from(unsafe { texture.GetDesc() }.MipLevels)
+                    });
+                    from_base(desc, copy.base, fit);
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -6037,6 +6200,8 @@ fn make_twinned(
                     .read_unaligned()
             };
             desc.Filter = D3D12_FILTER(crate::sampler::forced_linear(desc.Filter.0 as u32) as i32);
+            // (`VICTORY_UPSCALE_LOD_BIAS`: nothing unless set.)
+            desc.MipLODBias = crate::sampler::upscale_bias(desc.Filter.0 as u32, desc.MipLODBias);
             desc.MaxAnisotropy =
                 crate::sampler::raised_anisotropy(desc.Filter.0 as u32, desc.MaxAnisotropy);
             // SAFETY: a slot of our sampler heap.
@@ -6102,18 +6267,57 @@ fn make_twinned(
 /// The view `desc` of a texture, of a host copy of its levels from `base`
 /// on (`crate::resource::held_only`). What it shows of larger ones, if any,
 /// is left out.
-fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
-    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
+///
+/// `fit`: the copy's level count, given only with `VICTORY_SMALL_WHEN_FULL`
+/// (`crate::resource::make_small`, VIctory-NVIDIA PR #2493): then a view
+/// that starts above the copy starts at its last level and never asks for
+/// more levels than the copy has, and 2D array views shift the same way.
+/// `None`: as before (2D views only, no level cap).
+fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, fit: Option<u32>) {
+    let Some(levels) = fit else {
+        if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
+            return;
+        }
+        // SAFETY: the member its dimension says.
+        let t = unsafe { &mut desc.Anonymous.Texture2D };
+        let lost = base.saturating_sub(t.MostDetailedMip);
+        t.MostDetailedMip = t.MostDetailedMip.saturating_sub(base);
+        if t.MipLevels != u32::MAX {
+            t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
+        }
+        t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
         return;
+    };
+    let levels = levels.max(1);
+    let shift = |most: &mut u32, mips: &mut u32, min_lod: &mut f32| {
+        let lost = base.saturating_sub(*most);
+        *most = most.saturating_sub(base).min(levels - 1);
+        if *mips != u32::MAX {
+            *mips = mips.saturating_sub(lost).max(1).min(levels - *most);
+        }
+        *min_lod = (*min_lod - base as f32).max(0.0);
+    };
+    match desc.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE2D => {
+            // SAFETY: the member its dimension says.
+            let t = unsafe { &mut desc.Anonymous.Texture2D };
+            shift(
+                &mut t.MostDetailedMip,
+                &mut t.MipLevels,
+                &mut t.ResourceMinLODClamp,
+            );
+        }
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: the member its dimension says.
+            let t = unsafe { &mut desc.Anonymous.Texture2DArray };
+            shift(
+                &mut t.MostDetailedMip,
+                &mut t.MipLevels,
+                &mut t.ResourceMinLODClamp,
+            );
+        }
+        _ => {}
     }
-    // SAFETY: the member its dimension says.
-    let t = unsafe { &mut desc.Anonymous.Texture2D };
-    let lost = base.saturating_sub(t.MostDetailedMip);
-    t.MostDetailedMip = t.MostDetailedMip.saturating_sub(base);
-    if t.MipLevels != u32::MAX {
-        t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
-    }
-    t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
 }
 
 /// Writes of a slot with another view of the placed texture it showed,
@@ -6797,7 +7001,7 @@ mod tests {
         let view = |first, levels, clamp| {
             let mut desc = srv_desc(&[98, 4, 5768, 0, first, levels, 0, 0, 0, 0]);
             desc.Anonymous.Texture2D.ResourceMinLODClamp = clamp;
-            from_base(&mut desc, 3);
+            from_base(&mut desc, 3, None);
             // SAFETY: the member its dimension says.
             let t = unsafe { desc.Anonymous.Texture2D };
             (t.MostDetailedMip, t.MipLevels, t.ResourceMinLODClamp)
@@ -6806,6 +7010,67 @@ mod tests {
         assert_eq!(view(5, u32::MAX, 5.5), (2, u32::MAX, 2.5));
         // (Two levels the copy has not.)
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
+        // Without the copy's level count (switch off): no cap, as before.
+        assert_eq!(view(3, 12, 0.0), (0, 12, 0.0));
+    }
+
+    /// `VICTORY_SMALL_WHEN_FULL` (#2493): views never ask for more levels
+    /// than the copy has, and 2D array views shift too.
+    #[test]
+    fn views_of_a_small_copy_stay_inside_its_levels() {
+        let view = |first, levels, clamp| {
+            let mut desc = srv_desc(&[98, 4, 5768, 0, first, levels, 0, 0, 0, 0]);
+            desc.Anonymous.Texture2D.ResourceMinLODClamp = clamp;
+            from_base(&mut desc, 3, Some(9));
+            // SAFETY: the member its dimension says.
+            let t = unsafe { desc.Anonymous.Texture2D };
+            (t.MostDetailedMip, t.MipLevels, t.ResourceMinLODClamp)
+        };
+        // The same answers as without the cap where the copy has the levels.
+        assert_eq!(view(3, 4, 0.0), (0, 4, 0.0));
+        assert_eq!(view(5, u32::MAX, 5.5), (2, u32::MAX, 2.5));
+        assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
+        // Never more levels than the copy has (9).
+        assert_eq!(view(3, 12, 0.0), (0, 9, 0.0));
+        // A copy made small: the title's level 8 on, 4 levels.
+        let small = |first, levels| {
+            let mut desc = srv_desc(&[98, 4, 5768, 0, first, levels, 0, 0, 0, 0]);
+            from_base(&mut desc, 8, Some(4));
+            // SAFETY: the member its dimension says.
+            let t = unsafe { desc.Anonymous.Texture2D };
+            (t.MostDetailedMip, t.MipLevels)
+        };
+        assert_eq!(small(0, 12), (0, 4));
+        assert_eq!(small(0, u32::MAX), (0, u32::MAX));
+        assert_eq!(small(11, 1), (3, 1));
+        assert_eq!(small(13, 1), (3, 1), "past the copy: its last level");
+        let mut array = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_BC7_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: 5768,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 2,
+                    MipLevels: 10,
+                    FirstArraySlice: 0,
+                    ArraySize: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        let before = array;
+        from_base(&mut array, 8, None);
+        // SAFETY: the member its dimension says.
+        assert_eq!(
+            unsafe { array.Anonymous.Texture2DArray.MostDetailedMip },
+            unsafe { before.Anonymous.Texture2DArray.MostDetailedMip },
+            "switch off: array views untouched, as before"
+        );
+        from_base(&mut array, 8, Some(4));
+        // SAFETY: the member its dimension says.
+        let t = unsafe { array.Anonymous.Texture2DArray };
+        assert_eq!((t.MostDetailedMip, t.MipLevels), (0, 4));
     }
 
     /// 2D textures and arrays have a neutral stand-in, others a null view.
@@ -6987,6 +7252,22 @@ mod tests {
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+    }
+
+    /// Texture views of integer formats carry the integer bits too (no
+    /// stride): 16-bit (d16) image reads and writes keep their bits by them
+    /// (fixafail/VIctory-FixaFail-Fidelity docs/audit/register.md A2.9b).
+    #[test]
+    fn integer_texture_views_are_marked_in_the_table_of_strides() {
+        use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+        // Format, dimension (texture 2D), then the rest of the description.
+        let srv = |format| View::Shader(0, Some([format, 4, 0x1688, 0, 1, 0, 0, 0, 0, 0]));
+        let uav = |format| View::Unordered(0, 0, Some([format, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(view_kind(&srv(57)), VIEW_INTEGER, "R16_UINT");
+        assert_eq!(view_kind(&uav(59)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
+        assert_eq!(view_kind(&srv(30)), VIEW_INTEGER, "R8G8B8A8_UINT");
+        assert_eq!(view_kind(&srv(28)), 0, "R8G8B8A8_UNORM");
+        assert_eq!(view_stride(&srv(57)), None, "a texture has no stride");
     }
 
     /// What may stand for a texture that is not there yet: one of its kind in
@@ -7808,9 +8089,45 @@ mod tests {
         assert_eq!(heap.texture_slots_remapped(50), 1);
         assert_eq!(slots(50), []);
         assert_eq!(slots(51), [1]);
-        // A wider texture written at the same address: slot 1 is stale.
-        assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
-        assert_eq!(slots(u64::MAX), [2]);
+        // A wider texture written at the same address: slot 1 is stale. By
+        // default it is made due, not null (`Rule::Due`); under
+        // `VICTORY_STALE_TEXTURES=start` it is handed back to be made null.
+        let null = heap.note_buffer(2, Some(&view(at, 128)), false);
+        if stale_rule() == Rule::Due {
+            assert_eq!(null, []);
+            let mut due = slots(u64::MAX);
+            due.sort_unstable();
+            assert_eq!(due, [1, 2]);
+        } else {
+            assert_eq!(null, [(1, 0)]);
+            assert_eq!(slots(u64::MAX), [2]);
+        }
+    }
+
+    /// `VICTORY_STALE_TEXTURES`: due by default, the older rules by name.
+    #[test]
+    fn stale_slots_are_made_due_unless_asked_otherwise() {
+        assert_eq!(rule_named(None), Rule::Due);
+        assert_eq!(rule_named(Some("due")), Rule::Due);
+        assert_eq!(rule_named(Some("start")), Rule::Start);
+        assert_eq!(rule_named(Some("0")), Rule::Never);
+        assert_eq!(rule_named(Some("overlap")), Rule::Overlap);
+        // `Rule::Due` finds what `Rule::Start` finds.
+        let at = 0x7_0000_0000u64;
+        for rule in [Rule::Start, Rule::Due] {
+            let mut spans = Spans {
+                rule,
+                ..Default::default()
+            };
+            assert!(spans.note(1, at, at + 0x2c000, true).is_empty());
+            assert!(spans.note(2, at + 0x2000, at + 0x2e000, true).is_empty());
+            assert_eq!(spans.note(3, at, at + 0xac000, true), [1], "{rule:?}");
+            assert_eq!(
+                spans.note(4, at + 0x800, at + 0x1800, true),
+                [3],
+                "{rule:?}"
+            );
+        }
     }
 
     /// A write of no placed texture view forgets the slot in the spans
@@ -7835,7 +8152,16 @@ mod tests {
         assert!(heap.note_buffer(1, Some(&view(at, 64)), false).is_empty());
         assert!(marked(1) && !marked(2));
         // Slot 1 made stale by slot 2: out of `by_slot`, still in `first`.
-        assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
+        let null = heap.note_buffer(2, Some(&view(at, 128)), false);
+        // (Made due by default, made null under `VICTORY_STALE_TEXTURES=start`.)
+        assert_eq!(
+            null,
+            if stale_rule() == Rule::Due {
+                vec![]
+            } else {
+                vec![(1, 0)]
+            }
+        );
         assert!(marked(1) && marked(2));
         assert!(heap.placed.lock().unwrap().first.contains_key(&1));
         // Written with no view: forgotten, under the lock, and unmarked.

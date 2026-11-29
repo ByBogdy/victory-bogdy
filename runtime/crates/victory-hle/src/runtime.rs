@@ -254,27 +254,88 @@ pub fn use_console_timers() {
     // when its window is not the one in front, as while its owner works in
     // another window or streams. The console has eight cores alike and no
     // such mode. `VICTORY_EFFICIENCY_MODE=1` leaves the system its choice.
-    let execution = if std::env::var_os("VICTORY_EFFICIENCY_MODE").is_some_and(|v| v == "1") {
-        0
-    } else {
+    // `VICTORY_NO_ECOQOS=0` says the same.
+    let (timer, no_ecoqos) = console_timer_switches(
+        std::env::var("VICTORY_TIMER_1MS").ok().as_deref(),
+        std::env::var("VICTORY_NO_ECOQOS").ok().as_deref(),
+        std::env::var("VICTORY_EFFICIENCY_MODE").ok().as_deref(),
+    );
+    let execution = if no_ecoqos {
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+    } else {
+        0
+    };
+    // (`VICTORY_TIMER_1MS=0`: the system's timer, 15.6 ms ticks, and its
+    // choice of it while the window is hidden.)
+    let ignore_timer = if timer {
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    } else {
+        0
     };
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | execution,
+        ControlMask: ignore_timer | execution,
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
-    }
+    let (set, period) = unsafe {
+        let set = if keep.ControlMask != 0 {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const keep).cast(),
+                size_of_val(&keep) as u32,
+            ) != 0
+        } else {
+            false
+        };
+        (set, if timer { timeBeginPeriod(1) } else { u32::MAX })
+    };
+    tracing::info!(
+        timer_1ms = timer,
+        time_begin_period = period,
+        no_ecoqos,
+        power_throttling_set = set,
+        "the process's timers and efficiency mode (VICTORY_TIMER_1MS, VICTORY_NO_ECOQOS; 0 leaves each to the system)"
+    );
     ahead_of_other_programs();
+}
+
+/// [`use_console_timers`]'s switches from their text: whether the process
+/// asks for 1 ms timers (`VICTORY_TIMER_1MS`, on unless `0`) and opts out of
+/// the system's efficiency mode (`VICTORY_NO_ECOQOS`, on unless `0`; the
+/// older `VICTORY_EFFICIENCY_MODE=1` also leaves it to the system).
+fn console_timer_switches(
+    timer_1ms: Option<&str>,
+    no_ecoqos: Option<&str>,
+    efficiency_mode: Option<&str>,
+) -> (bool, bool) {
+    let on = |v: Option<&str>| v.is_none_or(|v| v.trim() != "0");
+    (
+        on(timer_1ms),
+        on(no_ecoqos) && efficiency_mode.is_none_or(|v| v != "1"),
+    )
+}
+
+#[cfg(test)]
+mod console_timer_tests {
+    use super::console_timer_switches;
+
+    #[test]
+    fn timers_and_ecoqos_are_on_unless_switched_off() {
+        assert_eq!(console_timer_switches(None, None, None), (true, true));
+        assert_eq!(console_timer_switches(Some("0"), None, None), (false, true));
+        assert_eq!(console_timer_switches(None, Some("0"), None), (true, false));
+        assert_eq!(
+            console_timer_switches(None, None, Some("1")),
+            (true, false),
+            "the older switch"
+        );
+        assert_eq!(
+            console_timer_switches(Some("1"), Some("1"), Some("0")),
+            (true, true)
+        );
+    }
 }
 
 /// The title's streaming thread runs below normal priority (on the console

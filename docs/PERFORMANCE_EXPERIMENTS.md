@@ -8,6 +8,10 @@
 | `ro-off` | `VICTORY_GPU_RO_SKIP=0` | Shader UAV writes declared over read-only GPU pages again (before beta.9) |
 | `beta10-extra` | `VICTORY_MERGE_STRIPES=1`, `VICTORY_BURY_THREAD=1`, `VICTORY_TITLE_AFFINITY=ignore` | Beta.10's opt-in changes together: 64-stripe merge lock (VIctory-NVIDIA #1561 part B), COM releases on a thread of their own (#1358), the title's thread affinity calls ignored (Marvisak #3635) |
 | `fault-ask-old` | `VICTORY_FAULT_ASK=1` | Write faults ask Windows about a block another thread is opening again, as before foxhound 4349ab56 |
+| `stale-old` | `VICTORY_STALE_TEXTURES=start` | Beta.10's stale rule: a written view nulls neighbouring slots whose start falls in its 4 KiB head (beta.11 re-uploads them instead) |
+| `textures-extra` | `VICTORY_SMALL_WHEN_FULL=1`, `VICTORY_TEXTURE_PRIORITY=1`, `VICTORY_RECHECK_LAST=1`, `VICTORY_KEPT_SWEEP=120` | Beta.11's opt-in texture changes: small levels instead of waiting when the card is full, high residency priority for texture blocks, periodic rechecks last, lost swaps remade |
+| `sky-sharp` | `VICTORY_EARLY_NOT=all`, `VICTORY_UPSCALE_LOD_BIAS=-0.4` | **Changes the picture:** no early pipelines list (a reported cause of blocky skies) and a -0.4 LOD bias for the 1080p scene shown at 1440p; needs `-Picture 1080p-to-1440p`; its first run makes the changed pipelines (hundreds at once) |
+| `stale-off` | `VICTORY_STALE_TEXTURES=0` | A view the title writes never makes older neighbouring texture views stale |
 | `sky-log` | `VICTORY_SKY_SAMPLERS=1` | Diagnostics: logs each distinct sampler with its filter, anisotropy, LOD values, address modes and the draw's view and target sizes (for the blocky sky) |
 | `force-linear` | `VICTORY_FORCE_LINEAR=1` | Experiment that **changes the picture**: point min/mag filters become linear (comparison, min/max and anisotropic untouched); the first run recompiles pipelines |
 | `listed-batch` | `VICTORY_LISTED_BATCH=1` | Listed descriptor copies as one scatter `CopyDescriptors` per 64 instead of `CopyDescriptorsSimple` runs (AMD's RDNA guide prefers the simple form) |

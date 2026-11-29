@@ -43,30 +43,28 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x55
+            aniso_filter(self.mip, aniso_point_mip())
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
         // (Reduction 0 only: the other reductions are left as they are.)
         let filter = forced_linear(reduction << 7 | filter) & 0x7f;
-        let min_lod = finite_lod(self.min_lod, 0.0);
-        // Without a mip filter the console clamps sampling to `min_lod`.
-        let max_lod = if self.mip == 0 {
-            min_lod
-        } else {
-            finite_lod(self.max_lod, min_lod).max(min_lod)
-        };
+        let (min_lod, max_lod) = lod_range(self.mip, self.min_lod, self.max_lod, mip_none_base());
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
-            MipLODBias: if self.bias.is_nan() {
-                0.0
-            } else {
-                self.bias
-                    .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
-            },
+            // (`VICTORY_UPSCALE_LOD_BIAS`: nothing unless set.)
+            MipLODBias: upscale_bias(
+                reduction << 7 | filter,
+                if self.bias.is_nan() {
+                    0.0
+                } else {
+                    self.bias
+                        .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+                },
+            ),
             MaxAnisotropy: raised_anisotropy(
                 reduction << 7 | filter,
                 if aniso {
@@ -129,6 +127,72 @@ fn force_linear(filter: u32) -> u32 {
     filter | MIN_MAG_LINEAR
 }
 
+/// An immediate (static) sampler's LOD bias as D3D12 takes it: the
+/// console's signed 6.8 field spans [-32, 31.996], a static sampler's
+/// `MipLODBias` must lie in [-16, 15.99] or the root signature is refused
+/// (`E_INVALIDARG`: the pipeline is not made); NaN is 0. The same bounds as
+/// sampler descriptors ([`console`]). VIctory-NVIDIA PR #2465 (fuzeofficlal,
+/// 200e6dbb, GPL-3.0), here beside the descriptors' clamp rather than in
+/// victory-shader, so that the translator's fingerprint (and every cached
+/// translation) stays as it is.
+pub(crate) fn static_bias(bias: f32) -> f32 {
+    if bias.is_nan() {
+        0.0
+    } else {
+        bias.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+    }
+}
+
+/// `VICTORY_UPSCALE_LOD_BIAS=<float>` (off by default; a picture change),
+/// only while `VICTORY_RENDER_1080P=1` renders the scene at 1920x1080 for a
+/// 2560x1440 output: added to the LOD bias of every plain sampler (not
+/// comparison, minimum or maximum) that filters minification or
+/// magnification linearly or anisotropically, so that textures are read a
+/// little sharper, as upscalers ask of the scene they upscale
+/// (log2(1080 / 1440) is about -0.415). Only negative values from -16 on
+/// are taken. Applied to sampler descriptors and static samplers alike
+/// (static samplers are part of the root signature, whose bytes name the
+/// pipeline: they are other pipelines, compiled again the first time, as
+/// with `VICTORY_FORCE_LINEAR`).
+pub(crate) fn upscale_bias(filter: u32, bias: f32) -> f32 {
+    static EXTRA: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let extra = *EXTRA.get_or_init(|| {
+        let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
+        let asked = upscale_bias_asked(
+            std::env::var("VICTORY_UPSCALE_LOD_BIAS").ok().as_deref(),
+            render_1080p,
+        );
+        if let Some(extra) = asked {
+            tracing::info!(extra, "samplers' LOD bias lowered for the 1080p scene (VICTORY_UPSCALE_LOD_BIAS)");
+        } else if std::env::var_os("VICTORY_UPSCALE_LOD_BIAS").is_some() {
+            tracing::info!(
+                render_1080p,
+                "VICTORY_UPSCALE_LOD_BIAS left out: it needs VICTORY_RENDER_1080P=1 and a value from -16 to below 0"
+            );
+        }
+        asked
+    });
+    extra.map_or(bias, |extra| with_upscale_bias(filter, bias, extra))
+}
+
+/// [`upscale_bias`]'s switch from its text, with `VICTORY_RENDER_1080P`.
+fn upscale_bias_asked(text: Option<&str>, render_1080p: bool) -> Option<f32> {
+    let extra = text?.trim().parse::<f32>().ok()?;
+    (render_1080p && extra.is_finite() && (-16.0..0.0).contains(&extra)).then_some(extra)
+}
+
+/// [`upscale_bias`] when on.
+fn with_upscale_bias(filter: u32, bias: f32, extra: f32) -> f32 {
+    /// Comparison, minimum and maximum reductions (bits 7-8).
+    const NOT_PLAIN: u32 = 0x180;
+    /// Linear minification (bit 4), linear magnification (bit 2), anisotropic (bit 6).
+    const NOT_POINT: u32 = 0x54;
+    if filter & NOT_PLAIN != 0 || filter & NOT_POINT == 0 || bias.is_nan() {
+        return bias;
+    }
+    (bias + extra).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
 /// [`raised_anisotropy`] for a given `at_least` (0: off).
 fn raised(filter: u32, anisotropy: u32, at_least: u32) -> u32 {
     /// D3D12_FILTER_ANISOTROPIC and D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT, plain reduction.
@@ -145,6 +209,63 @@ fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
         1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
         _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
     }
+}
+
+/// The `D3D12_FILTER` (reduction aside) of an anisotropic console sampler:
+/// `D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT` (0x54) unless its mips are
+/// linear (`mip` 2: 0x55), where the device takes it (`point_mip`:
+/// `D3D12_OPTIONS19.AnisoFilterWithPointMipSupported`); else 0x55, the
+/// approximation before. Immediate samplers already keep point mips
+/// (`StaticSampler::filter_for_host`); descriptors were always given 0x55, so
+/// a point-mip anisotropic sampler blended its levels (after upstream's
+/// merged #2031, 94c1ead4ed85).
+fn aniso_filter(mip: u32, point_mip: bool) -> u32 {
+    if mip == 2 || !point_mip { 0x55 } else { 0x54 }
+}
+
+/// Whether the host device takes anisotropic filtering with point mips
+/// (`D3D12_OPTIONS19`), and `VICTORY_ANISO_POINT_MIP` is not `0`. Without a
+/// host device (tests): no.
+fn aniso_point_mip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ANISO_POINT_MIP").is_none_or(|v| v != "0"))
+        // Never opens the device itself (as `samplers::know`): its callers
+        // already have one.
+        && crate::host::host_made()
+            .is_some_and(|h| crate::pipeline::samplers::aniso_point_mip(&h.device))
+}
+
+/// A console sampler's LOD range for D3D12: `MaxLOD` never under `MinLOD`
+/// (D3D12 needs it; on RDNA2 the minimum wins an inverted range). Without
+/// a mip filter (`mip` 0, `SQ_TEX_MIP_FILTER_NONE`) the hardware reads the
+/// view's base level whatever `MIN_LOD` and `MAX_LOD` say (`base`: (0, 0),
+/// VIctory-NVIDIA PR #3715 by Moon0755, 065e08a2, GPL-3.0, measured on
+/// gfx1036 with image_sample_l / _lz / image_get_lod); `!base`: clamped to
+/// `min_lod`, as before (`VICTORY_MIP_NONE_BASE=0`).
+fn lod_range(mip: u32, min_lod: f32, max_lod: f32, base: bool) -> (f32, f32) {
+    if mip == 0 && base {
+        return (0.0, 0.0);
+    }
+    let min_lod = finite_lod(min_lod, 0.0);
+    if mip == 0 {
+        (min_lod, min_lod)
+    } else {
+        (min_lod, finite_lod(max_lod, min_lod).max(min_lod))
+    }
+}
+
+/// [`lod_range`]'s `base`: on unless `VICTORY_MIP_NONE_BASE=0`.
+fn mip_none_base() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIP_NONE_BASE").is_none_or(|v| v != "0"))
+}
+
+/// An immediate (static) sampler's `MaxLOD`: never under its `MinLOD`
+/// (#3715's other half, here at the host's side so that the translator and
+/// its cache stay as they are; the translator gives (0, 0) without a mip
+/// filter already). Same bits whenever the range is not inverted.
+pub(crate) fn static_max_lod(min_lod: f32, max_lod: f32) -> f32 {
+    if max_lod < min_lod { min_lod } else { max_lod }
 }
 
 /// Sanitizes an LOD bound for D3D12, substituting `fallback` for `NaN` and clamping infinities.
@@ -243,6 +364,52 @@ mod tests {
         );
     }
 
+    /// `VICTORY_UPSCALE_LOD_BIAS`: only with the 1080p scene and a value in
+    /// [-16, 0); only plain samplers that are not point at min and mag.
+    #[test]
+    fn upscale_bias_only_for_plain_filtering_samplers_at_1080p() {
+        assert_eq!(upscale_bias_asked(Some("-0.5"), true), Some(-0.5));
+        assert_eq!(upscale_bias_asked(Some(" -1 "), true), Some(-1.0));
+        assert_eq!(upscale_bias_asked(Some("-0.5"), false), None, "1080p off");
+        for text in ["0", "0.5", "-17", "x", "NaN", "-inf", ""] {
+            assert_eq!(upscale_bias_asked(Some(text), true), None, "{text:?}");
+        }
+        assert_eq!(upscale_bias_asked(None, true), None);
+        // Trilinear, bilinear, anisotropic, linear-min point-mag: lowered.
+        for filter in [0x15u32, 0x14, 0x55, 0x54, 0x10, 0x04, 0x11] {
+            assert_eq!(with_upscale_bias(filter, 0.5, -0.5), 0.0, "{filter:#x}");
+        }
+        // Point (any mip filter), comparison, minimum, maximum: unchanged.
+        for filter in [0x00u32, 0x01, 0x95, 0xD5, 0x115, 0x1D5, 0x80] {
+            assert_eq!(with_upscale_bias(filter, 0.5, -0.5), 0.5, "{filter:#x}");
+        }
+        // Within D3D12's bounds.
+        assert_eq!(with_upscale_bias(0x15, -15.5, -1.0), D3D12_MIP_LOD_BIAS_MIN);
+    }
+
+    /// #2465's cases: the console's whole 6.8 range comes into D3D12's.
+    #[test]
+    fn static_bias_clamps_to_d3d12_bounds() {
+        let decoded = |raw: u32| ((raw << 18) as i32 >> 18) as f32 / 256.0;
+        for (raw, want) in [
+            (0x2000u32, -16.0f32), // -32.0
+            (0x2800, -16.0),       // -24.0
+            (0x3000, -16.0),       // -16.0
+            (0x0080, 0.5),
+            (0x0FFD, 4093.0 / 256.0), // 15.988..., inside
+            (0x0FFE, 15.99),          // 15.992...
+            (0x1800, 15.99),          // +24.0
+            (0x1FFF, 15.99),          // +31.996
+        ] {
+            assert_eq!(static_bias(decoded(raw)), want, "raw {raw:#x}");
+        }
+        assert_eq!(static_bias(f32::NAN), 0.0);
+        // In range: the same bits as before.
+        for bias in [-2.0f32, 0.0, 0.5, 15.0, -15.5] {
+            assert_eq!(static_bias(bias).to_bits(), bias.to_bits());
+        }
+    }
+
     #[test]
     fn console_descriptions_decode() {
         let mut w = [0u32; 27];
@@ -263,6 +430,42 @@ mod tests {
         assert_eq!(console(&w).Filter.0, 0x5);
     }
 
+    /// #2031: an anisotropic descriptor sampler keeps point mips where the
+    /// device takes it; linear mips, or a device without it: 0x55 as before.
+    #[test]
+    fn anisotropic_descriptors_keep_point_mips_where_the_device_can() {
+        assert_eq!(aniso_filter(1, true), 0x54);
+        assert_eq!(aniso_filter(0, true), 0x54);
+        assert_eq!(aniso_filter(2, true), 0x55);
+        for mip in [0, 1, 2] {
+            assert_eq!(aniso_filter(mip, false), 0x55);
+        }
+        // Raised anisotropy covers both forms.
+        assert_eq!(raised(0x54, 2, 16), 16);
+    }
+
+    /// #3715: without a mip filter the base level (0, 0), whatever the
+    /// sampler's bounds; `VICTORY_MIP_NONE_BASE=0`: clamped to `min_lod`.
+    #[test]
+    fn mip_none_reads_the_base_level_unless_switched_off() {
+        assert_eq!(lod_range(0, 3.0, 8.0, true), (0.0, 0.0));
+        assert_eq!(lod_range(0, f32::INFINITY, 8.0, true), (0.0, 0.0));
+        assert_eq!(lod_range(0, 3.0, 8.0, false), (3.0, 3.0));
+        assert_eq!(lod_range(0, f32::NAN, 8.0, false), (0.0, 0.0));
+        assert_eq!(
+            lod_range(0, f32::INFINITY, 8.0, false),
+            (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX)
+        );
+        // With mips: as before either way.
+        for base in [true, false] {
+            assert_eq!(lod_range(2, 4.0, 1.0, base), (4.0, 4.0));
+            assert_eq!(lod_range(1, 1.0, 6.0, base), (1.0, 6.0));
+        }
+        // Static samplers: an inverted range keeps its minimum; others the same bits.
+        assert_eq!(static_max_lod(2.0, 1.0), 2.0);
+        assert_eq!(static_max_lod(1.0, 15.99).to_bits(), 15.99f32.to_bits());
+    }
+
     #[test]
     fn mip_none_clamps_to_min_lod_and_inverted_lod_range_clamps() {
         let mut w = [0u32; 27];
@@ -270,17 +473,17 @@ mod tests {
         w[9] = 3.0f32.to_bits();
         w[10] = 8.0f32.to_bits();
         let d = console(&w);
-        assert_eq!((d.MinLOD, d.MaxLOD), (3.0, 3.0));
+        // (The switch's default: the base level.)
+        let base = mip_none_base();
+        assert_eq!(
+            (d.MinLOD, d.MaxLOD),
+            if base { (0.0, 0.0) } else { (3.0, 3.0) }
+        );
 
         w[9] = f32::NAN.to_bits();
         w[10] = 8.0f32.to_bits();
         let d = console(&w);
         assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
-
-        w[9] = f32::INFINITY.to_bits();
-        w[10] = 8.0f32.to_bits();
-        let d = console(&w);
-        assert_eq!((d.MinLOD, d.MaxLOD), (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX));
 
         w[3] = 2; // linear mips
         w[9] = 4.0f32.to_bits();

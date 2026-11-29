@@ -1,5 +1,11 @@
 # Changelog
 
+## Beta.11 AMD — 2026-11-29
+
+- Texture correctness: staged-level check for picked slots, neighbours re-uploaded instead of blanked (MTrv0), BC7/packed RGB footprints (#2411), BCPack lanes (#2648, #2649), out-of-memory retry (#2349).
+- Sampling/shaders: no-mip LOD (#3715), anisotropic point mips (#2031), static bias clamp (#2465), a16/g16 and d16 (fixafail), cube queries (#3010, #1004).
+- CPU: landings on the helper thread (#1298); timer/EcoQoS switches; ask-gap switch. Logs: VRAM budget, feature tiers. Opt-in texture and sky switches; launcher sets stale-old, stale-off, textures-extra, sky-sharp.
+
 ## Beta.10 AMD — 2026-11-29
 
 - Exact lock and work cuts in list translation, the card compare and copy paths and the submitting thread, adapted from RAZDA4A-XEN, VIctory-AMD-4K, VIctory-RDNA, VIctory-NVIDIA (#1322, #1345, #1637, #1561, #2116) and foxhound; descriptor copies as `CopyDescriptorsSimple` runs (AMD RDNA guide).

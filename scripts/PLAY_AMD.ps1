@@ -19,7 +19,7 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     # Texture filtering: the title's own, or 16x where the title already filters anisotropically.
     [ValidateSet('title','16')][string]$Anisotropy='title',
     # Comparison runs only: a fixed, named set of runtime switches (see docs/PERFORMANCE_EXPERIMENTS.md).
-    [ValidateSet('none','ro-off','beta8-defaults','fewer-threads','listed-batch','beta10-extra','fault-ask-old','sky-log','force-linear')][string]$Experiment='none')
+    [ValidateSet('none','ro-off','beta8-defaults','fewer-threads','listed-batch','beta10-extra','fault-ask-old','sky-log','force-linear','stale-off','stale-old','textures-extra','sky-sharp')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # Named comparison sets; nothing else from the caller's environment reaches the runtime.
@@ -29,6 +29,10 @@ function Get-ExperimentSwitches([string]$Name) {
         'ro-off' { return [ordered]@{ VICTORY_GPU_RO_SKIP = '0' } }
         'beta10-extra' { return [ordered]@{ VICTORY_MERGE_STRIPES = '1'; VICTORY_BURY_THREAD = '1'; VICTORY_TITLE_AFFINITY = 'ignore' } }
         'fault-ask-old' { return [ordered]@{ VICTORY_FAULT_ASK = '1' } }
+        'stale-old' { return [ordered]@{ VICTORY_STALE_TEXTURES = 'start' } }
+        'textures-extra' { return [ordered]@{ VICTORY_SMALL_WHEN_FULL = '1'; VICTORY_TEXTURE_PRIORITY = '1'; VICTORY_RECHECK_LAST = '1'; VICTORY_KEPT_SWEEP = '120' } }
+        'sky-sharp' { return [ordered]@{ VICTORY_EARLY_NOT = 'all'; VICTORY_UPSCALE_LOD_BIAS = '-0.4' } }
+        'stale-off' { return [ordered]@{ VICTORY_STALE_TEXTURES = '0' } }
         'sky-log' { return [ordered]@{ VICTORY_SKY_SAMPLERS = '1' } }
         'force-linear' { return [ordered]@{ VICTORY_FORCE_LINEAR = '1' } }
         'listed-batch' { return [ordered]@{ VICTORY_LISTED_BATCH = '1' } }

@@ -328,9 +328,50 @@ pub(crate) fn early(p: &Arc<Pending>) {
         return;
     }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
+        if early_not(
+            &p.key,
+            p.shaders.iter().map(|s| s.hash.as_str()),
+            early_not_list(),
+        ) {
+            tracing::info!(key = %p.key, shaders = %hashes(p), "a pipeline not started early (VICTORY_EARLY_NOT)");
+            return;
+        }
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
+}
+
+/// `VICTORY_EARLY_NOT=<pipeline key or shader hash>[,..]` (or `all`): pipelines
+/// that are not started at creation though an earlier run drew with them; they
+/// are made at their first draw or dispatch, as on a cold start. Unset: as
+/// before. For finding the pass that goes wrong when it is ready during
+/// loading (Dathinel/victory-4gb 7682d86, cool_fox issue 59: bands of colour
+/// and no clouds on warm starts; their bisection ended at compute shader
+/// `7b2c3c1db2298f44`). As upstream, opening-scene producers
+/// (`scene_input`) listed are not started early either.
+fn early_not_list() -> &'static [String] {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("VICTORY_EARLY_NOT")
+            .map(|v| early_not_parse(&v))
+            .unwrap_or_default()
+    })
+}
+
+fn early_not_parse(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != "0")
+        .collect()
+}
+
+fn early_not<'a>(key: &str, mut hashes: impl Iterator<Item = &'a str>, list: &[String]) -> bool {
+    !list.is_empty()
+        && (list
+            .iter()
+            .any(|l| l == key || l.eq_ignore_ascii_case("all"))
+            || hashes.any(|h| list.iter().any(|l| l == h)))
 }
 
 /// Whether the frame's budget is one for all threads together: a thread
@@ -707,6 +748,22 @@ mod tests {
         assert_eq!(
             missing(&p).as_deref(),
             Some("left out on purpose: shades ray-tracing hits without BVH, left out")
+        );
+    }
+
+    #[test]
+    fn early_not_matches_a_key_or_a_shader_hash() {
+        let list = ["aaaa".to_owned(), "1111".to_owned()];
+        assert!(early_not("aaaa", ["2222"].into_iter(), &list));
+        assert!(early_not("bbbb", ["2222", "1111"].into_iter(), &list));
+        assert!(!early_not("bbbb", ["2222"].into_iter(), &list));
+        assert!(!early_not("aaaa", ["1111"].into_iter(), &[]));
+        assert!(early_not("cccc", ["3333"].into_iter(), &["all".to_owned()]));
+        assert!(early_not_parse("0").is_empty());
+        assert!(early_not_parse(" , ").is_empty());
+        assert_eq!(
+            early_not_parse("7b2c3c1db2298f44, x"),
+            ["7b2c3c1db2298f44", "x"]
         );
     }
 

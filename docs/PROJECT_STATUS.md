@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.11 AMD — 2026-11-29
+
+Texture correctness fixes on by default: slots count as uploaded only when their levels are staged, neighbouring textures re-upload instead of blanking, BC7/packed RGB footprints, BCPack lanes, out-of-memory retry, sampler LOD for no-mip filters, anisotropic point mips, shader a16/g16 and d16 fixes, cube queries; landings off the submitting thread. Sessions: 0 errors, no black surfaces reported, 14–16 FPS in heavy areas; the operator saw no visual difference against the opt-in texture set. The sky question moves to beta.12. See [audit 015](reports/AUDIT_015_BETA11_SOURCE.md).
+
 ## Beta.10 AMD — 2026-11-29
 
 Lock cuts in list translation (RAZDA4A-XEN, VIctory-AMD-4K, VIctory-RDNA), card and copy paths (VIctory-NVIDIA #1322, #1345, #1637, #1561 part A), Zen 2 small copies (#2116) and the foxhound write-fault wait, all exact and on by default; riskier ideas opt-in. Same forest area: submitting thread 37.1 → 33.1 ms per frame, base FPS 18.6 / 17.4 at 3–4k / 4–5k draws (beta.9: 17.8 / 17.0); fewer worker threads and the opt-in set measured slower. 30 real FPS not reached. Next: texture room for areas whose textures wait for memory, the sky. See [audit 014](reports/AUDIT_014_BETA10_SOURCE.md).

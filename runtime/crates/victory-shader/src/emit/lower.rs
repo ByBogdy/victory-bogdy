@@ -12056,7 +12056,8 @@ impl<'a> Lower<'a> {
             // sized only.
             3 if name.starts_with("image_sample")
                 || name.starts_with("image_gather")
-                || name == "image_get_resinfo" =>
+                || name == "image_get_resinfo"
+                || (name == "image_get_lod" && self.s.pixel) =>
             {
                 (5, 3)
             }
@@ -12257,20 +12258,38 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            // d16 of an integer format: each half zero- or sign-extended, as the
+            // buffer stores do; of a float format the f16 widened (integers went
+            // through the f16 conversion: fixafail/VIctory-FixaFail-Fidelity docs/audit/register.md A2.9b).
+            let integer = if *d16 { self.integer_view(src)? } else { None };
             let mut vals = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
                 vals.push(if *d16 {
+                    let c = self.cur;
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
                         let k16 = self.s.m.i32(16);
-                        x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    match integer {
+                        Some((int, signed)) => {
+                            let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                            let zero_ext = self.s.m.bin(c, Bin::And, x, low);
+                            let up = self.s.m.bin(c, Bin::Shl, x, k16);
+                            let sign_ext = self.s.m.bin(c, Bin::AShr, up, k16);
+                            let n = self.s.m.select(c, signed, sign_ext, zero_ext);
+                            let n = self.as_float(n);
+                            self.s.m.select(c, int, n, f)
+                        }
+                        None => f,
+                    }
                 } else {
                     self.float_of(v)?
                 });
@@ -12293,6 +12312,10 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
             return Ok(());
         }
+        // `_g16`: 16-bit derivatives (GFX10.3), whatever a16 says; the name is
+        // matched without it below.
+        let g16 = name.ends_with("_g16");
+        let name = name.strip_suffix("_g16").unwrap_or(name);
         let has_cl = name.ends_with("_cl");
         let (op, sample) = match name {
             "image_sample" | "image_sample_o" | "image_sample_cl" => (60, true),
@@ -12335,7 +12358,11 @@ impl<'a> Lower<'a> {
                 return Err("an image result");
             };
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
-                let x = if ch == 3 && uav || !present[ch as usize] {
+                let x = if kind == 5 && ch == 2 {
+                    // A cube reports its six faces as its depth (VIctory PR
+                    // #3010: GCN3 12.16, RDNA3 10.1, LLPC, RADV, gfx1031).
+                    self.s.m.i32(6)
+                } else if ch == 3 && uav || !present[ch as usize] {
                     one
                 } else {
                     self.s.m.extract(c, d, ch)
@@ -12392,10 +12419,26 @@ impl<'a> Lower<'a> {
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
             let grads = if kind == 5 { 2 } else { spatial };
+            // Derivatives are 16-bit (two to a VGPR) in the `_g16` opcodes only: on
+            // GFX10.3 a16 packs the coordinates, LOD and clamp, not the derivatives
+            // (they were packed with a16: fixafail audit register A2.4).
             let deriv_regs = if op == 63 {
-                if *a16 { grads.div_ceil(2) } else { grads }
+                if g16 { grads.div_ceil(2) } else { grads }
             } else {
                 0
+            };
+            // A derivative's value: packed and 16-bit with `_g16`.
+            let grad = |l: &mut Self, base_reg: usize, k: usize| -> Result<V, Why> {
+                let x = addr_u32(l, base_reg + if g16 { k / 2 } else { k })?;
+                if !g16 {
+                    return Ok(l.as_float(x));
+                }
+                let c = l.cur;
+                let (sh, mask) = (l.s.m.i32(16 * (k as u32 % 2)), l.s.m.i32(0xFFFF));
+                let x = l.s.m.bin(c, Bin::LShr, x, sh);
+                let x = l.s.m.bin(c, Bin::And, x, mask);
+                let f = l.s.t.f32;
+                Ok(l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f, 131, &[x]))
             };
             let coord_base = first + 2 * deriv_regs;
             let mut cs = vec![fu; 4];
@@ -12408,8 +12451,10 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
-                return Err("a cube sample with texel coordinates or a level query");
+            // (A level query of a cube in a pixel program lowers as a sample does:
+            // VIctory PR #1004.)
+            if kind == 5 && *unorm {
+                return Err("a cube sample with texel coordinates");
             }
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
                 let x = addr_packed(self, coord_base, k)?;
@@ -12472,8 +12517,11 @@ impl<'a> Lower<'a> {
                 *o = zero;
             }
             if offset_word && offsets > 0 {
-                let w = addr_val(self, 0)?;
-                for (k, at) in [(0, 26), (1, 18)].into_iter().take(offsets.min(2)) {
+                // A whole dword even with a16; x in bits 0-5, y in 8-13, z in 16-21
+                // (z was left 0, and with a16 only the low half was read:
+                // fixafail/VIctory-FixaFail-Fidelity docs/audit/register.md A2.11-O).
+                let w = addr_u32(self, 0)?;
+                for (k, at) in [(0, 26), (1, 18), (2, 10)].into_iter().take(offsets.min(3)) {
                     // Bits at..at+5 sign-extended: shift up, then down.
                     let left = self.s.m.i32(at);
                     let t = self.s.m.bin(c, Bin::Shl, w, left);
@@ -12617,8 +12665,7 @@ impl<'a> Lower<'a> {
                     for (axis, slot) in len.iter_mut().enumerate() {
                         let mut sum = self.s.m.f32(0);
                         for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
+                            let x = grad(self, first + axis * deriv_regs, k)?;
                             let sq = self.s.m.bin(c, Bin::Mul, x, x);
                             sum = self.s.m.bin(c, Bin::Add, sum, sq);
                         }
@@ -12653,10 +12700,8 @@ impl<'a> Lower<'a> {
                 63 => {
                     let mut g = vec![fu; 6];
                     for k in 0..spatial {
-                        let x = addr_packed(self, first, k)?;
-                        g[k] = to_float(self, x);
-                        let y = addr_packed(self, first + deriv_regs, k)?;
-                        g[3 + k] = to_float(self, y);
+                        g[k] = grad(self, first, k)?;
+                        g[3 + k] = grad(self, first + deriv_regs, k)?;
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -12882,6 +12927,11 @@ impl<'a> Lower<'a> {
         } else {
             (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
         };
+        // d16 of an integer format keeps the low 16 bits of each value; of a
+        // float format the value as f16 (an integer went through the float
+        // conversion and came out 0: fixafail/VIctory-FixaFail-Fidelity docs/audit/register.md A2.9b).
+        let integer = if *d16 { self.integer_view(src)? } else { None };
+        let c = self.cur;
         let mut xs = Vec::new();
         for ch in channels {
             let x = match gathered {
@@ -12889,11 +12939,19 @@ impl<'a> Lower<'a> {
                 None => self.s.m.extract(c, r, ch),
             };
             xs.push(if *d16 {
-                // shortcut: d16 results are taken as floats (rounded to
-                // nearest even); integer formats would keep 16 bits.
                 let i32t = self.s.t.i32;
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                let half = self
+                    .s
+                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x]);
+                match integer {
+                    Some((int, _)) => {
+                        let bits = self.as_int(x);
+                        let low = self.s.m.i32(0xFFFF);
+                        let bits = self.s.m.bin(c, Bin::And, bits, low);
+                        self.s.m.select(c, int, bits, half)
+                    }
+                    None => half,
+                }
             } else {
                 self.as_int(x)
             });

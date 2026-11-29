@@ -894,6 +894,18 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// Textures a pass makes from their small levels for want of room at most
+/// (`crate::resource::make_small`, `VICTORY_SMALL_WHEN_FULL`; 256 KiB each
+/// at most by default).
+const SMALL_PER_PASS: u32 = 512;
+
+/// Bytes (whole console layouts) of textures made small that a pass with room
+/// lets grow to their levels at most (`crate::resource::grow_small`).
+const GROW_PER_PASS: u64 = 64 << 20;
+/// Free bytes of the texture pool kept when copies made small grow there with
+/// the card short of room (`grow_small`).
+const GROW_KEEP_FREE: u64 = 512 << 20;
+
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before. The last
 /// two looks reach past the loading screens: counted in frames, the first
@@ -952,6 +964,19 @@ pub(crate) static HEAP_TEXTURES_AWAY: AtomicU64 = AtomicU64::new(0);
 /// Slots the pass found up to date already: their texture is uploaded by
 /// the draws that read it through a table (it has a staging buffer).
 pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
+/// Slots whose texture had a staging buffer that did not hold the levels
+/// the slot shows, or was of an older copy: uploaded here now
+/// (`VICTORY_TABLED_LEVELS=0`: counted, and taken as uploaded as before).
+pub(crate) static HEAP_TEXTURES_TABLED_SHORT: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_TABLED_LEVELS=0`: a slot picked by index counts as uploaded by
+/// table draws whenever its texture has a staging buffer, whatever levels
+/// that holds (as before). On by default (MTrv0/VIctory-AMD-UM 0074263a,
+/// GPL-3.0): a correctness fix.
+fn tabled_levels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_LEVELS").is_none_or(|v| v != "0"))
+}
 /// The queue of textures picked by index at the last pass
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
 /// uploaded in part, the frames the oldest due one has waited, and those
@@ -2671,7 +2696,13 @@ impl State {
                     let placed = crate::descriptor::host::placed_texture(&view);
                     if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) {
                         let resource = resource as This;
-                        let texture = crate::resource::host_resource(resource);
+                        // Put off for want of memory: the slot keeps its
+                        // place (NVIDIA PR #2349).
+                        let Ok(texture) = crate::resource::host_resource_for_upload(resource)
+                        else {
+                            host.restore_pending_list_flip(item);
+                            continue;
+                        };
                         let title_fills = texture.is_some_and(crate::texture::title_written);
                         let first = match (&placed, &view) {
                             (Some(_), View::Placed(_, _, desc)) => crate::resource::first_mip(desc),
@@ -3313,12 +3344,31 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        // Textures made from their small levels this pass for want of room
+        // (`resource::make_small`, `VICTORY_SMALL_WHEN_FULL`), at most
+        // `SMALL_PER_PASS`.
+        let mut small_made = 0u32;
         let baking = crate::texture::BAKING.get();
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
             if room {
                 host.texture_slots_room(frame);
+            }
+            // `VICTORY_SMALL_WHEN_FULL`: the textures made small for want of
+            // room get their levels, a part each pass (their copies are made
+            // at the next pass). With room, or into the texture pool's free
+            // blocks past `GROW_KEEP_FREE` while the card is short of room.
+            // (Switch off: the list is empty, nothing is done.)
+            if crate::resource::small_when_full() {
+                if room {
+                    crate::resource::grow_small(GROW_PER_PASS);
+                } else if let Some(free) = crate::pool::texture_room()
+                    .checked_sub(GROW_KEEP_FREE)
+                    .filter(|&f| f > 0)
+                {
+                    crate::resource::grow_small(free.min(GROW_PER_PASS));
+                }
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
@@ -3627,7 +3677,52 @@ impl State {
                         heap.handle(index)
                             .is_some_and(|handle| host.texture_slot_made_from(index, handle))
                     });
-                if !has_its_texture {
+                // `VICTORY_SMALL_WHEN_FULL` (off by default; VIctory-NVIDIA
+                // PR #2493): not admitted, the texture is made from its small
+                // levels instead of waiting (`resource::make_small`), so its
+                // slot shows it, blurred, not the neutral texture or the
+                // texture it showed before; it grows when there is room
+                // (`resource::grow_small`). Switch off: not looked at.
+                let small = !has_its_texture
+                    && crate::resource::small_when_full()
+                    && if small_made >= SMALL_PER_PASS {
+                        crate::resource::SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
+                        false
+                    } else if !crate::resource::small_room(memory) {
+                        crate::resource::SMALL_WHY[8].fetch_add(1, Ordering::Relaxed);
+                        false
+                    } else {
+                        match &held {
+                            Some(View::Shader(object, _)) => {
+                                let object = *object as This;
+                                rest(1, || crate::resource::make_small(object))
+                            }
+                            // A texture placed in the title's heap: its
+                            // resource, as `placed_texture` finds it.
+                            Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
+                                rest(1, || {
+                                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                    crate::resource::texture_at(address, resource)
+                                        .is_some_and(crate::resource::make_small)
+                                })
+                            }
+                            other => {
+                                crate::resource::SMALL_WHY[9].fetch_add(1, Ordering::Relaxed);
+                                let kind = match other {
+                                    None => 0,
+                                    Some(View::Placed(false, ..)) => 1,
+                                    Some(View::Unordered(..) | View::Placed(true, ..)) => 2,
+                                    Some(_) => 3,
+                                };
+                                crate::resource::SMALL_NO_VIEW[kind]
+                                    .fetch_add(1, Ordering::Relaxed);
+                                false
+                            }
+                        }
+                    };
+                if small {
+                    small_made += 1;
+                } else if !has_its_texture {
                     refused += 1;
                     outcome(slot_outcome::HELD);
                     if full_card_pass() {
@@ -3643,13 +3738,15 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
-                    tracing::info!(
-                        so_far = n,
-                        slot = index,
-                        "a texture already on the card is brought up to date although the card has no room for new ones"
-                    );
+                if has_its_texture {
+                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            "a texture already on the card is brought up to date although the card has no room for new ones"
+                        );
+                    }
                 }
             }
             // Gate new host texture creation / staging on commit reserve after
@@ -3730,7 +3827,11 @@ impl State {
                     continue;
                 }
             };
-            let texture = timed(5, || crate::resource::host_resource(resource));
+            let Ok(texture) = timed(5, || crate::resource::host_resource_for_upload(resource))
+            else {
+                served = false;
+                break;
+            };
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -3747,12 +3848,26 @@ impl State {
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
             // submission that samples it.
-            let tabled = rest(6, || crate::texture::is_staged(resource));
-            // The host copy holds these very bytes: nothing to upload.
+            let staged = rest(6, || crate::texture::is_staged(resource));
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            // But only if that buffer holds the levels THIS slot shows, of
+            // the copy the texture has now: a table draw stages from its own
+            // view's first level, and a slot that shows larger levels of a
+            // copy grown since was taken as uploaded with those levels never
+            // filled (MTrv0/VIctory-AMD-UM 0074263a: black close by, right
+            // further off, until the slot was written again).
+            // `VICTORY_TABLED_LEVELS=0`: as before.
+            let tabled = staged && {
+                let covers = rest(6, || crate::texture::staged_covers(resource, first));
+                if !covers {
+                    HEAP_TEXTURES_TABLED_SHORT.fetch_add(1, Ordering::Relaxed);
+                }
+                covers || !tabled_levels()
+            };
+            // The host copy holds these very bytes: nothing to upload.
             let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
