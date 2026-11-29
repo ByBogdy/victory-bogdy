@@ -75,8 +75,21 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> =
-    Mutex::new(std::collections::VecDeque::new());
+/// Split by thread in 16 (adapted from trustno1-coder/VIctory-NVIDIA PR #139,
+/// dcastell1): about 20,000 pushes a frame from many threads met at one lock.
+const RETIRED_SHARDS: usize = 16;
+static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; RETIRED_SHARDS] =
+    [const { Mutex::new(std::collections::VecDeque::new()) }; RETIRED_SHARDS];
+
+/// This thread's part of [`RETIRED`].
+fn retired_shard() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static INDEX: usize =
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & (RETIRED_SHARDS - 1);
+    }
+    &RETIRED[INDEX.with(|&i| i)]
+}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -513,7 +526,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
+    retired_shard()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back((started, Retired::Any(Box::new(object))));
@@ -529,7 +542,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
+    retired_shard()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back((started, Retired::Resource(object)));
@@ -557,18 +570,20 @@ fn bury_lag() -> u64 {
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// numbers come in order in each thread's part, but for threads sharing a
+/// part that overtake each other: one of those is dropped a little later
+/// than it could be. Nothing is dropped earlier than before.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut done: Vec<(u64, Retired)> = Vec::new();
+    for shard in &RETIRED {
+        let mut retired = shard.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
+        if n > 0 {
+            done.extend(retired.drain(..n));
         }
-        retired.drain(..n).collect()
-    };
+    }
+    // Dropped outside the locks, as before.
     drop(done);
 }
 
@@ -2805,6 +2820,41 @@ impl CardPlan {
             });
             if let Some(p) = changed {
                 crate::picked::found(&r.shadow, r.shadow.card_piece(&r.span, p).0);
+            }
+        }
+    }
+
+    /// Verification mode (`VICTORY_GPU_RO_CHECK=1`): warns if any compared
+    /// 64 KiB piece that changed on the card overlaps a GPU-read-only region.
+    fn check_gpu_ro(&self, differs: &[u32]) {
+        if !crate::shadow::gpu_ro_check() {
+            return;
+        }
+        static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
+            let (base, shadow_len) = r.shadow.span();
+            for p in 0..r.span.pieces {
+                if !differs
+                    .get((r.at + p) as usize)
+                    .is_some_and(|&d| torn::flagged(d))
+                {
+                    continue;
+                }
+                let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                let at = base + lo as u64;
+                let len = (hi - lo) as u64;
+                if crate::shadow::overlaps_gpu_readonly(at, len) {
+                    let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_power_of_two() {
+                        tracing::warn!(
+                            hit = n,
+                            piece = format_args!("{at:#x}..{:#x}", at + len),
+                            declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
+                            shadow = format_args!("{base:#x}+{shadow_len:#x}"),
+                            "VICTORY_GPU_RO_CHECK: GPU compare saw changed bytes inside a GPU-read-only region"
+                        );
+                    }
+                }
             }
         }
     }
@@ -5582,6 +5632,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.check_gpu_ro(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -6036,6 +6087,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.check_gpu_ro(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -10726,11 +10778,14 @@ impl Meter {
             let [passes, pieces, compares] =
                 [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-            if passes + compares + wc_left > 0.0 {
+            let gpu_ro_left =
+                crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            if passes + compares + wc_left + gpu_ro_left > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
-                     {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
+                     {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK); \
+                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped (VICTORY_GPU_RO_SKIP)",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }

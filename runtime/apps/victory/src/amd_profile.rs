@@ -37,7 +37,15 @@ pub fn apply(portable: bool) {
             ("VICTORY_CARD_REHASH_RUNS", "1"),
             ("VICTORY_JOIN_COPIES", "1"),
             ("VICTORY_CARD_STEPS", "2"),
-            ("VICTORY_CARD_AWAKE", "1"),
+            // Beta.9: the NVIDIA reference's defaults, measured in one session
+            // each on an RX 9060 XT + 6-core Zen 2 (submitting thread 41.2 ->
+            // 37.6 ms median; audit 013). `-Experiment beta8-defaults` restores
+            // the beta.8 values for comparison.
+            ("VICTORY_CARD_AWAKE", "0"),
+            ("VICTORY_PLACED_ORDER", "1"),
+            ("VICTORY_FAULT_UNLOCKED", "1"),
+            ("VICTORY_PASSES_HOT", "1"),
+            ("VICTORY_TEXSPK_PASS_MS", "8"),
             ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
             ("VICTORY_INDIRECT_WINDOW", "1"),
             ("VICTORY_INDIRECT_BATCH", "2"),
@@ -60,6 +68,11 @@ pub fn apply(portable: bool) {
             ("VICTORY_EARLY_DEPTH", "1"),
             ("VICTORY_FRAME_INTERVAL_US", "1000"),
         ] {
+            // A value the launcher already chose (its allow-listed comparison
+            // sets; it clears every other VICTORY_* variable) is kept.
+            if std::env::var_os(key).is_some() {
+                continue;
+            }
             // SAFETY: selected before starting runtime threads; process state only.
             unsafe { std::env::set_var(key, value) };
         }

@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.9 AMD release — 2026-11-29
+
+Read-only GPU pages are no longer declared shader-writable (adapted from VIctory-NVIDIA PR #1014), the retired-object queue is split by thread (PR #139), and the launcher can run named comparison sets. One executable was played three times in the same forest area: the NVIDIA reference's defaults gave the lowest submitting-thread time (37.6 ms median against 41.2) and the best heavy-load intervals, and are beta.9's portable defaults; PR #1014 itself is about neutral on this machine. Released as `v0.2.0-beta.9` from `128fa5b` (executable `f8ce6751…b993`) after a confirmation session (submitting thread 37.1 ms, 17.0–17.8 base FPS at 3,000–4,999 draws, 0 errors). 30 real FPS not reached. Next: beta.10 (list-translation lock cuts, Zen 2 items, sky). See [audit 013](reports/AUDIT_013_BETA9_SOURCE.md).
+
 ## Beta.8.1 AMD release — 2026-11-29
 
 Released as `v0.2.0-beta.8.1` from source `55a367e` (executable SHA-256 `b127f504…3aca`), after one gameplay session: no forest flicker seen, 0 null raw twins, the F1 menu's save-and-restart verified, 16x filtering on without errors, base FPS 16.3 median at 4,000–4,999 draws and 10.8 at 7,000–7,999 at 1080p→1440p. Still CPU-bound on the submitting thread (about 39–57 ms/frame preparing). Beta.8 was not released separately. Next: beta.9, aimed at that thread's work (threads, refresh, pipelines). See the [release notes](releases/v0.2.0-beta.8.1.md) and [audit 012](reports/AUDIT_012_BETA8_SOURCE.md#beta81-gameplay).

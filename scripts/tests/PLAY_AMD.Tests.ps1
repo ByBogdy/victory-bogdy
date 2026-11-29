@@ -40,6 +40,9 @@ if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'flood.marker')) {
     MenuShell=[Environment]::GetEnvironmentVariable('VICTORY_MENU_SHELL','Process')
     GameDir=[Environment]::GetEnvironmentVariable('VICTORY_GAME_DIR','Process')
     Aniso=[Environment]::GetEnvironmentVariable('VICTORY_ANISOTROPY','Process')
+    RoSkip=[Environment]::GetEnvironmentVariable('VICTORY_GPU_RO_SKIP','Process')
+    CardAwake=[Environment]::GetEnvironmentVariable('VICTORY_CARD_AWAKE','Process')
+    PlacedOrder=[Environment]::GetEnvironmentVariable('VICTORY_PLACED_ORDER','Process')
     Arguments=@($args)
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'observed.json')
 exit 0
@@ -210,7 +213,24 @@ exit 0
     & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'aniso-menu') -SkipPreparation -SettingsFile $menuFile -Anisotropy 16
     $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
     Assert (!$observed.Aniso -and !$env:VICTORY_ANISOTROPY) 'The menu''s saved game-default filtering was not applied, or it leaked.'
-    Write-Output 'LAUNCHER_TESTS: 29 cases passed; synthetic runtime only, no title or DLL execution.'
+    # Comparison sets: only the named switches reach the runtime, and a caller's own never does.
+    $env:VICTORY_PLACED_ORDER='1'
+    try {
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'exp-none') -SkipPreparation -SettingsFile $noSettings
+        $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert (!$observed.RoSkip -and !$observed.CardAwake -and !$observed.PlacedOrder) 'Without -Experiment a comparison switch reached the runtime.'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'exp-nv') -SkipPreparation -SettingsFile $noSettings -Experiment beta8-defaults
+        $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert ($observed.CardAwake -eq '1' -and $observed.PlacedOrder -eq '0' -and !$observed.RoSkip) '-Experiment beta8-defaults did not reach the runtime as named.'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'exp-ro') -SkipPreparation -SettingsFile $noSettings -Experiment ro-off
+        $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert ($observed.RoSkip -eq '0' -and !$observed.CardAwake -and !$observed.PlacedOrder) '-Experiment ro-off did not reach the runtime alone.'
+        $meta=Get-ChildItem -LiteralPath (Join-Path $scratch 'exp-ro') -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
+        Assert ($meta.Experiment -eq 'ro-off' -and $meta.LauncherOverrides.VICTORY_GPU_RO_SKIP -eq '0') 'The comparison set is not recorded in the launch metadata.'
+        $failed=$false; try { & $launcherScript -Executable $runtime -GameDirectory $scratch -SkipPreparation -SettingsFile $noSettings -Experiment 'VICTORY_EVIL' } catch { $failed=$true }
+        Assert $failed 'An unknown comparison set was accepted.'
+    } finally { $env:VICTORY_PLACED_ORDER=$null }
+    Write-Output 'LAUNCHER_TESTS: 30 cases passed; synthetic runtime only, no title or DLL execution.'
 } finally {
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
     $resolved=[IO.Path]::GetFullPath($scratch)

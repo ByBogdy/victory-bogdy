@@ -1,5 +1,15 @@
 # Verified test record
 
+## 2026-11-29 — beta.9 release candidate (exact executable `f8ce6751…b993`, source `128fa5b`)
+
+- Required source validation passes; `victory-gpu` library 466 passed, 0 failed; launcher 30 cases. Exact-executable probes and used-pipeline preparation pass.
+- Confirmation session (Series X 1080p→1440p, 16x, generation off): submitting thread 37.1 ms median, base FPS 17.8 (3,000–3,999 draws), 17.0 (4,000–4,999), 10.2 (5,000–5,999, 2 intervals); 0 errors, 0 device removals, 0 null raw twins.
+
+## 2026-11-29 — beta.9 source and same-place comparisons (exact executable `c5100a72…40be`, source `3d2b1de`)
+
+- Required source validation passes; `victory-gpu` library 466 passed, 0 failed, 39 ignored; 4 new read-only GPU page tests; launcher 30 cases. Exact-executable probes: game file unchanged, no offline Discord activity, VI icon and exact caption; used-pipeline preparation complete.
+- Three sessions in the same forest area (Series X 1080p→1440p, 16x, generation off), 0 errors, 0 device removals, 0 null raw twins in each. Submitting thread median 41.2 ms (as built), 37.6 ms (NVIDIA reference defaults), 40.7 ms (PR #1014 off); base FPS by load in [audit 013](reports/AUDIT_013_BETA9_SOURCE.md). Short and unmatched; no gain claimed.
+
 ## 2026-11-29 — beta.8.1 gameplay (exact executable `b127f504…3aca`, source `55a367e`)
 
 - One session, Series X 1080p→1440p, 16x filtering chosen in the F1 menu, texture room 80%, reserve 3,072 MiB, generation off. The menu's save-and-restart closed the running game and started it again with the same launcher options and the saved filter (launch metadata: `Anisotropy 16`, `MenuSettingsApplied VICTORY_ANISOTROPY`).
