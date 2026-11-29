@@ -10,19 +10,20 @@
 
 | | |
 | --- | --- |
-| **Latest: [v0.2.0-beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7)** | [Complete ZIP (Windows x64, znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.7/victory-bogdy-v0.2.0-beta.7-windows-x64-znver2.zip) · source `4cc8ccb` · EXE SHA-256 `c85b30b9…1079` · ZIP SHA-256 `3fdc250d…7842` |
-| Previous | [beta.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6) · [beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5) · [beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) · [all releases](https://github.com/ByBogdy/victory-bogdy/releases) |
+| **Latest: [v0.2.0-beta.8.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1)** | [Complete ZIP (Windows x64, znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.8.1/victory-bogdy-v0.2.0-beta.8.1-windows-x64-znver2.zip) · source `55a367e` · EXE SHA-256 `b127f504…3aca` · ZIP SHA-256 `23ada9d8…40a7` |
+| Previous | [beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) · [beta.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6) · [beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5) · [beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) · [all releases](https://github.com/ByBogdy/victory-bogdy/releases) |
 
 **Download only from this repository's releases page.** There is no official installer that includes the game and no official third-party launcher. Look-alike GitHub organizations, videos and sites offering "complete" packages have circulated; treat them as unsafe.
 
-## What's new in beta.7
+## What's new in beta.8.1
 
-- **Textures:** small textures packed back to back no longer null one another (black far walls), and textures the game fills after loading screens are refreshed for about three minutes instead of 20 seconds, without extra work on the thread that limits FPS.
-- **AMD shaders:** wave64 programs now give every lane the wave's scalar after a per-lane branch; a native regression that failed on an RX 9060 XT now passes, with the full native shader suite clean on that card.
-- **CPU:** one fewer wait per submission in memory-write tracking.
-- **Security:** Discord presence can be turned off from the launcher, PowerShell is never run from the release folder, and the AMD upscaler is pinned by SHA-256.
+- **Forest flicker fixed:** buffer views the game places off 16-byte boundaries keep a working copy instead of being blanked (adapted from crossducking/RAZDA4A-XEN). In play, 0 blanked views in a whole session; beta.7 made about 600 per frame where the forest flickered.
+- **Official 1440p:** `PLAY_AMD_1440P.cmd` draws the scene at 1920×1080 and shows it at 2560×1440 with the game's own temporal pass, the best-looking mode so far on a 1440p screen.
+- **AMD settings menu (F1):** picture mode, AMD FSR quality, frame generation, texture filtering, FPS line, stats panel, fullscreen, mouse capture, keyboard and Discord presence. Choices are saved; **Save and restart** reopens the game with them (save in the game first).
+- **Optional 16x texture filtering** where the game already filters anisotropically (it uses 2x–8x): sharper ground at a distance, GPU cost only. Off by default.
+- **CPU:** 32-byte compares when refreshing title memory, fewer locks and waits on the submitting path, and a whole-program optimized (LTO) build. Leaves alpha-tested foliage clear while its texture loads.
 
-**Observed (one session, 6-core Zen 2 + RX 9060 XT):** the tester reports clearly better, non-glitching textures; overall image quality is still not full. Cinematics 22–26 base FPS; in-world about 19–20 at typical load, 14–18 in heavier areas. Details: [release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) · [audit 011](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_011.md) · [audit 010](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_010_BETA7_SOURCE.md).
+**Observed (one session, 6-core Zen 2 + RX 9060 XT, 1080p→1440p, 16x):** no forest flicker; F1 save-and-restart works; about 16 base FPS at 3,000–5,000 draws per frame, 11–13 in the heaviest places. The limit is still one CPU thread. Details: [release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1) · [audit 012](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_012_BETA8_SOURCE.md).
 
 ## Requirements
 
@@ -36,8 +37,9 @@
 1. Extract the complete ZIP into a **new, empty folder**; keep the EXE, `build-info.json`, the `.cmd` launchers and `scripts` together.
 2. Run `scripts/INSTALL_AMD_FSR.ps1` once if the AMD SDK is missing.
 3. Set `VICTORY_BCPACK_TABLES` to your tables file.
-4. Start `PLAY_AMD_FSR.cmd` and give it the **game folder** (not the game EXE). The first start prepares shaders and pipelines for this executable; let it finish.
-5. Opening `victory-amd.exe` directly only prints help and exits.
+4. Start `PLAY_AMD_1440P.cmd` (best picture on a 1440p screen) or `PLAY_AMD_FSR.cmd` (Series S + AMD FSR) and give it the **game folder** (not the game EXE). The first start prepares shaders and pipelines for this executable; let it finish.
+5. In the game, **F1** opens the AMD settings menu; F1 or Esc closes it.
+6. Opening `victory-amd.exe` directly only prints help and exits.
 
 Illustrated folder layout and troubleshooting: **[Quick start guide](docs/QUICK_START.en.md)**.
 
@@ -53,15 +55,16 @@ Results from the maintainer's sessions on one PC. Scenes differ between versions
 | beta.4 | Steadier, around 20; late textures | 15.3–25.5 (median 20.9) |
 | beta.5 | Short normal session; variable scenes | 12.5–25.8 (median 19.45) |
 | beta.6 | Steadiest so far; Discord presence acknowledged | 17.7–19.4 |
-| **beta.7** | **Much better, non-glitching textures** | 19.1–20.1 typical, 14–18 heavy |
+| beta.7 | Much better, non-glitching textures | 19.1–20.1 typical, 14–18 heavy |
+| **beta.8.1** | **Forest flicker gone; 1440p; F1 menu** | about 16 at 3,000–5,000 draws, 11–13 heavy (1080p→1440p) |
 
 ## Known limitations
 
-Not yet achieved: 30 real FPS, complete HD textures, flicker-free image in every scene, long sessions, verified save/reload. The limit on a 6-core CPU is one submitting thread (about 46–59 ms per frame) while the GPU waits; that is the current optimization focus. Ray-tracing passes are skipped (no structure builder). Nothing here lowers quality to gain FPS: presets that cut LOD, shadows or resolution are rejected.
+Not yet achieved: 30 real FPS, complete HD textures, flicker-free image in every scene, long sessions, verified save/reload. The limit on a 6-core CPU is one submitting thread (about 40–57 ms per frame preparing) while the GPU waits; that is the focus of beta.9. Ray-tracing passes are skipped (no structure builder). Nothing here lowers quality to gain FPS: presets that cut LOD, shadows or resolution are rejected.
 
 ## Discord Rich Presence
 
-With Discord desktop open, a running game can show **JUGANDO EN PC - GTA 6 BY BOGDY** with the project logo. No account, bot token or setup is needed, and your Discord privacy settings apply. Turn it off with `-NoDiscordPresence` on the `PLAY_AMD.ps1` line or `VICTORY_DISCORD_PRESENCE=0`. [Details](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/DISCORD_RICH_PRESENCE.md).
+With Discord desktop open, a running game can show **JUGANDO EN PC - GTA 6 BY BOGDY** with the project logo. No account, bot token or setup is needed, and your Discord privacy settings apply. Turn it off in the F1 menu, with `-NoDiscordPresence` on the `PLAY_AMD.ps1` line or `VICTORY_DISCORD_PRESENCE=0`. [Details](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/DISCORD_RICH_PRESENCE.md).
 
 ## Build from source
 
