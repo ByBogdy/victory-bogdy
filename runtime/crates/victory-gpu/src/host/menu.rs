@@ -83,6 +83,8 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_FSR_QUALITY", label: "AMD FSR (SERIES S)", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE")], live: false },
     // AMD FSR 3 frame generation (Series S picture only); generated frames are not real FPS.
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GEN (SERIES S + FSR)", values: &[("0", "OFF"), ("2", "2X")], live: false },
+    // 16x where the title already filters anisotropically (sampler::raised_anisotropy).
+    Item { var: "VICTORY_ANISOTROPY", label: "TEXTURE FILTERING", values: &[("", "GAME DEFAULT"), ("16", "16X ANISOTROPIC")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },

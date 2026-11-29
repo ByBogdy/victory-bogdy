@@ -1,5 +1,11 @@
 # Changelog
 
+## Beta.8.1 AMD — 2026-11-29 (source candidate)
+
+- Release build with fat LTO and one codegen unit.
+- Skip gathering ahead ranges when the submission's asking stands; read the ambient specular alpha switch once.
+- Optional 16x anisotropic filtering where the title already filters anisotropically (`-Anisotropy 16`, F1 menu TEXTURE FILTERING).
+
 ## Beta.8 AMD — 2026-11-29 (source candidate)
 
 - Move, not null, the raw twins of misaligned buffer views made in list-view slots (adapted from crossducking/RAZDA4A-XEN 75333d7); native regression fails before and passes after.

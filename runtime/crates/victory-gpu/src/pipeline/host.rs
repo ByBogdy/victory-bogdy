@@ -591,7 +591,11 @@ impl HostPipeline {
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
                     MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
+                    // As samplers::words does: the list's order stays that of what is made.
+                    MaxAnisotropy: crate::sampler::raised_anisotropy(
+                        s.filter_for_host(aniso_point_mip_supported),
+                        s.max_anisotropy,
+                    ),
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
                     MinLOD: s.min_lod,

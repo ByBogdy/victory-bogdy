@@ -39,6 +39,7 @@ if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'flood.marker')) {
     MenuFramegen=[Environment]::GetEnvironmentVariable('VICTORY_MENU_FRAMEGEN','Process')
     MenuShell=[Environment]::GetEnvironmentVariable('VICTORY_MENU_SHELL','Process')
     GameDir=[Environment]::GetEnvironmentVariable('VICTORY_GAME_DIR','Process')
+    Aniso=[Environment]::GetEnvironmentVariable('VICTORY_ANISOTROPY','Process')
     Arguments=@($args)
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'observed.json')
 exit 0
@@ -201,7 +202,15 @@ exit 0
         $again=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
         Assert ($again.Panel -eq '1' -and $again.GameDir -eq $first.GameDir -and @(Get-ChildItem -LiteralPath $spaced -Filter '*.launch.json').Count -eq 2) 'The restarted launcher lost its folders or the saved settings.'
     } finally { $env:VICTORY_GAME_DIR=$null }
-    Write-Output 'LAUNCHER_TESTS: 27 cases passed; synthetic runtime only, no title or DLL execution.'
+    # Texture filtering: -Anisotropy 16 reaches the runtime; the menu's saved choice decides over it.
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'aniso') -SkipPreparation -SettingsFile $noSettings -Anisotropy 16
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ($observed.Aniso -eq '16') '-Anisotropy 16 did not reach the runtime.'
+    [IO.File]::WriteAllLines($menuFile,@('VICTORY_ANISOTROPY='))
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'aniso-menu') -SkipPreparation -SettingsFile $menuFile -Anisotropy 16
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert (!$observed.Aniso -and !$env:VICTORY_ANISOTROPY) 'The menu''s saved game-default filtering was not applied, or it leaked.'
+    Write-Output 'LAUNCHER_TESTS: 29 cases passed; synthetic runtime only, no title or DLL execution.'
 } finally {
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
     $resolved=[IO.Path]::GetFullPath($scratch)

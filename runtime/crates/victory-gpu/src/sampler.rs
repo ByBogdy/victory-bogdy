@@ -65,11 +65,14 @@ impl Fields {
                 self.bias
                     .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
             },
-            MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
-            } else {
-                1
-            },
+            MaxAnisotropy: raised_anisotropy(
+                reduction << 7 | filter,
+                if aniso {
+                    self.anisotropy.clamp(1, 16)
+                } else {
+                    1
+                },
+            ),
             ComparisonFunc: if reduction == 1 {
                 D3D12_COMPARISON_FUNC(self.compare as i32)
             } else {
@@ -80,6 +83,32 @@ impl Fields {
             MaxLOD: max_lod,
         }
     }
+}
+
+/// `VICTORY_ANISOTROPY=N` (2..=16, the launcher's `-Anisotropy 16` or the F1 menu): a sampler
+/// the title made anisotropic, and plain (not comparison, minimum or maximum), filters with at
+/// least N; unset or another value: the title's own (4x, 2x and 8x were seen). Point, linear and
+/// shadow samplers are never changed. Costs GPU time only, of which the card has spare.
+pub(crate) fn raised_anisotropy(filter: u32, anisotropy: u32) -> u32 {
+    static AT_LEAST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let at_least = *AT_LEAST.get_or_init(|| {
+        std::env::var("VICTORY_ANISOTROPY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| (2..=16).contains(n))
+            .unwrap_or(0)
+    });
+    raised(filter, anisotropy, at_least)
+}
+
+/// [`raised_anisotropy`] for a given `at_least` (0: off).
+fn raised(filter: u32, anisotropy: u32, at_least: u32) -> u32 {
+    /// D3D12_FILTER_ANISOTROPIC and D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT, plain reduction.
+    const PLAIN_ANISOTROPIC: [u32; 2] = [0x55, 0x54];
+    if at_least == 0 || !PLAIN_ANISOTROPIC.contains(&filter) {
+        return anisotropy;
+    }
+    anisotropy.max(at_least).min(16)
 }
 
 /// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
@@ -124,6 +153,22 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_anisotropic_samplers_are_raised() {
+        // Off: the title's own, whatever the filter.
+        assert_eq!(raised(0x55, 4, 0), 4);
+        // Plain anisotropic (with and without point mips): at least what is asked, at most 16.
+        assert_eq!(raised(0x55, 4, 16), 16);
+        assert_eq!(raised(0x54, 2, 16), 16);
+        assert_eq!(raised(0x55, 16, 8), 16);
+        assert_eq!(raised(0x55, 2, 8), 8);
+        // Comparison (shadows), minimum and maximum anisotropic, trilinear and point: unchanged.
+        for filter in [0xD5, 0x155, 0x1D5, 0x15, 0x14, 0x00, 0x95] {
+            assert_eq!(raised(filter, 1, 16), 1, "{filter:#x}");
+            assert_eq!(raised(filter, 4, 16), 4, "{filter:#x}");
+        }
+    }
 
     #[test]
     fn console_descriptions_decode() {

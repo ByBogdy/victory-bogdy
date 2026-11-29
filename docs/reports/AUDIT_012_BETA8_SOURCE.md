@@ -42,3 +42,20 @@ Kept on purpose: the warm-up restart and `victory-settings.txt` fallbacks serve 
 ## Watched in the next gameplay test
 
 Same scene and settings as beta.7 (generation off, texture room 80, reserve 3,072 MiB): null raw twins per frame (expected near 0), forest flicker, real FPS, submitting-thread ms, the F1 menu's save and save-and-restart. No FPS gain, flicker-free image, complete HD textures or 30 real FPS is claimed before that test.
+
+## Beta.8.1 additions
+
+Built on beta.8 for a side-by-side test; each change is independent and leaves the picture as it was unless the player asks for more.
+
+| Change | Origin | Evidence |
+| --- | --- | --- |
+| Release build with fat LTO and one codegen unit (unwinding kept) | This project's performance audit | All 460 non-ignored `victory-gpu` library tests that pass in a debug build also pass compiled this way; FPS to be measured in play |
+| `ask_ahead_held` checks that the submission's single asking stands before filtering and sorting ranges (about 70 flushes per submission) | This project's performance audit | Same result by construction (both steps have no side effects); 48 watch tests |
+| The ambient specular alpha switch is read once instead of at every ambient-tagged dispatch | This project's performance audit | 14 draw tests |
+| Optional 16x anisotropic filtering where the title already filters anisotropically (`-Anisotropy 16`, F1 menu TEXTURE FILTERING) | This project's texture audit | Only plain anisotropic filters (0x55/0x54) are raised; comparison, minimum/maximum, linear and point samplers never; one function for heap, console and static samplers and the static-sampler list; sampler test, launcher 29 cases |
+
+The title was seen using 4x, 2x and 8x anisotropy; the card has spare GPU time, so 16x costs no CPU. Static samplers change with it, so the first run with 16x compiles its pipelines unless they were prepared with it.
+
+Found and left for later: two native `indirect` tests (`host_list_budget_starts_empty_at_each_submission`, `warp_batch_charges_every_execution`) fail on this RX 9060 XT machine in debug and release, on beta.7 as on beta.8; they are not in required validation. Not adopted: keeping the deferred-step vectors' capacity between submissions (the structure also holds GPU objects and counters; unmeasured gain).
+
+Texture audit finding for the next steps: the default Series S + AMD FSR picture renders 1280x720 and upscales to 1920x1080; the Series X 1080p→1440p picture is the larger quality step on a 1440p screen. The runtime never lowers the title's filtering or LOD bias.

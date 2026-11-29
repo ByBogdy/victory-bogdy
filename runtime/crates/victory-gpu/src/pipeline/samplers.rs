@@ -151,7 +151,10 @@ fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
         v,
         w,
         s.mip_lod_bias.to_bits(),
-        s.max_anisotropy,
+        crate::sampler::raised_anisotropy(
+            s.filter_for_host(aniso_point_mip_supported),
+            s.max_anisotropy,
+        ),
         s.comparison,
         s.border,
         s.min_lod.to_bits(),

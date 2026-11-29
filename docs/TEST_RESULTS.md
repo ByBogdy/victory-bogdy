@@ -1,5 +1,10 @@
 # Verified test record
 
+## 2026-11-29 — beta.8.1 source
+
+- `victory-gpu` library compiled with release + fat LTO: 460 passed, 39 ignored, 2 failed; the same two native `indirect` tests fail in a debug build and on beta.7 on this machine (not in required validation; recorded in audit 012).
+- `only_plain_anisotropic_samplers_are_raised`, sampler 6, menu 6, pipeline 25, descriptor 69, watch 48, draw 14 pass; launcher 29 cases.
+
 ## 2026-11-29 — beta.8 source regressions and reviews
 
 - `a_raw_twin_in_a_list_slot_is_moved_not_nulled` (native, RX 9060 XT): failed before the list-slot change, passes after.
