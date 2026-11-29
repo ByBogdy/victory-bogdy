@@ -1,5 +1,12 @@
 # Verified test record
 
+## 2026-11-29 — beta.8.1 gameplay (exact executable `b127f504…3aca`, source `55a367e`)
+
+- One session, Series X 1080p→1440p, 16x filtering chosen in the F1 menu, texture room 80%, reserve 3,072 MiB, generation off. The menu's save-and-restart closed the running game and started it again with the same launcher options and the saved filter (launch metadata: `Anisotropy 16`, `MenuSettingsApplied VICTORY_ANISOTROPY`).
+- About five minutes in-world; the operator closed the game. 0 errors, 0 device removals, **0 null raw twins in all 327 descriptor intervals** (beta.7: about 590–650 per frame at its flicker moments). The operator saw no forest flicker.
+- Base FPS medians by load: 16.6 (3,000–3,999 draws), 16.3 (4,000–4,999), 13.5 (5,000–5,999), 13.0 (6,000–6,999), 10.8 (7,000–7,999). Submitting thread preparing 38.7–56.5 ms/frame across those groups. Short and unmatched against beta.7's 1440p experiment (about 14.6 at 4,000–5,000 draws); no gain claimed.
+- Two native `indirect` test expectations corrected to the default budget rule (`VICTORY_INDIRECT_REST` unset): test code only, now in required validation.
+
 ## 2026-11-29 — beta.8.1 source
 
 - `victory-gpu` library compiled with release + fat LTO: 460 passed, 39 ignored, 2 failed; the same two native `indirect` tests fail in a debug build and on beta.7 on this machine (not in required validation; recorded in audit 012).

@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.8.1 AMD release — 2026-11-29
+
+Released as `v0.2.0-beta.8.1` from source `55a367e` (executable SHA-256 `b127f504…3aca`), after one gameplay session: no forest flicker seen, 0 null raw twins, the F1 menu's save-and-restart verified, 16x filtering on without errors, base FPS 16.3 median at 4,000–4,999 draws and 10.8 at 7,000–7,999 at 1080p→1440p. Still CPU-bound on the submitting thread (about 39–57 ms/frame preparing). Beta.8 was not released separately. Next: beta.9, aimed at that thread's work (threads, refresh, pipelines). See the [release notes](releases/v0.2.0-beta.8.1.md) and [audit 012](reports/AUDIT_012_BETA8_SOURCE.md#beta81-gameplay).
+
 ## Beta.8.1 AMD source candidate — 2026-11-29
 
 Beta.8 plus a whole-program optimized build (fat LTO), two small exact CPU cuts on the submitting path and an optional 16x anisotropic filter where the title already filters anisotropically (off unless chosen in the launcher or F1 menu). Built to be tested beside beta.8; see [audit 012](reports/AUDIT_012_BETA8_SOURCE.md#beta81-additions). No FPS or quality gain is claimed before that test.

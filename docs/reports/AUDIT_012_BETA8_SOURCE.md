@@ -56,6 +56,25 @@ Built on beta.8 for a side-by-side test; each change is independent and leaves t
 
 The title was seen using 4x, 2x and 8x anisotropy; the card has spare GPU time, so 16x costs no CPU. Static samplers change with it, so the first run with 16x compiles its pipelines unless they were prepared with it.
 
-Found and left for later: two native `indirect` tests (`host_list_budget_starts_empty_at_each_submission`, `warp_batch_charges_every_execution`) fail on this RX 9060 XT machine in debug and release, on beta.7 as on beta.8; they are not in required validation. Not adopted: keeping the deferred-step vectors' capacity between submissions (the structure also holds GPU objects and counters; unmeasured gain).
+Two native `indirect` tests (`host_list_budget_starts_empty_at_each_submission`, `warp_batch_charges_every_execution`) failed on this RX 9060 XT machine in debug and release, on beta.7 as on beta.8. Diagnosis: their expectations assumed the opt-in rule `VICTORY_INDIRECT_REST=1` (a record that does not fit takes the rest of the budget), while the default empties that record, charges nothing and lets later records that fit run. The runtime was right; the tests now compute their expectation with the active rule and run in required validation. Not adopted: keeping the deferred-step vectors' capacity between submissions (the structure also holds GPU objects and counters; unmeasured gain).
 
 Texture audit finding for the next steps: the default Series S + AMD FSR picture renders 1280x720 and upscales to 1920x1080; the Series X 1080p→1440p picture is the larger quality step on a 1440p screen. The runtime never lowers the title's filtering or LOD bias.
+
+## Beta.8.1 gameplay
+
+Exact executable `b127f504…3aca` from `55a367e`, Series X 1080p→1440p, texture room 80%, reserve 3,072 MiB, generation off. The operator chose TEXTURE FILTERING 16X in the F1 menu and used SAVE AND RESTART NOW: the waiting console started after the running game closed and relaunched it with the same launcher options and the saved filter. About five minutes in-world through the forest, then closed by the operator.
+
+- **Forest flicker:** not seen by the operator. 0 null raw twins in all 327 descriptor intervals, while 10,000–21,000 raw twins per frame were made and 110–490 of them began off 16 bytes (moved, not nulled).
+- **Errors:** 0 errors, 0 device removals; 41 late texture re-uploads (beta.7: 129 in a longer session).
+- **16x filtering:** at most 71 pipelines being made in one interval, then 0; no visible stall reported.
+- **FPS (5 s intervals, base):**
+
+| Draws/frame | Intervals | Median FPS | Median preparing ms/frame |
+| --- | --- | --- | --- |
+| 3,000–3,999 | 6 | 16.6 | 38.7 |
+| 4,000–4,999 | 20 | 16.3 | 40.4 |
+| 5,000–5,999 | 6 | 13.5 | 46.7 |
+| 6,000–6,999 | 3 | 13.0 | 47.3 |
+| 7,000–7,999 | 2 | 10.8 | 56.5 |
+
+Against the beta.7 1080p→1440p experiment (about 14.6 at 4,000–5,000 draws, about 10 at 7,000–8,000) this is about the same to slightly higher, but the captures are short and unmatched: no gain is claimed. The card stays mostly idle; the submitting thread's preparing time still sets the frame rate, and frame rate still follows how much the scene draws. Beta.9 targets that work.
