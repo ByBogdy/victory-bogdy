@@ -73,6 +73,36 @@ pub struct Config {
     skip_preparation: bool,
     texture_room: u32,
     texture_reserve_mb: u32,
+    /// A named comparison set of the version's own launcher script
+    /// (`-Experiment`); empty: none.
+    experiment: String,
+}
+
+/// The `-Experiment` names a version's `scripts/PLAY_AMD.ps1` accepts (its
+/// `ValidateSet`), without `none`; empty for versions that have none.
+fn experiments_of(script: &str) -> Vec<String> {
+    let Some(at) = script.find("[string]$Experiment") else { return Vec::new() };
+    let head = &script[..at];
+    let Some(set) = head.rfind("[ValidateSet(") else { return Vec::new() };
+    let list = &head[set + "[ValidateSet(".len()..];
+    let Some(end) = list.find(")]") else { return Vec::new() };
+    list[..end]
+        .split(',')
+        .map(|s| s.trim().trim_matches('\'').to_string())
+        .filter(|s| !s.is_empty() && s != "none" && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .collect()
+}
+
+#[tauri::command]
+fn experiments(tag: String) -> Vec<String> {
+    if !valid_tag(&tag) {
+        return Vec::new();
+    }
+    versions_dir()
+        .ok()
+        .and_then(|d| std::fs::read_to_string(d.join(&tag).join("scripts").join("PLAY_AMD.ps1")).ok())
+        .map(|s| experiments_of(&s))
+        .unwrap_or_default()
 }
 
 fn read_config() -> Config {
@@ -129,6 +159,16 @@ pub struct State {
     github: &'static str,
 }
 
+/// A tag's numbers in order (`v0.2.0-beta.8.1` → 0, 2, 0, 8, 1); a release
+/// without a pre-release part sorts after its betas.
+fn version_key(tag: &str) -> (Vec<u64>, bool, Vec<u64>) {
+    let numbers = |s: &str| -> Vec<u64> {
+        s.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()
+    };
+    let (core, pre) = tag.split_once('-').map_or((tag, None), |(c, p)| (c, Some(p)));
+    (numbers(core), pre.is_none(), pre.map(numbers).unwrap_or_default())
+}
+
 fn installed_tags() -> Vec<String> {
     let mut tags: Vec<String> = versions_dir()
         .ok()
@@ -140,7 +180,8 @@ fn installed_tags() -> Vec<String> {
         .filter(|t| valid_tag(t))
         .filter(|t| versions_dir().map(|d| d.join(t).join("victory-amd.exe").is_file()).unwrap_or(false))
         .collect();
-    tags.sort();
+    // By version, not as text: v0.2.0-beta.9 comes before v0.2.0-beta.11.
+    tags.sort_by_key(|t| version_key(t));
     tags
 }
 
@@ -185,6 +226,9 @@ fn save_config(config: Config) -> Result<State, String> {
     let mut c = config;
     if !c.selected.is_empty() && !valid_tag(&c.selected) {
         return Err("invalid version".into());
+    }
+    if c.experiment.len() > 40 || !c.experiment.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-') {
+        return Err("invalid test mode".into());
     }
     c.texture_room = c.texture_room.clamp(50, 97);
     c.texture_reserve_mb = c.texture_reserve_mb.min(8192);
@@ -273,8 +317,11 @@ fn zip_asset<'a>(r: &'a GhRelease) -> Option<&'a GhAsset> {
 #[tauri::command]
 async fn list_releases() -> Result<Vec<ReleaseInfo>, String> {
     let installed = installed_tags();
-    Ok(fetch_releases()
-        .await?
+    let mut found: Vec<GhRelease> = fetch_releases().await?;
+    // Newest version first, by number: GitHub's own order is not by version
+    // (beta.9 came before beta.11).
+    found.sort_by_key(|r| std::cmp::Reverse(version_key(&r.tag_name)));
+    Ok(found
         .into_iter()
         .filter(|r| !r.draft && valid_tag(&r.tag_name))
         .map(|r| {
@@ -478,6 +525,10 @@ fn play(tag: String) -> Result<(), String> {
     if config.skip_preparation {
         args.push("-SkipPreparation".into());
     }
+    // Only a set this version's own script names: anything else is dropped.
+    if !config.experiment.is_empty() && experiments_of(&script_text).contains(&config.experiment) {
+        args.extend(["-Experiment".into(), config.experiment.clone()]);
+    }
     let mut cmd = std::process::Command::new(shell);
     cmd.args(&args).current_dir(&dir).env("NoDefaultCurrentDirectoryInExePath", "1");
     if let Some(t) = tables_path(&config) {
@@ -597,6 +648,7 @@ pub fn run() {
             play,
             open_link,
             open_folder,
+            experiments,
             latest_news,
             launcher_update
         ])
@@ -617,6 +669,22 @@ mod tests {
         assert!(!valid_tag("launcher-v0.1.0"));
         assert!(!valid_tag("v0.2"));
         assert!(!valid_tag("v0.2.0-"));
+    }
+
+    #[test]
+    fn versions_sort_by_number() {
+        let mut tags = vec!["v0.2.0-beta.9", "v0.2.0-beta.11", "v0.2.0-beta.8.1", "v0.2.0-beta.10", "v0.2.0"];
+        tags.sort_by_key(|t| version_key(t));
+        assert_eq!(tags, ["v0.2.0-beta.8.1", "v0.2.0-beta.9", "v0.2.0-beta.10", "v0.2.0-beta.11", "v0.2.0"]);
+    }
+
+    #[test]
+    fn experiments_come_from_the_script_set() {
+        let script = include_str!("../../../scripts/PLAY_AMD.ps1");
+        let sets = experiments_of(script);
+        assert!(sets.contains(&"fewer-threads".to_string()), "{sets:?}");
+        assert!(!sets.contains(&"none".to_string()));
+        assert!(experiments_of("param([string]$GameDirectory)").is_empty());
     }
 
     #[test]
