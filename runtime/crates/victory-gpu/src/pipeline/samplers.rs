@@ -28,6 +28,14 @@
 //! has 28 in all (the driver's table holds 2,032).
 //!
 //! `VICTORY_SAMPLER_ORDER=0`: in the order each process makes them, as before.
+//!
+//! The samplers made by [`prime`] hold the same places in every process: the
+//! first ones the driver is given, in the list's order. A pipeline whose
+//! samplers are all among them has the same places wherever it is made or
+//! loaded, so the pipeline library may keep it ([`primed_places`], with
+//! `VICTORY_LIBRARY_STATIC_SAMPLERS=primed`). Those met later in a run may
+//! come after other static samplers of the layer's own (the composite's, the
+//! tiles') and are made in every run until a start primes them.
 
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -64,6 +72,10 @@ unsafe impl Send for Made {}
 
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
 
+/// The samplers [`prime`] made and their places in the driver's table (the
+/// order they were made in), set once.
+static PRIMED: OnceLock<std::collections::HashMap<Words, u32>> = OnceLock::new();
+
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_ORDER").is_none_or(|v| v != "0"))
@@ -93,12 +105,38 @@ pub(crate) fn order() -> Vec<u8> {
 /// made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
     if on() {
-        let made = sync(device, &[]);
+        let (made, new) = sync(device, &[]);
+        let places = new.into_iter().zip(0u32..).collect();
+        let _ = PRIMED.set(places);
         tracing::info!(
             samplers = made,
             "static samplers made in the order of the cache's list"
         );
     }
+}
+
+/// The places of `samplers` in the driver's table where [`prime`] made them
+/// all, else `None` (the order off, not primed, or one met only in this run).
+pub(crate) fn primed_places(samplers: &[StaticSampler]) -> Option<Vec<u32>> {
+    if !on() {
+        return None;
+    }
+    let primed = PRIMED.get()?;
+    let host = crate::host::host_made()?;
+    let supported = aniso_point_mip(&host.device);
+    places_in(primed, samplers, supported)
+}
+
+/// [`primed_places`] against the table `primed`.
+fn places_in(
+    primed: &std::collections::HashMap<Words, u32>,
+    samplers: &[StaticSampler],
+    aniso_point_mip_supported: bool,
+) -> Option<Vec<u32>> {
+    samplers
+        .iter()
+        .map(|s| primed.get(&words(s, aniso_point_mip_supported)).copied())
+        .collect()
 }
 
 /// A shader with these static samplers is about to get a pipeline, or was
@@ -145,16 +183,15 @@ fn aniso_point_mip(device: &ID3D12Device) -> bool {
 
 fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
     let [u, v, w] = s.address;
+    // (`VICTORY_FORCE_LINEAR`, as `pipeline::host` makes them.)
+    let filter = crate::sampler::forced_linear(s.filter_for_host(aniso_point_mip_supported));
     [
-        s.filter_for_host(aniso_point_mip_supported),
+        filter,
         u,
         v,
         w,
         s.mip_lod_bias.to_bits(),
-        crate::sampler::raised_anisotropy(
-            s.filter_for_host(aniso_point_mip_supported),
-            s.max_anisotropy,
-        ),
+        crate::sampler::raised_anisotropy(filter, s.max_anisotropy),
         s.comparison,
         s.border,
         s.min_lod.to_bits(),
@@ -210,8 +247,8 @@ fn open_alone() -> Option<std::fs::File> {
 
 /// Makes what the list holds and this process has not made yet, in the
 /// list's order, then `mine` where new (added to the list). How many this
-/// process has made in all.
-fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
+/// process has made in all, and those of this call the driver took, in order.
+fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(|| Made {
         known: HashSet::new(),
@@ -236,9 +273,13 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
             added.push('\n');
         }
     }
+    let mut taken = Vec::with_capacity(new.len());
     for w in &new {
         match root_with(device, w) {
-            Ok(root) => made.kept.push(root),
+            Ok(root) => {
+                made.kept.push(root);
+                taken.push(*w);
+            }
             Err(e) => {
                 tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused")
             }
@@ -260,7 +301,7 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
     drop(file);
     let mut seen = SEEN.write().unwrap_or_else(|e| e.into_inner());
     seen.get_or_insert_default().extend(new);
-    made.known.len()
+    (made.known.len(), taken)
 }
 
 /// A root signature with the one static sampler `w`.
@@ -313,5 +354,26 @@ mod tests {
         assert_eq!(parse("15 3 3"), None);
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
+    }
+
+    /// A pipeline's samplers have places only if every one of them was
+    /// primed; the places are those of the primed order.
+    #[test]
+    fn places_are_those_of_the_primed_order_or_none() {
+        let a = StaticSampler::from_words([0, 0, 0, 0]);
+        let b = StaticSampler {
+            address: [3, 3, 3],
+            ..a
+        };
+        let c = StaticSampler { max_lod: 4.0, ..a };
+        assert_ne!(words(&a, false), words(&b, false));
+        assert_ne!(words(&b, false), words(&c, false));
+        let primed: std::collections::HashMap<Words, u32> =
+            [(words(&a, false), 0), (words(&b, false), 1)]
+                .into_iter()
+                .collect();
+        assert_eq!(places_in(&primed, &[b, a], false), Some(vec![1, 0]));
+        assert_eq!(places_in(&primed, &[a, c], false), None);
+        assert_eq!(places_in(&primed, &[], false), Some(Vec::new()));
     }
 }

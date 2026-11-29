@@ -2001,6 +2001,9 @@ impl State {
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
+        if !compute && sky_samplers() {
+            self.sampler_census(p);
+        }
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
@@ -3009,7 +3012,12 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        // Read first: every draw of every recording thread asks, and all but
+        // the frame's first find this frame there, which the exchange would
+        // store again (a write of one line from all of them). (After
+        // elaboratecl/VIctory-AMD-4K 39ed628d, GPL-3.0.)
+        let first =
+            FRAME.load(Ordering::Relaxed) != frame && FRAME.swap(frame, Ordering::Relaxed) != frame;
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
@@ -4868,6 +4876,163 @@ impl State {
         }
     }
 
+    /// [`sky_samplers`]: each sampler a draw's shaders read (static, and
+    /// through tables), said once per distinct sampler, with the textures the
+    /// same stage reads through its tables and the draw's first render
+    /// target: to tell which samplers the sky (and anything else) is drawn
+    /// with, and from what into what.
+    fn sampler_census(&self, p: &HostPipeline) {
+        use std::fmt::Write;
+        /// At most this many lines.
+        const MOST: usize = 1024;
+        static SEEN: std::sync::Mutex<Option<std::collections::HashSet<[u32; 11]>>> =
+            std::sync::Mutex::new(None);
+        let target = |t: usize| {
+            crate::resource::host_made(t as This).map(|r| {
+                // SAFETY: a live resource.
+                let d = unsafe { r.GetDesc() };
+                format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
+            })
+        };
+        let mut found: Vec<([u32; 11], String)> = Vec::new();
+        for stage in &p.stages {
+            let t = stage.translated();
+            let hash = &stage.shader.hash;
+            for (n, s) in t.host.static_samplers.iter().enumerate() {
+                let aniso = crate::sampler::raised_anisotropy(s.filter, s.max_anisotropy);
+                let words = [
+                    0,
+                    s.filter,
+                    aniso,
+                    s.mip_lod_bias.to_bits(),
+                    s.min_lod.to_bits(),
+                    s.max_lod.to_bits(),
+                    s.address[0],
+                    s.address[1],
+                    s.address[2],
+                    s.comparison,
+                    s.border,
+                ];
+                found.push((
+                    words,
+                    format!(
+                        "static s{n} shader {hash} filter {:#x} anisotropy {aniso} bias {} lod {}..{} address {:?} comparison {} border {}",
+                        s.filter, s.mip_lod_bias, s.min_lod, s.max_lod, s.address, s.comparison, s.border
+                    ),
+                ));
+            }
+            let table = |u: &UsedResource| {
+                let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot))
+                else {
+                    return None;
+                };
+                crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+            };
+            for u in t
+                .used
+                .iter()
+                .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Sampler)
+            {
+                let desc = match table(u) {
+                    Some(View::Sampler(words)) => {
+                        // SAFETY: 13 words in the host's layout.
+                        let mut d = unsafe {
+                            std::ptr::from_ref(&words)
+                                .cast::<D3D12_SAMPLER_DESC>()
+                                .read_unaligned()
+                        };
+                        d.MaxAnisotropy =
+                            crate::sampler::raised_anisotropy(d.Filter.0 as u32, d.MaxAnisotropy);
+                        d
+                    }
+                    Some(View::ConsoleSampler(words)) => crate::sampler::console(&words),
+                    _ => continue,
+                };
+                let words = [
+                    1,
+                    desc.Filter.0 as u32,
+                    desc.MaxAnisotropy,
+                    desc.MipLODBias.to_bits(),
+                    desc.MinLOD.to_bits(),
+                    desc.MaxLOD.to_bits(),
+                    desc.AddressU.0 as u32,
+                    desc.AddressV.0 as u32,
+                    desc.AddressW.0 as u32,
+                    desc.ComparisonFunc.0 as u32,
+                    0,
+                ];
+                found.push((
+                    words,
+                    format!(
+                        "table s{} shader {hash} filter {:#x} anisotropy {} bias {} lod {}..{} address [{}, {}, {}] comparison {}",
+                        u.lower_bound,
+                        desc.Filter.0,
+                        desc.MaxAnisotropy,
+                        desc.MipLODBias,
+                        desc.MinLOD,
+                        desc.MaxLOD,
+                        desc.AddressU.0,
+                        desc.AddressV.0,
+                        desc.AddressW.0,
+                        desc.ComparisonFunc.0
+                    ),
+                ));
+            }
+            if found.is_empty() {
+                continue;
+            }
+            // What the stage samples: its textures read through tables.
+            let mut textures = String::new();
+            for u in t
+                .used
+                .iter()
+                .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv)
+                .take(8)
+            {
+                let what = match table(u) {
+                    Some(View::Shader(r, d)) => {
+                        let view_format = d.map_or(0, |d| d[0]);
+                        target(r).map_or_else(
+                            || "buffer or none".to_owned(),
+                            |t| format!("{t} view f{view_format}"),
+                        )
+                    }
+                    Some(View::Placed(false, r, d)) if r[0] != 1 => format!(
+                        "{}x{} f{} levels {} view f{} placed",
+                        u64::from(r[4]) | u64::from(r[5]) << 32,
+                        r[6],
+                        r[8],
+                        r[7] >> 16,
+                        d[0]
+                    ),
+                    Some(_) => "other".to_owned(),
+                    None => "none".to_owned(),
+                };
+                let _ = write!(textures, " t{}=[{what}]", u.lower_bound);
+            }
+            for (_, line) in &mut found {
+                line.push_str(" textures");
+                line.push_str(if textures.is_empty() {
+                    " none"
+                } else {
+                    &textures
+                });
+            }
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let seen = seen.get_or_insert_default();
+            for (key, line) in found.drain(..) {
+                if seen.len() < MOST && seen.insert(key) {
+                    tracing::info!(
+                        pipeline = %p.name,
+                        target = %self.targets.iter().find(|&&t| t != 0).and_then(|&t| target(t)).unwrap_or_else(|| "none".into()),
+                        depth = %target(self.depth).unwrap_or_else(|| "none".into()),
+                        "sky samplers: {line}"
+                    );
+                }
+            }
+        }
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
@@ -5085,6 +5250,9 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            // The copies of the views this list made before, made together
+            // once the range is gone through (or more of them wait).
+            let mut copies = crate::descriptor::host::ListedCopies::default();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -5093,7 +5261,7 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, &mut copies)
                 {
                     let kind = group
                         .entry(k)
@@ -5189,6 +5357,7 @@ impl State {
                     }
                 }
             }
+            copies.finish();
             made.push((slot, first * 32));
         }
         made
@@ -6006,9 +6175,21 @@ mod thread_tests {
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
 fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
-        std::sync::Mutex::new(Vec::new());
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    // Asked by every indirect execution of every recording thread, made a
+    // few times a run: readers share the lock; one that finds none takes it
+    // alone and asks again before it makes one. (After
+    // elaboratecl/VIctory-AMD-4K 39ed628d, GPL-3.0.)
+    static MADE: std::sync::RwLock<Vec<((u32, u32), ID3D12CommandSignature)>> =
+        std::sync::RwLock::new(Vec::new());
+    if let Some((_, s)) = MADE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == (kind, stride))
+    {
+        return Some(s.clone());
+    }
+    let mut made = MADE.write().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
         return Some(s.clone());
     }
@@ -6257,6 +6438,13 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
 }
 
 /// The pixel shaders whose draws get their slots listed
+/// `VICTORY_SKY_SAMPLERS=1` (diagnostics, off by default; nothing drawn
+/// changes): [`State::sampler_census`] at every draw's binding. Read once.
+fn sky_samplers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SKY_SAMPLERS"))
+}
+
 /// ([`State::slots_text`]): `VICTORY_LIST_SLOTS`, hash prefixes separated
 /// by commas. None by default.
 #[cfg(feature = "diagnostics")]

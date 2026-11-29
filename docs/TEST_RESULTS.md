@@ -1,5 +1,10 @@
 # Verified test record
 
+## 2026-11-29 — beta.10 source and same-place comparisons (executable `7cacec84…8e71`, local `d4c290d`)
+
+- Required source validation passes; `victory-gpu` 489 and `victory-hle` 190 library tests pass; launcher 31 cases; independent review of all ported changes: no correctness bug (one 4-byte tail write made whole after review). Three `watch` tests are intermittent only in parallel runs, on beta.9 as well; serial runs pass.
+- Three sessions in the same forest area, 0 errors each: submitting thread 33.1 ms (as built), 38.4 ms (`fewer-threads`), 36.3 ms (`beta10-extra`); base FPS by load in [audit 014](reports/AUDIT_014_BETA10_SOURCE.md).
+
 ## 2026-11-29 — beta.9 release candidate (exact executable `f8ce6751…b993`, source `128fa5b`)
 
 - Required source validation passes; `victory-gpu` library 466 passed, 0 failed; launcher 30 cases. Exact-executable probes and used-pipeline preparation pass.

@@ -4240,12 +4240,15 @@ impl HostHeap {
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
-    /// `None` (the slot is not made): not a view kept so.
+    /// `None` (the slot is not made): not a view kept so. The descriptors
+    /// are copied in `copies`, with the rest of the table's
+    /// ([`ListedCopies::finish`]).
     pub(crate) fn make_listed(
         &self,
         recording: u64,
         words: [u32; 3],
         index: u32,
+        copies: &mut ListedCopies,
     ) -> Option<Listed> {
         if self.sampler {
             return None;
@@ -4290,22 +4293,22 @@ impl HostHeap {
                 );
             }
             let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
+            self.copy_from(copies, index, views.slot(made.at));
             if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                self.copy_from(copies, self.raw + index, views.slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
-            self.keep(index, made.kept.clone());
+            self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
         })
     }
 
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
-    /// see.
-    fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    /// see (one of this thread's [`ListViews`]): in `copies`.
+    fn copy_from(&self, copies: &mut ListedCopies, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(
@@ -4313,16 +4316,7 @@ impl HostHeap {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        let Some(host) = host() else { return };
-        // SAFETY: a slot of our heap, and one of this thread's heap.
-        unsafe {
-            host.device.CopyDescriptorsSimple(
-                1,
-                self.cpu(to),
-                from,
-                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            )
-        };
+        copies.push(self.cpu(to), from);
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -4382,6 +4376,29 @@ impl HostHeap {
         };
         // A running submission may still read the old resource through
         // this slot.
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
+        }
+    }
+
+    /// [`HostHeap::keep`] of the resource `resource` borrows: taken (a
+    /// reference added) only if the slot does not hold it already, where
+    /// `keep` of a clone added one and let it go again. (After
+    /// elaboratecl/VIctory-AMD-4K 7ecfaf90, `keep_ref`, GPL-3.0.)
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            // The same again: nothing to take or retire.
+            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                return;
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
+        // As in `keep`.
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
@@ -4528,6 +4545,21 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        // SAFETY: a live buffer.
+        let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        self.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
+    }
+
+    /// [`HostHeap::constant_at`], `buffer`'s GPU address known
+    /// (`buffer_gpu`): a batch of slots of one buffer asks for it once.
+    pub(crate) fn constant_at_with_base(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        buffer_gpu: u64,
+        gpu: u64,
+        size: u32,
+    ) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds =
             *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
@@ -4545,8 +4577,9 @@ impl HostHeap {
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            // (`buffer_gpu` is the GPU address of the buffer, which holds
+            // the range.)
+            let first = (gpu - buffer_gpu) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -6003,6 +6036,7 @@ fn make_twinned(
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            desc.Filter = D3D12_FILTER(crate::sampler::forced_linear(desc.Filter.0 as u32) as i32);
             desc.MaxAnisotropy =
                 crate::sampler::raised_anisotropy(desc.Filter.0 as u32, desc.MaxAnisotropy);
             // SAFETY: a slot of our sampler heap.
@@ -8185,12 +8219,72 @@ mod tests {
         let mut slot_mem = [0u32; 8];
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
-        assert!(heap.make_listed(0x1234, rec, s0).is_some());
+        let mut copies = ListedCopies::default();
+        assert!(heap.make_listed(0x1234, rec, s0, &mut copies).is_some());
+        copies.finish();
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
-        assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0 + 3, &mut copies).is_some());
+        copies.finish();
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+    }
+
+    /// Views of a list copied in batches, more than one batch holds, land as
+    /// copied one at a time: each slot (and its raw twin, where it has one)
+    /// holds the bytes of the list view's, slots apart included.
+    #[test]
+    fn listed_copies_land_as_single_copies_did() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let memory = vec![0u64; 1 << 11];
+        let addr = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // R16G16B16A16_UINT buffer views of `elems` elements.
+        let view = |elems: u32| {
+            let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&[12, 1, 5768, 0, 0, 0, elems, 0, 0, 0]);
+            (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        let n = LISTED_COPIES as u32 + 3;
+        let first = heap.dynamic(2 * n).unwrap();
+        let bytes = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+            let mut bytes = [0u8; 32];
+            crate::host::read_into(at.ptr as *const u8, &mut bytes).then_some(bytes)
+        };
+        let mut copies = ListedCopies::default();
+        let mut asked = Vec::new();
+        for k in 0..n {
+            let mut slot = [0u32; 8];
+            crate::descriptor::record(slot.as_mut_ptr() as u64, view(16 + k));
+            let words = [slot[0], slot[1], slot[2]];
+            // Every other slot: the batch's slots need not be next to each other.
+            let index = first + 2 * k;
+            assert!(
+                heap.make_listed(0x5150, words, index, &mut copies)
+                    .is_some()
+            );
+            asked.push((words, index));
+        }
+        copies.finish();
+        LIST_VIEWS.with(|views| {
+            let views = views.borrow();
+            let views = views.as_ref().expect("this thread's list views");
+            for (words, index) in asked {
+                let made = &views.made[&words];
+                assert_eq!(bytes(heap.cpu(index)), bytes(views.slot(made.at)));
+                if made.twin && !heap.twins.is_empty() {
+                    assert_eq!(
+                        bytes(heap.cpu(heap.raw + index)),
+                        bytes(views.slot(made.at + 1))
+                    );
+                }
+            }
+        });
+        // SAFETY: a plain query.
+        assert!(unsafe { host().unwrap().device.GetDeviceRemovedReason() }.is_ok());
     }
 }
 
@@ -8306,6 +8400,123 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
             made.listed = listed;
         }
     });
+}
+
+/// The descriptor copies [`HostHeap::make_listed`] asks for while a table is
+/// made (`crate::draw::State::tables`): from slots of this thread's
+/// [`ListViews`], which are made once and not written again in the
+/// recording, into a heap's slots, one descriptor each. Made in one
+/// `CopyDescriptors` per [`LISTED_COPIES`] and at [`ListedCopies::finish`]
+/// (or when dropped), where each was a `CopyDescriptorsSimple` of its own,
+/// two for a view with a raw twin. The same descriptors land in the same
+/// slots before the table is bound. (After elaboratecl/VIctory-AMD-4K
+/// 1fa1d591, `DescriptorCopyBatch`, and XaviFortes/VIctory-RDNA 4e3a4d2a,
+/// `SnapshotCopies`, GPL-3.0.)
+pub(crate) struct ListedCopies {
+    to: [D3D12_CPU_DESCRIPTOR_HANDLE; LISTED_COPIES],
+    from: [D3D12_CPU_DESCRIPTOR_HANDLE; LISTED_COPIES],
+    len: usize,
+}
+
+/// The copies a [`ListedCopies`] holds before it makes them.
+const LISTED_COPIES: usize = 64;
+
+/// Whether held copies go as one scatter `CopyDescriptors`
+/// (`VICTORY_LISTED_BATCH=1`) instead of `CopyDescriptorsSimple` runs; off by
+/// default on AMD's advice, to be measured.
+fn listed_batch() -> bool {
+    crate::asked_for!("VICTORY_LISTED_BATCH")
+}
+
+impl Default for ListedCopies {
+    fn default() -> ListedCopies {
+        ListedCopies {
+            to: [D3D12_CPU_DESCRIPTOR_HANDLE::default(); LISTED_COPIES],
+            from: [D3D12_CPU_DESCRIPTOR_HANDLE::default(); LISTED_COPIES],
+            len: 0,
+        }
+    }
+}
+
+impl ListedCopies {
+    /// One descriptor from `from` to `to`, made by the next [`finish`].
+    ///
+    /// [`finish`]: ListedCopies::finish
+    fn push(&mut self, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if self.len == LISTED_COPIES {
+            self.finish();
+        }
+        self.to[self.len] = to;
+        self.from[self.len] = from;
+        self.len += 1;
+    }
+
+    /// Makes the copies asked for so far.
+    pub(crate) fn finish(&mut self) {
+        let n = std::mem::take(&mut self.len);
+        if n == 0 {
+            return;
+        }
+        let Some(host) = host() else { return };
+        // SAFETY: each source is a slot of this thread's list views, made
+        // and not written since; each destination a slot of a heap of ours
+        // that this list holds; one descriptor each (null sizes).
+        unsafe {
+            if !listed_batch() {
+                // AMD's RDNA guide: "Prefer using CopyDescriptorsSimple ...
+                // over CopyDescriptors", for its linear, cache-friendly copy.
+                // Copies whose sources and destinations both follow on one
+                // after another are one CopyDescriptorsSimple of that many;
+                // the others one each, as before the batching.
+                static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let step = *STEP.get_or_init(|| {
+                    host.device
+                        .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                        as usize
+                });
+                let mut first = 0;
+                while first < n {
+                    let mut run = 1;
+                    while first + run < n
+                        && self.to[first + run].ptr == self.to[first].ptr + run * step
+                        && self.from[first + run].ptr == self.from[first].ptr + run * step
+                    {
+                        run += 1;
+                    }
+                    host.device.CopyDescriptorsSimple(
+                        run as u32,
+                        self.to[first],
+                        self.from[first],
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                    first += run;
+                }
+            } else if n == 1 {
+                host.device.CopyDescriptorsSimple(
+                    1,
+                    self.to[0],
+                    self.from[0],
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            } else {
+                host.device.CopyDescriptors(
+                    n as u32,
+                    self.to.as_ptr(),
+                    None,
+                    n as u32,
+                    self.from.as_ptr(),
+                    None,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for ListedCopies {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:

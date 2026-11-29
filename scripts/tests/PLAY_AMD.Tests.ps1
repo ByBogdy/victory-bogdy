@@ -43,6 +43,7 @@ if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'flood.marker')) {
     RoSkip=[Environment]::GetEnvironmentVariable('VICTORY_GPU_RO_SKIP','Process')
     CardAwake=[Environment]::GetEnvironmentVariable('VICTORY_CARD_AWAKE','Process')
     PlacedOrder=[Environment]::GetEnvironmentVariable('VICTORY_PLACED_ORDER','Process')
+    ThinThreads=[Environment]::GetEnvironmentVariable('VICTORY_THIN_THREADS','Process')
     Arguments=@($args)
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'observed.json')
 exit 0
@@ -227,10 +228,13 @@ exit 0
         Assert ($observed.RoSkip -eq '0' -and !$observed.CardAwake -and !$observed.PlacedOrder) '-Experiment ro-off did not reach the runtime alone.'
         $meta=Get-ChildItem -LiteralPath (Join-Path $scratch 'exp-ro') -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
         Assert ($meta.Experiment -eq 'ro-off' -and $meta.LauncherOverrides.VICTORY_GPU_RO_SKIP -eq '0') 'The comparison set is not recorded in the launch metadata.'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'exp-threads') -SkipPreparation -SettingsFile $noSettings -Experiment fewer-threads
+        $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert ($observed.ThinThreads -eq '6' -and !$observed.RoSkip -and !$observed.CardAwake) '-Experiment fewer-threads did not reach the runtime alone.'
         $failed=$false; try { & $launcherScript -Executable $runtime -GameDirectory $scratch -SkipPreparation -SettingsFile $noSettings -Experiment 'VICTORY_EVIL' } catch { $failed=$true }
         Assert $failed 'An unknown comparison set was accepted.'
     } finally { $env:VICTORY_PLACED_ORDER=$null }
-    Write-Output 'LAUNCHER_TESTS: 30 cases passed; synthetic runtime only, no title or DLL execution.'
+    Write-Output 'LAUNCHER_TESTS: 31 cases passed; synthetic runtime only, no title or DLL execution.'
 } finally {
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
     $resolved=[IO.Path]::GetFullPath($scratch)

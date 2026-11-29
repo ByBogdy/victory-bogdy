@@ -18,7 +18,8 @@ std::arch::global_asm!(
     ".globl victory_safe_copy_at",
     ".globl victory_safe_copy_after",
     ".globl victory_safe_copy_failed",
-    // rcx destination, rdx source, r8 bytes; eax: whether all were copied.
+    // rcx destination, rdx source, r8 bytes, r9 the small-copy limit
+    // ([`small_copy`]); eax: whether all were copied.
     // A leaf that leaves the stack alone (the two registers it must give
     // back are kept in volatile ones), so a stack walk through it works.
     "victory_safe_copy:",
@@ -28,6 +29,61 @@ std::arch::global_asm!(
     "mov rsi, rdx",
     "mov rcx, r8",
     "victory_safe_copy_at:",
+    // Under the limit (`VICTORY_SMALL_COPY`, 1024 by default; VIctory-NVIDIA
+    // #2116): 32 bytes at a time by two 16-byte SSE2 moves, then 8-byte
+    // moves, then single bytes, in order, each byte read and written once.
+    // All of it lies between `victory_safe_copy_at` and `_after`, so a fault
+    // is taken as one in `rep movsb` is: the block opened and the move made
+    // again, or the failing exit. SSE2 only (xmm0, xmm1: volatile), no AVX
+    // state to clear. `rep movsb` starts slowly on Zen 2 (no fast short
+    // `rep movsb`); from 4 KiB it is memory bound either way.
+    "cmp rcx, r9",
+    "jae 17f",
+    "cmp rcx, 32",
+    "jb 13f",
+    "12:",
+    "movdqu xmm0, xmmword ptr [rsi]",
+    "movdqu xmm1, xmmword ptr [rsi + 16]",
+    "movdqu xmmword ptr [rdi], xmm0",
+    "movdqu xmmword ptr [rdi + 16], xmm1",
+    "add rsi, 32",
+    "add rdi, 32",
+    "sub rcx, 32",
+    "cmp rcx, 32",
+    "jae 12b",
+    "13:",
+    "cmp rcx, 8",
+    "jb 15f",
+    "14:",
+    "mov rax, qword ptr [rsi]",
+    "mov qword ptr [rdi], rax",
+    "add rsi, 8",
+    "add rdi, 8",
+    "sub rcx, 8",
+    "cmp rcx, 8",
+    "jae 14b",
+    "15:",
+    // A dword left whole (an aligned 4-byte put-back stays one write, as a
+    // title thread polling it may expect), then single bytes.
+    "cmp rcx, 4",
+    "jb 18f",
+    "mov eax, dword ptr [rsi]",
+    "mov dword ptr [rdi], eax",
+    "add rsi, 4",
+    "add rdi, 4",
+    "sub rcx, 4",
+    "18:",
+    "test rcx, rcx",
+    "jz victory_safe_copy_after",
+    "16:",
+    "mov al, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "inc rsi",
+    "inc rdi",
+    "dec rcx",
+    "jnz 16b",
+    "jmp victory_safe_copy_after",
+    "17:",
     "rep movsb",
     "victory_safe_copy_after:",
     "mov eax, 1",
@@ -174,7 +230,7 @@ std::arch::global_asm!(
 );
 
 unsafe extern "system" {
-    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize, small: usize) -> u32;
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
@@ -452,7 +508,29 @@ pub(crate) fn on() -> bool {
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len) != 0 }
+    unsafe { victory_safe_copy(dst, src, len, small_copy()) != 0 }
+}
+
+/// Copies under this many bytes go by SSE2 moves, the rest by `rep movsb`
+/// (`VICTORY_SMALL_COPY=<bytes>`, 1024 by default; `0`: all by `rep movsb`,
+/// as before). VIctory-NVIDIA #2116 measured on a Ryzen 7 3700X (Zen 2) 64 B
+/// pieces at 1.4 GB/s by `rep movsb` and 4.8 GB/s so, 256 B at 3.1 and 12.4
+/// (their figures, into plain memory); from 4 KiB the two were alike.
+fn small_copy() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_SMALL_COPY")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1024)
+    })
+}
+
+/// [`copy`] with the small-copy limit given (tests: both ways).
+#[cfg(test)]
+unsafe fn copy_with(dst: *mut u8, src: *const u8, len: usize, small: usize) -> bool {
+    // SAFETY: as [`copy`].
+    unsafe { victory_safe_copy(dst, src, len, small) != 0 }
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
@@ -532,7 +610,10 @@ mod tests {
         assert!(on());
         let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
         a.fill();
-        for len in [0usize, 1, 3, 4, 8, 31, 64, 255, 4095, 4096, 4097, 60_000] {
+        for len in [
+            0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 255, 513, 1023,
+            1024, 1025, 4095, 4096, 4097, 60_000,
+        ] {
             for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2)] {
                 // SAFETY: inside the two allocations.
                 unsafe {
@@ -545,6 +626,42 @@ mod tests {
                     assert_eq!(to[da..da + len], from[sa..sa + len]);
                     assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
                 }
+            }
+        }
+    }
+
+    /// The small way (VIctory-NVIDIA #2116) leaves the bytes `rep movsb`
+    /// leaves, at every length under the limit and around it, from and to
+    /// every alignment, with nothing written outside the destination.
+    #[test]
+    fn small_copies_are_the_rep_movsb_copies() {
+        assert!(on());
+        let (a, b, c) = (
+            Pages::new(1 << 13),
+            Pages::new(1 << 13),
+            Pages::new(1 << 13),
+        );
+        a.fill();
+        let mut seed = 0x2116u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        for round in 0..4000 {
+            let len = if round < 1100 { round } else { random() % 1100 };
+            let (da, sa) = (random() % 64, random() % 64);
+            let fill = random() as u8;
+            // SAFETY: inside the three allocations (64 + 1100 < 8192).
+            unsafe {
+                std::ptr::write_bytes(b.0, fill, b.1);
+                std::ptr::write_bytes(c.0, fill, c.1);
+                assert!(copy_with(b.0.add(da), a.0.add(sa), len, 0));
+                assert!(copy_with(c.0.add(da), a.0.add(sa), len, 1024));
+                let (by_rep, by_small) = (
+                    std::slice::from_raw_parts(b.0, b.1),
+                    std::slice::from_raw_parts(c.0, c.1),
+                );
+                assert_eq!(by_rep, by_small, "len {len}, dst +{da}, src +{sa}");
             }
         }
     }
@@ -938,12 +1055,29 @@ mod tests {
             assert!(!copy(b.0, a.0, b.1));
             assert!(copy(b.0, a.0, 4096));
             assert!(!copy(b.0, a.0.add(8191), 1));
+            // Small copies (SSE2 and 8-byte moves, bytes) into the page that
+            // cannot be read fail too, by either way; one that ends just
+            // before it does not (VIctory-NVIDIA #2116).
+            for small in [0, 1024] {
+                assert!(!copy_with(b.0, a.0.add(4096 - 20), 40, small));
+                assert!(!copy_with(b.0, a.0.add(4096 - 3), 8, small));
+                assert!(!copy_with(b.0, a.0.add(4096 - 1), 2, small));
+                assert!(copy_with(b.0, a.0.add(4096 - 40), 40, small));
+                assert!(copy_with(b.0, a.0.add(4096 - 7), 7, small));
+            }
             assert!(copy(b.0, a.0.add(8192), 4096));
             VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
             VirtualFree(a.0.add(8192).cast(), 4096, MEM_DECOMMIT);
             assert!(!copy(b.0, a.0, b.1));
             VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READONLY, &mut old);
             assert!(!copy(b.0, a.0, 8192));
+            // Into a page that cannot be written, small: fails, and what lies
+            // before the page is copied up to where the move faulted.
+            for small in [0, 1024] {
+                assert!(!copy_with(b.0.add(4096 - 20), a.0, 40, small));
+                assert!(!copy_with(b.0.add(4096 - 5), a.0, 9, small));
+                assert!(copy_with(b.0.add(4096 - 40), a.0, 40, small));
+            }
             assert!(!copy(std::ptr::without_provenance_mut(0x10), a.0, 4));
             assert!(!copy(b.0, std::ptr::without_provenance(usize::MAX - 7), 4));
             VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);

@@ -6,6 +6,12 @@
 | --- | --- | --- |
 | `none` (default) | — | The build as released |
 | `ro-off` | `VICTORY_GPU_RO_SKIP=0` | Shader UAV writes declared over read-only GPU pages again (before beta.9) |
+| `beta10-extra` | `VICTORY_MERGE_STRIPES=1`, `VICTORY_BURY_THREAD=1`, `VICTORY_TITLE_AFFINITY=ignore` | Beta.10's opt-in changes together: 64-stripe merge lock (VIctory-NVIDIA #1561 part B), COM releases on a thread of their own (#1358), the title's thread affinity calls ignored (Marvisak #3635) |
+| `fault-ask-old` | `VICTORY_FAULT_ASK=1` | Write faults ask Windows about a block another thread is opening again, as before foxhound 4349ab56 |
+| `sky-log` | `VICTORY_SKY_SAMPLERS=1` | Diagnostics: logs each distinct sampler with its filter, anisotropy, LOD values, address modes and the draw's view and target sizes (for the blocky sky) |
+| `force-linear` | `VICTORY_FORCE_LINEAR=1` | Experiment that **changes the picture**: point min/mag filters become linear (comparison, min/max and anisotropic untouched); the first run recompiles pipelines |
+| `listed-batch` | `VICTORY_LISTED_BATCH=1` | Listed descriptor copies as one scatter `CopyDescriptors` per 64 instead of `CopyDescriptorsSimple` runs (AMD's RDNA guide prefers the simple form) |
+| `fewer-threads` | `VICTORY_THIN_THREADS=6`, `VICTORY_PIPELINE_WORKERS=4`, `VICTORY_DSTORAGE_WORKERS=6` | Fewer worker threads on a 6-core/12-thread CPU (defaults 8, 8 and one per logical processor), against oversubscription |
 | `beta8-defaults` | `VICTORY_CARD_AWAKE=1`, `VICTORY_PLACED_ORDER=0`, `VICTORY_FAULT_UNLOCKED=0`, `VICTORY_PASSES_HOT=0`, `VICTORY_TEXSPK_PASS_MS=0` | The portable profile as it was before beta.9 adopted the NVIDIA reference's values |
 
 Beta.9's portable profile uses the NVIDIA reference's values (`CARD_AWAKE=0`, `PLACED_ORDER=1`, `FAULT_UNLOCKED=1`, `PASSES_HOT=1`, `TEXSPK_PASS_MS=8`) after a same-place comparison on an RX 9060 XT + 6-core Zen 2 (audit 013). What each trades, from the code's own notes: `CARD_AWAKE=0` stops the compute job kept running between submissions (the reference measured it slower on its card); `PLACED_ORDER=1` refuses a submission for a placed copy only when the copy really sits behind card work; `FAULT_UNLOCKED=1` lets write faults open a guarded block without the guards' lock; `PASSES_HOT=1` keeps helpers awake through a submission; `TEXSPK_PASS_MS=8` caps a frame's passes over index-picked textures at 8 ms, so such a texture may show a frame or more later in a burst. None changes resolution, shaders or textures' quality.

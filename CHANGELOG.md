@@ -1,5 +1,10 @@
 # Changelog
 
+## Beta.10 AMD — 2026-11-29
+
+- Exact lock and work cuts in list translation, the card compare and copy paths and the submitting thread, adapted from RAZDA4A-XEN, VIctory-AMD-4K, VIctory-RDNA, VIctory-NVIDIA (#1322, #1345, #1637, #1561, #2116) and foxhound; descriptor copies as `CopyDescriptorsSimple` runs (AMD RDNA guide).
+- Opt-in: merge stripes, bury thread, title affinity, primed static-sampler pipelines, sky sampler log, forced linear filtering; launcher comparison sets.
+
 ## Launcher 0.1.0 — 2026-11-29
 
 - New `launcher/` (Tauri): installs releases and betas from this repository after checking the ZIP against GitHub's SHA-256 digest and the EXE against its build manifest; F1-menu settings in the same file and allow-list; game folder and tables; starts a version's own `PLAY_AMD.ps1`; news, Discord and update notice. See `docs/LAUNCHER.md`.

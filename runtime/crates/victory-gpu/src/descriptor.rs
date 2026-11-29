@@ -967,6 +967,55 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// [`constant_slot`] of each of `slots` (heap, index, GPU address, bytes), in
+/// their order, all of `buffer` (whose GPU address is `buffer_gpu`): the
+/// heaps' list read-locked once for all of them, not once for each
+/// (`VICTORY_CONSTANT_SLOTS_BATCH=0`: once for each, as before). The same
+/// descriptors, made in the same order. From trustno1-coder/VIctory-NVIDIA
+/// PR #1561 (mikael-jarvinen).
+#[cfg(windows)]
+pub(crate) fn constant_slots_batch(
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    buffer_gpu: u64,
+    slots: impl IntoIterator<Item = (usize, u32, u64, u32)>,
+) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON
+        .get_or_init(|| std::env::var_os("VICTORY_CONSTANT_SLOTS_BATCH").is_none_or(|v| v != "0"))
+    {
+        for (heap, index, gpu, size) in slots {
+            constant_slot(heap, index, buffer, gpu, size);
+        }
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // (The last heap looked up: the slots come by heap, mostly.)
+    let mut last: Option<(usize, Option<&host::HostHeap>)> = None;
+    for (heap, index, gpu, size) in slots {
+        let host = match last {
+            Some((at, host)) if at == heap => host,
+            _ => {
+                let host = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                    // SAFETY: registered heaps are live (removed when
+                    // dropped, under the write lock this read lock keeps
+                    // out).
+                    unsafe { &*(heap as *const Heap) }
+                        .host
+                        .get()
+                        .and_then(|h| h.as_ref())
+                } else {
+                    None
+                };
+                last = Some((heap, host));
+                host
+            }
+        };
+        if let Some(host) = host {
+            host.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
+        }
+    }
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
@@ -1333,6 +1382,97 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// The view of placed memory the 62 bits `payload` of [`placed_words`] name,
+/// of shape `shape`.
+fn placed_view(payload: u64, (unordered, resource, rest): Shape) -> View {
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
+/// Shapes of placed views this thread met last, by number and by value
+/// (direct-mapped, [`SHAPES_SEEN`] entries each; number `u32::MAX`: none).
+/// A shape keeps its number for the run ([`Views::shape`] only adds, and
+/// nothing takes one out), so what a thread saw is what the table holds:
+/// asked without [`VIEWS`]' lock, which every view of placed memory a
+/// recording thread looked up (each table entry of each draw) and every one
+/// the title wrote took. (After elaboratecl/VIctory-AMD-4K 7ecfaf90,
+/// `SHAPE_BY_ID` and `SHAPE_BY_VAL`, GPL-3.0.)
+const SHAPES_SEEN: usize = 256;
+
+thread_local! {
+    static SHAPE_BY_NUMBER: std::cell::RefCell<Vec<(u32, Shape)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static NUMBER_BY_SHAPE: std::cell::RefCell<Vec<(u32, Shape)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The entry of `NUMBER_BY_SHAPE` for `shape`.
+fn shape_slot((unordered, resource, rest): &Shape) -> usize {
+    let mut h = u64::from(*unordered);
+    for &w in resource.iter().chain(rest) {
+        h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    // The top 8 bits: as many as there are entries.
+    ((h >> 56) as usize) & (SHAPES_SEEN - 1)
+}
+
+/// The shape numbered `number`, as this thread met it.
+fn shape_seen(number: u32) -> Option<Shape> {
+    SHAPE_BY_NUMBER
+        .try_with(|seen| {
+            let seen = seen.borrow();
+            let (at, shape) = seen.get(number as usize & (SHAPES_SEEN - 1))?;
+            (*at == number).then_some(*shape)
+        })
+        .ok()
+        .flatten()
+}
+
+/// The number of `shape`, as this thread met it.
+fn number_seen(shape: &Shape) -> Option<u32> {
+    NUMBER_BY_SHAPE
+        .try_with(|seen| {
+            let seen = seen.borrow();
+            let (number, at) = seen.get(shape_slot(shape))?;
+            (*number != u32::MAX && at == shape).then_some(*number)
+        })
+        .ok()
+        .flatten()
+}
+
+/// This thread met `shape` as number `number` in the table.
+fn shape_met(number: u32, shape: &Shape) {
+    let fill = |seen: &std::cell::RefCell<Vec<(u32, Shape)>>, at: usize| {
+        let mut seen = seen.borrow_mut();
+        if seen.is_empty() {
+            seen.resize(SHAPES_SEEN, (u32::MAX, (false, [0; 14], [0; 14])));
+        }
+        seen[at] = (number, *shape);
+    };
+    let _ = SHAPE_BY_NUMBER.try_with(|seen| fill(seen, number as usize & (SHAPES_SEEN - 1)));
+    let _ = NUMBER_BY_SHAPE.try_with(|seen| fill(seen, shape_slot(shape)));
+}
+
+/// The view of placed memory [`placed_words`] named: of the shape this
+/// thread met under its number ([`shape_seen`]), else of the table's.
+fn placed_at(i: u32, generation: u32) -> Option<View> {
+    let payload = payload(i, generation);
+    let number = (payload >> PLACED_ADDRESS_BITS) as u32;
+    let shape = match shape_seen(number) {
+        Some(shape) => shape,
+        None => {
+            let shape = *views_read().shapes.get(number as usize)?;
+            shape_met(number, &shape);
+            shape
+        }
+    };
+    Some(placed_view(payload, shape))
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -1349,19 +1489,6 @@ impl Views {
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
         Some(at)
-    }
-
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) =
-            self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
     }
 
     /// The record words of `view` as a table entry, if it has one.
@@ -1447,10 +1574,17 @@ fn words_for(view: View) -> [u32; 2] {
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
+                    // Nearly every placed view has a shape seen before; by
+                    // this thread too, most of the time ([`number_seen`]).
+                    let known = number_seen(&shape).or_else(|| {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        let number = known.or_else(|| views_write().shape(shape));
+                        if let Some(number) = number {
+                            shape_met(number, &shape);
+                        }
+                        number
+                    });
+                    if let Some(shape) = known {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
                     }
@@ -1784,7 +1918,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => placed_at(i, generation),
         _ => None,
     }
 }
@@ -2677,6 +2811,48 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    /// A placed view's record reads as the same view on a thread that met
+    /// its shape before ([`shape_seen`]) and on one that never did (from the
+    /// table), and the same view written on another thread gets the same
+    /// words ([`number_seen`]).
+    #[test]
+    fn placed_records_read_and_write_alike_on_every_thread() {
+        if !inline() {
+            return;
+        }
+        let resource: [u32; 14] = std::array::from_fn(|k| {
+            if k == 1 || k == 13 {
+                0
+            } else {
+                0x5ec0_0000 + k as u32
+            }
+        });
+        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7b70_0000 + k as u32);
+        (desc[10], desc[11]) = (0x4000_0000, 0xd);
+        let write = move || {
+            let slots = [0u64; 4];
+            let at = slots.as_ptr() as u64;
+            create_placed_srv(std::ptr::null(), &resource, &desc, at);
+            (record_at(at), view(at))
+        };
+        let (words, here) = write();
+        let words = words.expect("a record");
+        let (r, d) = normal_placed(false, resource, desc);
+        assert_eq!(here, Some(View::Placed(false, r, d)));
+        assert_eq!(
+            view_at(words[1], words[2]),
+            here,
+            "again, as this thread met it"
+        );
+        let (there_words, there) = std::thread::spawn(write).join().unwrap();
+        assert_eq!(there_words, Some(words), "the same words on another thread");
+        assert_eq!(there, here);
+        let read_there = std::thread::spawn(move || view_at(words[1], words[2]))
+            .join()
+            .unwrap();
+        assert_eq!(read_there, here, "on a thread that never met it");
     }
 
     /// A released resource's views go stale; the same view of a new

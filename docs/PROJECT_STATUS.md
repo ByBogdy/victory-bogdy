@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.10 AMD — 2026-11-29
+
+Lock cuts in list translation (RAZDA4A-XEN, VIctory-AMD-4K, VIctory-RDNA), card and copy paths (VIctory-NVIDIA #1322, #1345, #1637, #1561 part A), Zen 2 small copies (#2116) and the foxhound write-fault wait, all exact and on by default; riskier ideas opt-in. Same forest area: submitting thread 37.1 → 33.1 ms per frame, base FPS 18.6 / 17.4 at 3–4k / 4–5k draws (beta.9: 17.8 / 17.0); fewer worker threads and the opt-in set measured slower. 30 real FPS not reached. Next: texture room for areas whose textures wait for memory, the sky. See [audit 014](reports/AUDIT_014_BETA10_SOURCE.md).
+
 ## Beta.9 AMD release — 2026-11-29
 
 Read-only GPU pages are no longer declared shader-writable (adapted from VIctory-NVIDIA PR #1014), the retired-object queue is split by thread (PR #139), and the launcher can run named comparison sets. One executable was played three times in the same forest area: the NVIDIA reference's defaults gave the lowest submitting-thread time (37.6 ms median against 41.2) and the best heavy-load intervals, and are beta.9's portable defaults; PR #1014 itself is about neutral on this machine. Released as `v0.2.0-beta.9` from signed `d80255b` (executable `91ad1e85…c338`; runtime identical to the played `128fa5b`, executable `f8ce6751…b993`) after a confirmation session (submitting thread 37.1 ms, 17.0–17.8 base FPS at 3,000–4,999 draws, 0 errors). 30 real FPS not reached. Next: beta.10 (list-translation lock cuts, Zen 2 items, sky). See [audit 013](reports/AUDIT_013_BETA9_SOURCE.md).

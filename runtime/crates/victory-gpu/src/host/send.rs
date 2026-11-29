@@ -204,62 +204,89 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
-/// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(
-    host: &Host,
-    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
-) -> Option<Own> {
-    let began = std::time::Instant::now();
-    pass(host)?;
+/// Pieces of work of [`take`]: the copy (its place in `dirty`), its ranges
+/// `[start, end)`, and where the pairs of these start behind the copy's
+/// first pair, in bytes.
+type Chunk = (usize, usize, usize, usize);
+
+/// Where [`take`] puts what each copy sends, in one pass over the ranges
+/// (trustno1-coder/VIctory-NVIDIA #1345; there were three): per copy its
+/// runs and pairs, the pieces of work of `RUNS_AT_A_TIME` ranges as
+/// `chunks` cut them (80,000 runs of some words a frame) that hold pairs,
+/// the runs in all, and the bytes of memory needed.
+fn plan<'a>(
+    dirty: impl Iterator<Item = &'a [(usize, usize)]>,
+) -> (Vec<Copy>, Vec<Chunk>, usize, u64) {
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
-    let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
+    let mut copies = Vec::new();
+    let mut chunks: Vec<Chunk> = Vec::new();
+    let mut all_runs = 0usize;
+    for (copy_at, ranges) in dirty.enumerate() {
         let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+        let (mut words, mut chunk_from, mut chunk_words, mut chunk_at) = (0usize, 0, 0, 0);
+        for (i, &(a, b)) in ranges.iter().enumerate() {
+            if short(&(a, b)) {
+                words += (b - a) / 4;
+                chunk_words += (b - a) / 4;
+            } else {
+                runs.push((a, at, b - a));
+                at += ((b - a) as u64).next_multiple_of(16);
+            }
+            if i + 1 - chunk_from == RUNS_AT_A_TIME || i + 1 == ranges.len() {
+                if chunk_words > 0 {
+                    chunks.push((copy_at, chunk_from, i + 1, chunk_at * 8));
+                    chunk_at += chunk_words;
+                    chunk_words = 0;
+                }
+                chunk_from = i + 1;
+            }
         }
-        let words: usize = ranges
-            .iter()
-            .filter(|r| short(r))
-            .map(|r| (r.1 - r.0) / 4)
-            .sum();
+        all_runs += runs.len();
         copies.push(Copy {
             runs,
             pairs: (at, words as u32),
         });
         at += (words as u64 * 8).next_multiple_of(16);
     }
+    (copies, chunks, all_runs, at)
+}
+
+/// Takes what `dirty` sends up out of the CPU sides.
+pub(super) fn take(
+    host: &Host,
+    dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+) -> Option<Own> {
+    let began = std::time::Instant::now();
+    pass(host)?;
+    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let (copies, chunks, all_runs, at) = plan(dirty.iter().map(|(_, r)| &r[..]));
     if at == 0 {
         return None;
     }
     let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(all_runs);
+    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+        if copy.runs.is_empty() {
+            continue;
+        }
         let from = shadow.card_data() as usize;
         moves.extend(
             copy.runs
                 .iter()
                 .map(|&(a, to, n)| (from + a, memory.data + to as usize, n)),
         );
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges
-                .iter()
-                .filter(|r| short(r))
-                .map(|r| (r.1 - r.0) / 4)
-                .sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
-            }
-        }
     }
+    let work: Vec<(usize, &[(usize, usize)], usize)> = chunks
+        .into_iter()
+        .map(|(copy_at, start, end, behind)| {
+            let (shadow, ranges) = &dirty[copy_at];
+            let to = memory.data + copies[copy_at].pairs.0 as usize + behind;
+            (shadow.card_data() as usize, &ranges[start..end], to)
+        })
+        .collect();
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
@@ -300,7 +327,7 @@ impl Own {
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -375,5 +402,106 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::{RUNS_AT_A_TIME, plan, short};
+
+    /// The three passes the one of `plan` replaced: the runs and the
+    /// words, then the pieces of work by `chunks`.
+    #[allow(clippy::type_complexity)]
+    fn before(
+        dirty: &[Vec<(usize, usize)>],
+    ) -> (
+        Vec<(Vec<(usize, u64, usize)>, (u64, u32))>,
+        Vec<(usize, usize, usize, usize)>,
+        u64,
+    ) {
+        let short = |&(a, b): &(usize, usize)| short(a, b - a);
+        let mut at = 0u64;
+        let mut copies = Vec::new();
+        for ranges in dirty {
+            let mut runs = Vec::new();
+            for &(a, b) in ranges.iter().filter(|r| !short(r)) {
+                runs.push((a, at, b - a));
+                at += ((b - a) as u64).next_multiple_of(16);
+            }
+            let words: usize = ranges
+                .iter()
+                .filter(|r| short(r))
+                .map(|r| (r.1 - r.0) / 4)
+                .sum();
+            copies.push((runs, (at, words as u32)));
+            at += (words as u64 * 8).next_multiple_of(16);
+        }
+        let mut work = Vec::new();
+        for (c, ranges) in dirty.iter().enumerate() {
+            let mut to = 0usize;
+            for (k, chunk) in ranges.chunks(RUNS_AT_A_TIME).enumerate() {
+                let words: usize = chunk
+                    .iter()
+                    .filter(|r| short(r))
+                    .map(|r| (r.1 - r.0) / 4)
+                    .sum();
+                if words > 0 {
+                    let start = k * RUNS_AT_A_TIME;
+                    work.push((c, start, start + chunk.len(), to));
+                    to += words * 8;
+                }
+            }
+        }
+        (copies, work, at)
+    }
+
+    #[test]
+    fn the_one_pass_plan_is_the_three_pass_plan() {
+        let mut seed = 0xdead_beef_cafe_f00du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..40 {
+            // Some copies past a piece of work's worth of ranges.
+            let dirty: Vec<Vec<(usize, usize)>> = (0..(next() % 5))
+                .map(|_| {
+                    let n = match round % 4 {
+                        0 => (next() % 8) as usize,
+                        1 => RUNS_AT_A_TIME,
+                        _ => (next() % (3 * RUNS_AT_A_TIME as u64)) as usize,
+                    };
+                    let mut at = 0usize;
+                    (0..n)
+                        .map(|_| {
+                            at += (next() % 64) as usize + 1;
+                            let len = match next() % 3 {
+                                0 => 4 * (1 + (next() % 64) as usize),
+                                1 => 1 + (next() % 600) as usize,
+                                _ => 4 * (1 + (next() % 16) as usize),
+                            };
+                            let r = (at, at + len);
+                            at += len;
+                            r
+                        })
+                        .collect()
+                })
+                .collect();
+            let (copies, chunks, all_runs, at) = plan(dirty.iter().map(|r| &r[..]));
+            let (want_copies, want_work, want_at) = before(&dirty);
+            assert_eq!(at, want_at);
+            assert_eq!(chunks, want_work);
+            assert_eq!(
+                all_runs,
+                want_copies.iter().map(|c| c.0.len()).sum::<usize>()
+            );
+            assert_eq!(copies.len(), want_copies.len());
+            for (c, w) in copies.iter().zip(&want_copies) {
+                assert_eq!(c.runs, w.0);
+                assert_eq!(c.pairs, w.1);
+            }
+        }
     }
 }
