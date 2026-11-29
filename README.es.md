@@ -10,12 +10,29 @@
 
 | | |
 | --- | --- |
-| **Última: [v0.2.0-beta.8.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1)** | [ZIP completo (Windows x64, znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.8.1/victory-bogdy-v0.2.0-beta.8.1-windows-x64-znver2.zip) · código `55a367e` · SHA-256 del EXE `b127f504…3aca` · SHA-256 del ZIP `23ada9d8…40a7` |
-| Anteriores | [beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) · [beta.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6) · [beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5) · [beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) · [todas](https://github.com/ByBogdy/victory-bogdy/releases) |
+| **Última: [v0.2.0-beta.9](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.9)** | [ZIP completo (Windows x64, znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.9/victory-bogdy-v0.2.0-beta.9-windows-x64-znver2.zip) · código `d80255b` · SHA-256 del EXE `91ad1e85…c338` · SHA-256 del ZIP `db942e9d…a13e` |
+| Anteriores | [beta.8.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1) · [beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) · [beta.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6) · [beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5) · [beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) · [todas](https://github.com/ByBogdy/victory-bogdy/releases) |
 
 **Descarga solo desde la página de releases de este repositorio.** No existe ningún instalador oficial que incluya el juego ni ningún "launcher" oficial de terceros. Circulan organizaciones de GitHub con nombres parecidos, vídeos y webs que ofrecen paquetes "completos": considéralos inseguros.
 
-## Novedades de beta.8.1
+## Launcher (recomendado)
+
+El **[VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/releases)** (release con etiqueta `launcher-v…`) instala cualquier release o beta de esta página, comprueba el SHA-256 de cada descarga con el que publica GitHub y el del ejecutable con su manifiesto, guarda los ajustes del menú F1, te pide una vez la carpeta del juego y las tablas, y arranca el juego con un botón. No incluye archivos del juego. [Guía](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md).
+
+## PC de pruebas
+
+Todas las mediciones de esta página salen del PC del mantenedor: **AMD Ryzen 5 3600X** (6 núcleos / 12 hilos, Zen 2), **64 GB DDR4** (4×16 GB a 2666 MHz), **AMD Radeon RX 9060 XT 16 GB** (Adrenalin 26.11.2), SSD SATA, monitor OLED **2560×1440 a 240 Hz**, Windows 11 y PowerShell 7. Otro hardware no está probado; con CPU más rápidas (sobre todo X3D) este tipo de runtime va bastante mejor según otros usuarios.
+
+## Novedades de beta.9
+
+- **CPU más rápida de serie:** ahora usamos los ajustes portables del port de referencia de NVIDIA. En el mismo sitio del bosque, el hilo que limita los FPS bajó de 41,2 a 37,1 ms por imagen y las zonas pesadas van mejor.
+- **Páginas de solo lectura de la gráfica:** la memoria que el juego marca como de solo lectura ya no se trata como escrita por los shaders (adaptado de VIctory-NVIDIA), y desaparecen casi todos los rellenos extra de la gráfica.
+- **Menos atascos entre hilos:** la cola de objetos retirados se reparte por hilo.
+- **Pruebas comparativas:** `PLAY_AMD.ps1 -Experiment` arranca la misma versión con un conjunto de ajustes con nombre, para comparar en igualdad.
+
+**Observado (Zen 2 de 6 núcleos + RX 9060 XT, 1080p→1440p, 16x):** unos 17-18 FPS reales con 3.000-5.000 objetos por imagen, 0 errores y sin parpadeo en el bosque. Detalles: [notas de la release](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.9) · [auditoría 013](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_013_BETA9_SOURCE.md).
+
+## Beta.8.1 (anterior)
 
 - **Adiós al parpadeo del bosque:** las vistas de búfer que el juego coloca fuera de un múltiplo de 16 bytes conservan una copia válida en vez de quedarse en blanco (adaptado de crossducking/RAZDA4A-XEN). Jugando, 0 vistas en blanco en toda la sesión; la beta.7 hacía unas 600 por imagen donde parpadeaba el bosque.
 - **1440p oficial:** `PLAY_AMD_1440P.cmd` dibuja la escena a 1920×1080 y la muestra a 2560×1440 con el paso temporal del propio juego; es el modo que mejor se ve en una pantalla 1440p.
@@ -56,11 +73,12 @@ Resultados de sesiones del mantenedor en un solo PC. Las escenas cambian entre v
 | beta.5 | Sesión corta normal; escenas variables | 12,5–25,8 (mediana 19,45) |
 | beta.6 | La más estable hasta entonces; Discord confirmado | 17,7–19,4 |
 | beta.7 | Texturas mucho mejores y sin bugs | 19,1–20,1 normal, 14–18 pesado |
-| **beta.8.1** | **Sin parpadeo en el bosque; 1440p; menú F1** | unos 16 con 3.000–5.000 objetos, 11–13 pesado (1080p→1440p) |
+| beta.8.1 | Sin parpadeo en el bosque; 1440p; menú F1 | unos 16 con 3.000–5.000 objetos, 11–13 pesado (1080p→1440p) |
+| **beta.9** | **Ajustes de referencia de NVIDIA; la mejor en detalle y FPS** | 17–18 con 3.000–5.000 objetos (1080p→1440p) |
 
 ## Limitaciones conocidas
 
-Aún no conseguido: 30 FPS reales, texturas HD completas, imagen sin parpadeos en todas las escenas, sesiones largas y guardar/cargar verificado. En una CPU de 6 núcleos el límite es un único hilo de envío (unos 40–57 ms por fotograma preparando) mientras la GPU espera; es el objetivo de la beta.9. Los pases de ray tracing se omiten (no hay constructor de estructuras). Nada de esto baja la calidad para ganar FPS: se rechazan los presets que recortan LOD, sombras o resolución.
+Aún no conseguido: 30 FPS reales, texturas HD completas, imagen sin parpadeos en todas las escenas, sesiones largas y guardar/cargar verificado. En una CPU de 6 núcleos el límite es un único hilo de envío (unos 37–57 ms por fotograma preparando) mientras la GPU espera; es el objetivo de la beta.10. Según informes públicos, otras CPU de 6 núcleos sin X3D están en el mismo rango de 8–20 FPS. El cielo puede verse pixelado y borroso (en investigación). Los pases de ray tracing se omiten (no hay constructor de estructuras). Nada de esto baja la calidad para ganar FPS: se rechazan los presets que recortan LOD, sombras o resolución.
 
 ## Discord Rich Presence
 

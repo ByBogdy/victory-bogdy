@@ -1,10 +1,12 @@
-# Starting beta.8.1, step by step
+# Starting beta.9, step by step
 
 You need Windows x64, PowerShell 7, compatible hardware, your authorized local game installation and the required external data. This experimental runtime download does not include the game, BCPack tables or AMD SDK. Working on the maintainer's PC does not establish compatibility with every system.
 
+> **Easiest:** the [VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md) does steps 1, 4 and 5 for you and checks every download's SHA-256. The steps below are the manual way.
+
 ## 1. Download and extract the complete ZIP
 
-[Download the beta.8.1 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.8.1/victory-bogdy-v0.2.0-beta.8.1-windows-x64-znver2.zip).
+[Download the beta.9 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.9/victory-bogdy-v0.2.0-beta.9-windows-x64-znver2.zip).
 
 Right-click the ZIP → **Extract all**. Use a new folder such as `C:\VIctory-Bogdy`. Open the extracted folder; these files must stay together:
 
@@ -82,7 +84,7 @@ First preparation can take time. The launcher prepares shaders and then attempts
 - **Selected runtime does not match its build manifest:** extract the complete ZIP into a new folder, keeping its EXE and `build-info.json` together.
 - For other failures, report the **exact error/code**, CPU, GPU and Windows version. Keep raw logs, saves and personal paths private.
 
-Beta.8.1 is experimental and targets `znver2`. Startup and performance on every CPU/GPU are unverified. `PLAY_AMD_1440P.cmd` gives the best picture on a 1440p screen; `PLAY_AMD_FSR.cmd` is the Series S + AMD FSR mode, and both prepare the same way. In the game, **F1** opens the AMD settings menu: save in the game before using "SAVE AND RESTART NOW". The maintainer's about 16 FPS in-world at 1440p without forest flicker is one local observation; prolonged stability, full image quality and save/reload remain pending. Download only from the official releases page; there is no official installer that includes the game.
+Beta.9 is experimental and targets `znver2`. Startup and performance on every CPU/GPU are unverified. `PLAY_AMD_1440P.cmd` gives the best picture on a 1440p screen; `PLAY_AMD_FSR.cmd` is the Series S + AMD FSR mode, and both prepare the same way. In the game, **F1** opens the AMD settings menu: save in the game before using "SAVE AND RESTART NOW". The maintainer's about 17 FPS in-world at 1440p without forest flicker is one local observation; prolonged stability, full image quality and save/reload remain pending. Download only from the official releases page; there is no official installer that includes the game.
 
 ## Optional Discord presence
 
