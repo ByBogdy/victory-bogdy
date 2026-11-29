@@ -1,5 +1,9 @@
 # Verified test record
 
+## 2026-11-29 — beta.9 application release
+
+Required source validation and 466 `victory-gpu` library tests pass on the release tree; launcher 30 cases. Exact-executable probes and used-pipeline preparation pass. Signed PRs #25 and #26 passed CI and were merged; the release is built from signed `d80255b` (executable `91ad1e85…c338`, runtime identical to the played `128fa5b`); release assets verified against server digests. Launcher 0.1.0 (PR #27): 2 tests; installs and starts releases on the test PC. Confirmation session: submitting thread 37.1 ms median, 17.8 / 17.0 base FPS at 3,000–3,999 / 4,000–4,999 draws, 0 errors, 0 device removals. Details: [audit 013](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_013_BETA9_SOURCE.md).
+
 ## 2026-11-29 — beta.8.1 application release
 
 Source validation on the exact release tree passes; the `victory-gpu` library built with release + fat LTO passes 460 tests. Clean optimized znver2 build; exact-executable probes: game file unchanged, no offline Discord activity, embedded VI icon and exact caption verified; preparation of all 3,289 used pipelines with 0 failures. Signed PRs #21, #22 and #23 passed CI and were merged; release assets verified against server digests. Gameplay (one session, 1080p→1440p, 16x): 0 errors, 0 device removals, 0 null raw twins, F1 save-and-restart verified, base FPS medians 16.3 at 4,000–4,999 draws and 10.8 at 7,000–7,999. Details: [audit 012](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_012_BETA8_SOURCE.md).

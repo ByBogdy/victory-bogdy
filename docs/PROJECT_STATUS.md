@@ -1,5 +1,11 @@
 # Project status
 
+## Beta.9 AMD released — 2026-11-29
+
+[v0.2.0-beta.9](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.9): signed source `d80255b6a37cbe981f0b7e88ee052e11f3952230`, executable SHA-256 `91ad1e8539bd40871e24609724dd29154f35bd282373a29aa8f0f147eebec338`, ZIP SHA-256 `db942e9d31ba7b48c3c3991b37d2510d2cdc3369afd505f59b3895a045dba13e`; all five assets verified against the server's digests.
+
+Beta.9 adopts the NVIDIA reference fork's portable defaults (the submitting thread 41.2 → 37.1 ms per frame in the same forest area), leaves read-only GPU pages out of shader write declarations (adapted from VIctory-NVIDIA PR #1014) and splits the retired-object queue by thread (PR #139). About 17–18 base FPS at 3,000–5,000 draws at 1080p→1440p, 0 errors, no forest flicker. Next: beta.10 — list-translation CPU, Zen 2 items and the blurry sky. Audit: [013](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_013_BETA9_SOURCE.md).
+
 ## Beta.8.1 AMD released — 2026-11-29
 
 [v0.2.0-beta.8.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1): signed source `55a367e79b775930aa6915506e5fc79de71b5187`, executable SHA-256 `b127f504e3a3788d5ef786a4485a18f690936bf1fbf0c92d4847d580a7bb3aca`, ZIP SHA-256 `23ada9d8c4ef190a6165d5858c7c1c787d0687f99af11db7761d98df167840a7`. All five release assets were verified against the server's digests; the ZIP holds the expected twelve entries. Beta.8 was not released separately.
