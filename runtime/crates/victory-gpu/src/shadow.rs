@@ -24,6 +24,46 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// Stripes of [`Shadow`]'s merging lock with [`merge_stripes`]. A power of
+/// two, at most 64 (one bit each in a mask).
+const MERGE_STRIPES: usize = 64;
+
+/// Whether the lock that keeps landings (`crate::land`) and merges under
+/// shader writes apart is cut by title page (`VICTORY_MERGE_STRIPES=1`; off
+/// by default): landings and merges of other 64 KiB pages of the same copy
+/// then do not wait for one another. Adapted from trustno1-coder/VIctory-NVIDIA
+/// PR #1561 (mikael-jarvinen), not measured here.
+fn merge_stripes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_MERGE_STRIPES"))
+}
+
+/// The stripes ([`MERGE_STRIPES`]) of title pages `[first, last)`, a bit
+/// each.
+fn merge_mask(first: usize, last: usize) -> u64 {
+    if first >= last {
+        return 0;
+    }
+    if last - first >= MERGE_STRIPES {
+        return u64::MAX;
+    }
+    (first..last).fold(0, |mask, page| mask | 1 << (page & (MERGE_STRIPES - 1)))
+}
+
+/// The merging lock held shared ([`Shadow::merge_read`]). (Held, not read.)
+#[allow(dead_code)]
+enum MergeRead<'a> {
+    Whole(std::sync::RwLockReadGuard<'a, ()>),
+    Striped(Vec<std::sync::RwLockReadGuard<'a, ()>>),
+}
+
+/// The merging lock held alone ([`Shadow::merge_write`]). (Held, not read.)
+#[allow(dead_code)]
+enum MergeWrite<'a> {
+    Whole(std::sync::RwLockWriteGuard<'a, ()>),
+    Striped(Vec<std::sync::RwLockWriteGuard<'a, ()>>),
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -72,6 +112,11 @@ pub(crate) struct Shadow {
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
     /// takes `before`'s lock too. Taken ahead of that one.
     merging: RwLock<()>,
+    /// With [`merge_stripes`]: `merging` cut by title page
+    /// (`page % MERGE_STRIPES`), made at the first use. Each user takes the
+    /// stripes of the pages it touches, in ascending order, instead of
+    /// `merging`.
+    stripes: std::sync::OnceLock<Box<[RwLock<()>; MERGE_STRIPES]>>,
     /// With snapshots kept ([`keeps`]): which 64 KiB pieces of the snapshot
     /// hold the copy's bytes as they are now, and whether the snapshot is
     /// counted in [`KEPT_BYTES`].
@@ -661,24 +706,35 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
+/// The changed offsets of a copy in the card's memory, in order and joined
+/// ([`card_dirty`]): shared with the relay's note of the send
+/// ([`SentRuns`]) where each was a copy of tens of thousands of ranges
+/// (trustno1-coder/VIctory-NVIDIA #1345).
+pub(crate) type DirtyRanges = Arc<Vec<(usize, usize)>>;
+
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
 #[derive(Default)]
-struct SentRuns(Vec<(u64, Vec<(usize, usize)>)>);
+struct SentRuns(Vec<(u64, DirtyRanges)>);
 
 impl SentRuns {
     #[cfg(test)]
     fn note(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
-        self.note_joined(number, joined(ranges));
+        self.note_joined(number, Arc::new(joined(ranges)));
     }
 
     /// `ranges` are in order and joined.
-    fn note_joined(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
+    fn note_joined(&mut self, number: u64, ranges: DirtyRanges) {
         if ranges.is_empty() {
             return;
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
+            Some((_, all)) => {
+                let mut merged = Vec::with_capacity(all.len() + ranges.len());
+                merged.extend_from_slice(all);
+                merged.extend_from_slice(&ranges);
+                *all = Arc::new(joined(merged));
+            }
             None => self.0.push((number, ranges)),
         }
     }
@@ -717,8 +773,8 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
+    let mut out: Vec<(Arc<Shadow>, DirtyRanges)> = Vec::new();
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
     touched.dedup_by(|a, b| a.ptr_eq(b));
@@ -733,16 +789,17 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let ranges = Arc::new(joined(std::mem::take(&mut *dirty)));
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
                     sent.note_joined(sent_as, ranges.clone());
                 }
                 ranges
-            })
-            .unwrap_or_default();
-        if !ranges.is_empty() {
+            });
+        if let Some(ranges) = ranges
+            && !ranges.is_empty()
+        {
             out.push((shadow, ranges));
         }
     }
@@ -891,17 +948,28 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 
 /// Ranges in order, those that overlap or touch as one.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() < 2 {
+        return ranges;
+    }
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
-    ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    if !ranges.is_sorted() {
+        ranges.sort();
+    }
+    // In place (trustno1-coder/VIctory-NVIDIA #1345): 80,000-120,000 ranges
+    // a frame had a second vector of their size.
+    let mut out = 0;
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+        if from <= ranges[out].1 {
+            ranges[out].1 = ranges[out].1.max(to);
+        } else {
+            out += 1;
+            ranges[out] = (from, to);
         }
     }
-    out
+    ranges.truncate(out + 1);
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -948,6 +1016,50 @@ fn card_span_of(start: usize, from: usize, to: usize) -> CardSpan {
         pieces: pieces.len() as u32,
         skew: (start % PIECE) as u32,
     }
+}
+
+/// [`Shadow::card_run`] for a copy of `len` bytes of title memory from
+/// `start` on.
+fn card_run_of(start: usize, len: usize, from: usize, to: usize) -> CardSpan {
+    let to = to.min(len);
+    card_span_of(start, from.min(to.saturating_sub(1)), to)
+}
+
+/// [`Shadow::card_runs_joined`] for a copy of `len` bytes of title memory
+/// from `start` on. `ranges` in order (they are: [`joined`]). A range that
+/// ends inside the one piece the last run holds is in that piece too, as
+/// its start is not before the last's: it only moves the last run's end,
+/// with no piece reckoned for it (trustno1-coder/VIctory-NVIDIA #1345: tens
+/// of thousands of small runs a frame in the same 64 KiB piece).
+fn card_runs_joined_of(start: usize, len: usize, ranges: &[(usize, usize)]) -> Vec<CardSpan> {
+    debug_assert!(ranges.is_sorted());
+    let skew = start % PIECE;
+    let mut runs: Vec<CardSpan> = Vec::new();
+    // Where the one piece of the last run ends (0: it holds more pieces).
+    let mut piece_end = 0usize;
+    for &(a, b) in ranges {
+        let b = b.min(len);
+        if let Some(last) = runs.last_mut()
+            && last.pieces == 1
+            && b <= piece_end
+        {
+            last.to = last.to.max(b as u32);
+            continue;
+        }
+        let run = card_run_of(start, len, a, b);
+        piece_end = if run.pieces == 1 {
+            ((run.first as usize + 1) * PIECE - skew).min(len)
+        } else {
+            0
+        };
+        match runs.last_mut() {
+            Some(last) if (last.first, last.pieces) == (run.first, run.pieces) => {
+                last.to = last.to.max(run.to)
+            }
+            _ => runs.push(run),
+        }
+    }
+    runs
 }
 
 /// The offsets of piece `i` of `span` that lie in the span, for a copy of
@@ -1012,6 +1124,106 @@ mod card_tests {
         );
         assert!(joined.iter().all(|r| r.skew == 7));
         assert!(joined_piece_runs(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn joined_in_place_handles_sorted_and_unsorted_ranges() {
+        assert_eq!(joined(Vec::new()), Vec::new());
+        assert_eq!(joined(vec![(4, 8)]), vec![(4, 8)]);
+        assert_eq!(
+            joined(vec![(0, 4), (4, 8), (12, 16), (14, 20)]),
+            vec![(0, 8), (12, 20)]
+        );
+        assert_eq!(
+            joined(vec![(20, 24), (4, 8), (6, 12), (24, 28), (0, 2)]),
+            vec![(0, 2), (4, 12), (20, 28)]
+        );
+    }
+
+    /// The runs joined with the skip inside a piece are those joined run by
+    /// run before (`Host::card_before`, `rehash_runs`).
+    #[test]
+    fn card_runs_joined_skip_is_the_run_by_run_join() {
+        use super::{card_run_of, card_runs_joined_of};
+        let mut seed = 0x0123_4567_89ab_cdefu64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..3000 {
+            let start = match round % 3 {
+                0 => (next() % 8) as usize * PIECE,
+                _ => (next() % (8 * PIECE as u64)) as usize & !3,
+            };
+            let len = 1 + (next() % (5 * PIECE as u64)) as usize;
+            // In order and apart, as `joined` leaves them; some past the end.
+            let mut at = 0usize;
+            let ranges: Vec<(usize, usize)> = (0..(next() % 60))
+                .map(|_| {
+                    at += 1 + match next() % 4 {
+                        0 => (next() % PIECE as u64) as usize,
+                        _ => (next() % 512) as usize,
+                    };
+                    let a = at;
+                    at += 1 + match next() % 5 {
+                        0 => (next() % (2 * PIECE as u64)) as usize,
+                        _ => (next() % 256) as usize,
+                    };
+                    (a, at)
+                })
+                .collect();
+            let mut want: Vec<CardSpan> = Vec::new();
+            for run in ranges.iter().map(|&(a, b)| card_run_of(start, len, a, b)) {
+                match want.last_mut() {
+                    Some(last) if (last.first, last.pieces) == (run.first, run.pieces) => {
+                        last.to = last.to.max(run.to)
+                    }
+                    _ => want.push(run),
+                }
+            }
+            assert_eq!(
+                card_runs_joined_of(start, len, &ranges),
+                want,
+                "round {round}"
+            );
+        }
+    }
+
+    /// The join in place is the join into a new vector it replaced.
+    #[test]
+    fn joined_in_place_is_the_join_of_before() {
+        fn before(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+            ranges.sort();
+            let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+            for (from, to) in ranges {
+                match out.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                    _ => out.push((from, to)),
+                }
+            }
+            out
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..2000 {
+            let mut ranges: Vec<(usize, usize)> = (0..(next() % 40))
+                .map(|_| {
+                    let a = (next() % 300) as usize;
+                    (a, a + 1 + (next() % 12) as usize)
+                })
+                .collect();
+            if round % 2 == 0 {
+                ranges.sort();
+            }
+            assert_eq!(joined(ranges.clone()), before(ranges));
+        }
     }
 
     /// The offsets the compare's shader takes for a piece (`CARD_COMPARE`
@@ -1233,6 +1445,29 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
         out.push((at, to));
     }
     out
+}
+
+#[cfg(test)]
+mod merge_stripe_tests {
+    use super::{MERGE_STRIPES, merge_mask};
+
+    /// Pages that overlap always share a stripe (what excluded each other
+    /// still does); 64 pages or more take every stripe; none take none.
+    #[test]
+    fn overlapping_page_ranges_share_a_stripe() {
+        assert_eq!(merge_mask(5, 5), 0);
+        assert_eq!(merge_mask(9, 3), 0);
+        assert_eq!(merge_mask(3, 4), 1 << 3);
+        assert_eq!(merge_mask(62, 66), 1 << 62 | 1 << 63 | 1 | 1 << 1);
+        assert_eq!(merge_mask(100, 100 + MERGE_STRIPES), u64::MAX);
+        for (a, b) in [(0, 3), (10, 80), (63, 65), (128, 129)] {
+            for (c, d) in [(2, 4), (79, 81), (64, 65), (128, 200)] {
+                if a < d && c < b {
+                    assert_ne!(merge_mask(a, b) & merge_mask(c, d), 0, "{a}..{b} {c}..{d}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3031,6 +3266,90 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Whether [`Shadow::take`] compares and brings `held` up to date in one
+/// pass ([`word_runs_and_update`], VIctory-NVIDIA #1637; on by default,
+/// `VICTORY_FUSED_RUNS=0`: [`word_runs`], then a copy per run, as before).
+/// The runs and the bytes left in `held` are the same either way.
+fn fused_runs() -> bool {
+    crate::toggled!("VICTORY_FUSED_RUNS")
+}
+
+/// [`word_runs`] of `title` against `held`, with `held` brought up to date
+/// from `title` in the same pass (VIctory-NVIDIA #1637): each 32 bytes
+/// holding a dword that differs are stored whole from `title`, whose other
+/// dwords equal `held`'s, so `held` ends as the per-run copies left it,
+/// without a second walk and tens of thousands of small copies a frame.
+fn word_runs_and_update(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if at % 4 == 0
+        && title.len() % 4 == 0
+        && title.len() == held.len()
+        && std::arch::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        return unsafe { word_runs_and_update_avx2(title, held) };
+    }
+    let runs = dword_runs(at, title, held, 0);
+    for &(a, len) in &runs {
+        held[a..a + len].copy_from_slice(&title[a..a + len]);
+    }
+    runs
+}
+
+/// # Safety
+/// AVX2, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_and_update_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => runs.push((from, len)),
+    };
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..8 {
+            // SAFETY: inside both slices (`i + 256 <= n`); `held` is ours
+            // to write (`&mut`).
+            let mask = unsafe {
+                let tv = _mm256_loadu_si256(title.as_ptr().add(i + 32 * k).cast());
+                let hp = held.as_mut_ptr().add(i + 32 * k).cast();
+                let hv = _mm256_loadu_si256(hp);
+                let same = _mm256_cmpeq_epi32(tv, hv);
+                let m = !_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8;
+                if m != 0 {
+                    // The dwords that match hold `held`'s value already:
+                    // storing all 32 bytes changes only those that differ.
+                    _mm256_storeu_si256(hp, tv);
+                }
+                m
+            };
+            differ |= u64::from(mask) << (8 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            held[i..i + 4].copy_from_slice(&title[i..i + 4]);
+            push(i, 4);
+        }
+        i += 4;
+    }
+    runs
+}
+
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
@@ -3392,6 +3711,62 @@ mod merge_tests {
                 dword_runs(0x1002, &now, &was, 0),
                 "round {round}"
             );
+        }
+    }
+
+    /// The one pass of `Shadow::take` (VIctory-NVIDIA #1637) finds the runs
+    /// `word_runs` finds and leaves `held` as the copies of those runs did:
+    /// random changes, off a dword and odd lengths (the plain way), every
+    /// dword different (the 64-dword break) and none.
+    #[test]
+    fn word_runs_and_update_is_word_runs_then_the_copies() {
+        let mut seed = 19u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        // The way before: `word_runs(at, held, title)`, then a copy per run.
+        let check = |at: usize, title: &[u8], was: &[u8], tag: &str| {
+            let mut before = was.to_vec();
+            let expected = word_runs(at, &before, title);
+            for &(a, len) in &expected {
+                before[a..a + len].copy_from_slice(&title[a..a + len]);
+            }
+            let mut held = was.to_vec();
+            let got = super::word_runs_and_update(at, title, &mut held);
+            assert_eq!(got, expected, "runs ({tag})");
+            assert_eq!(held, before, "bytes ({tag})");
+            assert_eq!(held, title, "bytes against the title ({tag})");
+        };
+        for round in 0..300 {
+            let n = 4 * (random() as usize % 1100);
+            let was: Vec<u8> = (0..n).map(|_| random() as u8).collect();
+            let mut title = was.clone();
+            for _ in 0..random() % 200 {
+                if n == 0 {
+                    break;
+                }
+                let at = random() as usize % n;
+                let len = (random() as usize % 40).min(n - at);
+                for b in &mut title[at..at + len] {
+                    *b = random() as u8;
+                }
+            }
+            check(0x1000, &title, &was, &format!("round {round}"));
+            check(0x1002, &title, &was, &format!("off a dword, round {round}"));
+            let odd = n.saturating_sub(1);
+            check(
+                0x1000,
+                &title[..odd],
+                &was[..odd],
+                &format!("odd, round {round}"),
+            );
+        }
+        for &n in &[0usize, 4, 252, 256, 260, 512, 772, 4096] {
+            let was: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            let all: Vec<u8> = was.iter().map(|&b| b ^ 0xff).collect();
+            check(0x1000, &all, &was, &format!("all differ, {n}"));
+            check(0x1000, &was, &was, &format!("none differ, {n}"));
         }
     }
 
@@ -3994,6 +4369,7 @@ impl Shadow {
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
+            stripes: std::sync::OnceLock::new(),
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
@@ -4010,6 +4386,52 @@ impl Shadow {
             mapped: false,
             place: None,
         }
+    }
+
+    /// The stripes of the merging lock ([`merge_stripes`]).
+    fn stripes(&self) -> &[RwLock<()>; MERGE_STRIPES] {
+        self.stripes
+            .get_or_init(|| Box::new(std::array::from_fn(|_| RwLock::default())))
+    }
+
+    /// The merging lock, shared, for title pages `[first, last)`: all of it,
+    /// or with [`merge_stripes`] the stripes of those pages, in ascending
+    /// order.
+    fn merge_read(&self, first: usize, last: usize) -> MergeRead<'_> {
+        if !merge_stripes() {
+            return MergeRead::Whole(self.merging.read().unwrap_or_else(|e| e.into_inner()));
+        }
+        let stripes = self.stripes();
+        let mut mask = merge_mask(first, last);
+        let mut held = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            held.push(
+                stripes[mask.trailing_zeros() as usize]
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            mask &= mask - 1;
+        }
+        MergeRead::Striped(held)
+    }
+
+    /// As [`Shadow::merge_read`], alone.
+    fn merge_write(&self, first: usize, last: usize) -> MergeWrite<'_> {
+        if !merge_stripes() {
+            return MergeWrite::Whole(self.merging.write().unwrap_or_else(|e| e.into_inner()));
+        }
+        let stripes = self.stripes();
+        let mut mask = merge_mask(first, last);
+        let mut held = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            held.push(
+                stripes[mask.trailing_zeros() as usize]
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            mask &= mask - 1;
+        }
+        MergeWrite::Striped(held)
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -4770,7 +5192,7 @@ impl Shadow {
             // reference under the same lock, and a page read before
             // such a merge and compared after it would take the card's
             // bytes for the title's.
-            let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+            let merging = self.merge_write(a / PAGE, e.div_ceil(PAGE));
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
             let held = if self.card.is_some() {
                 self.data as usize
@@ -5340,14 +5762,22 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 let runs = if whole {
+                    held.copy_from_slice(title);
                     vec![(0, n)]
+                } else if fused_runs() {
+                    // Compared and brought up to date in one pass
+                    // (VIctory-NVIDIA #1637): the same runs, the same bytes.
+                    word_runs_and_update(at, title, held)
                 } else {
                     // As dword_runs(.., 0), 32 bytes at a time (VIctory-NVIDIA a296b05): the
                     // refreshes compare megabytes a frame on the submitting thread.
-                    word_runs(at, held, title)
+                    let runs = word_runs(at, held, title);
+                    for &(a, len) in &runs {
+                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                    }
+                    runs
                 };
                 for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
                 }
                 self.card_changed_runs(
@@ -5465,7 +5895,10 @@ impl Shadow {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
-        let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+        let _merging = self.merge_write(
+            (self.start as usize + from) / PAGE,
+            (self.start as usize + to).div_ceil(PAGE),
+        );
         if self.card.is_some() {
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
@@ -5560,8 +5993,14 @@ impl Shadow {
     /// The pieces that hold offsets `[from, to)` of the copy (cut to it),
     /// as the card's hashing takes them.
     pub(crate) fn card_run(&self, from: usize, to: usize) -> CardSpan {
-        let to = to.min(self.len as usize);
-        card_span_of(self.start as usize, from.min(to.saturating_sub(1)), to)
+        card_run_of(self.start as usize, self.len as usize, from, to)
+    }
+
+    /// [`Shadow::card_run`] of each of `ranges` (in order, as
+    /// [`card_dirty`] gives them), the next of the same pieces joined to the
+    /// last: the runs `Host::card_before` hashes again when it joins them.
+    pub(crate) fn card_runs_joined(&self, ranges: &[(usize, usize)]) -> Vec<CardSpan> {
+        card_runs_joined_of(self.start as usize, self.len as usize, ranges)
     }
 
     /// The offsets of piece `i` of `span` that lie in the span.
@@ -5843,12 +6282,16 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
-        let waiting = std::time::Instant::now();
-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
-        crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces
             .iter()
             .fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
+        let waiting = std::time::Instant::now();
+        // (With no pieces the stripes of none: nothing is landed.)
+        let _merging = self.merge_read(
+            (self.start as usize).saturating_add(from) / PAGE,
+            (self.start as usize + to).div_ceil(PAGE),
+        );
+        crate::land::spent(crate::land::stat::LOCK, waiting);
         let skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
@@ -5909,7 +6352,10 @@ impl Shadow {
             return 0;
         }
         let waiting = std::time::Instant::now();
-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        let _merging = self.merge_read(
+            (self.start as usize + at) / PAGE,
+            (self.start as usize + at + n).div_ceil(PAGE),
+        );
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.

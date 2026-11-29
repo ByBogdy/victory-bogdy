@@ -583,12 +583,24 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+///
+/// Asked for every texture a draw samples ([`upload_from`]), on every thread
+/// that translates lists, and for every texture a list's prelude uploads at
+/// submission ([`claim_prelude_upload`]); written when a host copy first
+/// writes a texture and when the title releases one. Readers share the lock
+/// and no longer wait for each other; the set hashes addresses with
+/// [`crate::host::AddressHash`]. (After RAZDA4A-XEN 032732a, crossducking,
+/// GPL-3.0.)
+static HOST_WRITTEN: std::sync::RwLock<Option<HostWritten>> = std::sync::RwLock::new(None);
+
+/// See [`HOST_WRITTEN`].
+type HostWritten =
+    std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default)
             .insert(resource as usize)
     };
@@ -668,7 +680,7 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
     HOST_WRITTEN
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
@@ -680,7 +692,7 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
     }
@@ -818,8 +830,19 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     } else {
         0
     };
+    let key = upload_key(resource, first);
+    // Asked again by a list that asked before: nothing to do, whatever the
+    // host wrote (the `first_use` below says no to it too). Asked of the
+    // list's own set, which no other thread takes, before the lock every
+    // thread that samples a texture takes; `used` leaves the set as it is,
+    // so a texture the host wrote stays unmarked as before. (After
+    // RAZDA4A-XEN 032732a, crossducking, GPL-3.0, which asks `first_use`
+    // first.)
+    if list.used(key) {
+        return;
+    }
     let host_written = HOST_WRITTEN
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&(resource as usize)));
@@ -830,7 +853,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
+    if !list.first_use(key) {
         return;
     }
     if !list.first_use(resource as usize) && staged_from(resource) <= first {
@@ -1040,7 +1063,14 @@ fn claim_upload(
     uploaded: &std::sync::atomic::AtomicBool,
     dirty: &std::sync::atomic::AtomicBool,
 ) -> Option<bool> {
-    use std::sync::atomic::Ordering::AcqRel;
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    // Uploaded and not detiled since: nothing to claim, and the swaps below
+    // would leave both flags as they are. Read only, so that each list that
+    // samples a clean texture writes neither flag's cache line. (After
+    // XaviFortes/VIctory-RDNA, as ported in RAZDA4A-XEN eb3057f7.)
+    if uploaded.load(Acquire) && !dirty.load(Acquire) {
+        return None;
+    }
     let was_uploaded = uploaded.swap(true, AcqRel);
     let was_dirty = dirty.swap(false, AcqRel);
     (!was_uploaded || was_dirty).then_some(!was_uploaded)
@@ -1072,7 +1102,7 @@ fn claim_prelude_upload(
 
 fn is_host_written(resource: usize) -> bool {
     HOST_WRITTEN
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
@@ -2618,7 +2648,7 @@ mod prelude_upload_tests {
     impl HostWriteMark {
         fn new(resource: usize) -> Self {
             HOST_WRITTEN
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .get_or_insert_with(Default::default)
                 .insert(resource);
@@ -2628,13 +2658,38 @@ mod prelude_upload_tests {
     impl Drop for HostWriteMark {
         fn drop(&mut self) {
             if let Some(set) = HOST_WRITTEN
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_mut()
             {
                 set.remove(&self.0);
             }
         }
+    }
+
+    /// The set behind a reader-writer lock answers as it did behind a mutex:
+    /// marked, asked by both readers, forgotten with the resource.
+    #[test]
+    fn host_written_marks_are_read_and_forgotten() {
+        let resource = 0x5b07_0003usize;
+        assert!(!super::host_wrote(resource));
+        let mark = HostWriteMark::new(resource);
+        assert!(super::host_wrote(resource));
+        assert!(super::is_host_written(resource));
+        super::forget(resource);
+        assert!(!super::host_wrote(resource));
+        assert!(!super::is_host_written(resource));
+        drop(mark);
+    }
+
+    /// A claim of a clean, uploaded texture writes neither flag.
+    #[test]
+    fn a_clean_claim_leaves_both_flags() {
+        let uploaded = AtomicBool::new(true);
+        let dirty = AtomicBool::new(false);
+        assert_eq!(claim_upload(&uploaded, &dirty), None);
+        assert!(uploaded.load(Acquire));
+        assert!(!dirty.load(Acquire));
     }
 
     /// The sample list was recorded before a bake wrote the host texture.

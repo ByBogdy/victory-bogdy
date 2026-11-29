@@ -9,6 +9,8 @@
 //! `xaudio2`, `xstore` stubs.
 
 #[cfg(windows)]
+mod affinity;
+#[cfg(windows)]
 pub mod apu;
 pub mod audio;
 pub mod bink;
@@ -29,6 +31,8 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(windows)]
+mod processors;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
@@ -75,5 +79,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // Only when asked (`VICTORY_TITLE_AFFINITY=ignore`): unset, these imports
+    // stay the host's.
+    #[cfg(windows)]
+    if affinity::serving() {
+        all.push(affinity::module());
+    }
     all
 }

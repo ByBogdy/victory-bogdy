@@ -47,6 +47,8 @@ impl Fields {
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
+        // (Reduction 0 only: the other reductions are left as they are.)
+        let filter = forced_linear(reduction << 7 | filter) & 0x7f;
         let min_lod = finite_lod(self.min_lod, 0.0);
         // Without a mip filter the console clamps sampling to `min_lod`.
         let max_lod = if self.mip == 0 {
@@ -99,6 +101,32 @@ pub(crate) fn raised_anisotropy(filter: u32, anisotropy: u32) -> u32 {
             .unwrap_or(0)
     });
     raised(filter, anisotropy, at_least)
+}
+
+/// `VICTORY_FORCE_LINEAR=1` (an experiment, off by default; a picture change): a plain
+/// (not comparison, minimum or maximum), not anisotropic `D3D12_FILTER` with point
+/// minification or magnification filters linearly there. The mip filter stays the title's.
+/// Applied to sampler descriptors and static samplers alike (static samplers change the
+/// root signature, so their pipelines are other pipelines: compiled again the first time).
+pub(crate) fn forced_linear(filter: u32) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| crate::switch::on("VICTORY_FORCE_LINEAR")) {
+        force_linear(filter)
+    } else {
+        filter
+    }
+}
+
+/// [`forced_linear`] when on.
+fn force_linear(filter: u32) -> u32 {
+    /// Reduction (bits 7-8) and anisotropy (bit 6).
+    const NOT_PLAIN: u32 = 0x180 | 0x40;
+    /// Linear minification (bit 4) and magnification (bit 2).
+    const MIN_MAG_LINEAR: u32 = 0x14;
+    if filter & NOT_PLAIN != 0 {
+        return filter;
+    }
+    filter | MIN_MAG_LINEAR
 }
 
 /// [`raised_anisotropy`] for a given `at_least` (0: off).
@@ -168,6 +196,51 @@ mod tests {
             assert_eq!(raised(filter, 1, 16), 1, "{filter:#x}");
             assert_eq!(raised(filter, 4, 16), 4, "{filter:#x}");
         }
+    }
+
+    /// Every `D3D12_FILTER`: only plain point minification or magnification becomes linear;
+    /// the mip filter, anisotropic, comparison, minimum and maximum filters stay.
+    #[test]
+    fn force_linear_changes_only_plain_point_min_mag() {
+        let bases = [0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15, 0x54, 0x55];
+        for reduction in [0u32, 1, 2, 3] {
+            for base in bases {
+                let filter = reduction << 7 | base;
+                let want = if reduction == 0 && base & 0x40 == 0 {
+                    base | 0x14
+                } else {
+                    filter
+                };
+                assert_eq!(force_linear(filter), want, "{filter:#x}");
+                // The mip filter is the title's.
+                assert_eq!(force_linear(filter) & 1, filter & 1, "{filter:#x}");
+            }
+        }
+        assert_eq!(
+            force_linear(0x00),
+            0x14,
+            "MIN_MAG_MIP_POINT -> MIN_MAG_LINEAR_MIP_POINT"
+        );
+        assert_eq!(
+            force_linear(0x01),
+            0x15,
+            "MIN_MAG_POINT_MIP_LINEAR -> MIN_MAG_MIP_LINEAR"
+        );
+        assert_eq!(
+            force_linear(0x80),
+            0x80,
+            "COMPARISON_MIN_MAG_MIP_POINT stays"
+        );
+        assert_eq!(
+            force_linear(0x100),
+            0x100,
+            "MINIMUM_MIN_MAG_MIP_POINT stays"
+        );
+        assert_eq!(
+            force_linear(0x180),
+            0x180,
+            "MAXIMUM_MIN_MAG_MIP_POINT stays"
+        );
     }
 
     #[test]

@@ -1514,9 +1514,14 @@ impl Drop for Held {
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
+///
+/// Asked for every placed texture a draw samples ([`alias_of`], on every
+/// thread that translates lists), changed only when such a texture is made
+/// or freed: readers share the lock (a reader still pins what it found, as
+/// the freeing side waits for it).
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: std::sync::RwLock<std::collections::BTreeMap<u64, usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1579,7 +1584,7 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
     let other = *targets.get(&(r.data() as u64))? as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
@@ -1630,7 +1635,7 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
 #[cfg(windows)]
 fn placed_inside_target(address: u64, this: This) {
     let hit = {
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
         targets
             .range(..address)
             .next_back()
@@ -1859,8 +1864,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 }
 
 /// The host copy of title texture `this` if it is made, without making it
-/// (for diagnostics, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// (for diagnostics, which must not count as a use; also
+/// `VICTORY_SKY_SAMPLERS`, in any build).
+#[cfg(windows)]
 pub(crate) fn host_made<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -3424,7 +3430,7 @@ fn hand_out_resource(
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             TARGETS_AT
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
         }
@@ -3450,7 +3456,7 @@ impl Drop for Resource {
             crate::texback::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
@@ -3761,10 +3767,78 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// What [`texture_at`] answered on this thread, by the address and the
+/// description as asked (direct-mapped, [`RECENT_PLACED`] entries; 0: none).
+/// The table keeps every resource it makes for the run under the same key,
+/// so an answer stays the table's answer; asked without the table's lock,
+/// which every thread that makes a placed view or samples a placed texture
+/// took for each, over a tree of 64-byte keys. (After RAZDA4A-XEN,
+/// crossducking, GPL-3.0: `texture_at`'s thread-local `RECENT`, 2,048
+/// entries in 032732a.)
+#[cfg(windows)]
+type RecentPlaced = (u64, [u32; 14], usize);
+
+/// See [`RecentPlaced`].
+#[cfg(windows)]
+const RECENT_PLACED: usize = 2048;
+
+#[cfg(windows)]
+thread_local! {
+    static RECENT: std::cell::RefCell<Vec<RecentPlaced>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The entry of [`RECENT`] for `address` and `desc`.
+#[cfg(windows)]
+fn recent_slot(address: u64, desc: &[u32; 14]) -> usize {
+    let h = ((address >> 8) ^ (address >> 20) ^ (u64::from(desc[4]) << 3) ^ u64::from(desc[8]))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    // The top 11 bits: as many as there are entries.
+    ((h >> 53) as usize) & (RECENT_PLACED - 1)
+}
+
+/// What [`texture_at`] answered this thread for `address` and `desc`.
+#[cfg(windows)]
+fn recent_placed(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let slot = recent_slot(address, desc);
+    RECENT
+        .try_with(|recent| {
+            let recent = recent.borrow();
+            let (at, words, object) = recent.get(slot)?;
+            (*object != 0 && *at == address && words == desc).then_some(*object as This)
+        })
+        .ok()
+        .flatten()
+}
+
+/// [`texture_at`] answered `object` for `address` and `desc`.
+#[cfg(windows)]
+fn note_placed(address: u64, desc: &[u32; 14], object: This) {
+    let slot = recent_slot(address, desc);
+    let _ = RECENT.try_with(|recent| {
+        let mut recent = recent.borrow_mut();
+        if recent.is_empty() {
+            recent.resize(RECENT_PLACED, (0, [0; 14], 0));
+        }
+        recent[slot] = (address, *desc, object as usize);
+    });
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    if let Some(object) = recent_placed(address, desc) {
+        return Some(object);
+    }
+    let object = texture_at_locked(address, desc)?;
+    note_placed(address, desc, object);
+    Some(object)
+}
+
+/// [`texture_at`] under the table's lock.
+#[cfg(windows)]
+fn texture_at_locked(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
@@ -5504,6 +5578,47 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(
             more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed)
         );
+    }
+
+    /// A placed texture asked again is the same resource: on this thread
+    /// from its answers ([`RecentPlaced`]), on another from the table; and
+    /// another description at the same address is another resource.
+    #[cfg(windows)]
+    #[test]
+    fn texture_at_answers_alike_from_the_thread_and_the_table() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        // As its neighbours: placed resources need a host.
+        if crate::host::host().is_none() {
+            return;
+        }
+        // 256x256 BC7, nine levels; and the same with one level.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let one = [3u32, 0, 0, 0, 256, 0, 256, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                whole as usize,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as u64;
+        let Some(first) = texture_at(at, &desc) else {
+            return; // no title texture can be made here
+        };
+        assert_eq!(recent_placed(at, &desc), Some(first));
+        assert_eq!(texture_at(at, &desc), Some(first));
+        let elsewhere = std::thread::spawn(move || texture_at(at, &desc).map(|t| t as usize))
+            .join()
+            .unwrap();
+        assert_eq!(elsewhere, Some(first as usize));
+        let other = texture_at(at, &one).unwrap();
+        assert_ne!(other, first);
+        assert_eq!(texture_at(at, &desc), Some(first));
+        assert_eq!(texture_at(at, &one), Some(other));
     }
 
     /// Adapted from NVIDIA 74d6f24 / CwWwWwW PR #1336. Explicit GPU test:

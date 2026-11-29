@@ -585,17 +585,17 @@ impl HostPipeline {
             }
             super::samplers::know(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {
+                // (`VICTORY_FORCE_LINEAR`, as samplers::words does.)
+                let filter =
+                    crate::sampler::forced_linear(s.filter_for_host(aniso_point_mip_supported));
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+                    Filter: D3D12_FILTER(filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
                     MipLODBias: s.mip_lod_bias,
                     // As samplers::words does: the list's order stays that of what is made.
-                    MaxAnisotropy: crate::sampler::raised_anisotropy(
-                        s.filter_for_host(aniso_point_mip_supported),
-                        s.max_anisotropy,
-                    ),
+                    MaxAnisotropy: crate::sampler::raised_anisotropy(filter, s.max_anisotropy),
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
                     MinLOD: s.min_lod,
@@ -615,9 +615,22 @@ impl HostPipeline {
                     return None;
                 }
             };
-        // Not from the library if it has static samplers (their places in the
-        // driver's table differ between runs: `library::with_static_samplers`).
-        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        // Not from the library if it has static samplers whose places in the
+        // driver's table may differ between runs; with
+        // `VICTORY_LIBRARY_STATIC_SAMPLERS=primed`, those `samplers::prime`
+        // made hold theirs (`library::with_static_samplers`).
+        let places = if samplers.is_empty() {
+            None
+        } else {
+            let all: Vec<_> = stages
+                .iter()
+                .filter_map(|(s, _)| s.translated())
+                .flat_map(|t| t.host.static_samplers.iter().copied())
+                .collect();
+            super::samplers::primed_places(&all)
+        };
+        let _samplers =
+            super::library::with_static_samplers(!samplers.is_empty(), places.as_deref());
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),

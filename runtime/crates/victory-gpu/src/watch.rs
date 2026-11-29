@@ -1158,6 +1158,67 @@ static BESIDE: Bits = Bits::new();
 /// for anything to be taken, is in the guards' notes when the asking is.
 static OPENING: Bits = Bits::new();
 
+/// Of the blocks in [`OPENING`], those whose protection the fault has
+/// changed: read-write from here until the fault is settled (nothing makes a
+/// block of `OPENING` read-only). Set after the change, cleared by
+/// [`settle`] before `OPENING`'s bit is.
+///
+/// For the other faults on the same block: they waited for it by asking
+/// Windows whether the address was writable (`VirtualQuery`), which upstream
+/// (readmet3xt-lab/foxhound 4349ab5) measured in a cutscene at 0.3 to 0.4 ms a
+/// call on the title's threads, 35 to 46 calls a frame: the question waits
+/// for the address space behind the opening fault's change of protection.
+/// The bit answers it.
+static OPEN_DONE: Bits = Bits::new();
+
+/// Whether a write fault that waits for another's opening of its block, or
+/// finds the block guarded no more, asks Windows whether the address is
+/// writable before the write is made again (`VICTORY_FAULT_ASK=1`: as
+/// before; off by default: [`OPEN_DONE`] and [`again`]).
+fn fault_asks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAULT_ASK").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// The address this thread's last write fault was sent back to without
+    /// a question to Windows ([`again`]), how often in a row, and when last.
+    static AGAIN: std::cell::Cell<(usize, u32, Option<std::time::Instant>)> =
+        const { std::cell::Cell::new((0, 0, None)) };
+}
+
+/// Whether this thread's write to `at`, which faulted, is made again with no
+/// question asked: the block is open by what our bits say, so the write goes
+/// through. `most` times in a row for one address (each within a millisecond
+/// of the one before); after that `false`, and the caller asks Windows, as
+/// before: what is read-only for another reason than ours faults `most`
+/// times more and is then looked at as it always was.
+fn again(at: usize, most: u32) -> bool {
+    const NEAR: std::time::Duration = std::time::Duration::from_millis(1);
+    let now = std::time::Instant::now();
+    let (last, times, when) = AGAIN.get();
+    let times = if last == at && when.is_some_and(|when| now.duration_since(when) < NEAR) {
+        times
+    } else {
+        0
+    };
+    if times >= most {
+        AGAIN.set((at, times, Some(now)));
+        return false;
+    }
+    AGAIN.set((at, times + 1, Some(now)));
+    FAULTS_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// Since the last line of the log: write faults sent back by [`again`].
+static FAULTS_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`FAULTS_AGAIN`], for a line of the log, which begins anew.
+pub(crate) fn faults_again() -> u64 {
+    FAULTS_AGAIN.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The other views of the pages of the blocks in [`OPENING`]: written by way
 /// of a view a fault opened, and read-only still. Told as written at every
 /// asking, and not noted clean or published, until the fault is settled,
@@ -1275,6 +1336,9 @@ fn open_unlocked(block: usize) -> bool {
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
         done = false;
     }
+    if done {
+        OPEN_DONE.set(block);
+    }
     #[cfg(feature = "diagnostics")]
     let told = others.len();
     // After the protection: who settles it may let the block be guarded again.
@@ -1350,6 +1414,7 @@ fn settle(g: &mut Guards) {
         for &other in &others {
             TOLD.clear(other);
         }
+        OPEN_DONE.clear(block);
         OPENING.clear(block);
     }
 }
@@ -3431,22 +3496,60 @@ pub(crate) fn install() {
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
-            // Another thread is opening it so: writable in a few
-            // microseconds, with no lock waited for.
+            // Another thread is opening it so: writable once that one's
+            // change of protection is done, which its bit says
+            // (`OPEN_DONE`); no lock waited for, and Windows not asked
+            // (`VICTORY_FAULT_ASK=1`: asked, for 100 microseconds at most,
+            // as before).
             let began = std::time::Instant::now();
-            while OPENING.any(block, block + 1) && began.elapsed().as_micros() < 100 {
-                if writable(at) {
-                    #[cfg(feature = "diagnostics")]
-                    crate::faultbook::note(
-                        crate::faultbook::What::Open,
-                        block,
-                        began.elapsed().as_nanos() as usize,
-                        0,
-                    );
-                    return EXCEPTION_CONTINUE_EXECUTION;
+            if fault_asks() {
+                while OPENING.any(block, block + 1) && began.elapsed().as_micros() < 100 {
+                    if writable(at) {
+                        #[cfg(feature = "diagnostics")]
+                        crate::faultbook::note(
+                            crate::faultbook::What::Open,
+                            block,
+                            began.elapsed().as_nanos() as usize,
+                            0,
+                        );
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    for _ in 0..64 {
+                        std::hint::spin_loop();
+                    }
                 }
-                for _ in 0..64 {
-                    std::hint::spin_loop();
+            } else {
+                // The change itself took 0.6 to 0.75 ms where the address
+                // space was busy (upstream's timelines): waited for that long
+                // and a little more, the processor given up between looks
+                // after the first 100 microseconds.
+                const LONGEST: u128 = 2_000;
+                const MOST: u32 = 8;
+                while OPENING.any(block, block + 1) {
+                    if OPEN_DONE.any(block, block + 1) {
+                        if ours.is_none() && again(at, MOST) {
+                            #[cfg(feature = "diagnostics")]
+                            crate::faultbook::note(
+                                crate::faultbook::What::Open,
+                                block,
+                                began.elapsed().as_nanos() as usize,
+                                0,
+                            );
+                            return EXCEPTION_CONTINUE_EXECUTION;
+                        }
+                        break;
+                    }
+                    let us = began.elapsed().as_micros();
+                    if us >= LONGEST {
+                        break;
+                    }
+                    if us < 100 {
+                        for _ in 0..64 {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        std::thread::yield_now();
+                    }
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -3456,8 +3559,13 @@ pub(crate) fn install() {
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
         // other reason).
-        for _ in 0..3 {
-            if !PROTECTED.any(block, block + 1) && writable(at) {
+        for n in 0..3 {
+            // Guarded no more: opened, and settled, since this thread
+            // faulted. The write is made again, once, before Windows is
+            // asked (`VICTORY_FAULT_ASK=1`: asked first).
+            if !PROTECTED.any(block, block + 1)
+                && ((n == 0 && ours.is_none() && !fault_asks() && again(at, 1)) || writable(at))
+            {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -6053,5 +6161,43 @@ mod many_askers_tests {
         BITS.clear_all(0, usize::MAX);
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
+    }
+}
+
+#[cfg(test)]
+mod fault_ask_tests {
+    use super::{Bits, again};
+
+    /// A write sent back with no question is sent back `most` times in a
+    /// row for one address, then asked about; another address starts anew.
+    #[test]
+    fn a_fault_is_sent_back_at_most_so_often_in_a_row() {
+        let at = 0x7000_1234usize;
+        for _ in 0..8 {
+            assert!(again(at, 8));
+        }
+        assert!(!again(at, 8), "the ninth in a row is asked about");
+        assert!(!again(at, 8));
+        assert!(again(at + 8, 8), "another address starts anew");
+        assert!(again(at, 1));
+        assert!(!again(at, 1));
+        // A millisecond later the address starts anew too.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert!(again(at, 1));
+    }
+
+    /// The bit that says a block's change of protection is done is set and
+    /// cleared on its own, beside the opening bit (`settle` clears it first).
+    #[test]
+    fn the_open_done_bit_is_its_own() {
+        static OPENING: Bits = Bits::new();
+        static DONE: Bits = Bits::new();
+        assert!(!OPENING.swap_on(42));
+        assert!(OPENING.any(42, 43) && !DONE.any(42, 43));
+        DONE.set(42);
+        assert!(DONE.any(42, 43) && !DONE.any(41, 42) && !DONE.any(43, 44));
+        DONE.clear(42);
+        OPENING.clear(42);
+        assert!(!DONE.any(0, 1 << 20) && !OPENING.any(0, 1 << 20));
     }
 }

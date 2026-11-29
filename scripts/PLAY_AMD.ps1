@@ -19,7 +19,7 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     # Texture filtering: the title's own, or 16x where the title already filters anisotropically.
     [ValidateSet('title','16')][string]$Anisotropy='title',
     # Comparison runs only: a fixed, named set of runtime switches (see docs/PERFORMANCE_EXPERIMENTS.md).
-    [ValidateSet('none','ro-off','beta8-defaults')][string]$Experiment='none')
+    [ValidateSet('none','ro-off','beta8-defaults','fewer-threads','listed-batch','beta10-extra','fault-ask-old','sky-log','force-linear')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # Named comparison sets; nothing else from the caller's environment reaches the runtime.
@@ -27,6 +27,12 @@ $ErrorActionPreference = 'Stop'
 function Get-ExperimentSwitches([string]$Name) {
     switch ($Name) {
         'ro-off' { return [ordered]@{ VICTORY_GPU_RO_SKIP = '0' } }
+        'beta10-extra' { return [ordered]@{ VICTORY_MERGE_STRIPES = '1'; VICTORY_BURY_THREAD = '1'; VICTORY_TITLE_AFFINITY = 'ignore' } }
+        'fault-ask-old' { return [ordered]@{ VICTORY_FAULT_ASK = '1' } }
+        'sky-log' { return [ordered]@{ VICTORY_SKY_SAMPLERS = '1' } }
+        'force-linear' { return [ordered]@{ VICTORY_FORCE_LINEAR = '1' } }
+        'listed-batch' { return [ordered]@{ VICTORY_LISTED_BATCH = '1' } }
+        'fewer-threads' { return [ordered]@{ VICTORY_THIN_THREADS = '6'; VICTORY_PIPELINE_WORKERS = '4'; VICTORY_DSTORAGE_WORKERS = '6' } }
         'beta8-defaults' { return [ordered]@{ VICTORY_CARD_AWAKE = '1'; VICTORY_PLACED_ORDER = '0'; VICTORY_FAULT_UNLOCKED = '0'; VICTORY_PASSES_HOT = '0'; VICTORY_TEXSPK_PASS_MS = '0' } }
         default { return [ordered]@{} }
     }
