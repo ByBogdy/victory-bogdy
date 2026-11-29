@@ -15,7 +15,9 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     # Series X picture: the title's own 2560x1440 output, its scene drawn at 1920x1080 or at 1440p.
     [ValidateSet('default','1080p-to-1440p','native-1440p')][string]$Picture='default',
     # The F1 menu's saved choices (applied over this launcher's own unless -IgnoreSavedSettings).
-    [string]$SettingsFile, [switch]$IgnoreSavedSettings)
+    [string]$SettingsFile, [switch]$IgnoreSavedSettings,
+    # Texture filtering: the title's own, or 16x where the title already filters anisotropically.
+    [ValidateSet('title','16')][string]$Anisotropy='title')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $launchParameters = @{} + $PSBoundParameters
@@ -28,6 +30,7 @@ $menuAllowed = [ordered]@{
     VICTORY_FPS_LINE = @('0','1'); VICTORY_PANEL = @('0','1')
     VICTORY_FULLSCREEN = @('','1'); VICTORY_MOUSE_CAPTURE = @('','1'); VICTORY_IME_ENGLISH = @('','1')
     VICTORY_DISCORD_PRESENCE = @('','0')
+    VICTORY_ANISOTROPY = @('','16')
 }
 $menuSaved = [ordered]@{}
 if (!$IgnoreSavedSettings -and (Test-Path -LiteralPath $SettingsFile -PathType Leaf)) {
@@ -46,6 +49,7 @@ switch ($menuSaved['VICTORY_MENU_PICTURE']) {
 }
 # Frame generation alone (the picture unchanged): on or off at the start where it can run.
 if ($menuSaved.Contains('VICTORY_MENU_FRAMEGEN') -and $FsrFrameGeneration) { $FrameGenerationStartOff = $menuSaved['VICTORY_MENU_FRAMEGEN'] -ne '2' }
+if ($menuSaved.Contains('VICTORY_ANISOTROPY')) { $Anisotropy = $(if ($menuSaved['VICTORY_ANISOTROPY'] -eq '16') { '16' } else { 'title' }) }
 if ($menuSaved.Contains('VICTORY_MENU_FSR_QUALITY')) { $FsrQuality = $menuSaved['VICTORY_MENU_FSR_QUALITY'] }
 if ($menuSaved.Count) { Write-Host ('F1 menu settings applied: ' + (@($menuSaved.Keys | ForEach-Object { $_ + '=' + $menuSaved[$_] }) -join ', ') + '. Use -IgnoreSavedSettings to start without them.') }
 if ($FrameGenerationStartOff -and !$FsrFrameGeneration) { throw 'FrameGenerationStartOff requires FsrFrameGeneration.' }
@@ -178,6 +182,7 @@ try {
         elseif ($null -ne $value -and [string]$value -ne '') { $relaunch += @("-$name",(& $quote $value)) }
     }
     $env:VICTORY_MENU_ARGS = $relaunch -join ' '
+    if ($Anisotropy -eq '16') { $env:VICTORY_ANISOTROPY = '16' }
     # One-variable experiment: translation settings, PSOs and frame generation are unchanged.
     if ($TextureNoWait) { $env:VICTORY_TEXTURE_NO_WAIT = '1' }
     $capture = [ordered]@{
@@ -199,6 +204,7 @@ try {
         RecordingMode=$RecordingMode;AllowTearingRequested=[bool]$AllowTearing
         DiscordPresence=$(if ($presenceOff) { 'off (player opt-out)' } else { 'optional; Discord settings apply' })
         Picture=$Picture
+        Anisotropy=$Anisotropy
         MenuSettingsApplied=@($menuSaved.Keys)
         OutputMode=$(if($NoConsole){'direct-files'}else{'console-tee'})
         RuntimeStderrLog=$log
@@ -208,6 +214,7 @@ try {
             if ($TextureNoWait) { $o['VICTORY_TEXTURE_NO_WAIT'] = '1' }
             if ($Picture -eq '1080p-to-1440p') { $o['VICTORY_RENDER_1080P'] = '1' }
             if ($Picture -eq 'native-1440p') { $o['VICTORY_NATIVE_1440P'] = '1' }
+            if ($Anisotropy -eq '16') { $o['VICTORY_ANISOTROPY'] = '16' }
             $o
         )
         Notes='Private launch metadata. Requests are not proof of feature activation. Correlate runtime provider and presentation counters; no FPS inferred.'

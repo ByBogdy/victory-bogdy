@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.8.1 AMD source candidate — 2026-11-29
+
+Beta.8 plus a whole-program optimized build (fat LTO), two small exact CPU cuts on the submitting path and an optional 16x anisotropic filter where the title already filters anisotropically (off unless chosen in the launcher or F1 menu). Built to be tested beside beta.8; see [audit 012](reports/AUDIT_012_BETA8_SOURCE.md#beta81-additions). No FPS or quality gain is claimed before that test.
+
 ## Beta.8 AMD source candidate — 2026-11-29
 
 Beta.8 targets the beta.7 priorities: lower CPU use on the submitting thread, the forest texture flicker, an official 1440p option and an AMD-only settings menu. Details: [audit 012](reports/AUDIT_012_BETA8_SOURCE.md).
