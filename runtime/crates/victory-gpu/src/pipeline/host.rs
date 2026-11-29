@@ -593,13 +593,19 @@ impl HostPipeline {
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
+                    // (In D3D12's bounds: #2465; as samplers::words does.)
+                    // (`VICTORY_UPSCALE_LOD_BIAS`: nothing unless set.)
+                    MipLODBias: crate::sampler::upscale_bias(
+                        filter,
+                        crate::sampler::static_bias(s.mip_lod_bias),
+                    ),
                     // As samplers::words does: the list's order stays that of what is made.
                     MaxAnisotropy: crate::sampler::raised_anisotropy(filter, s.max_anisotropy),
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
                     MinLOD: s.min_lod,
-                    MaxLOD: s.max_lod,
+                    // (Never under MinLOD: #3715; as samplers::words does.)
+                    MaxLOD: crate::sampler::static_max_lod(s.min_lod, s.max_lod),
                     ShaderRegister: n as u32,
                     RegisterSpace: SAMPLER_SPACE,
                     ShaderVisibility: visibility,

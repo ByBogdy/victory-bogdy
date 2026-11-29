@@ -2102,6 +2102,53 @@ pub(crate) fn is_staged(resource: This) -> bool {
         .is_some_and(|map| map.contains_key(&(resource as usize)))
 }
 
+/// Whether the texture's staging buffer ([`is_staged`]) holds the levels a
+/// view from level `first` on shows, for the host copy the texture has now:
+/// the same test [`staging`] keeps a staging buffer by (it was made from a
+/// level at or below that one, for that copy). False without either. For
+/// the pass over textures picked by index (`VICTORY_TABLED_LEVELS`,
+/// MTrv0/VIctory-AMD-UM 0074263a, GPL-3.0).
+pub(crate) fn staged_covers(resource: This, first: u32) -> bool {
+    // (The host side first, let go before the table is locked: the order
+    // `staging` and the sweep keep.)
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return false;
+    };
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .and_then(|map| map.get(&(resource as usize)))
+        .is_some_and(|s| staging_covers(s.first, s.serial, first, copy.base, copy.serial))
+}
+
+/// [`staged_covers`]'s test: a staging buffer read from level `staged_first`
+/// for host copy `staged_serial` serves a view from level `first` of a copy
+/// `serial` that begins at level `base`.
+fn staging_covers(
+    staged_first: u32,
+    staged_serial: u64,
+    first: u32,
+    base: u32,
+    serial: u64,
+) -> bool {
+    staged_first <= first.max(base) && staged_serial == serial
+}
+
+#[cfg(test)]
+mod staged_covers_tests {
+    #[test]
+    fn a_staging_buffer_covers_its_levels_of_its_copy_only() {
+        use super::staging_covers;
+        // Read from level 2 of copy 7: a view from level 2 or 5 is served.
+        assert!(staging_covers(2, 7, 2, 0, 7));
+        assert!(staging_covers(2, 7, 5, 0, 7));
+        // A view of larger levels (0) is not; unless the copy begins at 2.
+        assert!(!staging_covers(2, 7, 0, 0, 7));
+        assert!(staging_covers(2, 7, 0, 2, 7));
+        // Another (newer) copy: never.
+        assert!(!staging_covers(0, 7, 5, 0, 8));
+    }
+}
+
 /// The bytes of a title texture's memory, and whether all of it is mapped,
 /// if the texture has been staged for upload.
 /// (Whether it is mapped is asked only if `ask`; else it counts as mapped.)

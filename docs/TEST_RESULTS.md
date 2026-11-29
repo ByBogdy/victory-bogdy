@@ -1,5 +1,10 @@
 # Verified test record
 
+## 2026-11-29 — beta.11 source and sessions (executable `44e5ab3a…69ff`, local `8bbeb05`)
+
+- Required source validation passes; `victory-gpu` 510, `victory-hle` 191, `victory-shader` 294, `victory-formats` 39 library tests pass; launcher 31 cases; independent review: no blocking bug (follow-up applied: the anisotropic point-mip check never opens the device itself).
+- Sessions in the forest area, 0 errors each: as built (submitting thread 41.4 ms, heavier route), `textures-extra` (35.8 ms); `sky-sharp` made about 700 pipelines at once and is not a default. Details in [audit 015](reports/AUDIT_015_BETA11_SOURCE.md).
+
 ## 2026-11-29 — beta.10 source and same-place comparisons (executable `7cacec84…8e71`, local `d4c290d`)
 
 - Required source validation passes; `victory-gpu` 489 and `victory-hle` 190 library tests pass; launcher 31 cases; independent review of all ported changes: no correctness bug (one 4-byte tail write made whole after review). Three `watch` tests are intermittent only in parallel runs, on beta.9 as well; serial runs pass.

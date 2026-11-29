@@ -346,8 +346,21 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
+/// range). `VICTORY_ASK_GAP_KB=<n>` (0 to 65,536; after elaboratecl/
+/// VIctory-AMD-4K c825a488, whose default is 256 KiB: larger gaps sweep
+/// unrelated hot title pages into the reset, and the title's threads take
+/// the page faults) sets it; unset: 8 MiB, as before.
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| ask_gap_pages(std::env::var("VICTORY_ASK_GAP_KB").ok().as_deref()))
+}
+
+/// [`ahead_gap`] from the switch's text, in pages.
+fn ask_gap_pages(text: Option<&str>) -> usize {
+    text.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(AHEAD_GAP, |kb| (kb.min(64 << 10) << 10) / PAGE)
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
@@ -388,7 +401,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + ahead_gap()
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -3682,6 +3695,23 @@ pub(crate) mod test_books {
                 runs
             },
         });
+    }
+}
+
+#[cfg(test)]
+mod ask_gap_tests {
+    use super::{AHEAD_GAP, PAGE, ask_gap_pages};
+
+    /// `VICTORY_ASK_GAP_KB`: unset or unreadable, 8 MiB as before; else
+    /// the kilobytes given, at most 64 MiB.
+    #[test]
+    fn the_ask_gap_keeps_8_mib_unless_set() {
+        assert_eq!(ask_gap_pages(None), AHEAD_GAP);
+        assert_eq!(AHEAD_GAP * PAGE, 8 << 20);
+        assert_eq!(ask_gap_pages(Some("x")), AHEAD_GAP);
+        assert_eq!(ask_gap_pages(Some("256")) * PAGE, 256 << 10);
+        assert_eq!(ask_gap_pages(Some(" 0 ")), 0);
+        assert_eq!(ask_gap_pages(Some("999999")) * PAGE, 64 << 20);
     }
 }
 

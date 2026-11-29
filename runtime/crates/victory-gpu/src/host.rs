@@ -401,6 +401,41 @@ pub(crate) fn resident(
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// `VICTORY_TEXTURE_PRIORITY=1` (off by default): a block of card memory
+/// that holds title textures (`crate::pool`) is given
+/// `D3D12_RESIDENCY_PRIORITY_HIGH`, so that under the system's memory
+/// pressure it is among the last of this process's memory moved out to the
+/// PC's (the default is NORMAL for everything). A hint to the system's
+/// residency manager only: nothing is made, waited for or freed. Counted
+/// in the line said with the first one.
+pub(crate) fn texture_priority(device: &ID3D12Device, object: &impl Interface) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_PRIORITY").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static SET: [std::sync::atomic::AtomicU64; 2] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let (Ok(device), Ok(object)) = (
+        device.cast::<ID3D12Device1>(),
+        object.cast::<ID3D12Pageable>(),
+    ) else {
+        SET[1].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let objects = [Some(object)];
+    let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+    // SAFETY: one live pageable of the device's and one priority.
+    let set = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    let n = SET[usize::from(set.is_err())].fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() && n >= 1024 {
+        tracing::info!(
+            set = SET[0].load(Ordering::Relaxed),
+            failed = SET[1].load(Ordering::Relaxed),
+            "texture blocks given a high residency priority (VICTORY_TEXTURE_PRIORITY)"
+        );
+    }
+}
+
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader
 /// that reads past a view (a raw load through a typed, structured or
@@ -1141,6 +1176,7 @@ fn create() -> windows::core::Result<Host> {
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         require_direct_heaps(&device);
+        log_features(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -4406,6 +4442,29 @@ fn land() {
     }
 }
 
+/// Set once [`late_helper`] waits on [`LINE_MOVED`]: from then on it can be
+/// poked to land.
+static LATE_HELPER_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// At most this many landed flights are left to the helper; past them the
+/// submitting thread lands them itself, as before.
+const LAND_ON_HELPER_MOST: usize = 64;
+
+/// Whether [`Host::send_late`] leaves the landed lists to [`late_helper`]
+/// (poked) instead of resetting them itself ([`land`]): with the relay, while
+/// the helper is up and no more than [`LAND_ON_HELPER_MOST`] wait. The same
+/// lists are reset and given back by the same [`land`], one caller taking
+/// each (drained under the line's lock), only on another thread; the helper
+/// already lands on every poke. `VICTORY_LAND_HELPER=0`: on the submitting
+/// thread, as before. From trustno1-coder/VIctory-NVIDIA PR #1298
+/// (NexiaMoe), GPL-3.0-or-later.
+fn land_on_helper() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_HELPER").is_none_or(|v| v != "0"))
+        && relay()
+        && LATE_HELPER_UP.load(Ordering::Acquire)
+}
+
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
 /// at the next call that settles, and a title thread that polls such a
@@ -4421,6 +4480,7 @@ fn late_helper() {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
         return;
     };
+    LATE_HELPER_UP.store(true, Ordering::Release);
     loop {
         let target = {
             let mut line = line();
@@ -6692,13 +6752,15 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
-        let most = {
+        let (most, helper_lands, poked) = {
             let mut line = line();
             let Line {
                 line: items,
                 written,
                 lists: flying,
                 target,
+                poke,
+                landed,
                 ..
             } = &mut *line;
             join_ranges(
@@ -6725,10 +6787,23 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= late_most()
+            // The landed lists are left to the helper ([`land_on_helper`]),
+            // poked under the same lock, unless too many wait for it.
+            let ready = landed.len().saturating_sub(bury_lag() as usize);
+            let helper_lands = land_on_helper() && ready <= LAND_ON_HELPER_MOST;
+            let poked = helper_lands && ready > 0;
+            if poked {
+                *poke = true;
+            }
+            (*flying >= late_most(), helper_lands, poked)
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
+        if poked {
+            // (Woken whatever the branch below does; a wake-up that finds
+            // the poke taken already waits again.)
+            LINE_MOVED.notify_one();
+        }
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
         } else if sizes {
@@ -6742,8 +6817,10 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        if !helper_lands {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
@@ -11164,6 +11241,53 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
 pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
+/// The 5 s line of the card's memory as DXGI's QueryVideoMemoryInfo gives
+/// it for this process (`groups`: [`Host::video_memory_groups`]), unchanged
+/// by `VICTORY_VRAM_BUDGET_MB`. On by default; `VICTORY_VRAM_LINE=0`: not
+/// said.
+fn vram_line(groups: Option<[[u64; 4]; 2]>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_LINE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let Some(text) = groups.map(vram_text) else {
+        return;
+    };
+    tracing::info!("{text}");
+}
+
+/// [`vram_line`]'s words.
+fn vram_text([own, shared]: [[u64; 4]; 2]) -> String {
+    let mb = |b: u64| b >> 20;
+    format!(
+        "video memory (DXGI QueryVideoMemoryInfo): the card's own: budget {} MB, in use {} MB ({:.1} %); the PC's shared with the card: budget {} MB, in use {} MB",
+        mb(own[0]),
+        mb(own[1]),
+        own[1] as f64 * 100.0 / own[0].max(1) as f64,
+        mb(shared[0]),
+        mb(shared[1])
+    )
+}
+
+#[cfg(test)]
+mod vram_line_tests {
+    #[test]
+    fn the_vram_line_says_budget_and_use_in_mb() {
+        const MIB: u64 = 1 << 20;
+        let text = super::vram_text([
+            [16_000 * MIB, 12_000 * MIB, 0, 0],
+            [32_000 * MIB, 900 * MIB, 0, 0],
+        ]);
+        assert!(
+            text.contains("budget 16000 MB, in use 12000 MB (75.0 %)"),
+            "{text}"
+        );
+        assert!(text.contains("budget 32000 MB, in use 900 MB"), "{text}");
+        // No budget: no division by zero.
+        assert!(super::vram_text([[0; 4], [0; 4]]).contains("(0.0 %)"));
+    }
+}
+
 struct Meter {
     since: std::time::Instant,
     frames: u32,
@@ -11332,6 +11456,12 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            // `VICTORY_KEPT_SWEEP` (nothing unless set): every 10 s at most.
+            crate::descriptor::host::kept_line();
+            // DXGI's own numbers every 5 s (`VICTORY_VRAM_LINE=0`: not said).
+            if let Some(h) = host() {
+                vram_line(h.video_memory_groups());
+            }
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest, again] = [0, 1, 2, 3, 4, 5]
@@ -11342,15 +11472,19 @@ impl Meter {
                     "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest not uploaded yet written \
                      {oldest} frames ago), {away} waiting for their memory, {partly} uploaded in part, {again} uploaded whole and \
                      waiting to be looked at again; since the start: {} slots found uploaded already by \
-                     the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
+                     the draws that read them through tables ({} whose staging buffer did not hold their levels, \
+                     VICTORY_TABLED_LEVELS), {} writes of tables' slots (due some frames later), {} slots taken out \
                      as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
-                     {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
+                     {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there \
+                     ({} of them made due to be brought up to date, not null: VICTORY_STALE_TEXTURES), \
                      {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
                      {} made slots found unmapped and made null",
                     crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
+                    crate::draw::HEAP_TEXTURES_TABLED_SHORT.load(Ordering::Relaxed),
                     crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
                     crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[0].load(Ordering::Relaxed),
+                    crate::descriptor::host::STALE_DUE.load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
@@ -11372,6 +11506,52 @@ impl Meter {
                             "no room, new textures wait"
                         }
                     );
+                }
+                // `VICTORY_SMALL_WHEN_FULL` (#2493): only once something was
+                // counted (never with the switch off, but for `w[0]`, which
+                // is not counted then either: `make_small` is not called).
+                {
+                    let s = crate::resource::SMALL_COUNTS
+                        .each_ref()
+                        .map(|n| n.load(Ordering::Relaxed));
+                    let w = crate::resource::SMALL_WHY
+                        .each_ref()
+                        .map(|n| n.load(Ordering::Relaxed));
+                    let v = crate::resource::SMALL_NO_VIEW
+                        .each_ref()
+                        .map(|n| n.load(Ordering::Relaxed));
+                    if s[0] > 0
+                        || w.iter().any(|&n| n > 0)
+                        || crate::resource::SMALL_COUNTS_WHOLE.load(Ordering::Relaxed) > 0
+                    {
+                        tracing::info!(
+                            "textures made from their small levels for want of room (VICTORY_SMALL_WHEN_FULL), since the \
+                             start: {}, grown to their levels since {}, gone before they grew {}; waiting to grow now {}; \
+                             not made small: switch off {}, not filled by the title {}, not placed {}, an alias {}, refused \
+                             {}, no smaller level {}, the pass's count reached {}, the card past 97 % {}, no texture view {} \
+                             (none {}, of a buffer {}, unordered {}, other {}); shown from the host copy they had {}; made \
+                             whole, small whole {}",
+                            s[0],
+                            s[1],
+                            s[2],
+                            crate::resource::small_waiting(),
+                            w[0],
+                            w[1],
+                            w[2],
+                            w[3],
+                            w[5],
+                            w[6],
+                            w[7],
+                            w[8],
+                            w[9],
+                            v[0],
+                            v[1],
+                            v[2],
+                            v[3],
+                            w[4],
+                            crate::resource::SMALL_COUNTS_WHOLE.load(Ordering::Relaxed)
+                        );
+                    }
                 }
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| {
@@ -12798,6 +12978,46 @@ fn require_direct_heaps(device: &ID3D12Device) {
     tracing::error!("{text}");
     println!("{text}");
     std::process::exit(3);
+}
+
+/// Said once at the start: what the card's driver reports of the features
+/// texture streaming and memory placement could use (tiled resources,
+/// sampler feedback, resource heaps, enhanced barriers, the GPU upload
+/// heap), so that a log says what the PC can do. Asked only, nothing is
+/// chosen by it here; a query the runtime does not know is said as
+/// "unknown".
+fn log_features(device: &ID3D12Device) {
+    fn ask<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T> {
+        let mut data = T::default();
+        // SAFETY: the feature query writes the structure of the given size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(feature, (&raw mut data).cast(), size_of::<T>() as u32)
+        };
+        asked.is_ok().then_some(data)
+    }
+    let options: Option<D3D12_FEATURE_DATA_D3D12_OPTIONS> =
+        ask(device, D3D12_FEATURE_D3D12_OPTIONS);
+    let options7: Option<D3D12_FEATURE_DATA_D3D12_OPTIONS7> =
+        ask(device, D3D12_FEATURE_D3D12_OPTIONS7);
+    let options12: Option<D3D12_FEATURE_DATA_D3D12_OPTIONS12> =
+        ask(device, D3D12_FEATURE_D3D12_OPTIONS12);
+    let options16: Option<D3D12_FEATURE_DATA_D3D12_OPTIONS16> =
+        ask(device, D3D12_FEATURE_D3D12_OPTIONS16);
+    let tier = |t: Option<i32>| t.map_or("unknown".to_owned(), |t| t.to_string());
+    let yes = |b: Option<bool>| match b {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    tracing::info!(
+        "the card's features: tiled resources tier {}, sampler feedback tier {} (0: none, 90: 0.9, 100: 1.0), resource heap tier {}, \
+         enhanced barriers {}, GPU upload heap {}",
+        tier(options.map(|o| o.TiledResourcesTier.0)),
+        tier(options7.map(|o| o.SamplerFeedbackTier.0)),
+        tier(options.map(|o| o.ResourceHeapTier.0)),
+        yes(options12.map(|o| o.EnhancedBarriersSupported.as_bool())),
+        yes(options16.map(|o| o.GPUUploadHeapSupported.as_bool())),
+    );
 }
 
 fn root_with_direct_heaps(device: &ID3D12Device) -> bool {

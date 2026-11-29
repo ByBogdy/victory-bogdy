@@ -800,6 +800,10 @@ pub(crate) unsafe fn texture(
                 tracing::warn!(error = %e, "a block of texture memory is not resident");
                 return None;
             }
+            // `VICTORY_TEXTURE_PRIORITY=1`: kept on the card before others.
+            if let Some(h) = &heap {
+                crate::host::texture_priority(device, h);
+            }
             heap
         },
     )?;
