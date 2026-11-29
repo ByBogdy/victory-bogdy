@@ -1,21 +1,18 @@
-//! The F1 settings menu. F1 shows and hides it while our window has the
-//! focus; Up/Down pick a setting, Left/Right change it, Enter runs the line
-//! picked (save, save and restart, preload shaders, reset, close), Esc
-//! closes. Preloading saves, ends this run and has the launcher make every
-//! shader before the title starts again (`VICTORY_PRELOAD=1`, `victory
-//! preload`); it asks for a second Enter first. While it is
-//! shown the title sees no keyboard (`crate::SETTINGS_MENU_OPEN`, read by the
-//! input module); a pad still works.
+//! The F1 settings menu of this AMD build (GTA 6 BY BOGDY). F1 shows and
+//! hides it while our window has the focus; Up/Down pick a setting,
+//! Left/Right change it, Enter runs the line picked (save and restart, save
+//! for the next start, reset, close), Esc closes. While it is shown the title
+//! sees no keyboard (`crate::SETTINGS_MENU_OPEN`, read by the input module); a
+//! pad still works.
 //!
 //! The settings are read once at start, so a change is saved at once (as well as by the save
-//! lines) to the file
-//! `VICTORY_MENU_FILE` names (`scripts\play-foxhound.ps1` sets it to
-//! `victory-settings.txt` in the repository's folder and applies it at every
-//! start) and takes effect at the next start; "SAVE AND RESTART" starts the
-//! launcher again (`VICTORY_MENU_PLAY`, with `VICTORY_MENU_ARGS`) and ends
-//! this run. The `VICTORY_MENU_...` settings are the launcher's own choices
-//! (DLSS mode, frame generation, frame rate, console, picture size), which it
-//! turns into the layer's switches; the others are the switches themselves.
+//! lines) to the file `VICTORY_MENU_FILE` names (`scripts\PLAY_AMD.ps1` sets it to
+//! `%LOCALAPPDATA%\VIctoryBogdy\amd-settings.txt`, and applies the allowed keys of it at every
+//! start) and takes effect at the next start; "SAVE AND RESTART" closes the game as its window's
+//! close does (the title ends and keeps its saves) and has the launcher start again
+//! (`VICTORY_MENU_PLAY`, with `VICTORY_MENU_ARGS`) once this process has ended. The
+//! `VICTORY_MENU_...` settings are the launcher's own choices (picture and AMD FSR, frame
+//! generation), which it turns into its switches; the others are the switches themselves.
 //!
 //! In every build, as the stats panel is. Drawn as
 //! that panel is: white text on a black box, copied onto the swap chain's
@@ -41,26 +38,28 @@ const COLUMNS: u32 = 60;
 /// Lines of the box: a title, a help line, a blank, the settings shown, a
 /// blank, what the line picked does (`ABOUT`, else blank), a note and the
 /// repository's link.
-const ROWS: usize = 20;
+const ROWS: usize = ITEMS.len() + ACTIONS.len();
 const LINES: u32 = ROWS as u32 + 9;
-/// The action that preloads shaders, and what is said of it while it is picked.
-const PRELOAD: usize = 2;
-const ABOUT_PRELOAD: [&str; 3] = [
-    "MAKES EVERY SHADER AHEAD, THEN STARTS THE GAME AGAIN.",
-    "TAKES A WHILE: MAYBE A LONG TIME, DEPENDING ON HARDWARE.",
-    "A LATER UPDATE OF THIS BUILD MAY NEED A NEW PRELOAD.",
+/// The picture setting, and what is said of it while it is picked.
+const PICTURE: &str = "VICTORY_MENU_PICTURE";
+const ABOUT_PICTURE: [&str; 3] = [
+    "SERIES S + AMD FSR: FASTEST. SERIES X: 2560X1440 BY THE",
+    "GAME ITSELF, ITS SCENE AT 1080P (SHARPER) OR AT 1440P",
+    "(SHARPEST, MOST GPU). APPLIES AT THE NEXT START.",
 ];
-/// The setting that turns MFG Unlocker on, and what is said of it while it is picked.
-const MFG: &str = "VICTORY_MFG_UNLOCKER";
-const ABOUT_MFG: [&str; 3] = [
-    "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS.",
-    "ON: DOWNLOADED FROM ITS GITHUB AT THE NEXT START, THEN RUN.",
-    "NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.",
+/// The restart action, and what is said of it while it is picked.
+const RESTART: usize = 0;
+const ABOUT_RESTART: [&str; 3] = [
+    "SAVES THESE SETTINGS, CLOSES THE GAME AS ITS WINDOW DOES,",
+    "THEN THE LAUNCHER STARTS IT AGAIN. PROGRESS AFTER THE",
+    "LAST SAVE OF THE GAME IS LOST: SAVE IN THE GAME FIRST.",
 ];
 /// The note after the first Enter on it: the second one does it.
-const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
+const CONFIRM_RESTART: &str = "ENTER AGAIN: SAVE SETTINGS, CLOSE AND RESTART THE GAME";
+/// The note when a restart is asked again: the first one is under way.
+const RESTART_ASKED: &str = "RESTART ALREADY ASKED: THE GAME IS CLOSING";
 /// The last line of the box: where this build comes from.
-const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
+const REPO: &str = "GITHUB.COM/BYBOGDY/VICTORY-BOGDY";
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
@@ -73,54 +72,29 @@ struct Item {
     live: bool,
 }
 
-const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
-const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 
-/// The first value of each is what the launcher starts with.
+/// The first value of each is what the launcher starts with. Only what this AMD build and its
+/// launcher (`scripts\PLAY_AMD.ps1`, which takes these keys and values alone) do.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
     // The launcher's own choices.
-    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
-    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
-    // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
-    // Someone else's mod (apps\victory\src\play.rs): downloaded at the next start, then loaded.
-    Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
+    Item { var: PICTURE, label: "PICTURE", values: &[("series-s-fsr", "SERIES S + AMD FSR"), ("series-s", "SERIES S (NO PC FSR)"), ("1080p-to-1440p", "SERIES X 1080P TO 1440P"), ("native-1440p", "SERIES X NATIVE 1440P"), ("series-x", "SERIES X (GAME DEFAULT)")], live: false },
+    Item { var: "VICTORY_MENU_FSR_QUALITY", label: "AMD FSR (SERIES S)", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE")], live: false },
+    // AMD FSR 3 frame generation (Series S picture only); generated frames are not real FPS.
+    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GEN (SERIES S + FSR)", values: &[("0", "OFF"), ("2", "2X")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
-    Item { var: "VICTORY_MENU_RES", label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
-    // The layer's switches.
-    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
-    Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
-    Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
-    // On unless "0": a file saved by an earlier version holds an empty value (its OFF) or "1",
-    // and both start it on, so nobody keeps it off from before by accident (2026-11-27).
-    Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
-    Item { var: "VICTORY_LEAVE_OUT", label: "HEAT HAZE AND DECAL DEFRAG", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
-    Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
-    Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
-    Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
-    Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
-    Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
-    Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_DISCORD_PRESENCE", label: "DISCORD RICH PRESENCE", values: &[("", "ON"), ("0", "OFF")], live: false },
 ];
 /// The lines after the settings.
-const ACTIONS: [&str; 5] = [
+const ACTIONS: [&str; 4] = [
     "SAVE AND RESTART NOW",
     "SAVE FOR NEXT START",
-    "PRELOAD SHADERS (RESTARTS THE GAME)",
-    "RESET ALL TO PLAY DEFAULTS",
+    "RESET ALL TO RECOMMENDED",
     "CLOSE",
 ];
 
@@ -216,8 +190,43 @@ fn new_console(command_line: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `text` as one PowerShell single-quoted string: each character PowerShell reads as a single
+/// quote (the plain one and the four typographic ones) is doubled, and so stands for itself.
+fn single_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// The new console's PowerShell line: waits until process `pid` (this one) is gone, then runs
+/// `play` with `args` (both written by the launcher; `play` is quoted here). A launcher that
+/// fails keeps its window until Enter.
+fn restart_command(play: &str, args: &str, pid: u32) -> String {
+    format!(
+        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep 1; & {} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
+        single_quoted(play)
+    )
+}
+
+/// The new console's command line: `shell` running `command`. The AMD launcher names its
+/// PowerShell 7 (`VICTORY_MENU_SHELL`): Windows PowerShell 5.1, the fallback, drops empty
+/// arguments to programs and splits a quoted folder that ends in `\`.
+fn console_line(shell: &str, command: &str) -> String {
+    format!(
+        "\"{shell}\" -NoProfile -ExecutionPolicy Bypass -Command \"{}\"",
+        command.replace('"', "\\\"")
+    )
+}
+
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
-/// it ready (the launcher asks for that whenever Streamline is there).
+/// it ready (AMD FSR frame generation: the launcher's Series S + AMD FSR picture).
 fn live(item: &Item) -> bool {
     item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
 }
@@ -479,7 +488,7 @@ impl Menu {
             .saturating_sub(ROWS / 2)
             .min(total.saturating_sub(ROWS));
         let mut out = vec![
-            "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
+            "GTA 6 BY BOGDY - AMD SETTINGS     F1 OR ESC CLOSES".to_owned(),
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
             String::new(),
         ];
@@ -505,10 +514,10 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        let about = if self.at == ITEMS.len() + PRELOAD {
-            ABOUT_PRELOAD
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
-            ABOUT_MFG
+        let about = if self.at == ITEMS.len() + RESTART {
+            ABOUT_RESTART
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == PICTURE) {
+            ABOUT_PICTURE
         } else {
             [""; 3]
         };
@@ -614,45 +623,55 @@ impl Menu {
         }
     }
 
-    /// Starts the launcher again in a new console, a few seconds on, and ends this run.
-    /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
-    fn restart(&mut self, preload: bool) {
+    /// Starts the launcher again in a new console once this process has ended, and closes the
+    /// game as its window's close button does: the title is suspended (it has its second to
+    /// save, as on the console), the pipeline cache is kept, then the process ends. (The NVIDIA
+    /// menu this replaces ended the process at once, skipping both.)
+    fn restart(&mut self) {
+        // Once a run: each waiting console would start a game of its own when this one ends.
+        // (Only the present thread runs the menu.)
+        static ASKED: AtomicBool = AtomicBool::new(false);
+        if ASKED.load(Ordering::Relaxed) {
+            self.note = RESTART_ASKED.to_owned();
+            return;
+        }
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;
         };
-        let play = play.to_string_lossy().replace('\'', "''");
-        let args = get("VICTORY_MENU_ARGS");
-        // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
-        // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
-        // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
-        // its window until Enter.
-        let command = format!(
-            "Start-Sleep 3; {}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
-            if preload {
-                "$env:VICTORY_PRELOAD='1'; "
-            } else {
-                ""
-            }
+        // The title's own window: only its close suspends the title (which saves) first.
+        let Some(window) = super::hooked_title_window() else {
+            self.note = "SAVED. CLOSE THE GAME AND START IT AGAIN".to_owned();
+            return;
+        };
+        let shell = std::env::var("VICTORY_MENU_SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "powershell.exe".to_owned());
+        let command = restart_command(
+            &play.to_string_lossy(),
+            &get("VICTORY_MENU_ARGS"),
+            std::process::id(),
         );
-        match new_console(&format!(
-            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"",
-            command.replace('"', "\\\"")
-        )) {
+        ASKED.store(true, Ordering::Relaxed);
+        match new_console(&console_line(&shell, &command)) {
             Ok(()) => {
-                tracing::info!(command, preload, "settings menu: restarting");
-                // Ended at once: std::process::exit runs the DLLs' unloading, which with
-                // Streamline loaded did not come back (a windowless leftover process).
-                // SAFETY: this process, with nothing of its own left to save.
-                unsafe {
-                    use windows_sys::Win32::System::Threading::{
-                        GetCurrentProcess, TerminateProcess,
-                    };
-                    TerminateProcess(GetCurrentProcess(), 0);
+                tracing::info!(command, "settings menu: restarting");
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    PostMessageW, SC_CLOSE, WM_SYSCOMMAND,
+                };
+                // SAFETY: the title's window, of this process; the message its close button sends.
+                let posted = unsafe { PostMessageW(window.0, WM_SYSCOMMAND, SC_CLOSE as usize, 0) };
+                self.note = if posted != 0 {
+                    "SAVED. CLOSING THE GAME, THEN IT STARTS AGAIN"
+                } else {
+                    // The new console still waits for this process: closing the game starts it.
+                    "SAVED. CLOSE THE GAME: IT THEN STARTS AGAIN"
                 }
-                std::process::exit(0);
+                .to_owned();
             }
             Err(e) => {
+                ASKED.store(false, Ordering::Relaxed);
                 tracing::warn!(error = %e, "settings menu: restart failed");
                 self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
             }
@@ -696,19 +715,19 @@ impl Menu {
             );
         }
         tracing::info!(seconds, mark = %mark.display(), "first start of this victory.exe: warmed up; the game starts again");
-        self.restart(false);
+        self.restart();
     }
 
-    /// Removes the settings file: the launcher's own settings at the next start.
+    /// Removes the settings file: the launcher's own (recommended) settings at the next start.
     fn reset(&mut self) {
         if let Some(path) = settings_file() {
             let _ = std::fs::remove_file(path);
         }
-        self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
+        self.note = "RESET. RECOMMENDED SETTINGS AT THE NEXT START".to_owned();
     }
 
     /// Changes a setting and saves it at once: many players changed settings and closed the
-    /// menu without the save lines, and lost them. The save lines stay (and restart, preload).
+    /// menu without the save lines, and lost them. The save lines stay (and restart).
     fn change_and_save(&mut self, i: usize, step: isize) {
         self.change(i, step);
         if self.save() && live(&ITEMS[i]) {
@@ -735,8 +754,8 @@ impl Menu {
             if !open {
                 continue;
             }
-            // Only an Enter right after the first one starts a preload.
-            let confirmed = self.note == CONFIRM_PRELOAD;
+            // Only an Enter right after the first one closes and restarts the game.
+            let confirmed = self.note == CONFIRM_RESTART;
             if confirmed {
                 self.note.clear();
             }
@@ -747,21 +766,16 @@ impl Menu {
                 VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN => match self.at - ITEMS.len() {
-                    0 => {
+                    RESTART if !confirmed => self.note = CONFIRM_RESTART.to_owned(),
+                    RESTART => {
                         if self.save() {
-                            self.restart(false);
+                            self.restart();
                         }
                     }
                     1 => {
                         self.save();
                     }
-                    PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
-                    PRELOAD => {
-                        if self.save() {
-                            self.restart(true);
-                        }
-                    }
-                    3 => self.reset(),
+                    2 => self.reset(),
                     _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
                 },
                 _ => {}
@@ -913,14 +927,14 @@ mod tests {
             failed: false,
         };
         menu.started = menu.values.clone();
-        let dlss = ITEMS
+        let quality = ITEMS
             .iter()
-            .position(|i| i.var == "VICTORY_MENU_DLSS")
+            .position(|i| i.var == "VICTORY_MENU_FSR_QUALITY")
             .expect("in the menu");
-        menu.change_and_save(dlss, 1);
+        menu.change_and_save(quality, 1);
         let text = std::fs::read_to_string(home.join("victory-settings.txt"))
             .expect("saved without a save line");
-        assert!(text.contains("VICTORY_MENU_DLSS=quality"), "{text}");
+        assert!(text.contains("VICTORY_MENU_FSR_QUALITY=quality"), "{text}");
         assert_eq!(menu.note, "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME");
         // Every note fits the box and has its letters.
         for note in [
@@ -928,6 +942,14 @@ mod tests {
             "SAVED. ON NOW",
             "SAVED. APPLIES AT THE NEXT START",
             "NO FOLDER FOR THE SETTINGS FILE",
+            "SAVED. START THE LAUNCHER AGAIN YOURSELF",
+            "SAVED. CLOSE THE GAME AND START IT AGAIN",
+            "SAVED. CLOSING THE GAME, THEN IT STARTS AGAIN",
+            "SAVED. CLOSE THE GAME: IT THEN STARTS AGAIN",
+            "SAVED, BUT THE RESTART FAILED",
+            RESTART_ASKED,
+            "RESET. RECOMMENDED SETTINGS AT THE NEXT START",
+            CONFIRM_RESTART,
         ] {
             assert!(note.len() <= COLUMNS as usize, "{note}");
             assert!(note.bytes().all(|c| glyph(c) != glyph(b'#')), "{note}");
@@ -990,21 +1012,19 @@ mod tests {
                     lines[n - 2]
                 );
                 assert_eq!(lines[n - 1], REPO);
-                // What a preload costs, and what MFG Unlocker is, is said while it is picked, and only then.
+                // What a restart does, and what each picture is, is said while it is picked, and only then.
                 let about = &lines[n - 5..n - 2];
-                if at == ITEMS.len() + PRELOAD {
-                    assert_eq!(about, ABOUT_PRELOAD);
-                } else if at < ITEMS.len() && ITEMS[at].var == MFG {
-                    assert_eq!(about, ABOUT_MFG);
+                if at == ITEMS.len() + RESTART {
+                    assert_eq!(about, ABOUT_RESTART);
+                } else if at < ITEMS.len() && ITEMS[at].var == PICTURE {
+                    assert_eq!(about, ABOUT_PICTURE);
                 } else {
                     assert!(about.iter().all(String::is_empty), "{about:?}");
                 }
             }
         }
-        assert_eq!(ACTIONS[PRELOAD], "PRELOAD SHADERS (RESTARTS THE GAME)");
-        assert!(CONFIRM_PRELOAD.len() <= COLUMNS as usize);
-        assert!(ABOUT_MFG.iter().all(|l| l.len() <= COLUMNS as usize));
-        assert_eq!(ITEMS.iter().filter(|i| i.var == MFG).count(), 1);
+        assert_eq!(ACTIONS[RESTART], "SAVE AND RESTART NOW");
+        assert_eq!(ITEMS.iter().filter(|i| i.var == PICTURE).count(), 1);
     }
 
     #[test]
@@ -1027,5 +1047,53 @@ mod tests {
         assert_eq!(menu.values[0], ITEMS[0].values[0].0);
         menu.change(0, -1);
         assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+    }
+
+    #[test]
+    fn the_restart_waits_for_this_process_and_quotes_the_launcher() {
+        let line = restart_command(r"C:\Program Files\It's\pwsh.exe", "-File 'x.ps1'", 4242);
+        // The wait comes first: the launcher never starts while this game still runs.
+        assert!(
+            line.starts_with("Wait-Process -Id 4242 -ErrorAction SilentlyContinue; "),
+            "{line}"
+        );
+        assert!(
+            line.contains(r"& 'C:\Program Files\It''s\pwsh.exe' -File 'x.ps1';"),
+            "{line}"
+        );
+        assert!(!line.contains('"'), "{line}");
+        // The typographic single quotes end a PowerShell string too: doubled as well.
+        assert_eq!(
+            single_quoted("O\u{2019}Brien's"),
+            "'O\u{2019}\u{2019}Brien''s'"
+        );
+        // The AMD launcher's PowerShell 7, quoted, runs the line (no double quote is in it).
+        assert_eq!(
+            console_line(r"C:\Program Files\PowerShell\7\pwsh.exe", "a; b"),
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -Command "a; b""#
+        );
+    }
+
+    /// The launcher (`scripts\PLAY_AMD.ps1`) takes only the keys and values it allows from the
+    /// file the menu saves: every one the menu can write must be among them.
+    #[test]
+    fn every_value_the_menu_saves_is_one_the_launcher_takes() {
+        let launcher =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/PLAY_AMD.ps1");
+        let text = std::fs::read_to_string(&launcher).expect("the AMD launcher is in the tree");
+        for item in ITEMS {
+            let at = text
+                .find(&format!("{} = @(", item.var))
+                .unwrap_or_else(|| panic!("{} is not allowed by the launcher", item.var));
+            let rest = &text[at..];
+            let allowed = &rest[..rest.find(')').expect("a closed list")];
+            for (value, _) in item.values {
+                assert!(
+                    allowed.contains(&format!("'{value}'")),
+                    "{}={value} is not allowed: {allowed}",
+                    item.var
+                );
+            }
+        }
     }
 }

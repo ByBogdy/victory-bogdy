@@ -53,6 +53,11 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    /// Whether `pending` holds a range: set under its lock wherever it
+    /// changes, read without it where an empty `pending` changes nothing
+    /// (thousands of refreshes a frame asked it under the lock; heayr
+    /// victory_patch 611101b60).
+    has_pending: std::sync::atomic::AtomicBool,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -856,14 +861,18 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         if from >= to {
             continue;
         }
-        let busy: Vec<(usize, usize)> = shadow
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, b)| a < to && b > from)
-            .collect();
+        let busy: Vec<(usize, usize)> = if shadow.has_pending.load(Ordering::Acquire) {
+            shadow
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, b)| a < to && b > from)
+                .collect()
+        } else {
+            Vec::new()
+        };
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -1905,7 +1914,16 @@ fn wide(jobs: Vec<Job>) {
     // meanwhile looks at the queue before it sleeps again, and this thread
     // takes what nobody took.
     let wake = (jobs.len() - 1).min(wide_threads());
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    // The jobs left, counted without a lock (each job took the mutex to
+    // count itself done, and the waiting below spun on it); the mutex and
+    // condition variable only for the last one to wake this thread
+    // (heayr/victory_patch cd8a1f636, its wide() part). A job's work is seen
+    // by this thread through the count's release/acquire chain.
+    let left = Arc::new((
+        std::sync::atomic::AtomicUsize::new(jobs.len()),
+        Mutex::new(false),
+        std::sync::Condvar::new(),
+    ));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
@@ -1913,10 +1931,9 @@ fn wide(jobs: Vec<Job>) {
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if left.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    *left.1.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    left.2.notify_all();
                 }
             }));
         }
@@ -1940,10 +1957,12 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    spin(|| left.0.load(Ordering::Acquire) == 0);
+    if left.0.load(Ordering::Acquire) > 0 {
+        let mut done = left.1.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done && left.0.load(Ordering::Acquire) > 0 {
+            done = left.2.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -2861,7 +2880,8 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
         }
         return merged.len();
     }
-    let mut runs = dword_runs(at, title, merged, 0);
+    // The same runs as dword_runs(.., 0), compared 32 bytes at a time (VIctory-NVIDIA 260e446).
+    let mut runs = word_runs(at, title, merged);
     if runs.len() > 64 {
         runs = dword_runs(at, title, merged, 32);
         PUT[3].fetch_add(1, Ordering::Relaxed);
@@ -3165,6 +3185,12 @@ mod merge_tests {
             assert_eq!(
                 word_runs(0x1000, &now, &was),
                 dword_runs(0x1000, &now, &was, 0),
+                "round {round}"
+            );
+            // Off a dword, or of another length: the plain way, the same runs.
+            assert_eq!(
+                word_runs(0x1002, &now, &was),
+                dword_runs(0x1002, &now, &was, 0),
                 "round {round}"
             );
         }
@@ -3765,6 +3791,7 @@ impl Shadow {
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            has_pending: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -3881,6 +3908,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.has_pending.store(true, Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -3905,6 +3933,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts
             .iter()
             .map(|&(from, to)| to.saturating_sub(from))
@@ -4237,6 +4266,8 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.has_pending
+            .store(!pending.is_empty(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -4294,21 +4325,24 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        self.has_pending.load(Ordering::Acquire)
+            && !self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
     }
 
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|&(a, e)| a < to && e > from)
+        self.has_pending.load(Ordering::Acquire)
+            && self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|&(a, e)| a < to && e > from)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -4326,6 +4360,9 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
+            return false;
+        }
+        if !self.has_pending.load(Ordering::Acquire) {
             return false;
         }
         let busy: Vec<(usize, usize)> = self
@@ -4376,6 +4413,9 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
+            return false;
+        }
+        if !self.has_pending.load(Ordering::Acquire) {
             return false;
         }
         let busy: Vec<(usize, usize)> = self
@@ -4595,14 +4635,17 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        let mut busy: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect()
+        } else {
+            Vec::new()
+        };
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -4639,12 +4682,13 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|&(a, e)| a < to && e > from)
+        if self.has_pending.load(Ordering::Acquire)
+            && self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|&(a, e)| a < to && e > from)
         {
             return false;
         }
@@ -4997,7 +5041,9 @@ impl Shadow {
                 let runs = if whole {
                     vec![(0, n)]
                 } else {
-                    dword_runs(at, held, title, 0)
+                    // As dword_runs(.., 0), 32 bytes at a time (VIctory-NVIDIA a296b05): the
+                    // refreshes compare megabytes a frame on the submitting thread.
+                    word_runs(at, held, title)
                 };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
@@ -5639,6 +5685,38 @@ mod land_tests {
         Some(shadow)
     }
 
+    /// `has_pending` says what `pending` holds after every change: set by a
+    /// declared shader write, cleared when its copy back is done, and the
+    /// readers that skip the lock on it answer as they do with it.
+    #[test]
+    fn has_pending_follows_what_pending_holds() {
+        const LEN: usize = 1 << 16;
+        let title = memory(LEN, false);
+        assert_ne!(title, 0);
+        let Some(shadow) = copy_of(title, LEN) else {
+            return; // no host GPU
+        };
+        let holds = |s: &Shadow| !s.pending.lock().unwrap().is_empty();
+        assert!(!shadow.has_pending.load(Ordering::Acquire) && !holds(&shadow));
+        assert!(!shadow.writes_pending() && !shadow.writes_pending_in(title, title + LEN));
+        shadow.writing(title + 4096, 4096);
+        shadow.writing(title + 4096, 4096); // declared again: no change
+        shadow.writing(title + 32768, 512);
+        assert!(shadow.has_pending.load(Ordering::Acquire) && holds(&shadow));
+        assert!(shadow.writes_pending());
+        assert!(shadow.writes_pending_in(title + 4100, title + 4200));
+        assert!(!shadow.writes_pending_in(title, title + 4096));
+        shadow.copy_back_done(&[(title + 4096, title + 8192)]);
+        assert!(
+            shadow.has_pending.load(Ordering::Acquire) && holds(&shadow),
+            "one range left"
+        );
+        assert!(!shadow.writes_pending_in(title + 4100, title + 4200));
+        shadow.copy_back_done(&[(title + 32768, title + 33280)]);
+        assert!(!shadow.has_pending.load(Ordering::Acquire) && !holds(&shadow));
+        assert!(!shadow.writes_pending() && !shadow.writes_pending_in(title, title + LEN));
+    }
+
     /// Memory that stays (`crate::watch` knows its addresses): private, or a
     /// view noted as the runtime notes the title's.
     fn memory(len: usize, view: bool) -> usize {
@@ -5762,6 +5840,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.has_pending.store(true, Ordering::Release);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };

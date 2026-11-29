@@ -1,5 +1,12 @@
 # Changelog
 
+## Beta.8 AMD — 2026-11-29 (source candidate)
+
+- Move, not null, the raw twins of misaligned buffer views made in list-view slots (adapted from crossducking/RAZDA4A-XEN 75333d7); native regression fails before and passes after.
+- Gray stand-in alpha 0x7F so alpha-tested leaves discard while their texture comes (elaboratecl 94a1aedfcf).
+- Refresh and put-back compares 32 bytes at a time (VIctory-NVIDIA a296b0560c, 260e446162); pending-write lock skipped when nothing is pending (heayr 611101b60); atomic job count in wide() (heayr cd8a1f636).
+- Official Series X 1440p launcher option and PLAY_AMD_1440P.cmd.
+- New AMD F1 settings menu with saved settings the launcher applies; orderly save and restart.
 ## Beta.7 AMD — 2026-11-28 (released as v0.2.0-beta.7, source 4cc8ccb)
 
 - Record beta.7 gameplay, a 1080p→1440p Series X quality experiment and the forest flicker diagnosis in audit 011; add beta.7 release notes.

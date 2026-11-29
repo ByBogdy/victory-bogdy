@@ -11,10 +11,48 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     [ValidateRange(50,97)][Nullable[int]]$TextureRoomPercent,
     [ValidateRange(0,8192)][Nullable[int]]$TextureTargetReserveMB,
     [ValidateSet('profile','direct')][string]$RecordingMode='profile',
-    [switch]$AllowTearing, [switch]$NoConsole, [switch]$NoDiscordPresence)
+    [switch]$AllowTearing, [switch]$NoConsole, [switch]$NoDiscordPresence,
+    # Series X picture: the title's own 2560x1440 output, its scene drawn at 1920x1080 or at 1440p.
+    [ValidateSet('default','1080p-to-1440p','native-1440p')][string]$Picture='default',
+    # The F1 menu's saved choices (applied over this launcher's own unless -IgnoreSavedSettings).
+    [string]$SettingsFile, [switch]$IgnoreSavedSettings)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$launchParameters = @{} + $PSBoundParameters
+if (!$SettingsFile) { $SettingsFile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy/amd-settings.txt' }
+# Only these keys and values are taken from the menu's file; anything else in it is ignored.
+$menuAllowed = [ordered]@{
+    VICTORY_MENU_PICTURE = @('series-s-fsr','series-s','1080p-to-1440p','native-1440p','series-x')
+    VICTORY_MENU_FSR_QUALITY = @('quality','balanced','performance')
+    VICTORY_MENU_FRAMEGEN = @('0','2')
+    VICTORY_FPS_LINE = @('0','1'); VICTORY_PANEL = @('0','1')
+    VICTORY_FULLSCREEN = @('','1'); VICTORY_MOUSE_CAPTURE = @('','1'); VICTORY_IME_ENGLISH = @('','1')
+    VICTORY_DISCORD_PRESENCE = @('','0')
+}
+$menuSaved = [ordered]@{}
+if (!$IgnoreSavedSettings -and (Test-Path -LiteralPath $SettingsFile -PathType Leaf)) {
+    foreach ($line in Get-Content -LiteralPath $SettingsFile -TotalCount 200) {
+        # Case-sensitive: the menu writes these exactly; the runtime takes its values in lower case.
+        if ($line -cmatch '^\s*(VICTORY_[A-Z0-9_]+)\s*=\s*(.*?)\s*$' -and $menuAllowed.Contains($matches[1]) -and $matches[2] -cin $menuAllowed[$matches[1]]) {
+            $menuSaved[$matches[1]] = $matches[2]
+        }
+    }
+}
+switch ($menuSaved['VICTORY_MENU_PICTURE']) {
+    'series-s-fsr' { $Console = 'series-s'; $Picture = 'default'; $FsrUpscale = $false; $FsrFrameGeneration = $true; $FrameGenerationStartOff = ($menuSaved['VICTORY_MENU_FRAMEGEN'] -ne '2') }
+    'series-s' { $Console = 'series-s'; $Picture = 'default'; $FsrUpscale = $false; $FsrFrameGeneration = $false; $FrameGenerationStartOff = $false }
+    { $_ -in '1080p-to-1440p','native-1440p' } { $Console = 'series-x'; $Picture = $_; $FsrUpscale = $false; $FsrFrameGeneration = $false; $FrameGenerationStartOff = $false }
+    'series-x' { $Console = 'series-x'; $Picture = 'default'; $FsrUpscale = $false; $FsrFrameGeneration = $false; $FrameGenerationStartOff = $false }
+}
+# Frame generation alone (the picture unchanged): on or off at the start where it can run.
+if ($menuSaved.Contains('VICTORY_MENU_FRAMEGEN') -and $FsrFrameGeneration) { $FrameGenerationStartOff = $menuSaved['VICTORY_MENU_FRAMEGEN'] -ne '2' }
+if ($menuSaved.Contains('VICTORY_MENU_FSR_QUALITY')) { $FsrQuality = $menuSaved['VICTORY_MENU_FSR_QUALITY'] }
+if ($menuSaved.Count) { Write-Host ('F1 menu settings applied: ' + (@($menuSaved.Keys | ForEach-Object { $_ + '=' + $menuSaved[$_] }) -join ', ') + '. Use -IgnoreSavedSettings to start without them.') }
 if ($FrameGenerationStartOff -and !$FsrFrameGeneration) { throw 'FrameGenerationStartOff requires FsrFrameGeneration.' }
+if ($Picture -ne 'default') {
+    if ($Console -ne 'series-x') { throw 'A 1440p picture needs -Console series-x.' }
+    if ($FsrUpscale -or $FsrFrameGeneration) { throw 'A 1440p picture uses the title''s own temporal upscaling; leave the PC FSR switches off.' }
+}
 
 function Invoke-DirectRuntime([string]$Program,[string[]]$RuntimeArguments,[string]$StderrLog) {
     $start=[Diagnostics.ProcessStartInfo]::new($Program)
@@ -73,7 +111,15 @@ if ($FsrUpscale -or $FsrFrameGeneration) {
     $required = @('amd_fidelityfx_upscaler_dx12.dll')
     if ($FsrFrameGeneration) { $required += @('amd_fidelityfx_loader_dx12.dll','amd_fidelityfx_framegeneration_dx12.dll') }
     foreach ($name in $required) {
-        if (!(Test-Path -LiteralPath (Join-Path $FidelityFxDirectory $name) -PathType Leaf)) { throw 'AMD PC SDK is missing. Run scripts/INSTALL_AMD_FSR.ps1 or pass -FidelityFxDirectory.' }
+        if (!(Test-Path -LiteralPath (Join-Path $FidelityFxDirectory $name) -PathType Leaf)) {
+            # Asked by the F1 menu alone (not by this start's own switches): start without PC FSR.
+            if ($menuSaved['VICTORY_MENU_PICTURE'] -eq 'series-s-fsr' -and !$launchParameters.ContainsKey('FsrUpscale') -and !$launchParameters.ContainsKey('FsrFrameGeneration')) {
+                Write-Warning 'The F1 menu asked for AMD FSR, but the AMD PC SDK is missing (scripts/INSTALL_AMD_FSR.ps1). Starting Series S without PC FSR.'
+                $FsrUpscale = $false; $FsrFrameGeneration = $false; $FrameGenerationStartOff = $false
+                break
+            }
+            throw 'AMD PC SDK is missing. Run scripts/INSTALL_AMD_FSR.ps1 or pass -FidelityFxDirectory.'
+        }
     }
 }
 $privateRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy'
@@ -95,7 +141,43 @@ try {
     if ($previous.ContainsKey('VICTORY_BCPACK_TABLES')) { $env:VICTORY_BCPACK_TABLES = $previous['VICTORY_BCPACK_TABLES'] }
     # The player's own Discord opt-out (process variable) is kept; -NoDiscordPresence is the switch.
     $presenceOff = $NoDiscordPresence -or ($previous.ContainsKey('VICTORY_DISCORD_PRESENCE') -and $previous['VICTORY_DISCORD_PRESENCE'] -eq '0')
+    # The menu's saved choice decides over both (a restart from the menu inherits the old run's variables).
+    if ($menuSaved.Contains('VICTORY_DISCORD_PRESENCE')) { $presenceOff = $menuSaved['VICTORY_DISCORD_PRESENCE'] -eq '0' }
     if ($presenceOff) { $env:VICTORY_DISCORD_PRESENCE = '0' }
+    switch ($Picture) {
+        '1080p-to-1440p' { $env:VICTORY_RENDER_1080P = '1' }
+        'native-1440p' { $env:VICTORY_NATIVE_1440P = '1' }
+    }
+    # The F1 menu: where it saves, what it shows as this start's choices, the saved display
+    # switches, and how it starts this launcher again with the same arguments.
+    $env:VICTORY_MENU_FILE = $SettingsFile
+    $env:VICTORY_MENU_PICTURE = $(if ($Picture -ne 'default') { $Picture } elseif ($Console -eq 'series-x') { 'series-x' } elseif ($FsrUpscale -or $FsrFrameGeneration) { 'series-s-fsr' } else { 'series-s' })
+    $env:VICTORY_MENU_FSR_QUALITY = $FsrQuality
+    $env:VICTORY_MENU_FRAMEGEN = $(if ($FsrFrameGeneration -and !$FrameGenerationStartOff) { '2' } else { '0' })
+    # Shown as they are: the FPS line is on and the stats panel off unless saved otherwise.
+    $env:VICTORY_FPS_LINE = $(if ($menuSaved.Contains('VICTORY_FPS_LINE')) { $menuSaved['VICTORY_FPS_LINE'] } else { '1' })
+    $env:VICTORY_PANEL = $(if ($menuSaved.Contains('VICTORY_PANEL')) { $menuSaved['VICTORY_PANEL'] } else { '0' })
+    foreach ($key in 'VICTORY_FULLSCREEN','VICTORY_MOUSE_CAPTURE','VICTORY_IME_ENGLISH') {
+        if ($menuSaved.Contains($key) -and $menuSaved[$key] -ne '') { [Environment]::SetEnvironmentVariable($key,$menuSaved[$key],'Process') }
+    }
+    # PowerShell 7 both waits in the menu's new console (VICTORY_MENU_SHELL) and runs this launcher:
+    # Windows PowerShell 5.1 drops empty arguments and splits a quoted folder ending in '\'.
+    $shell = @(Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+    $env:VICTORY_MENU_PLAY = $(if ($shell.Count) { $shell[0] } else { (Get-Process -Id $PID).Path })
+    $env:VICTORY_MENU_SHELL = $env:VICTORY_MENU_PLAY
+    # Every character PowerShell reads as a single quote is doubled inside one.
+    $quote = { param($v) "'" + (([string]$v) -replace "(['\u2018\u2019\u201A\u201B])",'$1$1') + "'" }
+    $relaunch = @('-NoProfile','-ExecutionPolicy','RemoteSigned','-File',(& $quote $PSCommandPath))
+    # The same start again, with the folder and runtime this one found; not the one-start-only switches.
+    $launchParameters['GameDirectory'] = $folder.FullName
+    $launchParameters['Executable'] = $Executable
+    foreach ($name in $launchParameters.Keys) {
+        if ($name -in 'IgnoreSavedSettings','InspectOnly') { continue }
+        $value = $launchParameters[$name]
+        if ($value -is [System.Management.Automation.SwitchParameter]) { if ($value.IsPresent) { $relaunch += "-$name" } }
+        elseif ($null -ne $value -and [string]$value -ne '') { $relaunch += @("-$name",(& $quote $value)) }
+    }
+    $env:VICTORY_MENU_ARGS = $relaunch -join ' '
     # One-variable experiment: translation settings, PSOs and frame generation are unchanged.
     if ($TextureNoWait) { $env:VICTORY_TEXTURE_NO_WAIT = '1' }
     $capture = [ordered]@{
@@ -116,10 +198,18 @@ try {
         TextureTargetReserveMB=$TextureTargetReserveMB
         RecordingMode=$RecordingMode;AllowTearingRequested=[bool]$AllowTearing
         DiscordPresence=$(if ($presenceOff) { 'off (player opt-out)' } else { 'optional; Discord settings apply' })
+        Picture=$Picture
+        MenuSettingsApplied=@($menuSaved.Keys)
         OutputMode=$(if($NoConsole){'direct-files'}else{'console-tee'})
         RuntimeStderrLog=$log
         RuntimeStdoutLog=$(if($NoConsole){$log+'.stdout.log'}else{$log})
-        LauncherOverrides=$(if ($TextureNoWait) { @{VICTORY_TEXTURE_NO_WAIT='1'} } else { @{} })
+        LauncherOverrides=$(
+            $o = @{}
+            if ($TextureNoWait) { $o['VICTORY_TEXTURE_NO_WAIT'] = '1' }
+            if ($Picture -eq '1080p-to-1440p') { $o['VICTORY_RENDER_1080P'] = '1' }
+            if ($Picture -eq 'native-1440p') { $o['VICTORY_NATIVE_1440P'] = '1' }
+            $o
+        )
         Notes='Private launch metadata. Requests are not proof of feature activation. Correlate runtime provider and presentation counters; no FPS inferred.'
     }
     $capture | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ($log + '.launch.json') -Encoding utf8

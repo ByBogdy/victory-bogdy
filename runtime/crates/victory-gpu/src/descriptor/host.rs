@@ -442,6 +442,13 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
+/// The stand-in's alpha (0x7F of 0xFF, under alpha tests' usual one half).
+const NEUTRAL_ALPHA: u8 = 0x7F;
+const _: () = assert!(
+    NEUTRAL_ALPHA < 0x80,
+    "an alpha test at one half must discard it"
+);
+
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
@@ -454,6 +461,10 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // waited for before what it names goes.
             unsafe {
                 std::ptr::write_bytes(data, 0x80, 256);
+                // Alpha just under one half: an alpha-tested leaf or grass card whose texture is
+                // still coming discards (shows nothing) instead of drawing a gray quad; opaque
+                // surfaces ignore alpha (elaboratecl 94a1aedfcf, GPL-3).
+                data.add(3).write(NEUTRAL_ALPHA);
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -5286,6 +5297,21 @@ fn buffer_view_ok(
 pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Whether [`move_raw`] may patch the raw view at `at`: a slot of this
+/// thread's own CPU-only heaps, written by this thread just now and copied
+/// on later: its staging slot, or a slot of its list views ([`ListViews`],
+/// where lists make the raw twins of their tables' buffer views; only the
+/// staging slot was taken, and every list twin not on 16 bytes was nulled,
+/// some 600 a frame in a forest: crossducking/RAZDA4A-XEN 75333d7, the
+/// `LIST_RAW_TWINS_FIX` of makenomistakesfaster/VIctory-9060xt-v13).
+fn may_move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    if staged(false, 1).is_some_and(|s| s.ptr == at.ptr) {
+        return true;
+    }
+    let (start, end) = LIST_VIEWS_RANGE.with(std::cell::Cell::get);
+    start != 0 && at.ptr >= start && at.ptr < end
+}
+
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
 /// twin whose view begins between two multiples of 16, where the host makes
@@ -5473,9 +5499,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0
-                && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
-                    && move_raw(twin, start, count.saturating_mul(4), by))
+            if by > 0 && !(may_move_raw(twin) && move_raw(twin, start, count.saturating_mul(4), by))
             {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
@@ -5632,9 +5656,7 @@ fn buffer_uav(
                 );
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0
-                && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
-                    && move_raw(twin, start, count.saturating_mul(4), by))
+            if by > 0 && !(may_move_raw(twin) && move_raw(twin, start, count.saturating_mul(4), by))
             {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
@@ -7118,6 +7140,65 @@ mod tests {
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
+    /// A raw twin a list makes in its own view heap ([`ListViews`]) that does
+    /// not begin on 16 bytes may be moved there, as one in the staging slot
+    /// is, and is moved alike: not left null (in a forest some 600 such twins
+    /// a frame were nulled, and what read them read zeros). Another thread's
+    /// list slots are not this thread's to patch.
+    #[test]
+    fn a_raw_twin_in_a_list_slot_is_moved_not_nulled() {
+        let (Some(host), Some(staging)) = (host(), staged(false, 1)) else {
+            return; // no host GPU here
+        };
+        let Some(views) = ListViews::new() else {
+            return;
+        };
+        let at = views.slot(1);
+        assert!(may_move_raw(staging), "the staging slot, as before");
+        assert!(may_move_raw(at), "a slot of this thread's list views");
+        let ptr = at.ptr;
+        let elsewhere =
+            std::thread::spawn(move || may_move_raw(D3D12_CPU_DESCRIPTOR_HANDLE { ptr }))
+                .join()
+                .unwrap();
+        assert!(!elsewhere, "not another thread's list views");
+        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 8,
+                    NumElements: 100,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: this thread's slots, a live buffer.
+        let start = unsafe {
+            host.device
+                .CreateShaderResourceView(&buffer, Some(&desc), staging);
+            host.device
+                .CreateShaderResourceView(&buffer, Some(&desc), at);
+            buffer.GetGPUVirtualAddress() + 32
+        };
+        // Moved in the list slot exactly where it is in the staging slot (on a
+        // card whose raw descriptors we know, both; on another, neither).
+        let moved = move_raw(staging, start, 400, 8);
+        assert_eq!(move_raw(at, start, 400, 8), moved);
+        if moved {
+            let mut words = [0u8; 16];
+            assert!(crate::host::read_into(at.ptr as *const u8, &mut words));
+            let word = |i: usize| u32::from_le_bytes(words[4 * i..4 * i + 4].try_into().unwrap());
+            assert_eq!(u64::from(word(0)) | u64::from(word(1)) << 32, start + 8);
+            assert_eq!(word(2), 392);
+        }
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
     /// A raw view moved on by some dwords says so in its descriptor, on a
     /// card whose descriptors are what we take them for; on another nothing
     /// is changed.
@@ -8176,6 +8257,7 @@ impl ListViews {
                 .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
                 as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            LIST_VIEWS_RANGE.with(|range| range.set((start, start + step * Self::SLOTS as usize)));
             Some(ListViews {
                 recording: 0,
                 heap,
@@ -8196,6 +8278,9 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// The CPU handles (from, to) of this thread's list view heap, read
+    /// without borrowing [`LIST_VIEWS`] ([`may_move_raw`]); (0, 0): none.
+    static LIST_VIEWS_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.

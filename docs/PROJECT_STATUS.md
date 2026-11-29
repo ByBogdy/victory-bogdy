@@ -1,5 +1,15 @@
 # Project status
 
+## Beta.8 AMD source candidate — 2026-11-29
+
+Beta.8 targets the beta.7 priorities: lower CPU use on the submitting thread, the forest texture flicker, an official 1440p option and an AMD-only settings menu. Details: [audit 012](reports/AUDIT_012_BETA8_SOURCE.md).
+
+- Flicker: misaligned buffer views made in list-view slots keep a moved raw twin instead of a null one (about 600 nulls per frame were measured at the flicker moments); leaves whose texture is still coming are not drawn as gray quads.
+- CPU: refresh compares run 32 bytes at a time; pending-write checks skip their lock when nothing is pending; parallel jobs finish with an atomic count.
+- 1440p: `PLAY_AMD_1440P.cmd` / `-Picture 1080p-to-1440p` (Series X, the game's own 2560x1440 output) and `native-1440p`.
+- F1 menu: picture, AMD FSR quality, frame generation, FPS line, stats panel, window and Discord options, saved and applied at the next start; save and restart closes the game like its close button.
+
+Required source validation passes; an independent review's findings were fixed before any build. No beta.8 application has been built or played at this checkpoint; no FPS gain or flicker-free image is claimed.
 ## Beta.7 released and played — 2026-11-28
 
 [v0.2.0-beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) is built from signed source `4cc8ccb` (executable SHA-256 `c85b30b9f53d8da6ec4df5b957867d302d51a6fd0bf7f990a795019221151079`). The operator reports much better, non-glitching textures and prefers it to every earlier beta; overall image quality is not yet full. In-world about 19–20 base FPS at typical load, 14–18 in heavy areas; normal exit. A private Series X 1080p→1440p experiment looked better at similar FPS for the same load and ran about 20 minutes without a crash. Forest texture flicker remains and is shown not to come from texture uploads. See [audit 011](reports/GAMEPLAY_AUDIT_011.md).

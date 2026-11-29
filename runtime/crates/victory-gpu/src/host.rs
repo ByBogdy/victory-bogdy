@@ -11673,6 +11673,28 @@ fn pick_title_window(candidates: &[Candidate]) -> Option<usize> {
 /// that one was above the title's window in z-order, the swap chain was made
 /// for it, and the title's window stayed white with no frame ever shown.
 fn title_window() -> Option<HWND> {
+    let found = our_windows();
+    let picked = pick_title_window(&found);
+    if !found.iter().any(|c| c.hooked) {
+        tracing::info!(
+            windows = found.len(),
+            "no window of the title's among ours: presenting to the first with a client area, if any"
+        );
+    }
+    picked.map(|hwnd| HWND(hwnd as *mut _))
+}
+
+/// The title's own window (one [`TITLE_HOOK`] marks), and no other: its close (`SC_CLOSE`)
+/// suspends the title, which saves, before the process ends (the F1 menu's restart).
+fn hooked_title_window() -> Option<HWND> {
+    our_windows()
+        .into_iter()
+        .find(|c| c.hooked)
+        .map(|c| HWND(c.hwnd as *mut _))
+}
+
+/// The visible top-level windows of this process, in z-order (topmost first).
+fn our_windows() -> Vec<Candidate> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
@@ -11698,14 +11720,7 @@ fn title_window() -> Option<HWND> {
     let mut found: Vec<Candidate> = Vec::new();
     // SAFETY: the callback only adds to `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    let picked = pick_title_window(&found);
-    if !found.iter().any(|c| c.hooked) {
-        tracing::info!(
-            windows = found.len(),
-            "no window of the title's among ours: presenting to the first with a client area, if any"
-        );
-    }
-    picked.map(|hwnd| HWND(hwnd as *mut _))
+    found
 }
 
 #[cfg(test)]

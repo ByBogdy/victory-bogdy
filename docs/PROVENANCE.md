@@ -72,6 +72,8 @@ The asset-policy helper additionally uses canonicalized source-tree markers at r
 
 The format tests that need undistributed tables are explicitly ignored by default, rather than reported as executed. No third-party author is removed or replaced by the Bogdy name. [Dependency license texts](THIRD_PARTY_NOTICES.md) cover the 85 resolved registry packages inventoried for this build.
 
+Beta.8 adapts, each under GPL-3.0-or-later with local changes and tests recorded in [audit 012](reports/AUDIT_012_BETA8_SOURCE.md): crossducking/RAZDA4A-XEN `75333d7` (list-slot raw twins), elaboratecl/VIctory-AMD-4K `94a1aedfcf` (stand-in alpha), trustno1-coder/VIctory-NVIDIA `a296b0560c` and `260e446162` (word compares), heayr/victory_patch `611101b60` and `cd8a1f636` (pending flag, wide count). The AMD settings menu replaces the inherited NVIDIA menu's items in `host/menu.rs`.
+
 Before importing a component, record its repository, exact commit, original path, notices, applicable license and any local modifications. Review provenance of data tables and SDK assets separately; a source repository's license must not be treated as proof that unrelated proprietary files are redistributable.
 
 Official technical sources consulted include [AMD GPUOpen](https://gpuopen.com/), [AMD FSR SDK](https://gpuopen.com/amd-fsr-sdk/), [Microsoft Direct3D 12](https://learn.microsoft.com/windows/win32/direct3d12/direct3d-12-graphics) and [Rust](https://doc.rust-lang.org/). No SDK integration is claimed by listing these sources.
