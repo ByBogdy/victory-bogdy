@@ -1,5 +1,9 @@
 # Verified test record
 
+## 2026-11-29 — beta.8.1 application release
+
+Source validation on the exact release tree passes; the `victory-gpu` library built with release + fat LTO passes 460 tests. Clean optimized znver2 build; exact-executable probes: game file unchanged, no offline Discord activity, embedded VI icon and exact caption verified; preparation of all 3,289 used pipelines with 0 failures. Signed PRs #21, #22 and #23 passed CI and were merged; release assets verified against server digests. Gameplay (one session, 1080p→1440p, 16x): 0 errors, 0 device removals, 0 null raw twins, F1 save-and-restart verified, base FPS medians 16.3 at 4,000–4,999 draws and 10.8 at 7,000–7,999. Details: [audit 012](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_012_BETA8_SOURCE.md).
+
 ## 2026-11-28 — beta.7 application release
 
 Source validation on the exact release tree: 113 selected Rust cases, 14 launcher cases and the isolated Discord suite. Native shader suite on an RX 9060 XT: 293 passed, 0 failed. Clean optimized znver2 build; exact-executable help, FSR provider (4.1.2; generation 3.1.6/3.1.7), inspection and no-execute binding (0 unresolved imports) passed; game file unchanged; no offline Discord activity; embedded VI icon and exact caption verified. Preparation: 25,782 shaders (203 unsupported), all 2,740 used pipelines with 0 failures. Signed PRs #18 and #19 passed CI and were merged; release assets verified against server digests. Gameplay observations: [audit 011](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_011.md).

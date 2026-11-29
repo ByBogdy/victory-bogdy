@@ -1,5 +1,13 @@
 # Project status
 
+## Beta.8.1 AMD released — 2026-11-29
+
+[v0.2.0-beta.8.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1): signed source `55a367e79b775930aa6915506e5fc79de71b5187`, executable SHA-256 `b127f504e3a3788d5ef786a4485a18f690936bf1fbf0c92d4847d580a7bb3aca`, ZIP SHA-256 `23ada9d8c4ef190a6165d5858c7c1c787d0687f99af11db7761d98df167840a7`. All five release assets were verified against the server's digests; the ZIP holds the expected twelve entries. Beta.8 was not released separately.
+
+Beta.8.1 fixes the forest texture flicker (misaligned buffer views keep a working raw twin; 0 nulled in play, against about 600 per frame in beta.7), adds the official 1080p→1440p launcher, an AMD F1 settings menu with saved settings and an orderly save-and-restart, optional 16x anisotropic filtering, and cuts CPU work on the submitting path (32-byte compares, fewer locks, LTO build). One session at 1440p with 16x: no flicker seen, save-and-restart verified, about 16 base FPS at 3,000–5,000 draws and 11–13 in the heaviest places. Still CPU-bound on one submitting thread (about 40–57 ms/frame preparing).
+
+Next: beta.9, aimed at that thread's work (threads, refreshes, pipelines). Audit: [012](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_012_BETA8_SOURCE.md).
+
 ## Beta.7 AMD released — 2026-11-28
 
 [v0.2.0-beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7): signed source `4cc8ccbfd707bbbec6268dacdd6891d8180d4929`, executable SHA-256 `c85b30b9f53d8da6ec4df5b957867d302d51a6fd0bf7f990a795019221151079`, ZIP SHA-256 `3fdc250ddbb5565708d05e8d653776854affadc93e13622fe9df52d7912b7842`. All five release assets were verified against the server's digests; the ZIP holds the expected eleven entries.

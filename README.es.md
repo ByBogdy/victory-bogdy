@@ -10,19 +10,20 @@
 
 | | |
 | --- | --- |
-| **Última: [v0.2.0-beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7)** | [ZIP completo (Windows x64, znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.7/victory-bogdy-v0.2.0-beta.7-windows-x64-znver2.zip) · código `4cc8ccb` · SHA-256 del EXE `c85b30b9…1079` · SHA-256 del ZIP `3fdc250d…7842` |
-| Anteriores | [beta.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6) · [beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5) · [beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) · [todas](https://github.com/ByBogdy/victory-bogdy/releases) |
+| **Última: [v0.2.0-beta.8.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1)** | [ZIP completo (Windows x64, znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.8.1/victory-bogdy-v0.2.0-beta.8.1-windows-x64-znver2.zip) · código `55a367e` · SHA-256 del EXE `b127f504…3aca` · SHA-256 del ZIP `23ada9d8…40a7` |
+| Anteriores | [beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) · [beta.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6) · [beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5) · [beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) · [todas](https://github.com/ByBogdy/victory-bogdy/releases) |
 
 **Descarga solo desde la página de releases de este repositorio.** No existe ningún instalador oficial que incluya el juego ni ningún "launcher" oficial de terceros. Circulan organizaciones de GitHub con nombres parecidos, vídeos y webs que ofrecen paquetes "completos": considéralos inseguros.
 
-## Novedades de beta.7
+## Novedades de beta.8.1
 
-- **Texturas:** las texturas pequeñas contiguas ya no se anulan entre sí (paredes negras en edificios lejanos) y las que el juego rellena tras las pantallas de carga se actualizan durante unos tres minutos en vez de 20 segundos, sin cargar el hilo que limita los FPS.
-- **Shaders AMD:** los programas wave64 dan a todos los carriles el valor escalar de la ola tras una rama; una prueba nativa que fallaba en una RX 9060 XT ahora pasa, y la batería nativa completa de shaders no da fallos en esa tarjeta.
-- **CPU:** una espera menos por envío al registrar escrituras de memoria.
-- **Seguridad:** Discord se puede desactivar desde el lanzador, nunca se ejecuta PowerShell desde la carpeta de la release y el upscaler de AMD se verifica por SHA-256.
+- **Adiós al parpadeo del bosque:** las vistas de búfer que el juego coloca fuera de un múltiplo de 16 bytes conservan una copia válida en vez de quedarse en blanco (adaptado de crossducking/RAZDA4A-XEN). Jugando, 0 vistas en blanco en toda la sesión; la beta.7 hacía unas 600 por imagen donde parpadeaba el bosque.
+- **1440p oficial:** `PLAY_AMD_1440P.cmd` dibuja la escena a 1920×1080 y la muestra a 2560×1440 con el paso temporal del propio juego; es el modo que mejor se ve en una pantalla 1440p.
+- **Menú de ajustes AMD (F1):** modo de imagen, calidad AMD FSR, generación de fotogramas, filtrado de texturas, línea de FPS, panel de estadísticas, pantalla completa, captura del ratón, teclado y Discord. Se guarda lo que eliges; **Guardar y reiniciar** vuelve a abrir el juego con ello (guarda antes en el juego).
+- **Filtrado de texturas 16x opcional** donde el juego ya filtra anisotrópico (usa 2x–8x): suelo lejano más nítido, solo gasta gráfica. Apagado por defecto.
+- **CPU:** comparaciones de 32 bytes al refrescar la memoria del juego, menos bloqueos y esperas en el hilo de envío y compilación optimizada del programa entero (LTO). La vegetación con transparencia no se ve gris mientras carga su textura.
 
-**Observado (una sesión, Zen 2 de 6 núcleos + RX 9060 XT):** el probador ve texturas claramente mejores y sin bugs; la calidad general todavía no es completa. Cinemáticas 22–26 FPS reales; en el mundo unos 19–20 con carga normal y 14–18 en zonas pesadas. Detalles: [notas de la release](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) · [auditoría 011](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/GAMEPLAY_AUDIT_011.md) · [auditoría 010](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_010_BETA7_SOURCE.md).
+**Observado (una sesión, Zen 2 de 6 núcleos + RX 9060 XT, 1080p→1440p, 16x):** sin parpadeo en el bosque; guardar y reiniciar del F1 funciona; unos 16 FPS reales con 3.000–5.000 objetos por imagen y 11–13 en lo más cargado. El límite sigue siendo un hilo de la CPU. Detalles: [notas de la release](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1) · [auditoría 012](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_012_BETA8_SOURCE.md).
 
 ## Requisitos
 
@@ -36,8 +37,9 @@
 1. Extrae el ZIP completo en una **carpeta nueva y vacía**; mantén juntos el EXE, `build-info.json`, los lanzadores `.cmd` y `scripts`.
 2. Ejecuta una vez `scripts/INSTALL_AMD_FSR.ps1` si falta el SDK de AMD.
 3. Define `VICTORY_BCPACK_TABLES` con la ruta de tu archivo de tablas.
-4. Abre `PLAY_AMD_FSR.cmd` e indica la **carpeta del juego** (no el EXE del juego). El primer arranque prepara shaders y pipelines para este ejecutable; déjalo terminar.
-5. Abrir `victory-amd.exe` directamente solo muestra la ayuda y se cierra.
+4. Abre `PLAY_AMD_1440P.cmd` (mejor imagen en pantalla 1440p) o `PLAY_AMD_FSR.cmd` (Series S + AMD FSR) e indica la **carpeta del juego** (no el EXE del juego). El primer arranque prepara shaders y pipelines para este ejecutable; déjalo terminar.
+5. Dentro del juego, **F1** abre el menú de ajustes AMD; F1 o Esc lo cierra.
+6. Abrir `victory-amd.exe` directamente solo muestra la ayuda y se cierra.
 
 Estructura de carpetas ilustrada y solución de problemas: **[guía de inicio rápido](docs/QUICK_START.es.md)**.
 
@@ -53,15 +55,16 @@ Resultados de sesiones del mantenedor en un solo PC. Las escenas cambian entre v
 | beta.4 | Más estable, unos 20; texturas tardías | 15,3–25,5 (mediana 20,9) |
 | beta.5 | Sesión corta normal; escenas variables | 12,5–25,8 (mediana 19,45) |
 | beta.6 | La más estable hasta entonces; Discord confirmado | 17,7–19,4 |
-| **beta.7** | **Texturas mucho mejores y sin bugs** | 19,1–20,1 normal, 14–18 pesado |
+| beta.7 | Texturas mucho mejores y sin bugs | 19,1–20,1 normal, 14–18 pesado |
+| **beta.8.1** | **Sin parpadeo en el bosque; 1440p; menú F1** | unos 16 con 3.000–5.000 objetos, 11–13 pesado (1080p→1440p) |
 
 ## Limitaciones conocidas
 
-Aún no conseguido: 30 FPS reales, texturas HD completas, imagen sin parpadeos en todas las escenas, sesiones largas y guardar/cargar verificado. En una CPU de 6 núcleos el límite es un único hilo de envío (unos 46–59 ms por fotograma) mientras la GPU espera; es el foco actual de optimización. Los pases de ray tracing se omiten (no hay constructor de estructuras). Nada de esto baja la calidad para ganar FPS: se rechazan los presets que recortan LOD, sombras o resolución.
+Aún no conseguido: 30 FPS reales, texturas HD completas, imagen sin parpadeos en todas las escenas, sesiones largas y guardar/cargar verificado. En una CPU de 6 núcleos el límite es un único hilo de envío (unos 40–57 ms por fotograma preparando) mientras la GPU espera; es el objetivo de la beta.9. Los pases de ray tracing se omiten (no hay constructor de estructuras). Nada de esto baja la calidad para ganar FPS: se rechazan los presets que recortan LOD, sombras o resolución.
 
 ## Discord Rich Presence
 
-Con Discord de escritorio abierto, la partida puede mostrar **JUGANDO EN PC - GTA 6 BY BOGDY** con el logo del proyecto. No necesitas cuenta, token ni configuración, y se respetan tus ajustes de privacidad de Discord. Desactívalo con `-NoDiscordPresence` en la línea de `PLAY_AMD.ps1` o con `VICTORY_DISCORD_PRESENCE=0`. [Detalles](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/DISCORD_RICH_PRESENCE.md).
+Con Discord de escritorio abierto, la partida puede mostrar **JUGANDO EN PC - GTA 6 BY BOGDY** con el logo del proyecto. No necesitas cuenta, token ni configuración, y se respetan tus ajustes de privacidad de Discord. Desactívalo en el menú F1, con `-NoDiscordPresence` en la línea de `PLAY_AMD.ps1` o con `VICTORY_DISCORD_PRESENCE=0`. [Detalles](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/DISCORD_RICH_PRESENCE.md).
 
 ## Compilar desde el código
 
