@@ -920,6 +920,12 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Whether a title UAV barrier on a depth texture covers its stencil plane's
+/// twin too (`VICTORY_PLANE_TWIN_BARRIER`, on; `0`: as before).
+fn plane_twin_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_TWIN_BARRIER").is_none_or(|v| v != "0"))
+}
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -935,6 +941,24 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .iter()
             .filter_map(|b| host_barrier(list, b))
             .collect();
+        // A depth texture's unordered access is its colour twin's, and that of
+        // its stencil plane the plane twin's: the barrier on both (it was on
+        // the colour twin alone). From fixafail/VIctory-FixaFail-Fidelity
+        // edd54ebb (A3.1b); `VICTORY_PLANE_TWIN_BARRIER=0`: as before.
+        if plane_twin_barrier() {
+            for b in barriers
+                .iter()
+                .filter(|b| b.kind == 2 && !b.first.is_null())
+            {
+                if let Some(plane) = crate::resource::twin_plane_resource(b.first) {
+                    use windows::core::Interface;
+                    host.push(Barrier {
+                        first: plane.as_raw().cast_const().cast(),
+                        ..*b
+                    });
+                }
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -1627,9 +1651,14 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     {
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
+            // (`VICTORY_BVH_TITLE_WRITES`: counted, nothing else.)
+            crate::memory::title_write(dst, len as u64, crate::memory::TitleWrite::PlacedTo);
+            crate::memory::title_write(src, len as u64, crate::memory::TitleWrite::PlacedFrom);
             with_state(this, |_, state| state.copied());
             return;
         }
+        crate::memory::title_write(dst, len as u64, crate::memory::TitleWrite::CopyTo);
+        crate::memory::title_write(src, len as u64, crate::memory::TitleWrite::CopyFrom);
         list.defer(move || {
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
@@ -2370,6 +2399,8 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    // (`VICTORY_BVH_TITLE_WRITES`: counted, nothing else.)
+    crate::memory::title_write(address, 4, crate::memory::TitleWrite::Value32);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
@@ -2381,6 +2412,12 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
+    let counted = if matches!(what, Written::Value(_)) {
+        crate::memory::TitleWrite::Value64
+    } else {
+        crate::memory::TitleWrite::Stamp
+    };
+    crate::memory::title_write(address, 8, counted);
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {
         value_written(this, address, value);

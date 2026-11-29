@@ -1,5 +1,18 @@
 # Changelog
 
+## Launcher 0.1.2 — 2026-11-29
+
+- Picture "1440p (1080p scene) + AMD FSR (+FG)" (`1080p-fsr`) where the version's script knows it.
+- Settings "Ray tracing (experimental)", off by default: starts the version's `rt-lite` set, over the test mode; its first two starts of each version prepare first, even with shader preparation skipped.
+
+## Beta.12 AMD — 2026-11-29
+
+- Sky: pipelines of earlier runs made at first use, not at creation (cool_fox `f7b7da39`, Dathinel PR #53). RDNA 4: the two meshlet culls that lost the device in cutscenes left out (nazesaria `3b80921`, KLBF `7837a7d`); heads' blend-shape map made at creation (Marvisak via KLBF `de7b274`).
+- FSR 3 frame generation: presenter sleeps instead of spinning (VIctory-NVIDIA #2371), history restarts under menu blur (#2746); new picture `1080p-fsr` (1080p scene upscaled to 1440p by AMD FSR at 1.33x); F1 menu entry.
+- CPU: plane uploads without the mapping lock first (foxhound `4349ab5`), unguarded write-watch askings without the kernel (#2745), address hash for list maps (#2813). Opt-in: lean planning (#2812), open-wait spin (#2814), one gap asking (#2656), admission control (#2697), safe diff sends, XMA fast path and listed-batch ranges (crossducking), lane core (elaboratecl), CCD placement (KLBF), FPS cap and frame latency, real texture room (foxhound).
+- Shaders: exact `v_cvt_rpi` (#2678), 3D sample z offsets (#2676), gathers at a level on arrays and past the edge, depth/stencil twin barrier, sampler word log (fixafail); opt-in compute LOD and cube arrays.
+- Ray tracing, opt-in: BackseatDrivers-Unbound/VIctory-AMD-RT `9492b0dc` builder calls, CPU sizes, refit lengths, inputs, seam loads; `VICTORY_BVH_HELD_MB` cap. Preparation before play uses the `-Experiment` set's switches. 26 new comparison sets including `rt`, `rt-lite`, `fidelity-extra`.
+
 ## Launcher 0.1.1 — 2026-11-29
 
 - Versions listed newest first by version number (GitHub's order put beta.9 before beta.11); LATEST badge; Play offers the newest version when it is not installed; release facts spaced.

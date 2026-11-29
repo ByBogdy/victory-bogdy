@@ -204,10 +204,28 @@ struct Bits<'a> {
     end: usize,
 }
 
+/// Whether the decoder reads its codes the quicker way (`VICTORY_XMA_FAST=1`;
+/// off by default): eight bytes at once where there are eight, and codes of
+/// up to 10 bits looked up in one table ([`Vlc::fast`]). The same symbols
+/// and bit positions either way. (From crossducking/RAZDA4A-XEN 6dcc3202,
+/// "O(1) XMA VLC".)
+fn fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_FAST").is_some_and(|v| v == "1"))
+}
+
 impl Bits<'_> {
+    #[inline]
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
         let byte = self.pos / 8;
+        if fast()
+            && let Some(chunk) = self.data.get(byte..byte + 8)
+        {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            return (u64::from_be_bytes(word) << (self.pos % 8) >> 32) as u32;
+        }
+        let mut v = 0u64;
         for i in 0..5 {
             v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
         }
@@ -245,7 +263,14 @@ impl Bits<'_> {
 struct Vlc {
     /// Left-aligned code, length, symbol; sorted by code.
     codes: Vec<(u32, u8, i32)>,
+    /// With [`fast`]: by the next 10 bits, the symbol and length of a code
+    /// of at most 10 bits that begins so (length 0: none, looked up in
+    /// `codes`).
+    fast: Option<Box<[(i16, u8); 1 << FAST_BITS]>>,
 }
+
+/// The bits [`Vlc::fast`] looks up at once.
+const FAST_BITS: u32 = 10;
 
 impl Vlc {
     fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
@@ -255,11 +280,37 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        let fast = fast().then(|| Self::table(&codes));
+        Vlc { codes, fast }
+    }
+
+    fn table(codes: &[(u32, u8, i32)]) -> Box<[(i16, u8); 1 << FAST_BITS]> {
+        let mut table = Box::new([(0i16, 0u8); 1 << FAST_BITS]);
+        for &(code, len, symbol) in codes {
+            if !(1..=FAST_BITS as u8).contains(&len) {
+                continue;
+            }
+            let Ok(symbol) = i16::try_from(symbol) else {
+                continue;
+            };
+            let start = (code >> (32 - FAST_BITS)) as usize;
+            let count = 1usize << (FAST_BITS - u32::from(len));
+            if let Some(entries) = table.get_mut(start..start + count) {
+                entries.fill((symbol, len));
+            }
+        }
+        table
     }
 
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
+        if let Some(table) = &self.fast {
+            let (symbol, len) = table[(v >> (32 - FAST_BITS)) as usize];
+            if len != 0 {
+                bits.pos += len as usize;
+                return i32::from(symbol);
+            }
+        }
         let i = self.codes.partition_point(|c| c.0 <= v) - 1;
         let (_, len, symbol) = self.codes[i];
         bits.pos += len as usize;
@@ -1220,6 +1271,68 @@ mod tests {
             if value >> (n as usize - 1 - i) & 1 == 1 {
                 data[(pos + i) / 8] |= 1 << (7 - (pos + i) % 8);
             }
+        }
+    }
+
+    /// `VICTORY_XMA_FAST`'s table gives every code's symbol and length as
+    /// the search does, for every code of every table, whatever follows it.
+    #[test]
+    fn the_fast_table_reads_as_the_search() {
+        let all = codes();
+        let tables = [
+            &all.scale,
+            &all.scale_rl,
+            &all.coef[0],
+            &all.coef[1],
+            &all.vec4,
+            &all.vec2,
+            &all.vec1,
+        ];
+        for vlc in tables {
+            let fast = Vlc::table(&vlc.codes);
+            let slow = Vlc {
+                codes: vlc.codes.clone(),
+                fast: None,
+            };
+            let mut seen = 0;
+            for top in 0..(1u32 << 16) {
+                for low in [0u32, 0x5A5A, 0xFFFF] {
+                    let v = top << 16 | low;
+                    let (symbol, len) = fast[(v >> (32 - FAST_BITS)) as usize];
+                    if len == 0 {
+                        continue;
+                    }
+                    seen += 1;
+                    let i = slow.codes.partition_point(|c| c.0 <= v) - 1;
+                    assert_eq!(
+                        (i32::from(symbol), len),
+                        (slow.codes[i].2, slow.codes[i].1),
+                        "{v:#010x}"
+                    );
+                }
+            }
+            assert!(seen > 0);
+        }
+    }
+
+    /// The eight-byte read of `VICTORY_XMA_FAST` gives the bits the
+    /// five-byte one does, at every position.
+    #[test]
+    fn the_wide_peek_reads_as_the_narrow_one() {
+        let data: Vec<u8> = (0..64u32)
+            .map(|i| (i.wrapping_mul(0x9E) ^ 0xA7) as u8)
+            .collect();
+        for pos in 0..(data.len() - 8) * 8 {
+            let byte = pos / 8;
+            let mut v = 0u64;
+            for i in 0..5 {
+                v = v << 8 | data[byte + i] as u64;
+            }
+            let narrow = (v << (24 + pos % 8) >> 32) as u32;
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&data[byte..byte + 8]);
+            let wide = (u64::from_be_bytes(word) << (pos % 8) >> 32) as u32;
+            assert_eq!(wide, narrow, "{pos}");
         }
     }
 

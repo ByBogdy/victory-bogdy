@@ -42,6 +42,20 @@
 //! - the first page of every structure a list's upload memory names
 //!   (a top-level build's instances).
 //!
+//! Switches of [`known`] (off by default): `VICTORY_BVH_AHEAD=1` makes more
+//! ready up front (whole bottom levels LoadInstances names, ReloadTriangles'
+//! geometry, written views by their structure's size), `VICTORY_BVH_KNOWN=1`
+//! serves faults only inside known structures, both mark the pages the
+//! builder writes as its own; `VICTORY_BVH_ORDER=1` puts a full barrier after
+//! every builder dispatch.
+//!
+//! With `VICTORY_RT_NATIVE=1` ([`calls`], off by default) the title's calls of
+//! the builder name each structure's and scratch memory's exact extent: what
+//! is made ready of a view is then as long as that, a fault inside one makes
+//! all of it ready outside the bounds, and the registry of [`known`] has them
+//! as sized structures; `VICTORY_RT_SIZES_CPU=1` answers the compacted sizes on
+//! the CPU.
+//!
 //! **What comes back to title memory**: what the builder stores in title
 //! buffers of at most [`BACK`] bytes it names (the sizes the title reads to
 //! make a structure smaller). Structures and scratch memory stay on the card
@@ -86,6 +100,24 @@ const ARENA: u64 = 64 << 20;
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
 const MOST: usize = 3 << 14;
+
+/// Pages held at most: [`MOST`] (3 GiB), or fewer with
+/// `VICTORY_BVH_HELD_MB=<n>` (256 to 3072 MiB; beta12 team d). With the
+/// title's ray tracing on, the pages the builder's refits and the faults
+/// take are kept for the run (the original tree's note: about 3 GiB in some
+/// 19 minutes, never given back); on a 16 GB card already near its budget a
+/// lower bound trades pages that read zeros (broken reflections) for card
+/// memory. Unset: as before.
+fn most() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| held_pages(std::env::var("VICTORY_BVH_HELD_MB").ok().as_deref()))
+}
+
+/// [`most`] of the switch's value.
+fn held_pages(set: Option<&str>) -> usize {
+    set.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(MOST, |mb| (mb.clamp(256, 3072) << 20) / PAGE as usize)
+}
 /// Pages of title memory with small title buffers in them, at most.
 const WINDOWS: usize = 512;
 /// The biggest packed structure taken for one.
@@ -106,8 +138,212 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+
+/// A bound on pages taken from the faults as a switch says it: a number
+/// (0: none taken), else `unset`.
+fn parse_bound(set: Option<&str>, unset: usize) -> usize {
+    set.and_then(|v| v.trim().parse().ok()).unwrap_or(unset)
+}
+
+/// Pages taken from the faults in one frame (`VICTORY_BVH_FAULTS=<n>`;
+/// unset: [`FAULTS`]).
+fn faults_frame() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| parse_bound(std::env::var("VICTORY_BVH_FAULTS").ok().as_deref(), FAULTS))
+}
+
+/// Pages taken from the faults in all (`VICTORY_BVH_FAULTS_ALL=<n>`; unset:
+/// [`FAULTS_ALL`]); port of avatarmanz b0ba5faa. With ray tracing the bound is
+/// met in the first minute (one test run: at 63 s; another,
+/// 2026-11-28: about 70 s, before the house), and from then on
+/// 100-500 pages a frame that the walking programs touch have no copy. The
+/// pages held stay bounded by [`MOST`] (3 GiB) whatever it says; with no
+/// bound (one test run) every committed page got a copy, 110-730
+/// pages a frame were still not the title's memory, and the 3 GiB were full
+/// in four minutes.
+fn faults_all() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        parse_bound(
+            std::env::var("VICTORY_BVH_FAULTS_ALL").ok().as_deref(),
+            FAULTS_ALL,
+        )
+    })
+}
+
+/// Why a page a shader found without a copy has none after the faults were
+/// read: the paths of [`Memory::possible`] and [`Memory::map`] that say no,
+/// each its own (diagnostics count them, `gaps`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub(crate) enum Why {
+    /// Below 4 GiB: not memory the directory serves (an offset on a base
+    /// that read 0, or a pointer of another kind).
+    Low,
+    /// At or past 128 GiB, the directory's end (a shader's address there
+    /// reads the last entry, which stays empty).
+    Past,
+    /// Not committed (as far as the host can tell).
+    NotCommitted,
+    /// Committed, but not write-watched memory: not the title's GPU memory.
+    NotWatched,
+    /// In a title buffer that has no host copy.
+    NoBufferCopy,
+    /// No number left for another copy ([`COPIES`]).
+    NoNumber,
+    /// Its copy has no unordered-access flag.
+    NotUnordered,
+    /// A window of small title buffers could not be made.
+    Window,
+    /// The pages held are at [`MOST`] (3 GiB).
+    Most,
+    /// No arena could be had.
+    NoArena,
+}
+
+/// The three kinds of gap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) enum Gap {
+    /// (a) title memory that would be served, left only by the bounds.
+    Bounds,
+    /// (b) title memory refused for another reason.
+    Refused,
+    /// (c) not the title's memory: stray pointers.
+    NotTitle,
+}
+
+// (Told by diagnostic builds alone, `gaps`.)
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+impl Why {
+    pub(crate) fn gap(self) -> Gap {
+        match self {
+            Why::Low | Why::Past | Why::NotCommitted | Why::NotWatched => Gap::NotTitle,
+            _ => Gap::Refused,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Why::Low => "below 4 GiB",
+            Why::Past => "past 128 GiB",
+            Why::NotCommitted => "not committed",
+            Why::NotWatched => "not write-watched",
+            Why::NoBufferCopy => "a title buffer without a copy",
+            Why::NoNumber => "no number left",
+            Why::NotUnordered => "copy without unordered access",
+            Why::Window => "no window",
+            Why::Most => "the 3 GiB held (MOST)",
+            Why::NoArena => "no arena",
+        }
+    }
+
+    pub(crate) const ALL: [Why; 10] = [
+        Why::Low,
+        Why::Past,
+        Why::NotCommitted,
+        Why::NotWatched,
+        Why::NoBufferCopy,
+        Why::NoNumber,
+        Why::NotUnordered,
+        Why::Window,
+        Why::Most,
+        Why::NoArena,
+    ];
+
+    pub(crate) fn index(self) -> usize {
+        Why::ALL.iter().position(|&w| w == self).unwrap_or(0)
+    }
+}
+
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
+
+// From BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc (beta12 team d): the
+// registry, the builder's calls, inputs ready ahead and land-sent of that
+// tree, all off by default. Its diagnostic-build modules (`gaps`,
+// `bvh_dump`, `bvh_watch`, `bvh_gaps`, which need its frame ring capture)
+// are not ported, nor their hooks below.
+mod known;
+pub(crate) use known::{Inputs, LOAD_TRIANGLES, RELOAD_TRIANGLES, order_after};
+mod calls;
+pub(crate) use calls::{builder_asked, keep_answered};
+mod at_submit;
+mod land_sent;
+pub(crate) use land_sent::{landed, landed_read};
+mod late;
+mod ready_skip;
+mod title_writes;
+// (`VICTORY_RT_POINTED`, `VICTORY_RT_INPUTS`.)
+mod rt_inputs;
+pub use calls::{
+    size_answered, sizes_cpu, structure_copied, structure_copied_answered, structure_extent,
+    structure_extent_from, structure_rehydrated,
+};
+pub use rt_inputs::{build_input, inputs_on, top_level_instances};
+pub(crate) use title_writes::{What as TitleWrite, note as title_write};
+
+/// The structure builder's LoadInstances (`XboxBvhBuilder.dll`; DexNom's
+/// name): it reads a top level's 64-byte instance descriptions by address
+/// and writes the level's 128-byte instance records (the structure's
+/// address >> 8 at byte 60, the root node's pointer at 56), which the refit
+/// (`5279ae36796c31fc`) reads the bottom levels at. Its root constants
+/// ([`Instances::from_constants`]), from its code: 2 and 3 the
+/// descriptions' address (`s[10:11]`), 6 how many (`s14`, the threads that
+/// run), bit 4 of 8 CLEAR an array of pointers to them (`s16`: at 0xa4
+/// `s_and_b32 s1, s16, 16; s_cmp_eq_u32 s1, 0; s_cbranch_scc0 0xd8`: with
+/// the bit set the branch goes to 0xd8, 64-byte steps over the descriptions
+/// themselves; with it clear the code falls through to 0xb8, 8-byte steps
+/// and the pointer loaded at 0xcc). Read the other way round before
+/// (64a32c3a to 020b88c6): every LoadInstances of runs 184 and 185 has the
+/// bit set, and its descriptions decoded as pointers gave transform floats
+/// (0x3f800000) where pointers should be.
+pub(crate) const LOAD_INSTANCES: &str = "190fbf0ebe040169";
+
+/// Descriptions of one array at most (a top level has up to 32,768).
+const INSTANCES_MOST: u64 = 1 << 16;
+/// Descriptions an array of pointers is followed to, at most.
+const POINTED_MOST: usize = 4096;
+
+/// The instance descriptions a LoadInstances dispatch reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Instances {
+    pub(crate) address: u64,
+    pub(crate) count: u32,
+    pub(crate) pointers: bool,
+}
+
+impl Instances {
+    /// From its root constants ([`LOAD_INSTANCES`]); none without an
+    /// address or a count.
+    pub(crate) fn from_constants(c: &[u32]) -> Option<Instances> {
+        let (&low, &high, &count, &flags) = (c.get(2)?, c.get(3)?, c.get(6)?, c.get(8)?);
+        let address = u64::from(low) | u64::from(high) << 32;
+        (address != 0 && count != 0).then_some(Instances {
+            address,
+            count,
+            pointers: flags & 16 == 0,
+        })
+    }
+
+    /// The bytes of the array (descriptions, or pointers to them).
+    fn bytes(self) -> u64 {
+        u64::from(self.count).min(INSTANCES_MOST) * if self.pointers { 8 } else { 64 }
+    }
+}
+
+/// `VICTORY_BVH_INSTANCE_ARRAYS=1` (off by default; only the structure
+/// builder, `VICTORY_BVH_BUILDER=1`, has the dispatches): at a LoadInstances
+/// dispatch the whole array of descriptions it reads is made ready (and,
+/// for an array of pointers, the page of each description), and so taken
+/// from title memory as it is now. Unset, only the page of its address is
+/// (the root constants' pair): the descriptions after that 64 KiB page come
+/// by faults a frame late, or not at all once the bounds are met, and a page
+/// that came is taken from title memory again only by the sweep, once in
+/// [`SWEEP`] frames, while the title writes its instances every frame.
+fn instance_arrays() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_INSTANCE_ARRAYS").is_some_and(|v| v == "1"))
+}
 
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
@@ -134,6 +370,10 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    /// (`VICTORY_BVH_KNOWN`, `VICTORY_BVH_AHEAD`.) The builder was given it
+    /// to write: once taken, never taken from title memory again nor given
+    /// back ([`known`]).
+    wrote: bool,
 }
 
 /// A packed structure the builder came to.
@@ -143,6 +383,10 @@ struct Packed {
     len: u64,
     /// Its first two dwords in title memory.
     header: u64,
+    /// (`VICTORY_BVH_KEEP_UNPACKED`.) The write watch's asking when its
+    /// bytes last went up whole, and a hash of them then.
+    sent: u64,
+    hash: u64,
 }
 
 struct Memory {
@@ -178,13 +422,92 @@ struct Memory {
     heaps: HashMap<usize, (u32, u32)>,
     /// The frame the faults were last read in.
     frame: u64,
-    /// Pages asked for this frame that are not the title's memory.
-    refused: std::collections::HashSet<u64>,
+    /// Pages asked for this frame that are not the title's memory, and why.
+    refused: HashMap<u64, Why>,
+    /// Why the last [`Memory::map`] that said no did.
+    why: Option<Why>,
     stats: Stats,
+    /// (`VICTORY_BVH_KNOWN`, `VICTORY_BVH_AHEAD`.) Structures and inputs
+    /// of the builder known by address.
+    known: known::Known,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
     #[cfg(feature = "diagnostics")]
     trace: trace::Trace,
+    /// Packed levels' whole sends since the last line ([`keep_unpacked`]).
+    keep: Keep,
+    /// (`VICTORY_BVH_INPUTS_AT_SUBMIT`.) The builder's named pages, taken
+    /// again at submissions ([`at_submit`]).
+    at_submit: at_submit::AtSubmit,
+    /// (`VICTORY_BVH_TITLE_WRITES`.) ([`title_writes`].)
+    title_writes: title_writes::TitleWrites,
+    /// Ranges [`Memory::ready`] stopped early ([`ready_skip`]), and whether
+    /// the range being made ready is a view the builder writes.
+    ready_skip: ready_skip::Tally,
+    readying_written: bool,
+    /// (`VICTORY_SEAM_LOADS`.) Dword 0 of the faults buffer when last read.
+    seam_last: u32,
+    /// (`VICTORY_BVH_LATE`, [`late`].) What submissions store, and whether
+    /// a submission's `land` is running.
+    late: late::Late,
+    landing: bool,
+}
+
+/// Packed levels sent whole since the last line: the first time (or with a
+/// new header); again, because the bytes changed or title memory was written
+/// again with the same bytes (`VICTORY_BVH_KEEP_UNPACKED=1`); again with the
+/// switch off; not again (the switch).
+#[derive(Default)]
+struct Keep {
+    from: Option<std::time::Instant>,
+    first: u64,
+    again: [u64; 2],
+    again_off: u64,
+    skipped: u64,
+}
+
+/// `VICTORY_BVH_KEEP_UNPACKED=1` (off by default): a packed ("dehydrated")
+/// level whose bytes went up whole once is not sent whole again when the
+/// builder comes to it after [`AGAIN`] frames, unless title memory has a new
+/// stream of it: its bytes differ from those sent (a hash), or the write
+/// watch saw its pages written since. Sent again, the packed bytes go over
+/// what the builder unpacked on the card in place, and nothing unpacks them
+/// a second time (the title rehydrates a level once, after it streamed it;
+/// title memory keeps the packed bytes here, as the builder's results stay
+/// on the card): the level is packed garbage for the walks until the title
+/// streams it again. In run 204A 694 of 989 rehydrated levels had gone up
+/// whole more than once (`VICTORY_BVH_GAPS`). A new stream is sent again as
+/// before: the title rehydrates it again, and unpacking what the card had
+/// unpacked already wrote garbage over the neighbours (run light-3).
+/// shortcut: other data the title writes in a page the level shares counts
+/// as a new stream (sent again, as with the switch off).
+fn keep_unpacked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BVH_KEEP_UNPACKED").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_BVH_KEEP_UNPACKED=1: a packed level the builder unpacked is sent whole again only for a new stream of it"
+            );
+        }
+        on
+    })
+}
+
+/// A hash of `len` bytes of title memory at `address`.
+fn packed_hash(address: u64, len: u64) -> u64 {
+    let mut bytes = vec![0u8; len as usize];
+    crate::host::copy_mapped(bytes.as_mut_ptr(), address as *const u8, bytes.len(), false);
+    let h = blake3::hash(&bytes);
+    u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or_default())
+}
+
+/// Whether the write watch saw a page of `[address, address + len)` written
+/// after its asking `sent` (0: never sent, or not known: yes).
+fn title_wrote_since(address: u64, len: u64, sent: u64) -> bool {
+    sent == 0
+        || crate::watch::writes(address as usize, (address + len) as usize, true)
+            .is_none_or(|(_, pages)| pages.iter().any(|&(_, asking)| asking > sent))
 }
 
 /// Since the last report.
@@ -205,6 +528,12 @@ struct Stats {
     /// view, a structure named in upload memory.
     came: [u64; 4],
     micros: u64,
+    /// Pages found without a copy that the bounds on pages taken from faults
+    /// left so (b0ba5faa).
+    left: u64,
+    /// (`VICTORY_SEAM_LOADS`, diagnostic builds.) Accesses by title address
+    /// that crossed a 64 KiB page.
+    seams: u64,
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -231,10 +560,13 @@ impl Memory {
         crate::host::name(&directory.buffer, || {
             "title memory by address: directory".into()
         });
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        // (With `VICTORY_BVH_FAULT_SITES=1` a site record by place after the
+        // page numbers, `gaps`.)
+        let dwords = victory_shader::emit::fault_buffer_dwords();
+        let (faults, data) = host.shared_buffer(u64::from(dwords) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
+        unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
@@ -257,11 +589,21 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            why: None,
             stats: Stats::default(),
+            known: Default::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
             #[cfg(feature = "diagnostics")]
             trace: Default::default(),
+            keep: Default::default(),
+            at_submit: Default::default(),
+            title_writes: Default::default(),
+            ready_skip: Default::default(),
+            readying_written: false,
+            seam_last: 0,
+            late: Default::default(),
+            landing: false,
         })
     }
 
@@ -287,14 +629,31 @@ impl Memory {
     fn possible(&mut self, page: u64) -> bool {
         // Not the last entry: addresses past the directory read it, and it
         // stays empty.
-        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
+        if page < 0x1_0000 {
+            self.why = Some(Why::Low);
+            return false;
+        }
+        if page >= u64::from(MEMORY_PAGES) - 1 {
+            self.why = Some(Why::Past);
+            return false;
+        }
+        if let Some(&why) = self.refused.get(&page) {
+            self.why = Some(why);
             return false;
         }
         let at = (page * PAGE) as usize;
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
-            && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        // (In this order, as before: the write watch is asked of committed
+        // memory only.)
+        let committed = crate::texture::committed(at as *const u8, PAGE as usize);
+        let ours = committed && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
-            self.refused.insert(page);
+            let why = if committed {
+                Why::NotWatched
+            } else {
+                Why::NotCommitted
+            };
+            self.refused.insert(page, why);
+            self.why = Some(why);
             self.stats.unknown += 1;
         }
         ours
@@ -314,11 +673,13 @@ impl Memory {
                     "title memory by address: no number left for another copy; its pages read zeros"
                 )
             });
+            self.why = Some(Why::NoNumber);
             return None;
         }
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+            self.why = Some(Why::NotUnordered);
             return None;
         }
         self.copies.push(shadow);
@@ -339,6 +700,7 @@ impl Memory {
         let start = page * PAGE;
         if crate::shadow::in_buffer(start, PAGE).is_some() {
             let Some(shadow) = crate::shadow::find(start, PAGE) else {
+                self.why = Some(Why::NoBufferCopy);
                 return false;
             };
             let fresh = !self.numbers.contains_key(&(Arc::as_ptr(&shadow) as usize));
@@ -369,23 +731,27 @@ impl Memory {
         // Small title buffers in it: what the builder stores in them comes
         // back, so title memory itself.
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
-            if let Some(shadow) = crate::shadow::by_address(start, PAGE)
-                && let Some(n) = self.number(shadow)
-            {
+            let Some(shadow) = crate::shadow::by_address(start, PAGE) else {
+                self.why = Some(Why::Window);
+                return false;
+            };
+            // (`number` says why it has none.)
+            if let Some(n) = self.number(shadow) {
                 self.windows += 1;
                 fill(self.entry(page), n, 0);
                 return true;
             }
             return false;
         }
-        if self.pages.len() >= MOST {
+        if self.pages.len() >= most() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(
-                    MOST,
+                    most = most(),
                     "title memory by address: no more pages are taken; others read zeros"
                 )
             });
+            self.why = Some(Why::Most);
             return false;
         }
         if let Some((copy, at)) = self.free.pop() {
@@ -393,9 +759,11 @@ impl Memory {
             return true;
         }
         if !self.another() {
+            self.why = Some(Why::NoArena);
             return false;
         }
         let Some((copy, at)) = self.free.pop() else {
+            self.why = Some(Why::NoArena);
             return false;
         };
         self.hold(page, at, copy);
@@ -475,6 +843,7 @@ impl Memory {
                 born: self.frame,
                 owners: 0,
                 theirs: false,
+                wrote: false,
             },
         );
         self.order.push(page);
@@ -497,11 +866,37 @@ impl Memory {
             };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
+                // (The builder was given it to write for another structure:
+                // kept, `known`.)
+                if held.wrote {
+                    self.known.tally.gone_kept += 1;
+                    continue;
+                }
                 self.free.push((held.copy, held.at));
                 self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { self.entry(page).write_volatile(0) };
+                // At a submission the place may be given again by `place`
+                // in the same `land`: the card's directory learns of the
+                // zero with this submission (`VICTORY_MEMORY_LAND_SENT`,
+                // ported from another private NVIDIA build). (Gone between submissions, the note costs the
+                // next one a page's look.)
+                if land_sent::land_sent() {
+                    let entry = self.entry(page) as usize;
+                    crate::watch::wrote(entry, 8);
+                    land_sent::note_landed(&self.directory.1, entry, entry + 8, 8);
+                }
+                // (`VICTORY_BVH_LATE`.)
+                if late::on() && self.landing {
+                    let entry = self.entry(page) as usize;
+                    self.late
+                        .stored(late::Kind::Entry, &self.directory.1, entry, entry + 8);
+                    self.late.entry_at_submission(false);
+                }
             }
+        }
+        if known::on() {
+            self.known.forget_packed(address, packed.len);
         }
         self.stats.gone += 1;
     }
@@ -519,6 +914,7 @@ impl Memory {
 
     /// Looks at some of the pages and packed structures again.
     fn look_again(&mut self) {
+        self.watch_ctx("the sweep");
         for _ in 0..self.order.len().div_ceil(SWEEP) {
             self.sweep = (self.sweep + 1) % self.order.len();
             let page = self.order[self.sweep];
@@ -543,6 +939,7 @@ impl Memory {
                 self.gone(address);
             }
         }
+        self.watch_ctx("");
     }
 
     /// A dispatch of the builder was given `address` to write: if it is in a
@@ -574,7 +971,8 @@ impl Memory {
     }
 
     /// [`Memory::map`] of the pages of `[address, address + len)`, up to the
-    /// first that is not the title's, and what the title wrote there since
+    /// first that is not the title's (with `VICTORY_BVH_READY_SKIP=1` all
+    /// that can be, [`ready_skip`]), and what the title wrote there since
     /// they were taken goes into the arenas.
     fn ready(&mut self, address: u64, len: u64) {
         let first = address / PAGE;
@@ -583,11 +981,24 @@ impl Memory {
             end += 1;
         }
         self.bring(first, end);
+        // (Counted whatever the switch says.)
+        let last = (address + len.max(1) - 1) / PAGE;
+        let why = if end <= last { self.why } else { None };
+        self.ready_skip
+            .range(first, last, end, why, self.readying_written);
+        if end <= last && ready_skip::on() {
+            self.ready_past(end, last);
+        }
     }
 
     /// Takes the pages `[first, end)` that are in arenas from title memory
     /// where it wrote them.
     fn bring(&mut self, first: u64, end: u64) {
+        // (`VICTORY_BVH_INPUTS_AT_SUBMIT`: a builder dispatch's, for its
+        // list's submission, whether taken now or not.)
+        if let Some(named) = &mut self.at_submit.collecting {
+            named.extend((first..end).filter(|page| self.pages.contains_key(page)));
+        }
         // Once a frame: the builder names the same pages list after list.
         let frame = self.frame;
         if !(first..end).any(|page| self.pages.get(&page).is_some_and(|h| h.looked != frame)) {
@@ -595,6 +1006,8 @@ impl Memory {
         }
         let started = std::time::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        // (`VICTORY_BVH_TITLE_WRITES`: pages left out for the mark.)
+        let mut dropped = Vec::new();
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -611,6 +1024,14 @@ impl Memory {
             let now = answer.as_ref().map_or(1, |a| a.0);
             let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
             if !stale {
+                continue;
+            }
+            // The builder's once taken (`known`).
+            if held.wrote && held.taken != 0 {
+                self.known.tally.merges_kept += 1;
+                if title_writes::on() {
+                    dropped.push(page);
+                }
                 continue;
             }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
@@ -631,6 +1052,9 @@ impl Memory {
             }
         }
         self.stats.micros += started.elapsed().as_micros() as u64;
+        for page in dropped {
+            self.dropped_write(page, false);
+        }
     }
 
     /// The bytes of a packed structure title memory has at `address` by now,
@@ -651,6 +1075,14 @@ impl Memory {
     /// yet: the title's queue waits for its streaming. (Nothing is asked of
     /// the write watch here: the submission's asking stands.)
     fn land(&mut self, address: u64) {
+        self.watch_ctx("land, at a submission");
+        self.landing = true;
+        self.land_now(address);
+        self.landing = false;
+        self.watch_ctx("");
+    }
+
+    fn land_now(&mut self, address: u64) {
         let page = address / PAGE;
         if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
             return;
@@ -658,16 +1090,23 @@ impl Memory {
         let Some((len, header)) = self.packed_at(address) else {
             // Anything else: what came since its page was first taken.
             for page in page..=(address + VIEW - 1) / PAGE {
-                if self
-                    .pages
-                    .get(&page)
-                    .is_some_and(|h| h.born + YOUNG >= self.frame)
-                {
-                    self.take(page, 0, PAGE as usize, false);
+                match self.pages.get(&page) {
+                    // The builder's (`known`).
+                    Some(h) if h.born + YOUNG >= self.frame && h.wrote => {
+                        self.known.tally.young_kept += 1;
+                        self.dropped_write(page, true);
+                    }
+                    Some(h) if h.born + YOUNG >= self.frame => {
+                        self.take(page, 0, PAGE as usize, false)
+                    }
+                    _ => {}
                 }
             }
             return;
         };
+        // (`VICTORY_BVH_KEEP_UNPACKED`.) A level sent before: whether title
+        // memory has a new stream of it.
+        let mut again = None;
         if let Some(known) = self.packed.get_mut(&address) {
             let soon = known.frame + AGAIN >= self.frame;
             known.frame = self.frame;
@@ -676,19 +1115,42 @@ impl Memory {
             }
             if known.header != header {
                 self.gone(address);
+            } else {
+                again = Some((known.sent, known.hash));
+            }
+        }
+        if let Some((sent, hash)) = again {
+            if keep_unpacked() {
+                let changed = packed_hash(address, len) != hash;
+                let rewritten = !changed && title_wrote_since(address, len, sent);
+                if !changed && !rewritten {
+                    // The card holds it unpacked; its packed bytes again
+                    // would undo that (nothing unpacks them a second time).
+                    self.keep.skipped += 1;
+                    return;
+                }
+                self.keep.again[usize::from(rewritten)] += 1;
+            } else {
+                self.keep.again_off += 1;
             }
         }
         let last = (address + len - 1) / PAGE;
         if !self.packed.contains_key(&address) {
+            self.keep.first += 1;
             self.packed.insert(
                 address,
                 Packed {
                     frame: self.frame,
                     len,
                     header,
+                    sent: 0,
+                    hash: 0,
                 },
             );
             self.packed_order.push(address);
+            if known::on() {
+                self.packed_known(address, len);
+            }
             for page in page..=last {
                 let new = self.copy_of(page).is_none();
                 if new && !self.place(page) {
@@ -706,7 +1168,43 @@ impl Memory {
             let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
             self.take(page, from as usize, to as usize, true);
         }
+        // (`VICTORY_BVH_KEEP_UNPACKED`: what was sent, and when.)
+        if keep_unpacked() {
+            let hash = packed_hash(address, len);
+            let sent = crate::watch::writes(address as usize, (address + len) as usize, true)
+                .map_or(0, |a| a.0);
+            if let Some(known) = self.packed.get_mut(&address) {
+                (known.hash, known.sent) = (hash, sent);
+            }
+        }
         self.stats.packed += 1;
+    }
+
+    /// (`VICTORY_BVH_KEEP_UNPACKED`.) Every five seconds, if anything was
+    /// sent: the packed levels' whole sends.
+    fn report_keep(&mut self) {
+        let now = std::time::Instant::now();
+        let since = *self.keep.from.get_or_insert(now);
+        let seconds = now.duration_since(since).as_secs_f64();
+        if seconds < 5.0 {
+            return;
+        }
+        let k = std::mem::take(&mut self.keep);
+        self.keep.from = Some(now);
+        if k.first + k.again.iter().sum::<u64>() + k.again_off + k.skipped == 0 {
+            return;
+        }
+        tracing::info!(
+            "bvh keep unpacked (VICTORY_BVH_KEEP_UNPACKED {}) in the last {seconds:.1} s: packed levels sent whole the first time (or with a new header) {}; \
+             sent whole again: bytes changed {}, title memory rewritten with the same bytes (a new stream) {}, with the switch off \
+             (a gap of {AGAIN} frames alone) {}; not sent again, unpacked on the card and unchanged {}",
+            u8::from(keep_unpacked()),
+            k.first,
+            k.again[0],
+            k.again[1],
+            k.again_off,
+            k.skipped
+        );
     }
 
     /// A place in an arena for a page of committed title memory, at a
@@ -725,6 +1223,16 @@ impl Memory {
         };
         self.hold(page, at, copy);
         crate::watch::wrote(self.entry(page) as usize, 8);
+        // The entry goes up with this submission, with the page's bytes
+        // (`VICTORY_MEMORY_LAND_SENT`).
+        let entry = self.entry(page) as usize;
+        land_sent::note_landed(&self.directory.1, entry, entry + 8, 8);
+        // (`VICTORY_BVH_LATE`.)
+        if late::on() {
+            self.late
+                .stored(late::Kind::Entry, &self.directory.1, entry, entry + 8);
+            self.late.entry_at_submission(true);
+        }
         self.take(page, 0, PAGE as usize, true);
         true
     }
@@ -753,16 +1261,51 @@ impl Memory {
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
                 crate::watch::wrote(held.at + at, n);
+                land_sent::note_landed(shadow, held.at + at, held.at + at + n, n);
             }
             at += n;
         }
         if whole {
+            // Noted whether the bytes differed or not where the CPU side
+            // lacks what the arena holds (`VICTORY_MEMORY_LAND_SENT`): a
+            // list thread's `bring` may have stored them after the refresh
+            // in front of the steps, and then nothing above tells of them.
+            if land_sent::land_sent()
+                && from < to
+                && land_sent::side_differs(shadow, held.at + from, held.at + to)
+            {
+                crate::watch::wrote(held.at + from, to - from);
+                land_sent::note_landed(shadow, held.at + from, held.at + to, 0);
+            }
             shadow.resend(base + from, base + to);
+        }
+        // (`VICTORY_BVH_LATE`: a packed structure's bytes are taken whole,
+        // the young pages of anything else not.)
+        if late::on() {
+            let kind = if whole {
+                late::Kind::Packed
+            } else {
+                late::Kind::Other
+            };
+            self.late.stored(kind, shadow, held.at + from, held.at + to);
         }
     }
 
+    /// (`VICTORY_BVH_WATCH` in the original tree, a diagnostic not ported:
+    /// a no-op kept so the call sites read as there.)
+    fn watch_ctx(&mut self, _ctx: &'static str) {}
+
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
+        // (`VICTORY_SEAM_LOADS`, diagnostic builds: the card counts the
+        // accesses across a page in dword 0, which no fault's place uses;
+        // only added to there, so read without being set back.)
+        if victory_shader::emit::seam_count() {
+            // SAFETY: dword 0 of the faults' mapping.
+            let now = unsafe { self.faults.1.read_volatile() };
+            self.stats.seams += u64::from(now.wrapping_sub(self.seam_last));
+            self.seam_last = now;
+        }
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
@@ -780,18 +1323,45 @@ impl Memory {
             return;
         }
         pages.sort_unstable();
+        self.watch_ctx("a fault");
         let mut made = 0;
+        let (frame_bound, all_bound) = (faults_frame(), faults_all());
+        // (`VICTORY_RT_NATIVE`: pages made ready inside the builder's calls'
+        // extents this frame, and the end of the last, [`calls`].)
+        let mut named = (0, 0);
         for &page in &pages {
-            if made < FAULTS
-                && self.faulted < FAULTS_ALL
-                && self.copy_of(page).is_none()
-                && self.map(page)
-            {
+            if self.copy_of(page).is_some() {
+                // (Given one since the shader looked: by another fault
+                // before it in the buffer, or ahead of a dispatch.)
+                continue;
+            }
+            // `VICTORY_RT_NATIVE=1`: inside a structure the builder's calls
+            // named, all of it, outside the bounds ([`calls`]).
+            if self.serve_named(page, &mut named) {
+                continue;
+            }
+            // `VICTORY_BVH_KNOWN=1`: inside a structure or input known, else
+            // not at all; no bounds but the pages held (counted by kind,
+            // `known`).
+            if known::known() {
+                if self.serve_known(page) {
+                    made += 1;
+                }
+                continue;
+            }
+            if made >= frame_bound || self.faulted >= all_bound {
+                // Left by the bounds alone.
+                self.stats.left += 1;
+                continue;
+            }
+            self.why = None;
+            if self.map(page) {
                 made += 1;
                 self.faulted += 1;
                 self.bring(page, page + 1);
             }
         }
+        self.watch_ctx("");
         self.stats.faults += pages.len() as u64;
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -808,7 +1378,11 @@ impl Memory {
                 made,
                 held = self.pages.len(),
                 ?some,
-                "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
+                left = self.stats.left,
+                faulted = self.faulted,
+                bounds = format_args!("{frame_bound} a frame, {all_bound} in all"),
+                "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); \
+                 those that are the title's are there now unless the bounds were met (`left` since the last 10-s line)"
             );
         }
     }
@@ -824,16 +1398,16 @@ impl Memory {
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
         let mut seen = std::collections::HashSet::new();
+        self.watch_ctx("upload memory");
         for &word in words {
-            if word & 0xFF == 0
-                && (1 << 32..1 << 37).contains(&word)
-                && seen.insert(word / PAGE)
-                && self.map(word / PAGE)
-            {
-                let page = word / PAGE;
-                self.bring(page, page + 1);
+            if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) {
+                if self.map(word / PAGE) {
+                    let page = word / PAGE;
+                    self.bring(page, page + 1);
+                }
             }
         }
+        self.watch_ctx("");
     }
 
     /// A small title buffer whose results come back, if its pages are
@@ -853,6 +1427,33 @@ impl Memory {
             }
             at += n;
         }
+    }
+
+    /// `VICTORY_BVH_INSTANCE_ARRAYS=1`: a LoadInstances array made ready
+    /// whole ([`instance_arrays`]); the pages it spans (and those of the
+    /// descriptions an array of pointers names).
+    fn ready_instances(&mut self, i: Instances) -> u64 {
+        let len = i.bytes();
+        self.ready(i.address, len);
+        let mut pages = (i.address + len - 1) / PAGE + 1 - i.address / PAGE;
+        if i.pointers {
+            let mut bytes = vec![0u8; len as usize];
+            crate::host::copy_mapped(
+                bytes.as_mut_ptr(),
+                i.address as *const u8,
+                len as usize,
+                false,
+            );
+            let mut seen = std::collections::HashSet::new();
+            for p in bytes.chunks_exact(8).take(POINTED_MOST) {
+                let at = u64::from_le_bytes(p.try_into().unwrap_or_default());
+                if at >= 1 << 32 && seen.insert(at / PAGE) {
+                    self.ready(at, 64);
+                    pages += 1;
+                }
+            }
+        }
+        pages
     }
 
     /// Every copy is brought up to date when `list` is submitted, after what
@@ -879,7 +1480,8 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
+             {:.1} a frame left without a copy by the bounds ({} a frame, {} in all: VICTORY_BVH_FAULTS, VICTORY_BVH_FAULTS_ALL)",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -901,8 +1503,27 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.faulted
+            self.faulted,
+            s.left as f64 / frames,
+            faults_frame(),
+            faults_all()
         );
+        if let Some(line) = land_sent::report_line(frames) {
+            tracing::info!("{line}");
+        }
+        if victory_shader::emit::seam_count() {
+            tracing::info!(
+                "title memory by address (VICTORY_SEAM_LOADS {:?}): {:.1} accesses a frame of several dwords crossed a 64 KiB page ({} since the last line){}",
+                victory_shader::emit::seam_loads(),
+                s.seams as f64 / frames,
+                s.seams,
+                if victory_shader::emit::seam_loads() == victory_shader::emit::Seams::On {
+                    ", each dword taken from its own page"
+                } else {
+                    ", read as before from the first byte's page"
+                }
+            );
+        }
         self.stats.from = Some((now, self.frame));
     }
 }
@@ -1011,9 +1632,12 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the
-/// module), every numbered copy
+/// module; `instances`: a LoadInstances' array; `inputs`: what a
+/// ReloadTriangles or LoadTriangles reads geometry from, [`known`]), every
+/// numbered copy
 /// has its view in `heap`'s run and is brought up to date when `list` is
 /// submitted. None if the host cannot hold it; the draw is then dropped.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ready(
     list: &HostList,
     heap: &HostHeap,
@@ -1022,6 +1646,8 @@ pub(crate) fn ready(
     constants: &[u32],
     use_: Use,
     threads: Option<[u32; 3]>,
+    instances: Option<Instances>,
+    inputs: Option<Inputs>,
 ) -> Option<Ready> {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
@@ -1035,8 +1661,23 @@ pub(crate) fn ready(
         m.take_faults();
         m.look_again();
         m.report();
+        m.report_keep();
+        m.report_calls();
+        m.report_at_submit();
+        m.report_ready_skip();
+        m.report_late();
+        m.report_rt_inputs();
+        m.title_writes_frame();
+        if known::on() {
+            m.known_frame();
+        }
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
+    }
+    // (`VICTORY_RT_INPUTS`: what build calls named since, before this
+    // dispatch, the build's own, is recorded.)
+    if rt_inputs::inputs_on() {
+        m.ready_inputs();
     }
     #[cfg(feature = "diagnostics")]
     if use_ != Use::Reads {
@@ -1044,10 +1685,21 @@ pub(crate) fn ready(
             .dispatch(frame, list, addresses, written, constants, threads);
     }
     let builds = use_ != Use::Reads;
+    // (`VICTORY_BVH_INPUTS_AT_SUBMIT`: the arena pages it names, from here
+    // to [`Memory::at_submit_step`].)
+    if builds && at_submit::on() {
+        m.at_submit.collecting = Some(Vec::new());
+    }
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    // (`known`: sizes the builder is asked for, copies to a place of one;
+    // with `VICTORY_RT_NATIVE` the structures its calls named, [`calls`].)
+    if builds && known::on() {
+        m.calls_named();
+        m.sizes_named(written, constants, threads);
+    }
+    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < most() && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -1077,7 +1729,28 @@ pub(crate) fn ready(
             }
         }
     }
+    // A LoadInstances array (`instances`): once per list and array.
+    let mut instances_known = None;
+    if let Some(i) = instances.filter(|_| builds)
+        && list.first_use(usize::MAX - (7 << 33) - (i.address >> 8 & 0xFFFF_FFFF) as usize)
+    {
+        if instance_arrays() {
+            m.ready_instances(i);
+        }
+        instances_known = known::on().then_some(i);
+    }
     let mut came = [held(m) - before, 0, 0, 0];
+    // (`known`.) A LoadInstances' array and the bottom levels it names; a
+    // ReloadTriangles' or LoadTriangles' geometry, once per list and inputs.
+    // (Their pages are told in their own line, not among those above.)
+    if let Some(i) = instances_known {
+        m.instances_named(i);
+    }
+    if let Some(inputs) = inputs.filter(|_| builds && known::on())
+        && list.first_use(usize::MAX - (8 << 33) - (inputs.key() & 0xFFFF_FFFF) as usize)
+    {
+        m.inputs_named(inputs);
+    }
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
         // (Several structures to a page.)
         let mut packed = false;
@@ -1090,6 +1763,9 @@ pub(crate) fn ready(
             // list is submitted ([`Memory::land`]).
             if let Some((len, _)) = m.packed_at(at) {
                 packed = true;
+                if known::on() {
+                    m.packed_known(at, len);
+                }
                 for page in at / PAGE..=(at + len - 1) / PAGE {
                     let new = m.copy_of(page).is_none();
                     if m.map(page)
@@ -1099,7 +1775,20 @@ pub(crate) fn ready(
                         held.theirs = true;
                     }
                 }
+                // (`land` takes a packed structure at the submission: not
+                // among the pages taken again there.)
+                let collecting = m.at_submit.collecting.take();
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
+                m.at_submit.collecting = collecting;
+                // (`VICTORY_BVH_LATE`: the pages it is unpacked into without
+                // an entry; `land` may give them one at the submission.)
+                if late::on() {
+                    m.late_written(at / PAGE, (at + len - 1) / PAGE);
+                }
+            }
+            // (`known`: its inputs and scratch memory.)
+            if known::on() && !packed {
+                m.view_named(at);
             }
             list.defer_host(move || {
                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -1127,8 +1816,25 @@ pub(crate) fn ready(
                     (built.1, built.2) = (frame, built.2 + 1);
                 }
                 let before = held(m);
-                m.ready(at, BUILT);
+                // (`known`: with AHEAD the structure's size where known; with
+                // KNOWN or AHEAD it is known, its pages marked the builder's.
+                // `VICTORY_RT_NATIVE`: as long as the builder's calls said.)
+                let len = match calls::extent_at(at, true) {
+                    Some(len) => len,
+                    None if known::on() => m.written_len(at),
+                    None => BUILT,
+                };
+                m.readying_written = true;
+                m.ready(at, len);
+                m.readying_written = false;
+                // (`VICTORY_BVH_LATE`: its pages without an entry.)
+                if late::on() {
+                    m.late_written(at / PAGE, (at + len.max(1) - 1) / PAGE);
+                }
                 came[1] += held(m).saturating_sub(before);
+                if known::on() {
+                    m.built(at, len);
+                }
             }
         }
         if packed || !named(2, at) {
@@ -1142,13 +1848,28 @@ pub(crate) fn ready(
                 came[3] += held(m).saturating_sub(before);
             }
             None => {
-                m.ready(at, if builds { VIEW } else { PAGE });
+                // (`VICTORY_RT_NATIVE`: a structure a program walks, or memory
+                // a stage reads, all of it where the builder's calls sized it.)
+                m.ready(
+                    at,
+                    calls::extent_at(at, false).unwrap_or(if builds { VIEW } else { PAGE }),
+                );
                 came[2] += held(m).saturating_sub(before);
             }
         }
     }
+    // (`VICTORY_RT_POINTED`: the addresses in the root views' headers, once
+    // per list and page; with the diagnostics feature and it or
+    // `VICTORY_RT_INPUTS`, what covered them already, counted. After the
+    // root views themselves, so what it brings is its own.)
+    if builds {
+        m.pointed(addresses, inputs, |at| named(4, at));
+    }
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
+    }
+    if builds {
+        m.at_submit_step(list, frame);
     }
     let key = std::ptr::from_ref(heap) as usize;
     let (base, made) = match m.heaps.get(&key) {
@@ -1439,6 +2160,63 @@ mod tests {
         title[41] = 8;
         assert_eq!(merge(&title, &mut ours, false), 1);
         assert_eq!(ours, title);
+    }
+
+    #[test]
+    fn load_instances_names_its_array_in_its_constants() {
+        // Constants as a dispatch of the prison scene's 2,555 instances
+        // would give them (address 0xd5ed8d400, the stage 0 log).
+        // Bit 4 of constant 8 set: the descriptions themselves (as every
+        // dispatch of runs 184 and 185 has it).
+        let mut c = [0u32; 10];
+        (c[2], c[3], c[6], c[8]) = (0x5ed8_d400, 0xd, 2555, 16);
+        let i = Instances::from_constants(&c).unwrap();
+        assert_eq!(
+            i,
+            Instances {
+                address: 0xd_5ed8_d400,
+                count: 2555,
+                pointers: false
+            }
+        );
+        assert_eq!(i.bytes(), 2555 * 64);
+        // Four pages (from 0xd400 in the first): only the first is made
+        // ready without the switch, its first 176 descriptions.
+        assert_eq!((i.address + i.bytes() - 1) / PAGE - i.address / PAGE + 1, 4);
+        // Clear: an array of pointers to them.
+        c[8] = 0;
+        let i = Instances::from_constants(&c).unwrap();
+        assert!(i.pointers);
+        assert_eq!(i.bytes(), 2555 * 8);
+        c[6] = 1 << 20;
+        assert_eq!(
+            Instances::from_constants(&c).unwrap().bytes(),
+            INSTANCES_MOST * 8
+        );
+        // No address, no count, or too few constants: none.
+        assert_eq!(Instances::from_constants(&[0; 10]), None);
+        c[6] = 0;
+        assert_eq!(Instances::from_constants(&c), None);
+        assert_eq!(Instances::from_constants(&c[..8]), None);
+    }
+
+    #[test]
+    fn the_pages_held_are_bounded_by_the_switch() {
+        assert_eq!(held_pages(None), MOST);
+        assert_eq!(held_pages(Some("lots")), MOST);
+        assert_eq!(held_pages(Some(" 1536 ")), 1536 * 16);
+        assert_eq!(held_pages(Some("64")), 256 * 16);
+        assert_eq!(held_pages(Some("99999")), MOST);
+    }
+
+    #[test]
+    fn the_bounds_on_pages_from_faults() {
+        assert_eq!(parse_bound(None, FAULTS_ALL), 2048);
+        assert_eq!(parse_bound(Some(""), FAULTS_ALL), 2048);
+        assert_eq!(parse_bound(Some(" 24576 "), FAULTS_ALL), 24576);
+        assert_eq!(parse_bound(Some("0"), FAULTS), 0);
+        assert_eq!(parse_bound(Some("-5"), FAULTS), FAULTS);
+        assert_eq!(parse_bound(Some("lots"), FAULTS), FAULTS);
     }
 
     #[test]

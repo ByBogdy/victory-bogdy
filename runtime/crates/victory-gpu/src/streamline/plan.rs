@@ -11,6 +11,10 @@ use super::abi;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Dlaa,
+    /// The scene at 3/4 of the output (1.33x): on the Series X 1440p output
+    /// a 1920x1080 scene. FSR takes any ratio ("Custom" in AMD's FSR 4
+    /// jitter table); DLSS picks its own mode from the sizes ([`pick_mode`]).
+    UltraQuality,
     Quality,
     Balanced,
     Performance,
@@ -21,6 +25,7 @@ impl Mode {
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name.trim().to_ascii_lowercase().as_str() {
             "dlaa" | "native" => Mode::Dlaa,
+            "ultraquality" | "ultra-quality" | "ultra_quality" => Mode::UltraQuality,
             "quality" => Mode::Quality,
             "balanced" => Mode::Balanced,
             "performance" => Mode::Performance,
@@ -34,6 +39,7 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::Dlaa => "dlaa",
+            Mode::UltraQuality => "ultraquality",
             Mode::Quality => "quality",
             Mode::Balanced => "balanced",
             Mode::Performance => "performance",
@@ -45,6 +51,7 @@ impl Mode {
     pub fn scale(self) -> f32 {
         match self {
             Mode::Dlaa => 1.0,
+            Mode::UltraQuality => 0.75,
             Mode::Quality => 2.0 / 3.0,
             Mode::Balanced => 0.58,
             Mode::Performance => 0.5,
@@ -54,10 +61,12 @@ impl Mode {
 
     /// The FidelityFX quality mode of the same ratio (native AA, quality,
     /// balanced, performance, ultra performance), which the title notes.
+    /// FidelityFX 3.1+ has no mode of 1.33x: ultra quality notes quality, the
+    /// nearest (the render size is the patched scale's, not the mode's).
     pub fn ffx_mode(self) -> u8 {
         match self {
             Mode::Dlaa => 0,
-            Mode::Quality => 1,
+            Mode::UltraQuality | Mode::Quality => 1,
             Mode::Balanced => 2,
             Mode::Performance => 3,
             Mode::UltraPerformance => 4,
@@ -68,6 +77,7 @@ impl Mode {
     pub fn sl_mode(self) -> u32 {
         match self {
             Mode::Dlaa => abi::DLSS_DLAA,
+            Mode::UltraQuality => abi::DLSS_ULTRA_QUALITY,
             Mode::Quality => abi::DLSS_MAX_QUALITY,
             Mode::Balanced => abi::DLSS_BALANCED,
             Mode::Performance => abi::DLSS_MAX_PERFORMANCE,
@@ -80,6 +90,14 @@ impl Mode {
     pub fn render_size(self, output: [u32; 2]) -> [u32; 2] {
         output.map(|v| (v as f32 * self.scale()) as u32)
     }
+}
+
+/// The texture LOD bias AMD gives for an FSR 4 upscale of `render` to
+/// `output` (its manual: `log2(renderResolution / displayResolution) - 1.0`):
+/// -1.415 for 1920x1080 to 2560x1440. Only logged: the title sets its own
+/// samplers' bias (`VICTORY_UPSCALE_LOD_BIAS` lowers it, opt-in).
+pub fn fsr_mip_bias(render: [u32; 2], output: [u32; 2]) -> f32 {
+    (render[0].max(1) as f32 / output[0].max(1) as f32).log2() - 1.0
 }
 
 /// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`).
@@ -457,6 +475,27 @@ mod tests {
         }
         assert_eq!(Mode::Quality.render_size(out), [1706, 960]);
         assert_eq!(Mode::Balanced.render_size(out), [1484, 835]);
+        // Ultra quality: the 1080p scene for the 1440p output (1.33x), 2880x1620
+        // for the 4K one; DLSS, which has no such mode here, takes DLAA's feature.
+        assert_eq!(Mode::UltraQuality.render_size(out), [1920, 1080]);
+        assert_eq!(Mode::UltraQuality.render_size([3840, 2160]), [2880, 1620]);
+        assert_eq!(
+            pick_mode([1920, 1080], out, optimal_1440p),
+            Some(abi::DLSS_DLAA)
+        );
+        assert_eq!(Mode::UltraQuality.ffx_mode(), 1);
+        assert_eq!(Mode::UltraQuality.sl_mode(), abi::DLSS_ULTRA_QUALITY);
+        for name in ["ultraquality", "ultra-quality", "Ultra_Quality"] {
+            assert_eq!(Mode::from_name(name), Some(Mode::UltraQuality));
+        }
+        assert_eq!(
+            Mode::from_name(Mode::UltraQuality.name()),
+            Some(Mode::UltraQuality)
+        );
+        // AMD's bias: log2(render / display) - 1.
+        assert!((fsr_mip_bias([1920, 1080], out) - (0.75f32.log2() - 1.0)).abs() < 1e-6);
+        assert!((fsr_mip_bias([1280, 720], [2560, 1440]) + 2.0).abs() < 1e-6);
+        assert!((fsr_mip_bias([2560, 1440], out) + 1.0).abs() < 1e-6);
         // Series S: a 1280x720 scene for a 1920x1080 output is quality.
         let s = |mode: u32| optimal_1440p(mode).map(|[w, h]| [w * 3 / 4, h * 3 / 4]);
         assert_eq!(

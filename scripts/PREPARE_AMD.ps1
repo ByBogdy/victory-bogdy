@@ -6,10 +6,22 @@ param(
     [ValidateRange(1,64)][int]$ShaderJobs=4,
     [ValidateRange(1,8)][int]$PipelineJobs=2,
     [ValidateSet('baseline','portable')][string]$PerformanceProfile='baseline',
+    # The runtime switches of the run this preparation is for (PLAY_AMD.ps1 passes its -Experiment set):
+    # some change the shader cache key (VICTORY_SEAM_LOADS, VICTORY_EARLY_DEPTH) or the pipelines a run
+    # records (ray tracing), so they are prepared with the same switches the run starts with.
+    [System.Collections.IDictionary]$RuntimeSwitches=@{},
+    # Where the private preparation logs go (default: the runtime's own logs folder).
+    [string]$LogDirectory,
     [switch]$Diagnostic
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+# Only VICTORY_ switches with short one-line values; never the folders this script sets itself.
+$reserved=@('VICTORY_HOME','VICTORY_GAME_DIR','VICTORY_CACHE_DIR','VICTORY_DATA_DIR')
+foreach($key in $RuntimeSwitches.Keys){
+    $value=[string]$RuntimeSwitches[$key]
+    if([string]$key -cnotmatch '^VICTORY_[A-Z0-9_]{1,60}$' -or [string]$key -in $reserved -or $value -notmatch '^[A-Za-z0-9._+-]{0,64}$'){throw "Runtime switch not accepted: $key"}
+}
 if(!$Executable){$Executable=Join-Path (Split-Path $PSScriptRoot -Parent) 'victory-amd.exe'}
 if(!(Test-Path -LiteralPath $Executable -PathType Leaf)){throw 'Compiled runtime executable is missing.'}
 if(!$GameDirectory){$GameDirectory=$env:VICTORY_GAME_DIR}
@@ -39,7 +51,7 @@ Write-Host "Automatic scan: $($paths.Count) supported files; $skipped files abov
 if($Diagnostic){Write-Output "Ready: shader workers=$ShaderJobs, pipeline workers=$PipelineJobs. No cache changes in diagnostic mode.";return}
 $privateRoot=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy'
 $runtimeCacheHome=Join-Path $privateRoot 'amd-preload-v1'
-$logs=Join-Path $runtimeCacheHome 'logs'
+$logs=if($LogDirectory){$LogDirectory}else{Join-Path $runtimeCacheHome 'logs'}
 New-Item -ItemType Directory -Path $logs -Force | Out-Null
 $log=Join-Path $logs ((Get-Date -Format yyyyMMdd-HHmmss)+'-prepare.log')
 $old=@{}
@@ -52,6 +64,8 @@ try{
     $env:VICTORY_GAME_DIR=$game.FullName
     $env:VICTORY_CACHE_DIR=Join-Path $runtimeCacheHome 'cache'
     $env:VICTORY_DATA_DIR=Join-Path $privateRoot 'data'
+    foreach($key in $RuntimeSwitches.Keys){[Environment]::SetEnvironmentVariable([string]$key,[string]$RuntimeSwitches[$key],'Process')}
+    if($RuntimeSwitches.Count){Write-Host ('Preparing with the run''s switches: '+(@($RuntimeSwitches.Keys | ForEach-Object { "$_=$($RuntimeSwitches[$_])" }) -join ', '))}
     Write-Host 'Preparing real shaders and previously recorded full PSOs. First preparation may have no PSO catalog yet.'
     Write-Host 'Some pipelines can only be recorded during a title run; a later preparation resumes them.'
     $inventory=@($paths | ForEach-Object { $file=$inputs[$_]; [ordered]@{path=$file.FullName;bytes=$file.Length;modifiedUtc=$file.LastWriteTimeUtc.ToString('o')} })
@@ -62,6 +76,6 @@ try{
     if($LASTEXITCODE -ne 0){throw 'Preparation failed; completed cache entries and private logs were preserved.'}
     Write-Output "PRIVATE_PREPARATION_LOG=$log"
 }finally{
-    foreach($key in @('VICTORY_HOME','VICTORY_GAME_DIR','VICTORY_CACHE_DIR','VICTORY_DATA_DIR')){[Environment]::SetEnvironmentVariable($key,$null,'Process')}
+    foreach($key in @($reserved + @($RuntimeSwitches.Keys))){[Environment]::SetEnvironmentVariable([string]$key,$null,'Process')}
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
 }

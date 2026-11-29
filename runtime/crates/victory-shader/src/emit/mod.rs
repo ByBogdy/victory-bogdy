@@ -102,6 +102,8 @@ mod permlane_tests;
 mod probe_tests;
 mod rect;
 mod sampler;
+#[cfg(all(test, windows))]
+mod seam_tests;
 mod shader;
 #[cfg(all(test, windows))]
 mod size_tests;
@@ -297,6 +299,256 @@ pub fn builder_fences() -> bool {
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// A translator switch read once (beta12 team d's fidelity ports): `NAME=0`
+/// off, `NAME=1` on, unset `default`. Each is part of the translation: the
+/// shader cache keys on them (`victory-gpu`'s `shader_cache`).
+fn translator_switch(cell: &std::sync::OnceLock<bool>, name: &str, default: bool) -> bool {
+    *cell.get_or_init(|| parse_switch(std::env::var(name).ok().as_deref(), default))
+}
+
+/// [`translator_switch`] of a value.
+fn parse_switch(value: Option<&str>, default: bool) -> bool {
+    match value.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => default,
+    }
+}
+
+/// `VICTORY_CVT_RPI_EXACT` (on; `0`: as before): `v_cvt_rpi_i32_f32` floors
+/// the exact x + 0.5 (trustno1-coder/VIctory-NVIDIA PR #2678, 4355f384).
+pub fn cvt_rpi_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_CVT_RPI_EXACT", true)
+}
+
+/// `VICTORY_SAMPLE_Z_OFFSET` (on; `0`: as before): a pixel sample's constant
+/// offset word gives its z too, read whole with a16 (trustno1-coder/VIctory-NVIDIA
+/// PR #2676, 171c1023).
+pub fn sample_z_offset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_SAMPLE_Z_OFFSET", true)
+}
+
+/// `VICTORY_GATHER_L_ARRAYS` (on; `0`: as before): `image_gather4_l` on a 2D
+/// array reads the level it names, as on a 2D texture (fixafail/VIctory-FixaFail-Fidelity
+/// 865614e2, A2.11-G4).
+pub fn gather_l_arrays() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_GATHER_L_ARRAYS", true)
+}
+
+/// `VICTORY_GATHER_L_BORDER` (on; `0`: as before): in `image_gather4_l`'s four
+/// texel reads a texel past the edge is the title's sampler's (wrap, mirror,
+/// border), not clamped (fixafail/VIctory-FixaFail-Fidelity 03504aea, A2.11-G4b).
+pub fn gather_l_border() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_GATHER_L_BORDER", true)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`compute_lod`] and [`cube_arrays`] for the tests of one thread.
+    pub(crate) static FIDELITY_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_COMPUTE_LOD=1` (off): a compute program's implicit-level sample
+/// takes its level from the gradients across its console quad, not level 0
+/// (fixafail/VIctory-FixaFail-Fidelity 865614e2, A2.11-M). Off by default: it
+/// changes which mips some 700 compute passes read, not measured here.
+pub fn compute_lod() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FIDELITY_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_COMPUTE_LOD", false)
+}
+
+/// `VICTORY_CUBE_ARRAYS=1` (off): cubes are declared cube arrays, the face
+/// operand's slice read (8 × slice + face), and `victory-gpu` makes every title
+/// cube view a cube array of one (fixafail/VIctory-FixaFail-Fidelity 865614e2,
+/// A2.11-C). Read by both sides, which must agree.
+pub fn cube_arrays() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FIDELITY_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_CUBE_ARRAYS", false)
+}
+// From BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc (beta12 team d): accesses by
+// title address across a 64 KiB page (`VICTORY_SEAM_LOADS`, off) and the faults' site
+// records of diagnostic builds (`VICTORY_BVH_FAULT_SITES`).
+/// What [`seam_loads`] does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Seams {
+    /// As before: one page for all the dwords of an access.
+    Off,
+    /// (Diagnostic builds.) As before, and the accesses that cross a page
+    /// are counted.
+    Count,
+    /// Each dword from its own page (and, in diagnostic builds, counted).
+    On,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`seam_loads`] for the tests of one thread.
+    pub(crate) static SEAM_LOADS_FOR_TESTS: std::cell::Cell<Option<Seams>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_SEAM_LOADS=1` (off by default; third review C, 2.4): a load or
+/// store of several dwords by title address (`global_load_dwordx2..x4`,
+/// `global_store_dwordx2..x4`, a scalar load's pieces of four, a global load
+/// through a root view by address) found the copy of its first byte's 64 KiB
+/// page and took every dword from there. In an arena the next 64 KiB is
+/// whatever page has the next place, not the next title page, so an access
+/// that crosses the page's end read (or wrote) its last dwords in another
+/// title page. With the switch an access that crosses takes each dword from
+/// its own page, in a branch only such lanes run; the others are as before.
+/// `=count` (diagnostic builds): as before, and only counted. In diagnostic
+/// builds both count each crossing access (an atomic addition into dword 0
+/// of the faults buffer, `SLOT_FAULTS`, whose dword 0 no fault's place
+/// uses), which the host reads once a frame. Part of the translation: the
+/// shader cache keys on it while it is set.
+/// shortcut: buffer loads and stores through root views by address
+/// (`buffer_load_*`, `buffer_store_*`) are left as they were.
+pub fn seam_loads() -> Seams {
+    #[cfg(test)]
+    if let Some(mode) = SEAM_LOADS_FOR_TESTS.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<Seams> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_seams(
+            std::env::var("VICTORY_SEAM_LOADS").ok().as_deref(),
+            cfg!(feature = "diagnostics"),
+        )
+    })
+}
+
+/// [`seam_loads`] of the switch's value, in a build with or without the
+/// diagnostics.
+fn parse_seams(value: Option<&str>, diagnostics: bool) -> Seams {
+    match value.map(str::trim) {
+        Some("1") => Seams::On,
+        Some("count") if diagnostics => Seams::Count,
+        _ => Seams::Off,
+    }
+}
+
+/// Whether the translations count the accesses that cross a page
+/// ([`seam_loads`]) into dword 0 of the faults buffer.
+pub fn seam_count() -> bool {
+    cfg!(feature = "diagnostics") && seam_loads() != Seams::Off
+}
+
+/// `VICTORY_BVH_FAULT_SITES=1` (diagnostic builds): an access to title memory
+/// by address that finds no copy also leaves, beside its page number, a record
+/// of [`FAULT_SITE_DWORDS`] dwords for the same place in the faults buffer
+/// after its first [`MEMORY_FAULTS`] dwords: the page again, the site
+/// ([`FaultKind`] in bits 24-31, the instruction's byte offset / 4 below),
+/// the program's tag ([`program_tag`]) and the low dword of the address. Off:
+/// the translation is as without it. Part of the translation: the shader
+/// cache keys on it.
+pub fn fault_sites() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && std::env::var_os("VICTORY_BVH_FAULT_SITES").is_some_and(|v| v == "1")
+    })
+}
+
+/// Dwords of a fault's site record ([`fault_sites`]).
+pub const FAULT_SITE_DWORDS: u32 = 4;
+
+/// Dwords of the faults buffer (`SLOT_FAULTS`) the translations ask for:
+/// with [`fault_sites`] a record by place after the page numbers.
+pub fn fault_buffer_dwords() -> u32 {
+    if fault_sites() {
+        MEMORY_FAULTS * (1 + FAULT_SITE_DWORDS)
+    } else {
+        MEMORY_FAULTS
+    }
+}
+
+/// What an access that found no copy was ([`fault_sites`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[repr(u8)]
+pub enum FaultKind {
+    Unknown = 0,
+    /// A ray-tracing node test's node (its first 64 bytes).
+    Node = 1,
+    /// The second 64 bytes of a 128-byte box node.
+    NodeSecondHalf = 2,
+    /// `global_load_*` by a VGPR address.
+    Load = 3,
+    /// `global_store_*`.
+    Store = 4,
+    /// `global_atomic_*`.
+    Atomic = 5,
+    /// `s_load_dword*` by an SGPR address.
+    ScalarLoad = 6,
+    /// Through a root view of a program with a spilled user-data table (the
+    /// structure builder's).
+    RootView = 7,
+}
+
+impl FaultKind {
+    pub fn from_code(code: u32) -> FaultKind {
+        match code {
+            1 => FaultKind::Node,
+            2 => FaultKind::NodeSecondHalf,
+            3 => FaultKind::Load,
+            4 => FaultKind::Store,
+            5 => FaultKind::Atomic,
+            6 => FaultKind::ScalarLoad,
+            7 => FaultKind::RootView,
+            _ => FaultKind::Unknown,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FaultKind::Unknown => "unknown",
+            FaultKind::Node => "node",
+            FaultKind::NodeSecondHalf => "node-2nd-half",
+            FaultKind::Load => "global-load",
+            FaultKind::Store => "global-store",
+            FaultKind::Atomic => "global-atomic",
+            FaultKind::ScalarLoad => "scalar-load",
+            FaultKind::RootView => "root-view",
+        }
+    }
+}
+
+/// A program's tag in fault site records ([`fault_sites`]): FNV-1a of its
+/// native code as stored.
+pub fn program_tag(code: &[u8]) -> u32 {
+    code.iter().fold(0x811c_9dc5u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// The tag ([`program_tag`]) of the program a translation of `container` is
+/// made of (the one [`translate`] takes), so that the host can name a tag by
+/// the container's hash.
+pub fn container_tag(container: &[u8]) -> Option<u32> {
+    let c = Container::parse(container).ok()?;
+    let dxil = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+    let native = crate::native_programs(dxil.data)
+        .ok()?
+        .into_iter()
+        .find(|p| {
+            matches!(
+                p.stage,
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+            )
+        })?;
+    Some(program_tag(&native.code))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -1352,6 +1604,34 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    #[test]
+    fn translator_switches_read_zero_one_or_their_default() {
+        use super::parse_switch;
+        assert!(parse_switch(None, true));
+        assert!(!parse_switch(None, false));
+        assert!(!parse_switch(Some(" 0 "), true));
+        assert!(parse_switch(Some("1"), false));
+        assert!(parse_switch(Some("yes"), true));
+    }
+
+    #[test]
+    fn fault_sites_name_their_kind_and_program() {
+        use super::FaultKind;
+        for k in 0..8u32 {
+            assert_eq!(FaultKind::from_code(k) as u32, k);
+        }
+        assert_eq!(FaultKind::from_code(9), FaultKind::Unknown);
+        // FNV-1a (32 bits).
+        assert_eq!(super::program_tag(b""), 0x811c_9dc5);
+        assert_eq!(super::program_tag(b"a"), 0xe40c_292c);
+        assert_eq!(super::program_tag(b"foobar"), 0xbf9c_f968);
+        // Off unless asked for: the faults buffer as before.
+        if std::env::var_os("VICTORY_BVH_FAULT_SITES").is_none() {
+            assert!(!super::fault_sites());
+            assert_eq!(super::fault_buffer_dwords(), super::MEMORY_FAULTS);
+        }
+    }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.

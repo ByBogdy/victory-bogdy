@@ -14,6 +14,9 @@ mod affinity;
 pub mod apu;
 pub mod audio;
 pub mod bink;
+// From BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc (`VICTORY_RT_NATIVE`).
+#[cfg(windows)]
+pub mod bvh_builder;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;

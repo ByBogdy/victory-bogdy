@@ -297,7 +297,12 @@ pub(super) fn record(
         return Err(format!("AMD PC FSR dispatch failed ({code})"));
     }
     if changed {
-        tracing::info!(render = ?up.camera.render, output = ?up.camera.output, "AMD PC FSR temporal upscaling recorded; frame-generation inputs retained separately");
+        tracing::info!(
+            render = ?up.camera.render,
+            output = ?up.camera.output,
+            amd_mip_bias = super::plan::fsr_mip_bias(up.camera.render, up.camera.output),
+            "AMD PC FSR temporal upscaling recorded; frame-generation inputs retained separately (the title keeps its own sampler bias)"
+        );
     }
     Ok(())
 }

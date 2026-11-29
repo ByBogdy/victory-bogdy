@@ -300,6 +300,11 @@ struct Lower<'a> {
     root_copy: Option<V>,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
+    /// What the next [`Lower::memory`] is, for its fault's site record
+    /// (`super::fault_sites`); taken by it.
+    fault_kind: super::FaultKind,
+    /// The byte offset of the instruction being lowered.
+    pc: u32,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
@@ -2187,6 +2192,8 @@ impl<'a> Lower<'a> {
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
+            fault_kind: super::FaultKind::Unknown,
+            pc: 0,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
@@ -2401,6 +2408,9 @@ impl<'a> Lower<'a> {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
+        // (`VICTORY_SEAM_LOADS`: the root view and the byte in it, of title
+        // memory by address.)
+        let mut root = None;
         let h = if a.param == CODE {
             None
         } else {
@@ -2414,12 +2424,19 @@ impl<'a> Lower<'a> {
             }
             match self.root_memory(&src, off, guard, false) {
                 Some((h, byte)) => {
+                    root = Some((src, off));
                     off = byte;
                     Some(h)
                 }
                 None => Some(self.handle((b, i), &src, false, (11, 0))?),
             }
         };
+        if let (Some((src, view)), Some(h), None) = (root, h, sub)
+            && n > 1
+            && super::seam_loads() != super::Seams::Off
+        {
+            return self.root_seam_load(inst, reg, (src, view), (h, off), n as u8, guard);
+        }
         let c = self.cur;
         let dword = |l: &mut Self, byte: V| -> Result<V, Why> {
             match h {
@@ -3791,6 +3808,29 @@ impl<'a> Lower<'a> {
             140,
             &[faults, place, iu, page, iu, iu, iu, mask, align],
         );
+        // (Diagnostics: the site's record, at the same place after the page
+        // numbers; one store of four dwords, so that a record is of one page.)
+        let kind = std::mem::replace(&mut self.fault_kind, super::FaultKind::Unknown);
+        if super::fault_sites() {
+            let k2 = k(self, 2);
+            let at = self.s.m.bin(c, Bin::Shl, place, k2);
+            let records = k(self, MEMORY_FAULTS * 4);
+            let at = self.s.m.bin(c, Bin::Add, at, records);
+            let site = k(
+                self,
+                u32::from(kind as u8) << 24 | (self.pc >> 2) & 0xFF_FFFF,
+            );
+            let tag = k(self, super::program_tag(&self.x.native.code));
+            let all = self.s.m.i8(0xF);
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, at, iu, page, site, tag, lo, all, align],
+            );
+        }
         self.end_guarded(noting, &[]);
         let c = self.cur;
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
@@ -3883,9 +3923,149 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
+        self.fault_kind = super::FaultKind::RootView;
         let (h, byte) = self.memory(sum, hi, guard, store);
         self.root_copy = Some(h);
         Some((h, byte))
+    }
+
+    /// (`VICTORY_SEAM_LOADS`, [`super::seam_loads`].) Whether an access of
+    /// `n` dwords at the title address whose low dword is `lo` runs past
+    /// the end of its 64 KiB page, and whether it does not.
+    fn seam(&mut self, lo: V, n: u8) -> (V, V) {
+        let c = self.cur;
+        let (mask, most) = (
+            self.s.m.i32(0xFFFF),
+            self.s.m.i32(0x1_0000 - 4 * u32::from(n)),
+        );
+        let within = self.s.m.bin(c, Bin::And, lo, mask);
+        (
+            self.s.m.cmp(c, pred::IUGT, within, most),
+            self.s.m.cmp(c, pred::IULE, within, most),
+        )
+    }
+
+    /// (`VICTORY_SEAM_LOADS`.) Lanes under `guard` whose access crosses a
+    /// page (`crosses`): counted in diagnostic builds (dword 0 of the faults
+    /// buffer), and with the switch on each of `vals`' dwords after the
+    /// first read again from its own page (`dword`, in the branch those
+    /// lanes alone run). `vals`: the dwords as read from the first byte's
+    /// page. The values.
+    fn seam_load(
+        &mut self,
+        crosses: V,
+        guard: Option<V>,
+        vals: Vec<V>,
+        mut dword: impl FnMut(&mut Self, u8) -> V,
+    ) -> Vec<V> {
+        let c = self.cur;
+        let g = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, crosses, g),
+            None => crosses,
+        };
+        let at = self.begin_guarded(Some(g));
+        self.count_seam();
+        if super::seam_loads() != super::Seams::On {
+            self.end_guarded(at, &[]);
+            return vals;
+        }
+        let mut inside = vec![vals[0]];
+        for k in 1..vals.len() as u8 {
+            inside.push(dword(self, k));
+        }
+        let pairs: Vec<(V, V)> = inside.into_iter().zip(vals).collect();
+        self.end_guarded(at, &pairs)
+    }
+
+    /// (`VICTORY_SEAM_LOADS`, diagnostic builds.) One more access that
+    /// crosses a page, in dword 0 of the faults buffer (no fault's place).
+    fn count_seam(&mut self) {
+        if !super::seam_count() {
+            return;
+        }
+        let c = self.cur;
+        let faults = self.s.root_uav_handle(super::shader::SLOT_FAULTS);
+        let (i32t, iu) = (self.s.t.i32, self.s.m.undef(self.s.t.i32));
+        let (add, zero, one) = (self.s.m.i32(0), self.s.m.i32(0), self.s.m.i32(1));
+        self.s.op(
+            c,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[faults, add, zero, iu, iu, one],
+        );
+    }
+
+    /// A dword of title memory by address (`lo`, `hi` plus `4 * k`) read
+    /// through its own page's copy (`VICTORY_SEAM_LOADS`).
+    fn memory_dword(&mut self, lo: V, hi: V, k: u8, guard: Option<V>, kind: super::FaultKind) -> V {
+        let (lo, hi) = self.address_plus(lo, hi, 4 * i32::from(k));
+        self.fault_kind = kind;
+        let (h, byte) = self.memory(lo, hi, guard, false);
+        self.raw_dword(h, byte)
+    }
+
+    /// One dword of a raw view.
+    fn raw_dword(&mut self, h: V, byte: V) -> V {
+        let c = self.cur;
+        let (iu, mask, align) = (
+            self.s.m.undef(self.s.t.i32),
+            self.s.m.i8(1),
+            self.s.m.i32(4),
+        );
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let x = self.s.m.extract(c, r, 0);
+        self.as_int(x)
+    }
+
+    /// (`VICTORY_SEAM_LOADS`.) A `global_load_dwordx2..x4` through a root
+    /// view by address (`src`, its byte `view`; the copy `h` and byte `byte`
+    /// of the first dword): an access across a page takes each dword from
+    /// its own.
+    fn root_seam_load(
+        &mut self,
+        inst: &Inst,
+        reg: u8,
+        (src, view): (Source, V),
+        (h, byte): (V, V),
+        n: u8,
+        guard: Option<V>,
+    ) -> Result<(), Why> {
+        let mut xs = Vec::new();
+        for k in 0..n {
+            let c = self.cur;
+            let four = self.s.m.i32(4 * u32::from(k));
+            let at = self.s.m.bin(c, Bin::Add, byte, four);
+            xs.push(self.raw_dword(h, at));
+        }
+        let (lo, _) = self.root_address(&src).ok_or("a root view by address")?;
+        let c = self.cur;
+        let first = self.s.m.bin(c, Bin::Add, lo, view);
+        let (crosses, _) = self.seam(first, n);
+        let xs = self.seam_load(crosses, guard, xs, |l, k| {
+            let c = l.cur;
+            let four = l.s.m.i32(4 * u32::from(k));
+            let at = l.s.m.bin(c, Bin::Add, view, four);
+            match l.root_memory(&src, at, guard, false) {
+                Some((h, byte)) => l.raw_dword(h, byte),
+                None => l.s.m.i32(0),
+            }
+        });
+        // (The view for the rest of the instruction: the first dword's,
+        // which is outside the branch.)
+        self.root_copy = Some(h);
+        for (k, x) in (0..n).zip(xs) {
+            self.write(inst, Reg::V(reg + k), x, guard);
+        }
+        Ok(())
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
@@ -3933,6 +4113,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            self.fault_kind = super::FaultKind::Load;
             let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -3944,6 +4125,22 @@ impl<'a> Lower<'a> {
                 139,
                 &[h, byte, iu, mask, align],
             );
+            // (`VICTORY_SEAM_LOADS`: across a page, each dword from its own.)
+            if n > 1 && super::seam_loads() != super::Seams::Off {
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let x = self.s.m.extract(c, r, u32::from(k));
+                    xs.push(self.as_int(x));
+                }
+                let (crosses, _) = self.seam(lo, n);
+                let xs = self.seam_load(crosses, guard, xs, |l, k| {
+                    l.memory_dword(lo, hi, k, guard, super::FaultKind::Load)
+                });
+                for (k, x) in (0..n).zip(xs) {
+                    self.write(inst, Reg::V(reg + k), x, guard);
+                }
+                return Ok(());
+            }
             for k in 0..n {
                 let x = self.s.m.extract(c, r, u32::from(k));
                 let x = self.as_int(x);
@@ -3955,13 +4152,23 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
+            self.fault_kind = super::FaultKind::Store;
             let (h, byte) = self.memory(lo, hi, guard, true);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
             args.push(self.s.m.i8((1u8 << n) - 1));
             args.push(align);
-            let at = self.begin_guarded(guard);
+            // (`VICTORY_SEAM_LOADS=1`: lanes whose store crosses a page store
+            // each dword in its own, below; the others as before.)
+            let seams = n > 1 && super::seam_loads() != super::Seams::Off;
+            let (crosses, fits) = if seams { self.seam(lo, n) } else { (iu, iu) };
+            let whole = match guard {
+                _ if !seams || super::seam_loads() != super::Seams::On => guard,
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, fits, g)),
+                None => Some(fits),
+            };
+            let at = self.begin_guarded(whole);
             self.s.op(
                 self.cur,
                 "rawBufferStore.i32",
@@ -3971,6 +4178,31 @@ impl<'a> Lower<'a> {
                 &args,
             );
             self.end_guarded(at, &[]);
+            if seams {
+                let split = match guard {
+                    Some(g) => self.s.m.bin(self.cur, Bin::And, crosses, g),
+                    None => crosses,
+                };
+                let at = self.begin_guarded(Some(split));
+                self.count_seam();
+                if super::seam_loads() == super::Seams::On {
+                    let one = self.s.m.i8(1);
+                    for (k, &x) in vals.iter().enumerate() {
+                        let (lo, hi) = self.address_plus(lo, hi, 4 * k as i32);
+                        self.fault_kind = super::FaultKind::Store;
+                        let (h, byte) = self.memory(lo, hi, guard, true);
+                        self.s.op(
+                            self.cur,
+                            "rawBufferStore.i32",
+                            Attr::NoUnwind,
+                            void,
+                            140,
+                            &[h, byte, iu, x, iu, iu, iu, one, align],
+                        );
+                    }
+                }
+                self.end_guarded(at, &[]);
+            }
             return Ok(());
         }
         let Some(op) = name.strip_prefix("global_atomic_") else {
@@ -3988,6 +4220,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
+        self.fault_kind = super::FaultKind::Atomic;
         let (h, byte) = self.memory(lo, hi, guard, true);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
@@ -4125,6 +4358,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            self.fault_kind = super::FaultKind::ScalarLoad;
             let (h, byte) = self.memory(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -4136,6 +4370,23 @@ impl<'a> Lower<'a> {
                 139,
                 &[h, byte, iu, mask, align],
             );
+            // (`VICTORY_SEAM_LOADS`: a piece across a page, each dword from
+            // its own.)
+            if n > 1 && super::seam_loads() != super::Seams::Off {
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let x = self.s.m.extract(c, r, u32::from(k));
+                    xs.push(self.as_int(x));
+                }
+                let (crosses, _) = self.seam(lo, n);
+                let xs = self.seam_load(crosses, None, xs, |l, k| {
+                    l.memory_dword(lo, hi, k, None, super::FaultKind::ScalarLoad)
+                });
+                for (k, x) in (0..n).zip(xs) {
+                    self.write(inst, Reg::S(code + first + k), x, None);
+                }
+                continue;
+            }
             for k in 0..n {
                 let x = self.s.m.extract(c, r, u32::from(k));
                 let x = self.as_int(x);
@@ -5867,6 +6118,37 @@ impl<'a> Lower<'a> {
         (self.s.m.select(c, any, at, first), any)
     }
 
+    /// The coarse gradients of the first `n` float coordinates `cs` across this
+    /// lane's console quad (lanes `4q..4q+3`): d/dx = lane 1 - lane 0 and d/dy =
+    /// lane 2 - lane 0, as the hardware takes them for a sample's level. The
+    /// quad's lanes are four consecutive host lanes in this lane's host wave.
+    /// From fixafail/VIctory-FixaFail-Fidelity 865614e2 (`VICTORY_COMPUTE_LOD`).
+    fn quad_gradients(&mut self, cs: &[V], n: usize) -> Result<([V; 3], [V; 3]), Why> {
+        self.cross_lane(false)?;
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let me = self.lane_index();
+        let console = self.console_lane();
+        let three = self.s.m.i32(3);
+        let place = self.s.m.bin(c, Bin::And, console, three);
+        let base = self.s.m.bin(c, Bin::Sub, me, place);
+        let (one, two) = (self.s.m.i32(1), self.s.m.i32(2));
+        let lane1 = self.s.m.bin(c, Bin::Add, base, one);
+        let lane2 = self.s.m.bin(c, Bin::Add, base, two);
+        let zero = self.s.m.f32(0);
+        let (mut dx, mut dy) = ([zero; 3], [zero; 3]);
+        for k in 0..n.min(3) {
+            let x = self.as_int(cs[k]);
+            let [v0, v1, v2] = [base, lane1, lane2].map(|l| {
+                let r = self.read_lane(x, l);
+                self.as_float(r)
+            });
+            dx[k] = self.s.m.bin(c, Bin::Sub, v1, v0);
+            dy[k] = self.s.m.bin(c, Bin::Sub, v2, v0);
+        }
+        Ok((dx, dy))
+    }
+
     fn read_lane(&mut self, x: V, lane: V) -> V {
         self.s.op(
             self.cur,
@@ -6518,6 +6800,7 @@ impl<'a> Lower<'a> {
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
+        self.pc = offset as u32;
         let name = inst.name();
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
@@ -9705,12 +9988,26 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
-                if name == "v_cvt_rpi_i32_f32" {
+                if name == "v_cvt_rpi_i32_f32" && super::cvt_rpi_exact() {
+                    // From trustno1-coder/VIctory-NVIDIA PR #2678 (4355f384): floor
+                    // the exact x + 0.5 (Marvisak/VIctory#605, gfx1036). An f32
+                    // addition first rounds values just below 0.5 up to 1, and
+                    // changes odd integers from 2^23 to 2^24.
+                    let down = self.unary(27, a);
+                    let frac = self.s.m.bin(c, Bin::Sub, a, down);
                     let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
-                if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
-                    a = self.unary(27, a);
+                    let up = self.s.m.cmp(c, pred::OGE, frac, h);
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let next = self.s.m.bin(c, Bin::Add, down, one);
+                    a = self.s.m.select(c, up, next, down);
+                } else {
+                    if name == "v_cvt_rpi_i32_f32" {
+                        let h = self.s.m.f32(0.5f32.to_bits());
+                        a = self.s.m.bin(c, Bin::Add, a, h);
+                    }
+                    if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+                        a = self.unary(27, a);
+                    }
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).
@@ -12106,7 +12403,16 @@ impl<'a> Lower<'a> {
             self.s.flags |= flags::ROVS;
         }
         let rov = if ordered { 0x2000 } else { 0 };
-        let props = (kind | if uav { 0x1000 } else { 0 } | rov, 0x409);
+        // From fixafail/VIctory-FixaFail-Fidelity 865614e2 (A2.11-C;
+        // `VICTORY_CUBE_ARRAYS=1`, off): a cube is declared a cube array (kind
+        // 9): its face operand carries the array slice (8 × slice + face), and
+        // the host makes every title cube view a cube array of one cube or more.
+        let declared = if kind == 5 && super::cube_arrays() {
+            9
+        } else {
+            kind
+        };
+        let props = (declared | if uav { 0x1000 } else { 0 } | rov, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
             // the two's complement of the operand at the same width.
@@ -12358,7 +12664,13 @@ impl<'a> Lower<'a> {
                 return Err("an image result");
             };
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
-                let x = if kind == 5 && ch == 2 {
+                let x = if kind == 5 && ch == 2 && super::cube_arrays() {
+                    // A cube array (`VICTORY_CUBE_ARRAYS=1`): six faces a cube,
+                    // its layers as the console counts them (beta11 review).
+                    let cubes = self.s.m.extract(c, d, 2);
+                    let six = self.s.m.i32(6);
+                    self.s.m.bin(c, Bin::Mul, cubes, six)
+                } else if kind == 5 && ch == 2 {
                     // A cube reports its six faces as its depth (VIctory PR
                     // #3010: GCN3 12.16, RDNA3 10.1, LLPC, RADV, gfx1031).
                     self.s.m.i32(6)
@@ -12461,8 +12773,20 @@ impl<'a> Lower<'a> {
                 *slot = to_float(self, x);
             }
             if kind == 5 {
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
+                // (`VICTORY_CUBE_ARRAYS=1`: the face operand is 8 × the slice +
+                // the face; the slice is the cube array's index. It was taken
+                // as +X of slice 0 for any slice past the first.)
+                let (face, slice) = if super::cube_arrays() {
+                    let (face, slice) = self.cube_face_and_slice(cs[2]);
+                    (face, Some(slice))
+                } else {
+                    (cs[2], None)
+                };
+                let dir = self.cube_direction(cs[0], cs[1], face);
                 cs[..3].copy_from_slice(&dir);
+                if let Some(slice) = slice {
+                    cs[3] = slice;
+                }
             }
             if *unorm {
                 // Texel coordinates: divided by the size of level 0.
@@ -12601,10 +12925,28 @@ impl<'a> Lower<'a> {
                 // level). The console takes derivatives from neighbouring
                 // lanes there; compute them from the lanes if a resolve
                 // shows the wrong mip.
-                60 if !self.s.pixel => {
+                60 if !self.s.pixel
+                    && !(super::compute_lod()
+                        && self.s.mesh.is_none()
+                        && self.s.threads.is_some()) =>
+                {
                     args.extend(&os);
                     args.push(self.s.m.f32(0));
                     call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                }
+                60 if !self.s.pixel => {
+                    // From fixafail/VIctory-FixaFail-Fidelity 865614e2 (A2.11-M;
+                    // `VICTORY_COMPUTE_LOD=1`, off): the console derives the level
+                    // from the lanes of each quad (four consecutive lanes) in
+                    // compute too: the coordinates' differences across the quad,
+                    // sampled with them as gradients. Vertex and mesh programs keep
+                    // level 0 (no host form follows the console's lanes there).
+                    let (dx, dy) = self.quad_gradients(&cs, if kind == 5 { 3 } else { spatial })?;
+                    args.extend(&os);
+                    args.extend(dx);
+                    args.extend(dy);
+                    args.push(clamp);
+                    call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
                 }
                 60 => {
                     if offset_word {
@@ -12613,14 +12955,22 @@ impl<'a> Lower<'a> {
                         // constant word in range becomes immediates
                         // (upstream PR #634); anything else keeps the
                         // offsets computed above (upstream refuses those).
-                        let w = addr_val(self, 0)?;
+                        // From trustno1-coder/VIctory-NVIDIA PR #2676 (171c1023): the
+                        // whole word even with a16, and z (bits 16-21) of a 3D
+                        // texture an immediate too (`VICTORY_SAMPLE_Z_OFFSET`).
+                        let z = super::sample_z_offset();
+                        let w = if z {
+                            addr_u32(self, 0)?
+                        } else {
+                            addr_val(self, 0)?
+                        };
                         if let Some(w) = self.s.m.int_value(w) {
                             let w = w as u32;
                             let field = |k: usize| {
                                 let x = (w >> (8 * k) & 0x3F) as i32;
                                 if x >= 32 { x - 64 } else { x }
                             };
-                            let n = offsets.min(2);
+                            let n = if z { offsets } else { offsets.min(2) };
                             if (0..n).all(|k| (-8..=7).contains(&field(k))) {
                                 for (k, o) in os.iter_mut().enumerate().take(n) {
                                     *o = self.s.m.i32(field(k) as u32);
@@ -12647,10 +12997,27 @@ impl<'a> Lower<'a> {
                     if self.s.pixel {
                         args.extend([bias, clamp]);
                         call_sample(self, "sampleBias.f32", 61, &args, &mut gathered)
-                    } else {
+                    } else if !super::compute_lod()
+                        || self.s.mesh.is_some()
+                        || self.s.threads.is_none()
+                    {
                         // As above: the bias is the level.
                         args.push(bias);
                         call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                    } else {
+                        // As above (`VICTORY_COMPUTE_LOD=1`), from the quad's
+                        // gradients; the bias shifts the level as gradients
+                        // 2^bias times as long do (fixafail 865614e2, A2.11-M).
+                        let (mut dx, mut dy) =
+                            self.quad_gradients(&cs, if kind == 5 { 3 } else { spatial })?;
+                        let scale = self.unary(21, bias); // 2^bias
+                        for g in dx.iter_mut().chain(dy.iter_mut()) {
+                            *g = self.s.m.bin(c, Bin::Mul, *g, scale);
+                        }
+                        args.extend(dx);
+                        args.extend(dy);
+                        args.push(clamp);
+                        call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
                     }
                 }
                 63 if kind == 5 => {
@@ -12811,9 +13178,13 @@ impl<'a> Lower<'a> {
                     if dmask.count_ones() != 1 {
                         return Err("a gather of several channels");
                     }
+                    // From fixafail/VIctory-FixaFail-Fidelity 865614e2 (A2.11-G4):
+                    // 2D arrays too (`VICTORY_GATHER_L_ARRAYS`, on), their level
+                    // was read as level 0 as well.
+                    let arrays = super::gather_l_arrays();
                     if matches!(name, "image_gather4_l" | "image_gather4_l_o")
-                        && coords == 2
                         && spatial == 2
+                        && (coords == 2 || arrays && coords == 3 && kind == 7)
                     {
                         // The host's gather has no level: it read level 0
                         // where the title names one (the depth pyramid its
@@ -12829,9 +13200,16 @@ impl<'a> Lower<'a> {
                         // two texels beside the first one's place, so a
                         // meshlet three or four texels wide was tested
                         // against a quarter of what it covers.
-                        // shortcut: the level is rounded to a whole one and
-                        // coordinates past the edge are clamped, whatever
-                        // the sampler says.
+                        // The level is rounded to a whole one (a gather
+                        // reads one level). From fixafail/VIctory-FixaFail-Fidelity
+                        // 03504aea (A2.11-G4b, `VICTORY_GATHER_L_BORDER`, on):
+                        // a texel past the edge is the sampler's, read with it
+                        // at the texel's centre at that level, so its address
+                        // mode (wrap, mirror, clamp, border) holds; they were
+                        // clamped whatever the sampler said. Texels inside are
+                        // read exactly as before. (A sampler a lane picks
+                        // among several: still clamped.)
+                        let border = super::gather_l_border() && sampler_choice.is_none();
                         let lod = addr_packed(self, coord_base, coords)?;
                         let lod = to_float(self, lod);
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
@@ -12846,9 +13224,16 @@ impl<'a> Lower<'a> {
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
+                        // Per axis: the two texels' places (as floats, not
+                        // clamped), whether each lies inside, the level's size.
+                        let yes = self.s.m.bool(true);
+                        let mut places = [[fu; 2]; 2];
+                        let mut inside = [[yes; 2]; 2];
+                        let mut sizes = [fu; 2];
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
                             let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                            sizes[k] = n;
                             let last = self.s.m.bin(c, Bin::Sub, n, one);
                             let t = self.s.m.bin(c, Bin::Mul, cs[k], n);
                             let t = self.s.m.bin(c, Bin::Sub, t, half);
@@ -12857,31 +13242,80 @@ impl<'a> Lower<'a> {
                             let by = self.s.m.cast(c, Cast::SiToFp, os[k], f32t);
                             let first = self.s.m.bin(c, Bin::Add, first, by);
                             let next = self.s.m.bin(c, Bin::Add, first, one);
-                            for (slot, x) in [(&mut lo[k], first), (&mut hi[k], next)] {
+                            for (j, (slot, x)) in [(&mut lo[k], first), (&mut hi[k], next)]
+                                .into_iter()
+                                .enumerate()
+                            {
+                                if border {
+                                    places[k][j] = x;
+                                    let above = self.s.m.cmp(c, pred::OGE, x, zero);
+                                    let below = self.s.m.cmp(c, pred::OLE, x, last);
+                                    inside[k][j] = self.s.m.bin(c, Bin::And, above, below);
+                                }
                                 let x = self.binary(35, x, zero); // maximum
                                 let x = self.binary(36, x, last); // minimum
                                 *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
                             }
                         }
+                        // An array's slice: the third coordinate rounded to the
+                        // nearest whole one and kept to the layers there are.
+                        let slice = if coords == 3 {
+                            let layers = self.s.m.extract(c, d, 2);
+                            let layers = self.s.m.cast(c, Cast::UiToFp, layers, f32t);
+                            let last = self.s.m.bin(c, Bin::Sub, layers, one);
+                            let z = self.unary(26, cs[2]); // round to nearest
+                            let z = self.binary(35, z, zero); // maximum
+                            let z = self.binary(36, z, last); // minimum
+                            self.s.m.cast(c, Cast::FpToSi, z, i32t)
+                        } else {
+                            iu
+                        };
                         let ch = dmask.trailing_zeros();
                         let mut g = [fu; 4];
                         let mut read = None;
-                        let texels = [
-                            (lo[0], hi[1]),
-                            (hi[0], hi[1]),
-                            (hi[0], lo[1]),
-                            (lo[0], lo[1]),
-                        ];
-                        for (slot, (x, y)) in g.iter_mut().zip(texels) {
+                        // (lo 0, hi 1) per axis, in the gather's order.
+                        let texels = [(0, 1), (1, 1), (1, 0), (0, 0)];
+                        let both = |j: usize| if j == 0 { lo } else { hi };
+                        let slice_f = if coords == 3 {
+                            self.s.m.cast(c, Cast::SiToFp, slice, f32t)
+                        } else {
+                            fu
+                        };
+                        for (slot, (jx, jy)) in g.iter_mut().zip(texels) {
+                            let (x, y) = (both(jx)[0], both(jy)[1]);
                             let r = self.s.op(
                                 c,
                                 "textureLoad.f32",
                                 Attr::ReadOnly,
                                 self.s.t.res_ret,
                                 66,
-                                &[h, mip, x, y, iu, iu, iu, iu],
+                                &[h, mip, x, y, slice, iu, iu, iu],
                             );
-                            *slot = self.s.m.extract(c, r, ch);
+                            let loaded = self.s.m.extract(c, r, ch);
+                            *slot = if border {
+                                // Past the edge: the sampler's, at the texel's centre.
+                                let mut uv = [fu; 2];
+                                for (k, at) in uv.iter_mut().enumerate() {
+                                    let place = places[k][if k == 0 { jx } else { jy }];
+                                    let centre = self.s.m.bin(c, Bin::Add, place, half);
+                                    // (SDiv of floats is fdiv.)
+                                    *at = self.s.m.bin(c, Bin::SDiv, centre, sizes[k]);
+                                }
+                                let z = self.s.m.i32(0);
+                                let sampled = self.s.op(
+                                    c,
+                                    "sampleLevel.f32",
+                                    Attr::ReadOnly,
+                                    self.s.t.res_ret,
+                                    62,
+                                    &[h, args[1], uv[0], uv[1], slice_f, fu, z, z, iu, lod],
+                                );
+                                let sampled = self.s.m.extract(c, sampled, ch);
+                                let here = self.s.m.bin(c, Bin::And, inside[0][jx], inside[1][jy]);
+                                self.s.m.select(c, here, loaded, sampled)
+                            } else {
+                                loaded
+                            };
                             read = Some(r);
                         }
                         gathered = Some(g);
@@ -12982,6 +13416,22 @@ impl<'a> Lower<'a> {
     /// host's cube sampling turns back into the same texel.
     // shortcut: the view is taken as a cube, not a cube array (whose face
     // operand adds 8 × the slice).
+    /// A cube array's face operand (`VICTORY_CUBE_ARRAYS=1`): the face (the
+    /// operand & 7) and the slice (the operand >> 3), both as floats. From
+    /// fixafail/VIctory-FixaFail-Fidelity 865614e2 (A2.11-C).
+    fn cube_face_and_slice(&mut self, operand: V) -> (V, V) {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let id = self.s.m.cast(c, Cast::FpToUi, operand, i32t);
+        let (seven, three) = (self.s.m.i32(7), self.s.m.i32(3));
+        let face = self.s.m.bin(c, Bin::And, id, seven);
+        let slice = self.s.m.bin(c, Bin::LShr, id, three);
+        (
+            self.s.m.cast(c, Cast::UiToFp, face, f32t),
+            self.s.m.cast(c, Cast::UiToFp, slice, f32t),
+        )
+    }
+
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());

@@ -1,6 +1,6 @@
 # Performance comparison runs
 
-`scripts/PLAY_AMD.ps1 -Experiment <name>` starts the same executable with one fixed, named set of runtime switches, so two runs in the same place compare one change. The launcher clears every other `VICTORY_*` variable; the portable profile keeps a value chosen here instead of its own. The set is recorded in the launch metadata (`Experiment`, `LauncherOverrides`). Not for normal play.
+`scripts/PLAY_AMD.ps1 -Experiment <name>` starts the same executable with one fixed, named set of runtime switches, so two runs in the same place compare one change. The launcher clears every other `VICTORY_*` variable; the portable profile keeps a value chosen here instead of its own. The set is recorded in the launch metadata (`Experiment`, `LauncherOverrides`). Since beta.12 the preparation before play (unless `-SkipPreparation`) runs with the same switches, so a set that changes shaders or records new pipelines is prepared before it starts. Not for normal play, except `rt-lite`, which launcher 0.1.2 offers as *Ray tracing (experimental)*.
 
 | Name | Switches | Compares |
 | --- | --- | --- |
@@ -17,6 +17,32 @@
 | `listed-batch` | `VICTORY_LISTED_BATCH=1` | Listed descriptor copies as one scatter `CopyDescriptors` per 64 instead of `CopyDescriptorsSimple` runs (AMD's RDNA guide prefers the simple form) |
 | `fewer-threads` | `VICTORY_THIN_THREADS=6`, `VICTORY_PIPELINE_WORKERS=4`, `VICTORY_DSTORAGE_WORKERS=6` | Fewer worker threads on a 6-core/12-thread CPU (defaults 8, 8 and one per logical processor), against oversubscription |
 | `beta8-defaults` | `VICTORY_CARD_AWAKE=1`, `VICTORY_PLACED_ORDER=0`, `VICTORY_FAULT_UNLOCKED=0`, `VICTORY_PASSES_HOT=0`, `VICTORY_TEXSPK_PASS_MS=0` | The portable profile as it was before beta.9 adopted the NVIDIA reference's values |
+| `cutscene-24` | `VICTORY_FPS_CAP=24` | Even 24 FPS cadence (high-resolution timer) for the whole run, aimed at cutscenes' pacing |
+| `cap-20` | `VICTORY_FPS_CAP=20` | Even 20 FPS cadence in-world |
+| `cap-30` | `VICTORY_FPS_CAP=30` | Even 30 FPS cadence (a ceiling, not a measured rate) |
+| `latency-2` | `VICTORY_FRAME_LATENCY=2` | Waitable swap chain with at most two frames queued (not on the FSR frame generation swap chain) |
+| `room-real` | `VICTORY_ROOM_REAL=1` | No texture room counted within 256 MB of the card budget (foxhound) |
+| `early-list-old` | `VICTORY_EARLY_LIST=1` | Beta.11's start of earlier runs' pipelines at creation (the banded sky) |
+| `rdna4-cull-keep` | `VICTORY_RDNA4_CULL_SKIP=0` | The two meshlet culls kept on RDNA 4 (device loss risk in cutscenes) |
+| `plane-pin-old` | `VICTORY_PLANE_PIN=1` | Plane uploads always under the mapping lock, as before |
+| `head-map-old` | `VICTORY_HEAD_MAP_EARLY=0` | The heads' blend-shape map pipeline made at first use, as before |
+| `pool-pipelines4` | `VICTORY_PIPELINE_WORKERS=4` | Four pipeline workers (default 8 on 12 threads) |
+| `pool-thin4` | `VICTORY_THIN_THREADS=4` | Four list-translating threads (default 8) |
+| `pool-under3` | `VICTORY_UNDER_THREADS=3` | Three under-threads (default 6) |
+| `pool-land2` | `VICTORY_LAND_THREADS=2` | Two landing threads (default 3) |
+| `cpu-exact` | `VICTORY_PLAN_LEAN=1`, `VICTORY_XMA_FAST=1`, `VICTORY_OPEN_WAIT_FAST=1` | Beta.12's exact opt-in CPU cuts together: lean card planning (#2812), table-driven XMA reading (crossducking), clock-free open-wait spin (#2814) |
+| `watch-gaps` | `VICTORY_GAPS_ONE_ASK=1` | One write-watch asking for the gaps around shader writes (#2656) |
+| `safe-diff-send` | `VICTORY_SAFE_DIFF_SEND=1` | Only changed dwords sent for card copies no shader can write (crossducking) |
+| `ccd-near` | `VICTORY_CCD_PLACE=near` | List-translating threads on the L3 half without processor 0, the others beside the title (KLBF) |
+| `ccd-far` | `VICTORY_CCD_PLACE=far` | All of the runtime's threads on the L3 half without processor 0 |
+| `unguarded-old` | `VICTORY_UNGUARDED_VIEW_SKIP=0` | Unguarded askings of guarded view memory go to the kernel again (before #2745) |
+| `fsr-spin` | `VICTORY_FSR_PACING=spin` | FidelityFX's spinning frame generation presenter, as before #2371 |
+| `fg-blur-off` | `VICTORY_FG_BLUR_RESET=0` | No history restart under a menu's full-screen blur (before #2746) |
+| `fg-hud-off` | `VICTORY_FRAMEGEN_HUDLESS=0` | Frame generation without the HUD-less picture |
+| `fsr1080-bias` | `VICTORY_UPSCALE_LOD_BIAS=-0.4` | **Changes the picture:** a -0.4 LOD bias for the 1080p scene (with `1080p-to-1440p` or `1080p-fsr`) |
+| `rt` | `VICTORY_RT_NATIVE=1`, `VICTORY_RT_SIZES_CPU=1`, `VICTORY_RT_UPDATE_KEEPS=1`, `VICTORY_REHYDRATE_INPUTS=1`, `VICTORY_RT_INPUTS=1`, `VICTORY_BVH_AHEAD=1`, `VICTORY_SEAM_LOADS=1`, `VICTORY_D3D12_DRED=0`, `VICTORY_EARLY_DEPTH=0` | **Changes the picture:** the full ray tracing recipe of VIctory-AMD-RT; changes the shader cache key. Measured about 5 FPS slower and 89.7 % of a 16 GB card's budget (trees and objects late) |
+| `rt-lite` | `VICTORY_RT_NATIVE=1`, `VICTORY_RT_SIZES_CPU=1`, `VICTORY_RT_UPDATE_KEEPS=1`, `VICTORY_BVH_HELD_MB=1536`, `VICTORY_D3D12_DRED=0` | **Changes the picture:** ray tracing with the held pages capped at 1,536 MB (84.5 % of the budget measured); about 5 FPS slower. The launcher's ray tracing option |
+| `fidelity-extra` | `VICTORY_COMPUTE_LOD=1`, `VICTORY_CUBE_ARRAYS=1` | **Changes the picture:** compute sample levels from quad gradients and cube arrays (fixafail); changes the shader cache key |
 
 Beta.9's portable profile uses the NVIDIA reference's values (`CARD_AWAKE=0`, `PLACED_ORDER=1`, `FAULT_UNLOCKED=1`, `PASSES_HOT=1`, `TEXSPK_PASS_MS=8`) after a same-place comparison on an RX 9060 XT + 6-core Zen 2 (audit 013). What each trades, from the code's own notes: `CARD_AWAKE=0` stops the compute job kept running between submissions (the reference measured it slower on its card); `PLACED_ORDER=1` refuses a submission for a placed copy only when the copy really sits behind card work; `FAULT_UNLOCKED=1` lets write faults open a guarded block without the guards' lock; `PASSES_HOT=1` keeps helpers awake through a submission; `TEXSPK_PASS_MS=8` caps a frame's passes over index-picked textures at 8 ms, so such a texture may show a frame or more later in a burst. None changes resolution, shaders or textures' quality.
 

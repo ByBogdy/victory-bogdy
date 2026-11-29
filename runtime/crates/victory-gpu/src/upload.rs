@@ -114,7 +114,8 @@ pub(crate) fn reserve_early() {
     use windows_sys::Win32::System::Memory::MEM_RESERVE;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        // (`VICTORY_BVH_BUILDER=1`, or `VICTORY_RT_NATIVE=1`, which asks for it.)
+        let builder = crate::memory::builder_asked();
         let mb = std::env::var("VICTORY_LOW_EARLY_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())

@@ -215,13 +215,19 @@ enum FsrQuality {
     Quality,
     Balanced,
     Performance,
+    /// `ultra-quality`: the scene at 3/4 of the output (1.33x), a custom
+    /// ratio FSR takes: with the Series X 1440p output (VICTORY_RENDER_1080P=1
+    /// or VICTORY_NATIVE_1440P=1), a 1920x1080 scene upscaled to 2560x1440.
+    UltraQuality,
 }
 impl FsrQuality {
+    /// The `VICTORY_DLSS_MODE` name (`victory_hle::streamline::Mode`).
     fn name(self) -> &'static str {
         match self {
             Self::Quality => "quality",
             Self::Balanced => "balanced",
             Self::Performance => "performance",
+            Self::UltraQuality => "ultraquality",
         }
     }
 }
@@ -461,6 +467,37 @@ mod tests {
             }
         ));
     }
+    /// `--fsr-quality ultra-quality` (the 1080p scene for the 1440p output)
+    /// names a mode the runtime knows, at 3/4 of the output.
+    #[test]
+    fn amd_fsr_cli_takes_the_ultra_quality_ratio() {
+        let cli = Cli::try_parse_from([
+            "victory-amd",
+            "run",
+            "synthetic.exe",
+            "--console",
+            "series-x",
+            "--fsr-framegen",
+            "--fidelityfx-dir",
+            "sdk",
+            "--fsr-quality",
+            "ultra-quality",
+        ])
+        .unwrap();
+        let Command::Run { fsr_quality, .. } = cli.command else {
+            panic!("not a run");
+        };
+        let mode = victory_hle::streamline::Mode::from_name(fsr_quality.name()).unwrap();
+        assert_eq!(mode.render_size([2560, 1440]), [1920, 1080]);
+        for q in [
+            FsrQuality::Quality,
+            FsrQuality::Balanced,
+            FsrQuality::Performance,
+        ] {
+            assert!(victory_hle::streamline::Mode::from_name(q.name()).is_some());
+        }
+    }
+
     #[test]
     fn amd_fsr_cli_keeps_the_default_baseline_and_interpolation_off() {
         let cli = Cli::try_parse_from(["victory-amd", "run", "synthetic.exe"]).unwrap();

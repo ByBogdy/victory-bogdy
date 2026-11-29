@@ -96,7 +96,62 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
             .any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
+/// The two meshlet culls an RDNA 4 card loses the device in
+/// (`meshlet_culling:CS_BatchCullPreSkinnedMeshlets_Prev` and
+/// `CS_BatchCullMeshlets_Prev`).
+const RDNA4_CULLS: [&str; 2] = ["0452fc2d2e2fc4c3", "fc5e66f8f873d3bb"];
+
+/// PCI device ids of RDNA 4 cards: Navi 48 (RX 9070 XT, RX 9070) and
+/// Navi 44 (RX 9060 XT).
+const RDNA4: [u32; 3] = [0x7550, 0x7551, 0x7590];
+
+/// Whether [`RDNA4_CULLS`] are left out: on an RDNA 4 card unless
+/// `VICTORY_RDNA4_CULL_SKIP=0`, on any card with `=1`.
+///
+/// From nazesaria/VIctory 3b80921 (as ported in PastiiJay/klbf-lab
+/// 7837a7d): on an RX 9070 XT the device was lost about 170 s into the
+/// opening cutscene in about 30 % of runs (4 of 13), each time, DRED says,
+/// at an indirect dispatch of one of these two programs, at an address no
+/// allocation holds (fxceless/victory-fork#703; Marvisak/VIctory#59). Left
+/// out, 64 runs of that cutscene in a row lost nothing, and the captures
+/// showed the characters and the scene whole. Without the cull the
+/// meshlets these passes would have culled are drawn: more geometry, the
+/// same picture where the cull would have hidden nothing visible.
+fn rdna4_culls_left_out() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = rdna4_cull_skip(
+            std::env::var("VICTORY_RDNA4_CULL_SKIP").ok().as_deref(),
+            crate::host::adapter_ids(),
+        );
+        if on {
+            tracing::info!(
+                programs = ?RDNA4_CULLS,
+                "the meshlet culls an RDNA 4 card loses the device in are left out (VICTORY_RDNA4_CULL_SKIP=0 keeps them)"
+            );
+        }
+        on
+    })
+}
+
+fn rdna4_cull_skip(asked: Option<&str>, adapter: Option<(u32, u32)>) -> bool {
+    match asked.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => adapter.is_some_and(|(vendor, device)| vendor == 0x1002 && RDNA4.contains(&device)),
+    }
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    if shaders
+        .iter()
+        .any(|s| RDNA4_CULLS.contains(&s.hash.as_str()))
+        && rdna4_culls_left_out()
+    {
+        return Some(
+            "a meshlet cull an RDNA 4 card loses the device in (VICTORY_RDNA4_CULL_SKIP=0 keeps it)",
+        );
+    }
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
@@ -107,8 +162,8 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        if builder {
+        // (`VICTORY_BVH_BUILDER=1`, or `VICTORY_RT_NATIVE=1`, which asks for it.)
+        if crate::memory::builder_asked() {
             return false;
         }
         // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
@@ -133,9 +188,32 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
+/// The compute program that builds the heads' blend-shape map ([`scene_input`]).
+const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
+
+/// Whether [`HEAD_BLEND_SHAPE_MAP`] is a first-scene producer (on unless
+/// `VICTORY_HEAD_MAP_EARLY=0`).
+fn head_map_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAD_MAP_EARLY").is_none_or(|v| v != "0"))
+}
+
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
+///
+/// `61e54e90adccaf6a` is the compute program that builds the heads' blend-shape
+/// map, which the title dispatches once: a dispatch dropped while its pipeline
+/// was still being made left the faces without their skin, eyes and teeth
+/// floating (made 29.8 s after its first bind on an RTX 4090,
+/// TaynanGT/Vice-Tay#372; avatarmanz/VIctory-7900XTX#166). Made at creation it
+/// was ready 48 s before that bind there.
+// From PastiiJay/klbf-lab de7b274 (Marvisak/VIctory 9d598fff7): head blend-shape
+// map made at pipeline creation; `VICTORY_HEAD_MAP_EARLY=0`: as before.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
+    scene_input_with(shaders, head_map_early())
+}
+
+fn scene_input_with(shaders: &[Arc<Shader>], head_map: bool) -> bool {
     shaders.iter().any(|s| {
         matches!(
             s.hash.as_str(),
@@ -145,7 +223,8 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "ebe4e53f031f5249"
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
-        ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+        ) || (head_map && s.hash == HEAD_BLEND_SHAPE_MAP)
+            || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }
 
@@ -320,14 +399,18 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
-/// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it),
-/// or if it is a confirmed opening-scene / bake producer.
+/// At the title's creation of a pipeline: starts it at once if it is a
+/// confirmed opening-scene / bake producer, or (`VICTORY_EARLY_LIST=1` or
+/// `VICTORY_EARLY_ALL=1`, [`early_list`]) if an earlier run drew with it.
 pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
+    // From DoubleGhosty/cool_fox f7b7da39 (as in Dathinel/victory-4gb PR #53,
+    // 9830fef): pipelines of earlier runs are made at their first use, not here.
+    if !p.shaders.is_empty()
+        && (p.scene_input || (early_list() && super::library::wanted_early(&p.key)))
+    {
         if early_not(
             &p.key,
             p.shaders.iter().map(|s| s.hash.as_str()),
@@ -339,6 +422,43 @@ pub(crate) fn early(p: &Arc<Pending>) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
+}
+
+/// Whether the pipelines earlier runs drew with (`early-pipelines.txt`) are
+/// started when the title creates them (`VICTORY_EARLY_LIST=1`, or
+/// `VICTORY_EARLY_ALL=1`: as before), not at their first draw or dispatch.
+///
+/// Off by default. From DoubleGhosty/cool_fox f7b7da39 (cool_fox issue 59),
+/// ported to Dathinel/victory-4gb in PR #53 (767d909, 9830fef): with them
+/// ready during loading a warm start drew the sky banded, without clouds or
+/// with clouds in blocks, posterised skin and dark slabs on the sea (RTX
+/// 3050 Laptop: banded 2 of 2 runs with the list, clean 2 of 2 without it,
+/// everything else warm; the lower card time of the banded runs was missing
+/// work). It does not come down to one pipeline: some pass runs before what
+/// it reads is written when its pipeline is there at once. The pipelines
+/// are still prepared ahead (`victory warm` / `victory preload` put them in
+/// the driver's cache and the host pipeline library), so a first use loads
+/// them from the library instead of compiling; the cost upstream measured is
+/// some 20 s of slower frames after the world loads. The list is still kept
+/// and written, and `victory preload` still reads it.
+fn early_list() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = early_list_asked(
+            std::env::var_os("VICTORY_EARLY_LIST").as_deref(),
+            std::env::var_os("VICTORY_EARLY_ALL").as_deref(),
+        );
+        if !on {
+            tracing::info!(
+                "pipelines of earlier runs are made at their first use (VICTORY_EARLY_LIST=1: when the title creates them)"
+            );
+        }
+        on
+    })
+}
+
+fn early_list_asked(list: Option<&std::ffi::OsStr>, all: Option<&std::ffi::OsStr>) -> bool {
+    [list, all].into_iter().flatten().any(|v| v == "1")
 }
 
 /// `VICTORY_EARLY_NOT=<pipeline key or shader hash>[,..]` (or `all`): pipelines
@@ -765,6 +885,65 @@ mod tests {
             early_not_parse("7b2c3c1db2298f44, x"),
             ["7b2c3c1db2298f44", "x"]
         );
+    }
+
+    /// The heads' blend-shape map is a first-scene producer: started when the
+    /// title creates its pipeline, first in the workers' queue, and its dispatch
+    /// waits with the passes over the screen's budget (klbf-lab de7b274).
+    #[test]
+    fn the_head_blend_shape_map_is_made_at_creation() {
+        let shader = |hash: &str| {
+            Arc::new(Shader {
+                stage: "compute",
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                blur: false,
+                #[cfg(windows)]
+                translated: OnceLock::new(),
+            })
+        };
+        let head = Pending::new(vec![shader(HEAD_BLEND_SHAPE_MAP)], None);
+        if head_map_early() {
+            assert!(head.scene_input && head.screen);
+        }
+        assert!(scene_input_with(&[shader(HEAD_BLEND_SHAPE_MAP)], true));
+        assert!(!scene_input_with(&[shader(HEAD_BLEND_SHAPE_MAP)], false));
+        let other = Pending::new(vec![shader("0123456789abcdef")], None);
+        assert!(!other.scene_input && !other.screen);
+    }
+
+    /// The RDNA 4 meshlet culls are left out on an RDNA 4 card by default,
+    /// elsewhere only when asked (nazesaria/VIctory 3b80921).
+    #[test]
+    fn rdna4_culls_are_left_out_on_rdna4_unless_kept() {
+        let rx9060xt = Some((0x1002, 0x7590));
+        let rx7800xt = Some((0x1002, 0x747e));
+        let nvidia = Some((0x10de, 0x7590));
+        assert!(rdna4_cull_skip(None, rx9060xt));
+        assert!(rdna4_cull_skip(None, Some((0x1002, 0x7550))));
+        assert!(!rdna4_cull_skip(Some("0"), rx9060xt));
+        assert!(!rdna4_cull_skip(None, rx7800xt));
+        assert!(!rdna4_cull_skip(None, nvidia));
+        assert!(!rdna4_cull_skip(None, None));
+        assert!(rdna4_cull_skip(Some("1"), rx7800xt));
+        assert!(rdna4_cull_skip(Some("1"), None));
+    }
+
+    /// The early list is used only when asked for (cool_fox f7b7da39).
+    #[test]
+    fn the_early_list_is_used_only_when_asked_for() {
+        use std::ffi::OsStr;
+        assert!(!early_list_asked(None, None));
+        assert!(!early_list_asked(Some(OsStr::new("0")), None));
+        assert!(!early_list_asked(
+            Some(OsStr::new("")),
+            Some(OsStr::new("0"))
+        ));
+        assert!(early_list_asked(Some(OsStr::new("1")), None));
+        assert!(early_list_asked(None, Some(OsStr::new("1"))));
     }
 
     #[test]

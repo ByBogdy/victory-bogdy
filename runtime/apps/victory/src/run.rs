@@ -401,6 +401,11 @@ pub fn run(
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    // The title's calls of its ray-tracing structure builder go through ours
+    // with `VICTORY_RT_NATIVE=1` or `VICTORY_RT_INPUTS=1` (bound as before
+    // otherwise; from BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc, after
+    // Kemerd/VIctory-NVIDIA-RT 685f4c08).
+    let interposed = victory_hle::modules::bvh_builder::Interpose { inner: &interposed };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;

@@ -100,7 +100,7 @@ impl Asked {
         let fsr_framegen = fsr::asked_from_env();
         let mode = match var("VICTORY_DLSS_MODE") {
             Some(name) => Mode::from_name(&name).ok_or_else(|| {
-                format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
+                format!("VICTORY_DLSS_MODE={name}: not one of dlaa, ultraquality, quality, balanced, performance, ultraperformance")
             })?,
             // Frame generation alone keeps the scene at the output's size.
             None if (framegen || fsr_framegen) && !on("VICTORY_DLSS") => Mode::Dlaa,

@@ -132,9 +132,17 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+// The title's calls of its ray-tracing structure builder (`victory_hle`'s
+// `bvh_builder`, `VICTORY_RT_NATIVE`; from BackseatDrivers-Unbound/VIctory-AMD-RT
+// 9492b0dc).
 #[cfg(windows)]
 pub use inplace::{
     title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view,
+};
+#[cfg(windows)]
+pub use memory::{
+    build_input, inputs_on, size_answered, sizes_cpu, structure_copied, structure_copied_answered,
+    structure_extent, structure_extent_from, structure_rehydrated, top_level_instances,
 };
 #[cfg(windows)]
 pub use shadow::{

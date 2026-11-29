@@ -133,6 +133,9 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
+    /// Whether an unordered-access view of it (in a table, or a root one) was
+    /// ever made ([`Shadow::safe_diff_send`]).
+    has_uav_view: std::sync::atomic::AtomicBool,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -3165,6 +3168,14 @@ fn send_changed() -> bool {
     })
 }
 
+/// Whether a refresh around ranges shaders are writing asks the write watch
+/// once for the span of its gaps ([`Shadow::update_free_gaps`];
+/// `VICTORY_GAPS_ONE_ASK=1`, off by default: one asking per gap, as before).
+fn gaps_one_ask() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GAPS_ONE_ASK").is_some_and(|v| v == "1"))
+}
+
 /// Since the last frame-rate line, of pages taken into copies in the
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
@@ -3370,6 +3381,11 @@ fn under_wide() -> bool {
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     crate::watch::landing(at, title.len());
+    // Compacted sizes the CPU answered (`VICTORY_RT_SIZES_CPU`; off: none)
+    // stay as title memory has them (`memory::keep_answered`; from
+    // BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc).
+    let kept = crate::memory::keep_answered(at, title, merged);
+    let merged = kept.as_deref().unwrap_or(merged);
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
         return merged.len();
@@ -4382,6 +4398,7 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            has_uav_view: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
@@ -5374,6 +5391,24 @@ impl Shadow {
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
             busy.sort_unstable();
+            if gaps_one_ask() {
+                let mut gaps: Vec<(usize, usize)> = Vec::with_capacity(busy.len() + 1);
+                let mut at = from;
+                for (a, e) in busy {
+                    if a > at {
+                        gaps.push((at, a));
+                    }
+                    at = at.max(e);
+                }
+                if at < to {
+                    gaps.push((at, to));
+                }
+                return match gaps.as_slice() {
+                    [] => 0,
+                    &[(a, b)] => self.update_free(a, b),
+                    _ => self.update_free_gaps(&gaps),
+                };
+            }
             let (mut at, mut bytes) = (from, 0);
             for (a, e) in busy {
                 if a > at {
@@ -5437,6 +5472,42 @@ impl Shadow {
             .map(|r| r.2)
             .max()
             .unwrap_or(0)
+    }
+
+    /// [`Shadow::update_free`] of several gaps (in order, apart) around
+    /// ranges shaders are writing, with one asking of the write watch for
+    /// the span from the first gap's start to the last one's end, whose
+    /// pages are then cut per gap. (From trustno1-coder/VIctory-NVIDIA #2656,
+    /// dc66b9b7: a large heap can have 20+ such ranges, each gap an asking
+    /// with its locks; `VICTORY_GAPS_ONE_ASK=1`.)
+    fn update_free_gaps(&self, gaps: &[(usize, usize)]) -> usize {
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
+        }
+        let (span_from, span_to) = (gaps[0].0, gaps[gaps.len() - 1].1);
+        let Some((now, written)) = crate::watch::writes(span_from, span_to, true) else {
+            return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
+        };
+        let guarded = crate::watch::guarded(span_from, span_to)
+            || self.watched.load(Ordering::Relaxed) == GUARDED;
+        self.watched
+            .store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+        let mut total = 0;
+        for &(from, to) in gaps {
+            let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+            let lo = written.partition_point(|&(p, _)| p < first);
+            let hi = written.partition_point(|&(p, _)| p < last);
+            let copied = self.copy_stale(from, to, now, &written[lo..hi]);
+            total += copied;
+            self.refresh_check(from, to);
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+            }
+        }
+        total
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -5725,11 +5796,11 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self
-            .card
-            .as_ref()
-            .filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed())
-        else {
+        let Some(card) = self.card.as_ref().filter(|_| {
+            self.changes_only.load(Ordering::Relaxed)
+                || send_changed()
+                || (known && self.safe_diff_send())
+        }) else {
             if known
                 && self.card.is_some()
                 && self.landing.load(Ordering::Acquire)
@@ -5876,6 +5947,33 @@ impl Shadow {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(me.clone());
         }
+    }
+
+    /// An unordered-access view of it was made: shaders may write its card
+    /// side with nothing declared.
+    pub(crate) fn note_uav_view(&self) {
+        self.has_uav_view.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a refresh of a copy in the card's memory sends only the dwords
+    /// the title changed although [`send_changed`] is off: a big copy no
+    /// shader was ever declared to write and no unordered-access view was ever
+    /// made of, so its card side cannot differ from its CPU side.
+    /// `VICTORY_SAFE_DIFF_SEND=1`; off by default. (From
+    /// crossducking/RAZDA4A-XEN 6dcc3202, with the root-view tracking of
+    /// d0bbec96 for face and morph meshes.)
+    fn safe_diff_send(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            #[cfg(feature = "diagnostics")]
+            if crate::copystat::mode() != 0 {
+                return false;
+            }
+            std::env::var_os("VICTORY_SAFE_DIFF_SEND").is_some_and(|v| v == "1")
+        });
+        on && self.len >= (256 << 10)
+            && !self.written.load(Ordering::Relaxed)
+            && !self.has_uav_view.load(Ordering::Relaxed)
     }
 
     /// Whether shaders were ever declared to write it.

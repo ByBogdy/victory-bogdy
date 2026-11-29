@@ -78,15 +78,32 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_BVH_FAULT_SITES",
             "VICTORY_THREAD_TICKET",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
+            // beta12 team d's translator ports (`victory_shader::emit`).
+            "VICTORY_CVT_RPI_EXACT",
+            "VICTORY_SAMPLE_Z_OFFSET",
+            "VICTORY_GATHER_L_ARRAYS",
+            "VICTORY_GATHER_L_BORDER",
+            "VICTORY_COMPUTE_LOD",
+            "VICTORY_CUBE_ARRAYS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
+            bytes.push(0);
+        }
+        // So is whether accesses by title address across a 64 KiB page are
+        // counted or take each dword from its own (`VICTORY_SEAM_LOADS`):
+        // only while it is set, as the early depth test below.
+        let seams = victory_shader::emit::seam_loads();
+        if seams != victory_shader::emit::Seams::Off {
+            tracing::info!(?seams, "VICTORY_SEAM_LOADS: accesses by title address across a 64 KiB page are counted, or (On) take each dword from its own page");
+            bytes.extend_from_slice(format!("VICTORY_SEAM_LOADS={seams:?}").as_bytes());
             bytes.push(0);
         }
         // So is whether pixel programs keep the console's early depth test

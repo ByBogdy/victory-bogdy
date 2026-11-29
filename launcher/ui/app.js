@@ -10,7 +10,10 @@ const STRINGS = {
     'nav.play': 'Jugar', 'nav.versions': 'Versiones', 'nav.settings': 'Ajustes', 'nav.news': 'Noticias',
     'hero.sub': 'Port experimental para AMD', 'play.version': 'Versión', 'play.picture': 'Imagen', 'play.button': 'JUGAR',
     'pic.1440': '1440p (escena 1080p) · recomendado', 'pic.native': '1440p nativo', 'pic.fsr': 'Series S + AMD FSR',
-    'pic.s': 'Series S sin FSR', 'pic.x': 'Series X (por defecto del juego)',
+    'pic.s': 'Series S sin FSR', 'pic.x': 'Series X (por defecto del juego)', 'pic.1080fsr': '1440p (escena 1080p) + AMD FSR (+FG)',
+    's.rt': 'Ray tracing (experimental)', 'settings.rtnote': 'Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.',
+    'settings.rtwins': 'El ray tracing está activado: el modo de prueba no se usa.', 'settings.rtmissing': 'La versión elegida no tiene ray tracing: arranca sin él.',
+    rtPreparing: 'Ray tracing: primero se preparan sus shaders (puede tardar unos minutos), luego arranca el juego.',
     'versions.title': 'Versiones', 'versions.all': 'Todas', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
     'versions.installed': 'Instaladas', 'versions.refresh': 'Actualizar', loading: 'Cargando…',
     'settings.title': 'Ajustes', 'settings.folders': 'Carpetas', 'settings.game': 'Carpeta del juego (con game_scarlett_master.exe)',
@@ -36,7 +39,10 @@ const STRINGS = {
     'nav.play': 'Play', 'nav.versions': 'Versions', 'nav.settings': 'Settings', 'nav.news': 'News',
     'hero.sub': 'Experimental AMD port', 'play.version': 'Version', 'play.picture': 'Picture', 'play.button': 'PLAY',
     'pic.1440': '1440p (1080p scene) · recommended', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR',
-    'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)',
+    'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)', 'pic.1080fsr': '1440p (1080p scene) + AMD FSR (+FG)',
+    's.rt': 'Ray tracing (experimental)', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
+    'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing: it starts without it.',
+    rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
     'versions.title': 'Versions', 'versions.all': 'All', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
     'versions.installed': 'Installed', 'versions.refresh': 'Refresh', loading: 'Loading…',
     'settings.title': 'Settings', 'settings.folders': 'Folders', 'settings.game': 'Game folder (holding game_scarlett_master.exe)',
@@ -119,18 +125,34 @@ function renderSettings() {
   });
   $('#game-dir').value = state.config.game_dir; $('#tables-path').value = state.config.tables_path;
   $('#skip-prep').checked = state.config.skip_preparation;
+  $('#ray-tracing').checked = state.config.ray_tracing;
+  renderRtNotes();
   $('#texture-room').value = state.config.texture_room; $('#texture-room-v').textContent = `${state.config.texture_room} %`;
   $('#texture-reserve').value = state.config.texture_reserve_mb; $('#texture-reserve-v').textContent = `${state.config.texture_reserve_mb} MiB`;
   $('#launcher-version').textContent = `Launcher v${state.launcher_version}`;
 }
 
+// The chosen version's comparison sets (its PLAY_AMD.ps1); ray tracing needs its 'rt-lite'.
+let versionSets = null;
+
 async function loadExperiments() {
   const sel = $('#experiment'); if (!sel || !state) return;
   const tag = $('#play-version').value;
   const names = tag ? await invoke('experiments', { tag }).catch(() => []) : [];
+  versionSets = names;
   sel.replaceChildren(new Option(t('exp.none'), ''));
   for (const n of names) sel.append(new Option(n, n));
   sel.value = names.includes(state.config.experiment) ? state.config.experiment : '';
+  renderRtNotes();
+}
+
+// Ray tracing over the test mode, said where both are chosen; and a version without it.
+function renderRtNotes() {
+  if (!state) return;
+  const rt = state.config.ray_tracing;
+  const has = !!versionSets && versionSets.includes('rt-lite');
+  $('#rt-missing').hidden = !(rt && versionSets && $('#play-version').value && !has);
+  $('#rt-wins').hidden = !(rt && has && state.config.experiment);
 }
 
 function showNewVersion() {
@@ -254,6 +276,7 @@ function wire() {
   $('#play-version').onchange = async (e) => { await saveConfig({ selected: e.target.value }); loadExperiments(); };
   $('#experiment').onchange = (e) => saveConfig({ experiment: e.target.value });
   $('#skip-prep').onchange = (e) => saveConfig({ skip_preparation: e.target.checked });
+  $('#ray-tracing').onchange = (e) => saveConfig({ ray_tracing: e.target.checked });
   $('#texture-room').oninput = (e) => { $('#texture-room-v').textContent = `${e.target.value} %`; };
   $('#texture-room').onchange = (e) => saveConfig({ texture_room: Number(e.target.value) });
   $('#texture-reserve').oninput = (e) => { $('#texture-reserve-v').textContent = `${e.target.value} MiB`; };
@@ -270,14 +293,14 @@ function wire() {
   $('#btn-reset').onclick = async () => {
     try {
       state = await invoke('save_settings', { settings: { VICTORY_MENU_PICTURE: '1080p-to-1440p', VICTORY_FPS_LINE: '1', VICTORY_PANEL: '0', VICTORY_ANISOTROPY: '', VICTORY_DISCORD_PRESENCE: '' } });
-      await saveConfig({ texture_room: 80, texture_reserve_mb: 3072, skip_preparation: false });
+      await saveConfig({ texture_room: 80, texture_reserve_mb: 3072, skip_preparation: false, ray_tracing: false });
       renderSettings(); toast(t('saved'), 'ok');
     } catch (e) { toast(String(e), 'err'); }
   };
   $('#btn-play').onclick = async () => {
     const tag = $('#play-version').value; if (!tag) return;
     const btn = $('#btn-play'); btn.disabled = true;
-    try { await saveSettings(); await invoke('play', { tag }); toast(t('started'), 'ok'); }
+    try { await saveSettings(); const preparing = await invoke('play', { tag }); toast(preparing ? t('rtPreparing') : t('started'), 'ok'); }
     catch (e) { toast(String(e), 'err'); }
     finally { setTimeout(() => { btn.disabled = false; }, 4000); }
   };

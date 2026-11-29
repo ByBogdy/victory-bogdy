@@ -11,6 +11,8 @@
 //! - `VICTORY_FIDELITYFX_DIR`: the folder of `amd_fidelityfx_loader_dx12.dll`
 //!   and `amd_fidelityfx_framegeneration_dx12.dll` (AMD's signed DLLs of the
 //!   FidelityFX SDK's `bin`; default: a `fidelityfx` folder beside our exe).
+//! - `VICTORY_FSR_PACING` (`hybrid,fence` when unset; `spin`: FidelityFX's
+//!   defaults): how the FSR 3.x swap chain's presenter waits ([`pacing`]).
 //!
 //! Anything missing (the folder, a signature, the swap chain) leaves our plain
 //! present as it was, with a warning in the log. Like DLSS Frame Generation,
@@ -399,6 +401,53 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 /// Presents with frame generation on given the colour without the interface.
 static HUDLESS_GIVEN: AtomicU64 = AtomicU64::new(0);
 
+// From trustno1-coder/VIctory-NVIDIA PR #2746 (4d32a155): frame generation's
+// history starts again while a menu's full-screen blur is drawn.
+/// The frame a pixel program of the title's full-screen blur last drew in,
+/// plus one (0: never). See [`screen_blur_recent`].
+static SCREEN_BLUR_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Frames whose frame generation was told to start its history again for it.
+static BLUR_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a pixel program is the title's full-screen blur, by its name in
+/// the container: `PS_GaussianAberrativePrePass`, which the weapon wheel
+/// (and menus like it) draws the world behind it with, together with its
+/// down- and upsample copies and `PS_LateComposite`.
+pub(crate) fn is_screen_blur(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"PS_GaussianAberrativePrePass";
+    container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// Called for draws of the full-screen blur: notes the frame.
+pub(crate) fn note_screen_blur() {
+    SCREEN_BLUR_FRAME.store(crate::frame::current() + 1, Relaxed);
+}
+
+/// `VICTORY_FG_BLUR_RESET` (on unless `0`).
+fn blur_reset_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FG_BLUR_RESET").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether `noted` (a [`SCREEN_BLUR_FRAME`] value, frame + 1) is frame `now`
+/// or one of the two before it (the present can come before or after the
+/// frame count moves on), as PR #2746 has it.
+fn blur_within(noted: u64, now: u64) -> bool {
+    noted != 0 && now < noted + 2
+}
+
+/// Whether the picture is the blurred world behind a menu. The title still
+/// gives the depth and motion vectors of the sharp scene under it, and frame
+/// generation moved the blurred picture along their edges: black cracks and
+/// smears along the outlines of what is behind the menu, in the generated
+/// frames, for as long as the weapon wheel was held (PR #2746: RTX 3090,
+/// FSR 3 2x, 11 of 53 captures with the wheel open damaged; 0 of 74 with the
+/// history reset in those frames). Normal play is untouched.
+/// `VICTORY_FG_BLUR_RESET=0`: not.
+fn screen_blur_recent() -> bool {
+    blur_reset_on() && blur_within(SCREEN_BLUR_FRAME.load(Relaxed), crate::frame::current())
+}
+
 /// What is kept from present to present: the contexts (boxed, for their
 /// addresses are handed out: the frame generation one to the swap chain's
 /// callback), the sizes the frame generation context was made for, and the
@@ -608,6 +657,11 @@ pub(crate) fn swap_chain(
             return None;
         }
     };
+    // Only the FSR 3.x swap chain provider (the analytical one picked with the
+    // PC upscaler) is tuned; another provider keeps its own pacing.
+    if ffx.analytical.is_some() {
+        pacing(ffx, &mut context);
+    }
     *live() = Some(Live {
         swap_chain_context: context,
         swap_chain: swap_chain.as_raw(),
@@ -627,6 +681,93 @@ pub(crate) fn swap_chain(
         "FSR 3 frame generation: our swap chain is FidelityFX's frame interpolation swap chain"
     );
     Some(swap_chain)
+}
+
+/// `ffxConfigureDescFrameGenerationSwapChainKeyValueDX12` (ffx_api_framegeneration_dx12.h).
+#[repr(C)]
+struct SwapChainKeyValue {
+    header: Header,
+    key: u64,
+    u64: u64,
+    ptr: *mut c_void,
+}
+
+/// `FfxApiSwapchainFramePacingTuning` (ffx_framegeneration_api_types.h).
+#[repr(C)]
+struct PacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    allow_wait_for_single_object_on_fence: bool,
+}
+
+const CONFIGURE_SWAPCHAIN_KEYVALUE_DX12: u64 = 0x0003_0008;
+const SWAPCHAIN_KEY_FRAMEPACINGTUNING: u64 = 2;
+
+/// `VICTORY_FSR_PACING`: how the frame interpolation swap chain's presenter
+/// waits. A list of `hybrid` and `fence` (both when unset); `spin`, `0` or
+/// `off`: FidelityFX's defaults (both off: it spins). `hybrid` is dropped
+/// with `VICTORY_TIMER_1MS=0` (a 15.6 ms timer tick would make its sleep
+/// overshoot). Returns (hybrid, fence).
+fn pacing_asked(value: Option<&str>, timer_1ms: Option<&str>) -> (bool, bool) {
+    let asked = value.map_or_else(|| "hybrid,fence".to_owned(), str::to_ascii_lowercase);
+    let has = |word: &str| asked.split([',', ' ', '+']).any(|w| w.trim() == word);
+    let coarse_timer = timer_1ms.is_some_and(|v| v.trim() == "0");
+    (has("hybrid") && !coarse_timer, has("fence"))
+}
+
+// From trustno1-coder/VIctory-NVIDIA PR #2371 (0bfab089): the presenter sleeps
+// and waits for its fence instead of spinning (`VICTORY_FSR_PACING`). With
+// FidelityFX's defaults its presenter spins until the next present is due and
+// again on the fence. Measured there (RTX 3070 + i5-11600K, Series S, FSR 3 2x,
+// 30 s of thread times): presenter 61 % -> 19.5 % of a logical processor,
+// interpolation thread 46 % -> under 14 %, the process 853 % -> 765 %; the
+// frame rate within run-to-run noise. Not measured on this port's test PC.
+// `safetyMarginInMs` and `varianceFactor` keep FidelityFX's values (0.1 / 0.1);
+// `hybridSpinTime` 2 is the SDK's recommended minimum (timer ticks: 1 ms with
+// victory-hle's timeBeginPeriod(1)). Picture and generated frames unchanged.
+fn pacing(ffx: &Ffx, context: &mut Context) {
+    let (hybrid, fence) = pacing_asked(
+        std::env::var("VICTORY_FSR_PACING").ok().as_deref(),
+        std::env::var("VICTORY_TIMER_1MS").ok().as_deref(),
+    );
+    if !hybrid && !fence {
+        tracing::info!(
+            "FSR 3 frame generation: the presenter keeps FidelityFX's spinning pacing (VICTORY_FSR_PACING)"
+        );
+        return;
+    }
+    let mut tuning = PacingTuning {
+        safety_margin_ms: 0.1,
+        variance_factor: 0.1,
+        allow_hybrid_spin: hybrid,
+        hybrid_spin_time: 2,
+        allow_wait_for_single_object_on_fence: fence,
+    };
+    let desc = SwapChainKeyValue {
+        header: Header::new(CONFIGURE_SWAPCHAIN_KEYVALUE_DX12),
+        key: SWAPCHAIN_KEY_FRAMEPACINGTUNING,
+        u64: 0,
+        ptr: (&raw mut tuning).cast(),
+    };
+    // SAFETY: the swap chain context just made, and a description (and the
+    // tuning it points at) that live through the call; FidelityFX copies it.
+    let code = unsafe { (ffx.configure)(context, (&raw const desc).cast()) };
+    if code == OK {
+        tracing::info!(
+            hybrid,
+            fence,
+            "FSR 3 frame generation: the presenter sleeps and waits for its fence instead of spinning (VICTORY_FSR_PACING=spin: not)"
+        );
+    } else {
+        tracing::warn!(
+            code,
+            hybrid,
+            fence,
+            "FSR 3 frame generation: the presenter's pacing was not tuned; FidelityFX's defaults stay"
+        );
+    }
 }
 
 /// The swap chain's buffers are about to be made again (everything sent has
@@ -851,7 +992,16 @@ pub(crate) fn before_present(
                 y: camera.motion_scale[1],
             },
             frame_time_delta: inputs.frame_ms,
-            reset: camera.reset,
+            reset: camera.reset
+                || {
+                    let blur = screen_blur_recent();
+                    if blur && BLUR_RESETS.fetch_add(1, Relaxed) == 0 {
+                        tracing::info!(
+                            "FSR 3 frame generation: a menu's full-screen blur is drawn; its history starts again in those frames (VICTORY_FG_BLUR_RESET=0: not)"
+                        );
+                    }
+                    blur
+                },
             // As the title gives them to its upscaler (FidelityFX's terms).
             camera_near: camera.near,
             camera_far: camera.far,
@@ -1181,6 +1331,47 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PrepareV2, depth), 88);
         assert_eq!(std::mem::offset_of!(PrepareV2, camera_position), 184);
         assert_eq!(size_of::<PrepareV2>(), 232);
+        assert_eq!(size_of::<SwapChainKeyValue>(), 40);
+        assert_eq!(size_of::<PacingTuning>(), 20);
+        assert_eq!(std::mem::offset_of!(PacingTuning, hybrid_spin_time), 12);
+        assert_eq!(
+            std::mem::offset_of!(PacingTuning, allow_wait_for_single_object_on_fence),
+            16
+        );
+    }
+
+    #[test]
+    fn the_menu_blur_is_known_by_its_name() {
+        assert!(is_screen_blur(
+            b"..PS_GaussianAberrativePrePass_63207683_Wrapped.."
+        ));
+        assert!(!is_screen_blur(b"..PS_LateComposite_f0b98a13_Wrapped.."));
+        assert!(!is_screen_blur(b""));
+    }
+
+    #[test]
+    fn the_blur_resets_its_frame_and_the_two_after() {
+        // Never drawn.
+        assert!(!blur_within(0, 0));
+        assert!(!blur_within(0, 100));
+        // Drawn in frame 100 (noted as 101).
+        assert!(blur_within(101, 100));
+        assert!(blur_within(101, 101));
+        assert!(blur_within(101, 102));
+        assert!(!blur_within(101, 103));
+    }
+
+    #[test]
+    fn pacing_is_hybrid_and_fence_unless_asked_otherwise() {
+        assert_eq!(pacing_asked(None, None), (true, true));
+        assert_eq!(pacing_asked(Some("spin"), None), (false, false));
+        assert_eq!(pacing_asked(Some("0"), None), (false, false));
+        assert_eq!(pacing_asked(Some("off"), None), (false, false));
+        assert_eq!(pacing_asked(Some("fence"), None), (false, true));
+        assert_eq!(pacing_asked(Some(" Hybrid "), None), (true, false));
+        assert_eq!(pacing_asked(Some("hybrid+fence"), Some("1")), (true, true));
+        // A coarse system timer: no sleeping spin, the fence wait stays.
+        assert_eq!(pacing_asked(None, Some("0")), (false, true));
     }
 
     #[test]
