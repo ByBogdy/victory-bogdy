@@ -1,6 +1,6 @@
 # Roadmap
 
-State as of beta.11 (2026-11-29). Every line links to measured evidence in the audits; nothing is dated or guaranteed.
+State as of beta.12 (2026-11-29). Every line links to measured evidence in the audits; nothing is dated or guaranteed.
 
 | Stage | State | Evidence |
 | --- | --- | --- |
