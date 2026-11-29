@@ -1,5 +1,10 @@
 # Changelog
 
+## Launcher 0.1.1 — 2026-11-29
+
+- Versions listed newest first by version number (GitHub's order put beta.9 before beta.11); LATEST badge; Play offers the newest version when it is not installed; release facts spaced.
+- Test mode (advanced): the chosen version's own `-Experiment` sets, validated against that version's script.
+
 ## Beta.11 AMD — 2026-11-29
 
 - Texture correctness: staged-level check for picked slots, neighbours re-uploaded instead of blanked (MTrv0), BC7/packed RGB footprints (#2411), BCPack lanes (#2648, #2649), out-of-memory retry (#2349).

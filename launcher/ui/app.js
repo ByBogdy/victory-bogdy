@@ -30,6 +30,7 @@ const STRINGS = {
     noVersion: 'Instala una versión en «Versiones»', started: 'Arrancando el juego… se abre su consola.',
     saved: 'Guardado', updateAvail: 'Hay un launcher nuevo: ', openReleases: 'Abrir descargas', removeAsk: '¿Quitar esta versión instalada?',
     netErr: 'No se pudo contactar con GitHub: ', none: 'No hay versiones en esta lista.',
+    latest: 'MÁS RECIENTE', newVersion: 'Hay una versión nueva: ', installNew: 'Instalar', 'settings.exp': 'Modo de prueba (avanzado)', 'exp.none': 'Ninguno (recomendado)', 'settings.expnote': 'Activa un conjunto de opciones de la versión elegida para comparar rendimiento. Déjalo en «Ninguno» para jugar normal.',
   },
   en: {
     'nav.play': 'Play', 'nav.versions': 'Versions', 'nav.settings': 'Settings', 'nav.news': 'News',
@@ -55,6 +56,7 @@ const STRINGS = {
     noVersion: 'Install a version in "Versions"', started: 'Starting the game… its console opens.',
     saved: 'Saved', updateAvail: 'A new launcher is available: ', openReleases: 'Open downloads', removeAsk: 'Remove this installed version?',
     netErr: 'Could not reach GitHub: ', none: 'No versions in this list.',
+    latest: 'LATEST', newVersion: 'A newer version is available: ', installNew: 'Install', 'settings.exp': 'Test mode (advanced)', 'exp.none': 'None (recommended)', 'settings.expnote': 'Turns on a set of options of the chosen version to compare performance. Leave it on None to play normally.',
   },
 };
 let lang = (() => { try { return localStorage.getItem('lang') || 'es'; } catch { return 'es'; } })();
@@ -122,6 +124,24 @@ function renderSettings() {
   $('#launcher-version').textContent = `Launcher v${state.launcher_version}`;
 }
 
+async function loadExperiments() {
+  const sel = $('#experiment'); if (!sel || !state) return;
+  const tag = $('#play-version').value;
+  const names = tag ? await invoke('experiments', { tag }).catch(() => []) : [];
+  sel.replaceChildren(new Option(t('exp.none'), ''));
+  for (const n of names) sel.append(new Option(n, n));
+  sel.value = names.includes(state.config.experiment) ? state.config.experiment : '';
+}
+
+function showNewVersion() {
+  const box = $('#new-version'); if (!box || !state || !releases.length) return;
+  const newest = releases.find((r) => r.installable);
+  if (!newest || state.installed.includes(newest.tag)) { box.hidden = true; return; }
+  box.hidden = false; box.replaceChildren(document.createTextNode(`${t('newVersion')}${newest.name} `));
+  const b = document.createElement('button'); b.className = 'ghost'; b.textContent = t('installNew');
+  b.onclick = () => { show('versions'); install(newest.tag); }; box.append(b);
+}
+
 function collectSettings() {
   const out = { VICTORY_MENU_PICTURE: $('#play-picture').value };
   $$('select[data-key]').forEach((el) => { out[el.dataset.key] = el.value; });
@@ -151,8 +171,9 @@ function renderReleases() {
     const meta = document.createElement('div'); meta.className = 'meta';
     const b = document.createElement('span'); b.className = `badge ${r.prerelease ? 'beta' : 'rel'}`; b.textContent = r.prerelease ? t('beta') : t('release');
     const inst = state.installed.includes(r.tag);
-    meta.append(b, document.createTextNode(r.tag), document.createTextNode(r.published ? new Date(r.published).toLocaleDateString(lang) : ''));
-    if (r.zip_size) meta.append(document.createTextNode(`${(r.zip_size / 1048576).toFixed(1)} MB`));
+    const facts = [r.tag, r.published ? new Date(r.published).toLocaleDateString(lang) : '', r.zip_size ? `${(r.zip_size / 1048576).toFixed(1)} MB` : ''];
+    meta.append(b, document.createTextNode(` ${facts.filter(Boolean).join(' · ')} `));
+    if (releases[0] && r.tag === releases[0].tag) { const n = document.createElement('span'); n.className = 'badge rel'; n.textContent = t('latest'); meta.append(n); }
     if (inst) { const i = document.createElement('span'); i.className = 'badge inst'; i.textContent = t('installed'); meta.append(i); }
     left.append(h, meta);
     const actions = document.createElement('div'); actions.className = 'actions';
@@ -177,7 +198,7 @@ function renderReleases() {
 }
 
 async function loadReleases() {
-  try { releases = await invoke('list_releases'); renderReleases(); }
+  try { releases = await invoke('list_releases'); renderReleases(); showNewVersion(); }
   catch (e) { toast(t('netErr') + e, 'err'); }
 }
 
@@ -185,7 +206,7 @@ async function install(tag) {
   busy.add(tag); renderReleases();
   try { state = await invoke('install_release', { tag }); await saveConfig({ selected: tag }); toast(`${tag} ✓`, 'ok'); }
   catch (e) { toast(String(e), 'err'); }
-  finally { busy.delete(tag); renderReleases(); renderChecks(); }
+  finally { busy.delete(tag); renderReleases(); renderChecks(); showNewVersion(); loadExperiments(); }
 }
 
 T.event.listen('install-progress', ({ payload }) => {
@@ -230,7 +251,8 @@ function wire() {
   $('#btn-refresh').onclick = loadReleases;
   $('#play-picture').onchange = saveSettings;
   $$('select[data-key], input[type=checkbox][data-key]').forEach((el) => { el.onchange = saveSettings; });
-  $('#play-version').onchange = (e) => saveConfig({ selected: e.target.value });
+  $('#play-version').onchange = async (e) => { await saveConfig({ selected: e.target.value }); loadExperiments(); };
+  $('#experiment').onchange = (e) => saveConfig({ experiment: e.target.value });
   $('#skip-prep').onchange = (e) => saveConfig({ skip_preparation: e.target.checked });
   $('#texture-room').oninput = (e) => { $('#texture-room-v').textContent = `${e.target.value} %`; };
   $('#texture-room').onchange = (e) => saveConfig({ texture_room: Number(e.target.value) });
@@ -266,4 +288,6 @@ function wire() {
   state = await invoke('get_state');
   renderSettings(); applyLang();
   checkUpdate();
+  loadExperiments();
+  loadReleases();
 })();

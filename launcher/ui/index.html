@@ -69,6 +69,7 @@
           <button id="btn-play" class="play" data-i18n="play.button">JUGAR</button>
         </div>
 
+        <div class="update" id="new-version" hidden></div>
         <div class="checks" id="checks"></div>
         <div class="update" id="launcher-update" hidden></div>
       </section>
@@ -136,6 +137,9 @@
               <button class="ghost" id="btn-reset" data-i18n="reset">Recomendado</button>
             </div>
             <p class="muted small" data-i18n="settings.note">Son los mismos ajustes que el menú F1 dentro del juego.</p>
+            <div class="field" style="margin-top:14px"><label data-i18n="settings.exp">Modo de prueba (avanzado)</label>
+              <select id="experiment"><option value="" data-i18n="exp.none">Ninguno (recomendado)</option></select></div>
+            <p class="muted small" data-i18n="settings.expnote">Activa un conjunto de opciones de la versión elegida para comparar rendimiento. Déjalo en «Ninguno» para jugar normal.</p>
           </div>
         </div>
       </section>
