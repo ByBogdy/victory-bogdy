@@ -1,5 +1,12 @@
 # Changelog
 
+## Beta.9 AMD — 2026-11-29 (released as v0.2.0-beta.9, source 128fa5b)
+
+- Leave read-only GPU pages out of shader write declarations (adapted from VIctory-NVIDIA PR #1014); split the retired-object queue in 16 by thread (PR #139).
+- `PLAY_AMD.ps1 -Experiment`: fixed, named comparison sets recorded in the launch metadata.
+- Adopt the NVIDIA reference's portable defaults (CARD_AWAKE off, PLACED_ORDER, FAULT_UNLOCKED, PASSES_HOT, TEXSPK_PASS_MS 8); `-Experiment beta8-defaults` restores the earlier values.
+- Record three same-place comparison sessions and the release confirmation in audit 013.
+
 ## Beta.8.1 AMD — 2026-11-29 (released as v0.2.0-beta.8.1, source 55a367e)
 
 - Record beta.8.1 gameplay in audit 012 (no forest flicker seen, 0 null raw twins, save-and-restart verified); add beta.8.1 release notes; correct two native `indirect` test expectations to the default budget rule and add them to required validation.

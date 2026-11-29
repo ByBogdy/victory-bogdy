@@ -17,9 +17,20 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     # The F1 menu's saved choices (applied over this launcher's own unless -IgnoreSavedSettings).
     [string]$SettingsFile, [switch]$IgnoreSavedSettings,
     # Texture filtering: the title's own, or 16x where the title already filters anisotropically.
-    [ValidateSet('title','16')][string]$Anisotropy='title')
+    [ValidateSet('title','16')][string]$Anisotropy='title',
+    # Comparison runs only: a fixed, named set of runtime switches (see docs/PERFORMANCE_EXPERIMENTS.md).
+    [ValidateSet('none','ro-off','beta8-defaults')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# Named comparison sets; nothing else from the caller's environment reaches the runtime.
+# The portable profile keeps a value set here instead of its own.
+function Get-ExperimentSwitches([string]$Name) {
+    switch ($Name) {
+        'ro-off' { return [ordered]@{ VICTORY_GPU_RO_SKIP = '0' } }
+        'beta8-defaults' { return [ordered]@{ VICTORY_CARD_AWAKE = '1'; VICTORY_PLACED_ORDER = '0'; VICTORY_FAULT_UNLOCKED = '0'; VICTORY_PASSES_HOT = '0'; VICTORY_TEXSPK_PASS_MS = '0' } }
+        default { return [ordered]@{} }
+    }
+}
 $launchParameters = @{} + $PSBoundParameters
 if (!$SettingsFile) { $SettingsFile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy/amd-settings.txt' }
 # Only these keys and values are taken from the menu's file; anything else in it is ignored.
@@ -183,6 +194,7 @@ try {
     }
     $env:VICTORY_MENU_ARGS = $relaunch -join ' '
     if ($Anisotropy -eq '16') { $env:VICTORY_ANISOTROPY = '16' }
+    foreach ($pair in (Get-ExperimentSwitches $Experiment).GetEnumerator()) { [Environment]::SetEnvironmentVariable($pair.Key,$pair.Value,'Process') }
     # One-variable experiment: translation settings, PSOs and frame generation are unchanged.
     if ($TextureNoWait) { $env:VICTORY_TEXTURE_NO_WAIT = '1' }
     $capture = [ordered]@{
@@ -205,6 +217,7 @@ try {
         DiscordPresence=$(if ($presenceOff) { 'off (player opt-out)' } else { 'optional; Discord settings apply' })
         Picture=$Picture
         Anisotropy=$Anisotropy
+        Experiment=$Experiment
         MenuSettingsApplied=@($menuSaved.Keys)
         OutputMode=$(if($NoConsole){'direct-files'}else{'console-tee'})
         RuntimeStderrLog=$log
@@ -215,6 +228,7 @@ try {
             if ($Picture -eq '1080p-to-1440p') { $o['VICTORY_RENDER_1080P'] = '1' }
             if ($Picture -eq 'native-1440p') { $o['VICTORY_NATIVE_1440P'] = '1' }
             if ($Anisotropy -eq '16') { $o['VICTORY_ANISOTROPY'] = '16' }
+            foreach ($pair in (Get-ExperimentSwitches $Experiment).GetEnumerator()) { $o[$pair.Key] = $pair.Value }
             $o
         )
         Notes='Private launch metadata. Requests are not proof of feature activation. Correlate runtime provider and presentation counters; no FPS inferred.'
