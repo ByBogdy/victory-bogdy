@@ -38,7 +38,7 @@ Executable `c5100a72…40be` from `3d2b1de`, Series X 1080p→1440p, 16x filteri
 
 ## Released as beta.9
 
-The portable profile now carries the NVIDIA reference's values (`-Experiment beta8-defaults` restores the earlier ones; launcher tests 30). Release candidate `128fa5b`, executable `f8ce6751…b993`: required validation and 466 library tests pass; exact-executable probes (game file unchanged, no offline Discord activity, VI icon and exact caption) and used-pipeline preparation pass. Confirmation session in the same forest area: submitting thread 37.1 ms median (37.6 in the comparison run), base FPS 17.8 at 3,000–3,999 draws and 17.0 at 4,000–4,999, 0 errors, 0 device removals, 0 null raw twins.
+The portable profile now carries the NVIDIA reference's values (`-Experiment beta8-defaults` restores the earlier ones; launcher tests 30). Release candidate `128fa5b` (played; executable `f8ce6751…b993`), released from the signed `d80255b` with the same runtime, scripts and launchers (executable `91ad1e85…c338`, probes and preparation pass): required validation and 466 library tests pass; exact-executable probes (game file unchanged, no offline Discord activity, VI icon and exact caption) and used-pipeline preparation pass. Confirmation session in the same forest area: submitting thread 37.1 ms median (37.6 in the comparison run), base FPS 17.8 at 3,000–3,999 draws and 17.0 at 4,000–4,999, 0 errors, 0 device removals, 0 null raw twins.
 
 One library test (`watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view`) failed once in four full parallel runs on a later tree and passes alone and in its suite; it is being watched as a test-isolation issue.
 
