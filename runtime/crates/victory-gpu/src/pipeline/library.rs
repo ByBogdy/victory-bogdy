@@ -693,6 +693,9 @@ pub(crate) fn pipeline(
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
+        // From trustno1-coder/VIctory-NVIDIA #2580 (c07ab7de): the driver
+        // compiles it now (`make::compile_begins`).
+        super::make::compile_begins();
         return create();
     };
     let began = std::time::Instant::now();
@@ -719,7 +722,10 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
+    // Compiled outside any lock: compiles take up to seconds. From
+    // trustno1-coder/VIctory-NVIDIA #2580 (c07ab7de): what waits for it is
+    // told (`make::compile_begins`).
+    super::make::compile_begins();
     let pso = {
         let _call = call("make", name);
         create()?

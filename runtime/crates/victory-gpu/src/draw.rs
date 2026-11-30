@@ -4308,7 +4308,9 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
-        // (`VICTORY_BVH_ORDER=1`; from BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc.)
+        // (`VICTORY_BVH_ORDER=1`; from BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc.
+        // Without it a UAV barrier, `VICTORY_BVH_BARRIER`, on unless 0; from
+        // FiveNine/victory-proton ae1624b6.)
         if crate::pipeline::is_builder(self.pipeline as This) {
             crate::memory::order_after(list);
         }
@@ -6291,7 +6293,9 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
-                // (`VICTORY_BVH_ORDER=1`; from BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc.)
+                // (`VICTORY_BVH_ORDER=1`; from BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc.
+                // Without it a UAV barrier, `VICTORY_BVH_BARRIER`, on unless 0; from
+                // FiveNine/victory-proton ae1624b6.)
                 if kind == DISPATCH && crate::pipeline::is_builder(self.pipeline as This) {
                     crate::memory::order_after(list);
                 }

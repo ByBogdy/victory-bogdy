@@ -12509,6 +12509,137 @@ mod vram_line_tests {
     }
 }
 
+/// The times between presents of rendered frames since the last
+/// `frame times` line (every 5 s with the frame-rate line), and how many
+/// passed a pace.
+///
+/// From trustno1-coder/VIctory-NVIDIA #3999 (5d77e05c; and #3920's idea of
+/// a low): an average frame rate does not say how even the frames are. The
+/// frames over 16.7, 20, 25, 33.4, 50 and 100 ms are counted, and the pairs
+/// of frames in a row that together took over 33.4 ms, plus over 66.7 ms
+/// (two frames of 30 fps: the pace FSR frame generation x2 needs to show
+/// 60). A pair crossing from one line to the next is not counted.
+/// `VICTORY_FRAME_DIPS=0`: no line. Logging only.
+#[derive(Default)]
+struct Dips {
+    last: Option<std::time::Instant>,
+    previous_ms: Option<f64>,
+    times: Vec<f32>,
+    over: [u32; DIP_LINES.len()],
+    pairs: [u32; PAIR_LINES.len()],
+}
+
+const DIP_LINES: [f64; 6] = [16.7, 20.0, 25.0, 33.4, 50.0, 100.0];
+const PAIR_LINES: [f64; 2] = [33.4, 66.7];
+
+fn dips_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAME_DIPS").is_none_or(|v| v != "0"))
+}
+
+impl Dips {
+    /// A frame presented at `now`.
+    fn present(&mut self, now: std::time::Instant) {
+        if let Some(last) = self.last.replace(now) {
+            self.add(now.duration_since(last).as_secs_f64() * 1e3);
+        }
+    }
+
+    /// A time between two presents, in ms.
+    fn add(&mut self, ms: f64) {
+        for (line, n) in DIP_LINES.iter().zip(&mut self.over) {
+            *n += u32::from(ms > *line);
+        }
+        if let Some(previous) = self.previous_ms {
+            for (line, n) in PAIR_LINES.iter().zip(&mut self.pairs) {
+                *n += u32::from(previous + ms > *line);
+            }
+        }
+        self.previous_ms = Some(ms);
+        if self.times.len() < 4096 {
+            self.times.push(ms as f32);
+        }
+    }
+
+    /// The line's text, and everything counted starts again (the time since
+    /// the last present is kept: the next frame is counted).
+    fn line(&mut self) -> Option<String> {
+        let mut times = std::mem::take(&mut self.times);
+        let over = std::mem::take(&mut self.over);
+        let pairs = std::mem::take(&mut self.pairs);
+        self.previous_ms = None;
+        if times.is_empty() {
+            return None;
+        }
+        times.sort_unstable_by(f32::total_cmp);
+        let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
+        let longest = times[times.len() - 1];
+        let mut text = format!(
+            "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {longest:.1};",
+            times.len(),
+            at(0.5),
+            at(0.95),
+            at(0.99)
+        );
+        for (line, n) in DIP_LINES.iter().zip(over) {
+            text += &format!(" {n} over {line} ms,");
+        }
+        text += &format!(
+            " {} pairs in a row over 33.4 ms, {} over 66.7 ms",
+            pairs[0], pairs[1]
+        );
+        Some(text)
+    }
+}
+
+#[cfg(test)]
+mod dips_tests {
+    use super::Dips;
+
+    #[test]
+    fn the_misses_of_a_pace_are_counted() {
+        let mut d = Dips::default();
+        // 12 and 24 ms in turn: averages 18, misses in every pair over 33.4.
+        for ms in [12.0, 24.0, 12.0, 24.0] {
+            d.add(ms);
+        }
+        let text = d.line().unwrap();
+        assert!(text.starts_with("frame times: 4 frames,"), "{text}");
+        assert!(
+            text.contains(" 2 over 16.7 ms, 2 over 20 ms, 0 over 25 ms,"),
+            "{text}"
+        );
+        assert!(
+            text.contains(" 3 pairs in a row over 33.4 ms, 0 over 66.7 ms"),
+            "{text}"
+        );
+        // Counted again from nothing; a lone long frame between short ones.
+        assert!(d.line().is_none());
+        for ms in [40.0, 40.0, 120.0, 40.0] {
+            d.add(ms);
+        }
+        let text = d.line().unwrap();
+        assert!(text.contains("longest 120.0;"), "{text}");
+        assert!(
+            text.contains(" 4 over 33.4 ms, 1 over 50 ms, 1 over 100 ms,"),
+            "{text}"
+        );
+        assert!(
+            text.contains(" 3 pairs in a row over 33.4 ms, 3 over 66.7 ms"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_pair_does_not_cross_lines() {
+        let mut d = Dips::default();
+        d.add(30.0);
+        let _ = d.line();
+        d.add(30.0);
+        assert!(d.line().unwrap().contains(" 0 pairs in a row over 33.4 ms"));
+    }
+}
+
 struct Meter {
     since: std::time::Instant,
     frames: u32,
@@ -12518,6 +12649,8 @@ struct Meter {
     logged: std::time::Instant,
     /// The fixed project caption, including its terminating NUL.
     caption: Option<Vec<u16>>,
+    /// Times between presents ([`Dips`]).
+    dips: Dips,
 }
 
 impl Meter {
@@ -12531,6 +12664,7 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            dips: Dips::default(),
         }
     }
 
@@ -12546,6 +12680,9 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        if dips_on() {
+            self.dips.present(std::time::Instant::now());
+        }
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -12674,6 +12811,10 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // VIctory-NVIDIA #3999: how even the rendered frames were.
+            if let Some(text) = self.dips.line() {
+                tracing::info!("{text}");
+            }
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)

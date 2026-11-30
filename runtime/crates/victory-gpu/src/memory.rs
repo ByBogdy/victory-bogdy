@@ -275,6 +275,13 @@ mod ready_skip;
 mod title_writes;
 // (`VICTORY_RT_POINTED`, `VICTORY_RT_INPUTS`.)
 mod rt_inputs;
+// From FiveNine/victory-proton ae1624b6: copies out of size slots once the
+// list has run (`VICTORY_SLOT_COPY_LATE`).
+mod slot_copy;
+pub(crate) use slot_copy::is_size_slot;
+// From FiveNine/victory-proton f7ace5b8: the leaf-unpacking stage's index and
+// vertex buffers made ready first (`VICTORY_BVH_GEOMETRY`).
+mod geometry;
 // (`VICTORY_BVH_RECLAIM`, from monte-alt/vesper 23d3cc21.)
 mod reclaim;
 pub use calls::{
@@ -1862,6 +1869,15 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
+    // From FiveNine/victory-proton ae1624b6: the slot a size is asked into,
+    // so that copies out of it are made once the list has run
+    // (`VICTORY_SLOT_COPY_LATE`, [`slot_copy`]).
+    if builds
+        && asks_size(written, constants, threads)
+        && let Some(&slot) = written.first()
+    {
+        slot_copy::noted(slot);
+    }
     // (`known`: sizes the builder is asked for, copies to a place of one;
     // with `VICTORY_RT_NATIVE` the structures its calls named, [`calls`].)
     if builds && known::on() {
@@ -2028,6 +2044,28 @@ pub(crate) fn ready(
                     calls::extent_at(at, false).unwrap_or(if builds { VIEW } else { PAGE }),
                 );
                 came[2] += held(m).saturating_sub(before);
+            }
+        }
+    }
+    // From FiveNine/victory-proton f7ace5b8 (`VICTORY_BVH_GEOMETRY=1`, off):
+    // the leaf-unpacking stage reads triangles through 48-byte
+    // geometry records whose index and vertex buffers no view names; read
+    // the records (the title CPU's) and make those buffers ready, once per
+    // list and table ([`geometry`]).
+    if builds && geometry::is_unpack(threads, constants) && geometry::on() {
+        for &table in addresses {
+            if table < 1 << 32
+                || table >= 1 << 40
+                || table & 7 != 0
+                || !list.first_use(usize::MAX - (10 << 33) - (table >> 3 & 0xFFFF_FFFF) as usize)
+            {
+                continue;
+            }
+            for (ib, ib_len, vb, vb_len) in geometry::records(table) {
+                if ib_len > 0 {
+                    m.ready(ib, ib_len);
+                }
+                m.ready(vb, vb_len);
             }
         }
     }

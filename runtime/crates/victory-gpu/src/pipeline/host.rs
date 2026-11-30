@@ -666,6 +666,11 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
+                    // From trustno1-coder/VIctory-NVIDIA #2616: for want of memory, asked again later.
+                    // SAFETY: a plain query of the device.
+                    super::make::refused(e.code(), || {
+                        unsafe { host.device.GetDeviceRemovedReason() }.is_ok()
+                    });
                     return None;
                 }
             };
@@ -727,6 +732,11 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
+                    // From trustno1-coder/VIctory-NVIDIA #2616: for want of memory, asked again later.
+                    // SAFETY: a plain query of the device.
+                    super::make::refused(e.code(), || {
+                        unsafe { host.device.GetDeviceRemovedReason() }.is_ok()
+                    });
                     return None;
                 }
             };
@@ -838,6 +848,11 @@ impl HostPipeline {
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
+                // From trustno1-coder/VIctory-NVIDIA #2616: for want of memory, asked again later.
+                // SAFETY: a plain query of the device.
+                super::make::refused(e.code(), || {
+                    unsafe { host.device.GetDeviceRemovedReason() }.is_ok()
+                });
                 return None;
             }
         };

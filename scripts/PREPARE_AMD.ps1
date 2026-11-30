@@ -31,6 +31,9 @@ if(!$game.PSIsContainer){throw 'GameDirectory must be a folder.'}
 $archive=Join-Path $game.FullName 'shaders.rpf'
 $image=Join-Path $game.FullName 'game_scarlett_master.exe'
 foreach($path in @($archive,$image)){if(!(Test-Path -LiteralPath $path -PathType Leaf)){throw 'Required local shader archive or executable is missing.'}}
+# A restart from the F1 menu starts this while the previous game may still be saving and closing: wait for it (up to 90 s) instead of failing at once.
+$waitUntil=(Get-Date).AddSeconds(90);$told=$false
+while(@(Get-Process -Name victory-amd -ErrorAction SilentlyContinue).Count -and (Get-Date) -lt $waitUntil){if(!$told){Write-Host 'Waiting for the previous game to close (up to 90 s)...';$told=$true};Start-Sleep -Milliseconds 500}
 if(@(Get-Process -Name victory-amd -ErrorAction SilentlyContinue).Count){throw 'Close the game or other preparation process before preparing the cache.'}
 # Scan all supported carriers automatically, without following links. Very large
 # archives require a streaming decoder; never read them whole into RAM silently.

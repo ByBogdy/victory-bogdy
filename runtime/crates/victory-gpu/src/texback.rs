@@ -142,11 +142,120 @@ impl Target {
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    /// Its bytes, the size it goes back to the pool by ([`read_back_pool`]).
+    size: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+}
+
+// From readmet3xt-lab/foxhound PR #116 (f30cc258): read-back buffers of
+// textures copied back are kept for the next copy of the same size.
+/// Whether read-back buffers of textures copied back are kept for the next
+/// copy of the same size (`VICTORY_READBACK_POOL`; on unless `0`: one made for
+/// each copy and let go, as before; `ab`: by turns every 20 seconds, said in
+/// the log).
+///
+/// Why: making one (`CreateCommittedResource`, a kernel allocation) at each
+/// list's close was some 3 % of the list threads' busy time upstream, ~10
+/// copies a frame of the same few sizes (Ryzen 5 5600X + RTX 4070, Series S:
+/// list threads' translating -12.5 ms a frame summed, submitting thread -0.55
+/// ms; not measured on our PC). A buffer goes back when its `Back` is let go:
+/// with the list's deferred steps at its reset, which comes only after the
+/// list's last submission finished and [`land`] has read it (the same rule
+/// the list's upload chunks are reused by). Exact: a copy writes every texel
+/// [`land`] reads, and the buffer stays in COPY_DEST.
+fn read_back_pool() -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        match std::env::var("VICTORY_READBACK_POOL")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("0") => 0,
+            Some("ab") => {
+                tracing::info!(
+                    "read-back buffers of textures copied back kept by turns, 20 seconds each (VICTORY_READBACK_POOL=ab)"
+                );
+                2
+            }
+            _ => 1,
+        }
+    });
+    if mode != 2 {
+        return mode == 1;
+    }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let on = (unix_ms / 20_000).is_multiple_of(2);
+    if STATE.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+        tracing::info!(
+            "readback-pool switch {unix_ms} {}",
+            if on { "on" } else { "off" }
+        );
+    }
+    on
+}
+
+/// A read-back buffer let go ([`read_back_pool`]).
+struct Kept(ID3D12Resource);
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Kept {}
+
+/// Read-back buffers let go, by size.
+static POOL: Mutex<Vec<(u64, Kept)>> = Mutex::new(Vec::new());
+
+/// The most buffers kept.
+const POOL_MOST: usize = 64;
+
+/// The most bytes kept (beta15 audit F4): past it, or past [`POOL_MOST`],
+/// the oldest buffers kept are let go first; a bigger one is never kept.
+const POOL_MOST_BYTES: u64 = 256 << 20;
+
+/// Keeps `buffer` of `size` bytes, letting go of the oldest kept ones past
+/// [`POOL_MOST`] or [`POOL_MOST_BYTES`].
+fn keep<T>(pool: &mut Vec<(u64, T)>, size: u64, buffer: T) {
+    if size > POOL_MOST_BYTES {
+        return;
+    }
+    let mut total: u64 = pool.iter().map(|(s, _)| *s).sum();
+    while !pool.is_empty() && (pool.len() >= POOL_MOST || total + size > POOL_MOST_BYTES) {
+        total -= pool.remove(0).0;
+    }
+    pool.push((size, buffer));
+}
+
+/// A kept buffer of exactly `size` bytes, if any.
+fn kept_buffer(size: u64) -> Option<ID3D12Resource> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let i = pool.iter().position(|(s, _)| *s == size)?;
+    Some(pool.remove(i).1.0)
+}
+
+/// A read-back buffer of `size` bytes: one kept, else a new one.
+fn read_back_buffer(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+    if read_back_pool()
+        && let Some(buffer) = kept_buffer(size)
+    {
+        return Some(buffer);
+    }
+    host.read_back_buffer(size)
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if !read_back_pool() {
+            return;
+        }
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        keep(&mut pool, self.size, Kept(self.buffer.clone()));
+    }
 }
 
 impl Back {
@@ -192,7 +301,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = read_back_buffer(host, total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -215,6 +324,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     }
     Some(Back {
         buffer,
+        size: total,
         footprints,
         rows,
         mips,
@@ -294,6 +404,23 @@ pub(crate) fn land_many(backs: &[Back]) {
 
 #[cfg(test)]
 mod tests {
+    /// The read-back pool lets go of its oldest buffers past its count or bytes.
+    #[test]
+    fn the_read_back_pool_lets_go_of_the_oldest_first() {
+        let mut pool: Vec<(u64, u32)> = Vec::new();
+        for n in 0..70 {
+            super::keep(&mut pool, 1, n);
+        }
+        assert_eq!(pool.len(), super::POOL_MOST);
+        assert_eq!(pool[0].1, 6);
+        let big = super::POOL_MOST_BYTES / 2;
+        super::keep(&mut pool, big, 100);
+        super::keep(&mut pool, big, 101);
+        assert_eq!(pool.iter().map(|(s, _)| *s).sum::<u64>(), 2 * big);
+        super::keep(&mut pool, super::POOL_MOST_BYTES + 1, 102);
+        assert_eq!(pool.last().unwrap().1, 101);
+    }
+
     use super::*;
 
     fn fixture(layout: &victory_formats::texture::Layout, at: usize, value: u8) -> Back {
@@ -354,6 +481,7 @@ mod tests {
         }
         Back {
             buffer,
+            size: total as u64,
             footprints,
             rows,
             mips: layout.desc.mips,
@@ -414,6 +542,18 @@ mod tests {
         invalid.ticket.valid.store(false, Ordering::Release);
         land_many(&[first, invalid]);
         assert_eq!(destinations[0], expected(&layout, 0x3c, 0x87));
+        // foxhound #116: a `Back` let go gives its buffer to the next copy of
+        // its size (`VICTORY_READBACK_POOL`, on), which lands the same bytes.
+        if read_back_pool() {
+            use windows::core::Interface;
+            let back = fixture(&layout, at, 0x5a);
+            let (raw, size) = (back.buffer.as_raw() as usize, back.size);
+            // (Buffers of the fixtures above went back first.)
+            POOL.lock().unwrap().retain(|(s, _)| *s != size);
+            drop(back);
+            let again = kept_buffer(size).expect("the buffer was kept");
+            assert_eq!(again.as_raw() as usize, raw);
+        }
         // Bigger real-world readback size for the opt-in repeatable lab.
         if let Ok(rounds) = std::env::var("VICTORY_READBACK_LAB_ROUNDS") {
             let rounds: usize = rounds.parse().unwrap();

@@ -7,7 +7,9 @@
 //!   structure builder, everything recorded so far is done and seen before
 //!   what follows (the barrier `VICTORY_BVH_WATCH` puts around its copies,
 //!   without the copies). Run 188 D, the one default-limit run with complete
-//!   reflections, had it by way of the watcher.
+//!   reflections, had it by way of the watcher. Without it, a UAV barrier
+//!   takes that place ([`builder_barrier`], `VICTORY_BVH_BARRIER`, on unless
+//!   `0`; from FiveNine/victory-proton ae1624b6).
 //! - `VICTORY_BVH_KNOWN=1` ("serve only inside known structures"): a page a
 //!   shader faulted on is served only when it lies in an extent of [`Known`]
 //!   (views the builder was given to write, up to [`BUILT`] bytes from its
@@ -181,11 +183,60 @@ pub(super) fn on() -> bool {
     known() || ahead()
 }
 
-/// `VICTORY_BVH_ORDER=1`: a dispatch of the structure builder was just
-/// recorded in `list`; everything recorded so far is done, and seen, before
-/// what follows. A line every five seconds says how many.
+/// Whether the structure builder's dispatches are kept apart by a UAV barrier
+/// (`VICTORY_BVH_BARRIER=0`: not; unset: on whenever the builder runs, which
+/// is the only time [`order_after`] is reached).
+///
+/// From FiveNine/victory-proton ae1624b6 (`VICTORY_BVH_BARRIER`, on there):
+/// a stage of the builder reads what the stage before it stored (a header's
+/// node count, counters in scratch memory) through raw views, and with no
+/// barrier between them the card may run two stages at once. Without it the
+/// stage that answers a structure's compacted size could read the header
+/// before the build had stored its node count, and the clone sized by that
+/// answer ran over the structures behind it: FiveNine's runs on an RX 9070 XT
+/// (2026-11-28), clones longer than their target 165 of 1,543 -> 56 of 975,
+/// the frame rate the same within run variance. VIctory-NVIDIA issue #2109
+/// (an RX 9070 XT tester, 2026-11-29): this barrier with the geometry and
+/// fault fixes made the main interior consistently clean. One barrier after
+/// each builder dispatch also covers the first dispatch after the builder's.
+/// `VICTORY_BVH_ORDER=1` (a full barrier there, aliasing as well) takes its
+/// place when set.
+pub(super) fn builder_barrier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BVH_BARRIER").is_none_or(|v| v != "0");
+        if builder_asked() {
+            tracing::info!(
+                on,
+                "ray tracing: a UAV barrier after each dispatch of the structure builder (VICTORY_BVH_BARRIER; \
+                 from FiveNine/victory-proton ae1624b6)"
+            );
+        }
+        on
+    })
+}
+
+/// A dispatch of the structure builder was just recorded in `list`:
+/// `VICTORY_BVH_ORDER=1`, everything recorded so far is done, and seen,
+/// before what follows (a line every five seconds says how many); else, with
+/// [`builder_barrier`], a UAV barrier: the builder's writes are seen by what
+/// follows.
 pub(crate) fn order_after(list: &HostList) {
     if !order() {
+        if builder_barrier() {
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            };
+            // SAFETY: an open list (a dispatch was just recorded in it); a
+            // barrier that names no resource.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        }
         return;
     }
     let Some(host) = host() else { return };

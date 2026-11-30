@@ -1,5 +1,10 @@
 # Verified test record
 
+## 2026-12-01 — beta.15 source and sessions (test build `e3da0d56`; final source `perf/amd-beta15`)
+
+- Required source validation passes; `victory-gpu` 625, `victory-hle` 197, `victory-shader` 316, `victory-loader` 46, `victory-formats` 49 library tests pass; launcher script 42 cases; Discord presence tests pass.
+- Same-mode A/B sessions (Series S + FSR quality + FG x2, room 80 %), 0 errors each: test-build defaults cutscenes 25.6, 19.6 / 19.4 at 2k / 3k, 30.7 ms; FSR auto 25.3 (late presents 8/103), 20.8 / 20.2, 31.0 ms; waits end at compile 26.5, 20.0 / 18.5, 30.4 ms; rt-lite ~20.2, 17.8 / 16.9, 43.5 ms; rt-lite-b15 ~20.7, 9.8 at 2k (stays opt-in). The two improvements became the defaults. See [audit 019](reports/AUDIT_019_BETA15_SOURCE.md).
+
 ## 2026-11-30 — beta.14 source and sessions (test executable `a084954d…f5f2`, local `44051f2`)
 
 - Required source validation passes; `victory-gpu` 607, `victory-hle` 196, `victory-shader` 306, `victory-loader` 46, `victory-formats` 49 library tests pass; `victory-gpu` also with the split, posted notes, preludes away and batched guards set; launcher script 42 cases. Exact-executable probes pass.

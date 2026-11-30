@@ -212,7 +212,7 @@ fn single_quoted(text: &str) -> String {
 /// fails keeps its window until Enter.
 fn restart_command(play: &str, args: &str, pid: u32) -> String {
     format!(
-        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep 1; & {} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
+        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Get-Process -Name victory-amd -ErrorAction SilentlyContinue | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue; Start-Sleep 1; & {} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
         single_quoted(play)
     )
 }

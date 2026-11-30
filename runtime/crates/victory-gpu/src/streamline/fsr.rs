@@ -13,6 +13,11 @@
 //!   FidelityFX SDK's `bin`; default: a `fidelityfx` folder beside our exe).
 //! - `VICTORY_FSR_PACING` (`hybrid,fence` when unset; `spin`: FidelityFX's
 //!   defaults): how the FSR 3.x swap chain's presenter waits ([`pacing`]).
+//! - `VICTORY_FSR_PROVIDER` (`auto`, `newest`; unset: the FSR 3.x one with
+//!   the PC upscaler, as before): the frame interpolation swap chain's
+//!   provider ([`swap_chain_provider_asked`]). The one running is logged.
+//! - `VICTORY_FSR_PRESENT_STATS` (1 by default, 2, 0): the presentation
+//!   cadence line ([`Cadence`]).
 //!
 //! Anything missing (the folder, a signature, the swap chain) leaves our plain
 //! present as it was, with a warning in the log. Like DLSS Frame Generation,
@@ -338,11 +343,24 @@ struct OverrideProvider {
 // framegen.rs (GPL-3.0). The ML provider needs a real world-space camera,
 // which this bridge does not yet capture; never supply an invented pose.
 fn analytical_provider(query: Query, effect: u64) -> Result<u64, String> {
+    for (id, name) in providers(query, effect, std::ptr::null_mut())? {
+        if name.starts_with("3.") {
+            tracing::info!(provider = %name, effect, "AMD FSR analytical provider selected; ML camera path disabled");
+            return Ok(id);
+        }
+    }
+    Err("AMD SDK has no analytical FSR 3 provider; ML frame generation requires verified world-camera inputs".into())
+}
+
+/// The providers (version id, name) FidelityFX has for an effect
+/// (`ffxQueryDescGetVersions`), in its order; `device` (may be null) lets
+/// the query reach providers that come with the driver.
+fn providers(query: Query, effect: u64, device: *mut c_void) -> Result<Vec<(u64, String)>, String> {
     let mut count = 0u64;
     let mut desc = Providers {
         header: Header::new(4),
         effect,
-        device: std::ptr::null_mut(),
+        device,
         count: &mut count,
         ids: std::ptr::null_mut(),
         names: std::ptr::null_mut(),
@@ -364,17 +382,120 @@ fn analytical_provider(query: Query, effect: u64) -> Result<u64, String> {
     if code != OK || count as usize > capacity {
         return Err("FSR provider inventory changed during query".into());
     }
-    for (id, name) in ids.into_iter().zip(names).take(count as usize) {
-        if !name.is_null() {
-            // SAFETY: static NUL-terminated names owned by the signed SDK.
-            let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-            if name.starts_with("3.") {
-                tracing::info!(provider = %name, effect, "AMD FSR analytical provider selected; ML camera path disabled");
-                return Ok(id);
-            }
-        }
+    Ok(ids
+        .into_iter()
+        .zip(names)
+        .take(count as usize)
+        .filter(|(_, name)| !name.is_null())
+        // SAFETY: NUL-terminated names owned by the signed SDK, copied at
+        // once (the SDK may reuse their memory on a later query).
+        .map(|(id, name)| {
+            (
+                id,
+                unsafe { CStr::from_ptr(name) }
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        })
+        .collect())
+}
+
+/// `ffxQueryGetProviderVersion` (ffx_api.h): which provider a context runs.
+const QUERY_GET_PROVIDER_VERSION: u64 = 6;
+
+#[repr(C)]
+struct ProviderVersion {
+    header: Header,
+    id: u64,
+    name: *const std::ffi::c_char,
+}
+
+/// The provider a live context runs (version id, name), if FidelityFX says.
+fn provider_of(query: Query, context: &mut Context) -> Option<(u64, String)> {
+    let mut desc = ProviderVersion {
+        header: Header::new(QUERY_GET_PROVIDER_VERSION),
+        id: 0,
+        name: std::ptr::null(),
+    };
+    // SAFETY: a live context and a description that lives through the call.
+    let code = unsafe { query(context, &raw mut desc.header) };
+    (code == OK && !desc.name.is_null()).then(|| {
+        // SAFETY: a NUL-terminated name owned by the SDK, copied at once.
+        (
+            desc.id,
+            unsafe { CStr::from_ptr(desc.name) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    })
+}
+
+/// Which swap chain provider is asked for (`VICTORY_FSR_PROVIDER`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SwapChainProvider {
+    /// Before beta15: the analytical FSR 3.x one whenever the PC upscaler is
+    /// ready (`3`, `analytical`).
+    Analytical,
+    /// No override: FidelityFX picks (unset, empty or `auto`; the default
+    /// since beta15: on the RX 9060 XT presents late by more than two
+    /// refreshes fell from ~25 % to ~8 %, 2k draws 19.6 -> 20.8 FPS).
+    Auto,
+    /// The highest version FidelityFX lists (`newest`).
+    Newest,
+}
+
+/// `VICTORY_FSR_PROVIDER`: `auto` or `newest` let the frame interpolation
+/// swap chain be another provider than the FSR 3.x one we force with the PC
+/// upscaler (`auto` is the default since beta15); `3` or `analytical`:
+/// the FSR 3.x one, as before beta15.
+///
+/// GPUOpen's manual (FSR SDK 2.4, "Frame interpolation swap chain"): the
+/// 4.0.0 swap chain ("AMD FSR Frame Generation (Swapchain)", RX 9000 or
+/// later) has Driver-Assisted Frame Pacing with Adrenalin 26.10.1 or later,
+/// in exclusive fullscreen or a borderless window covering the display,
+/// VSync off and presents inside the VRR window, falling back to its own
+/// pacing otherwise; "the AMD FSR API selects between them automatically",
+/// and 3.1.7's pacing "may not be optimal" below 30 frames a second in.
+/// Forcing the 3.x provider rules the 4.0.0 one out. Only the swap chain
+/// is affected: the frame generation context stays the analytical 3.x one
+/// (the ML one needs a world camera we do not capture). The manual does not
+/// say a 3.1.x generation context and a 4.x swap chain go together; the
+/// beta15 A/B ran it without trouble; if FidelityFX does not make the swap chain, it is made again
+/// with the 3.x provider.
+fn swap_chain_provider_asked(value: Option<&str>) -> SwapChainProvider {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("auto") => SwapChainProvider::Auto,
+        Some("newest" | "latest") => SwapChainProvider::Newest,
+        Some("3" | "analytical") => SwapChainProvider::Analytical,
+        _ => SwapChainProvider::Auto,
     }
-    Err("AMD SDK has no analytical FSR 3 provider; ML frame generation requires verified world-camera inputs".into())
+}
+
+/// A provider name's version (`4.0.0`, `3.1.7`...), for [`newest`].
+fn version_of(name: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = name
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u32>().ok());
+    Some((
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+        parts.next().flatten().unwrap_or(0),
+    ))
+}
+
+/// The provider with the highest version (the first of equals).
+fn newest(list: &[(u64, String)]) -> Option<&(u64, String)> {
+    list.iter()
+        .filter_map(|p| version_of(&p.1).map(|v| (v, p)))
+        .fold(
+            None,
+            |best: Option<((u32, u32, u32), &(u64, String))>, (v, p)| match best {
+                Some((b, _)) if b >= v => best,
+                _ => Some((v, p)),
+            },
+        )
+        .map(|(_, p)| p)
 }
 
 /// The loader's exports.
@@ -386,6 +507,8 @@ struct Ffx {
     configure: Configure,
     dispatch: Dispatch,
     analytical: Option<(u64, u64)>,
+    /// `ffxQuery`, for the provider lists and versions.
+    query: Option<Query>,
 }
 
 static FFX: OnceLock<Ffx> = OnceLock::new();
@@ -557,6 +680,10 @@ fn load(dir: &Path) -> Result<Ffx, String> {
             unsafe { std::mem::transmute::<*const c_void, $t>(find($name)?) }
         };
     }
+    let query = find(c"ffxQuery").ok().map(|f| {
+        // SAFETY: the export of that name has the header's signature.
+        unsafe { std::mem::transmute::<*const c_void, Query>(f) }
+    });
     let analytical = if super::pc_fsr::ready() {
         let query = get!(c"ffxQuery", Query);
         Some((
@@ -572,6 +699,7 @@ fn load(dir: &Path) -> Result<Ffx, String> {
         configure: get!(c"ffxConfigure", Configure),
         dispatch: get!(c"ffxDispatch", Dispatch),
         analytical,
+        query,
         _loader: loader,
         _framegen: framegen,
     })
@@ -688,12 +816,140 @@ fn estimated_rate(real_fps: f64, share: f64, multiplier: u32) -> f64 {
     real_fps * (1.0 + share.clamp(0.0, 1.0) * f64::from(multiplier.saturating_sub(1)))
 }
 
+/// `VICTORY_FSR_PRESENT_STATS`: 1 (default), the presentation cadence
+/// ([`Cadence`]) in a line every 5 s; 2, also each sample; 0, not sampled.
+fn present_stats() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("VICTORY_FSR_PRESENT_STATS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("0") => 0,
+            Some("2") => 2,
+            _ => 1,
+        }
+    })
+}
+
+/// The presentation cadence of the real DXGI swap chain behind FidelityFX's
+/// (real and generated frames), sampled after each of our presents: the
+/// last present DXGI says was shown and the refresh it was shown at.
+///
+/// From trustno1-coder/VIctory-NVIDIA #3913 (7b35bc13; there off by default
+/// and one log line per sample, here counted into a line every 5 s): for
+/// two samples whose present ids follow each other, the refreshes between
+/// them; more than 2 means a shown frame stayed up for 3 refreshes or more
+/// (a stutter the frame rate does not show). There: 5800X3D + RTX 3080 Ti,
+/// 60 Hz, FSR 3 x2, 14 of 79 such gaps over 2 refreshes, two of 6. The
+/// samples can repeat or skip ids; only adjacent ids are compared. Plain
+/// queries, no wait: logging only, the pacing is not changed.
+#[derive(Default)]
+struct Cadence {
+    since: Option<std::time::Instant>,
+    /// The last sample: present id and its refresh.
+    last: Option<(u32, u32)>,
+    samples: u32,
+    failed: u32,
+    repeated: u32,
+    adjacent: u32,
+    over_two: u32,
+    longest: u32,
+}
+
+impl Cadence {
+    /// A sample (`None`: DXGI had no statistics, e.g. disjoint).
+    fn note(&mut self, sample: Option<(u32, u32)>) {
+        let Some((id, refresh)) = sample else {
+            self.failed += 1;
+            self.last = None;
+            return;
+        };
+        self.samples += 1;
+        if let Some((last_id, last_refresh)) = self.last {
+            if id == last_id {
+                self.repeated += 1;
+            } else if id == last_id.wrapping_add(1) {
+                let gap = refresh.wrapping_sub(last_refresh);
+                // (A refresh count that went back is not a gap.)
+                if gap < 1 << 16 {
+                    self.adjacent += 1;
+                    self.over_two += u32::from(gap > 2);
+                    self.longest = self.longest.max(gap);
+                }
+            }
+        }
+        self.last = Some((id, refresh));
+    }
+
+    /// The line's text; counting starts again (the last sample is kept).
+    fn line(&mut self) -> String {
+        let text = format!(
+            "FSR presentation cadence (VICTORY_FSR_PRESENT_STATS): {} samples ({} without statistics, {} repeated), \
+             {} with the present after the last one, {} of them over 2 refreshes after it, the longest {} refreshes",
+            self.samples, self.failed, self.repeated, self.adjacent, self.over_two, self.longest
+        );
+        *self = Cadence {
+            since: self.since,
+            last: self.last,
+            ..Cadence::default()
+        };
+        text
+    }
+}
+
+static CADENCE: Mutex<Cadence> = Mutex::new(Cadence {
+    since: None,
+    last: None,
+    samples: 0,
+    failed: 0,
+    repeated: 0,
+    adjacent: 0,
+    over_two: 0,
+    longest: 0,
+});
+
+/// Samples [`Cadence`] after a present.
+fn sample_cadence(swap_chain: &IDXGISwapChain3, now: std::time::Instant) {
+    let mode = present_stats();
+    if mode == 0 {
+        return;
+    }
+    let mut stats = DXGI_FRAME_STATISTICS::default();
+    // SAFETY: a plain query of our live swap chain; FidelityFX's forwards it
+    // to the real one and reports the latest data without waiting.
+    let sample = unsafe { swap_chain.GetFrameStatistics(&mut stats) }
+        .ok()
+        .map(|()| (stats.PresentCount, stats.PresentRefreshCount));
+    if mode == 2 {
+        tracing::info!(
+            generation_on = ON.load(Relaxed),
+            present_id = sample.map(|s| s.0),
+            refresh = sample.map(|s| s.1),
+            sync_refresh = stats.SyncRefreshCount,
+            sync_qpc = stats.SyncQPCTime,
+            "FSR DXGI present sample"
+        );
+    }
+    let mut cadence = CADENCE.lock().unwrap_or_else(|e| e.into_inner());
+    cadence.note(sample);
+    let since = *cadence.since.get_or_insert(now);
+    if now.duration_since(since) >= std::time::Duration::from_secs(5) {
+        cadence.since = Some(now);
+        let text = cadence.line();
+        drop(cadence);
+        tracing::info!("{text}");
+    }
+}
+
 /// After each of our Presents on FidelityFX's swap chain: counts it, and
 /// about once a second reads how many the swap chain presented.
 pub(crate) fn after_present(swap_chain: &IDXGISwapChain3) {
     if !SWAP_CHAIN.load(Relaxed) {
         return;
     }
+    sample_cadence(swap_chain, std::time::Instant::now());
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
     let since = *meter.since.get_or_insert(now);
@@ -775,21 +1031,17 @@ pub(crate) fn enabled() -> bool {
     SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)
 }
 
-/// Our swap chain, made by FidelityFX for `hwnd` on `queue` (the frame
-/// interpolation swap chain); `None` to make it as before (FSR 3 frame
-/// generation not asked or not loaded, DLSS Frame Generation has it, or it
-/// failed: then logged).
-pub(crate) fn swap_chain(
+/// FidelityFX's frame interpolation swap chain for `hwnd` on `queue`, of
+/// provider `provider` (`None`: FidelityFX picks): its context and the swap
+/// chain (with the reference FidelityFX gave us), or FidelityFX's code.
+fn swap_chain_with(
+    ffx: &Ffx,
     factory: &IDXGIFactory2,
     queue: &ID3D12CommandQueue,
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
-) -> Option<IDXGISwapChain3> {
-    let ffx = FFX.get()?;
-    if super::FG_READY.load(Acquire) {
-        tracing::info!("FSR 3 frame generation stays off: DLSS Frame Generation runs on this card");
-        return None;
-    }
+    provider: Option<u64>,
+) -> Result<(Box<Context>, *mut c_void), u32> {
     let mut made: *mut c_void = std::ptr::null_mut();
     let mut version = Version {
         header: Header::new(CREATE_SWAPCHAIN_VERSION_DX12),
@@ -805,24 +1057,113 @@ pub(crate) fn swap_chain(
         queue: queue.as_raw(),
     };
     create.header.next = (&raw mut version).cast();
-    let mut provider = OverrideProvider {
+    let mut over = OverrideProvider {
         header: Header::new(5),
         id: 0,
     };
-    if let Some((_, id)) = ffx.analytical {
-        provider.id = id;
-        provider.header.next = create.header.next;
-        create.header.next = &raw mut provider.header;
+    if let Some(id) = provider {
+        over.id = id;
+        over.header.next = create.header.next;
+        create.header.next = &raw mut over.header;
     }
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     // SAFETY: filled descriptions that live through the call.
     let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
     if code != OK || made.is_null() {
-        tracing::warn!(
-            code,
-            "FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off"
-        );
+        if !context.is_null() {
+            // SAFETY: the context that call made, used by nobody else.
+            unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
+        }
+        return Err(if code == OK { u32::MAX } else { code });
+    }
+    Ok((context, made))
+}
+
+/// Our swap chain, made by FidelityFX for `hwnd` on `queue` (the frame
+/// interpolation swap chain); `None` to make it as before (FSR 3 frame
+/// generation not asked or not loaded, DLSS Frame Generation has it, or it
+/// failed: then logged).
+pub(crate) fn swap_chain(
+    factory: &IDXGIFactory2,
+    queue: &ID3D12CommandQueue,
+    hwnd: HWND,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+) -> Option<IDXGISwapChain3> {
+    let ffx = FFX.get()?;
+    if super::FG_READY.load(Acquire) {
+        tracing::info!("FSR 3 frame generation stays off: DLSS Frame Generation runs on this card");
         return None;
+    }
+    // From the GPUOpen FSR SDK 2.4 manual (frame interpolation swap chain,
+    // Driver-Assisted Frame Pacing in 4.0.0): `VICTORY_FSR_PROVIDER`.
+    let asked = swap_chain_provider_asked(std::env::var("VICTORY_FSR_PROVIDER").ok().as_deref());
+    let listed = ffx.query.and_then(|query| {
+        // SAFETY: a live queue; the reference is released when dropped.
+        let mut device: Option<ID3D12Device> = None;
+        let _ = unsafe { queue.GetDevice(&mut device) };
+        let device = device
+            .as_ref()
+            .map_or(std::ptr::null_mut(), Interface::as_raw);
+        match providers(query, CREATE_SWAPCHAIN_FOR_HWND_DX12, device) {
+            Ok(list) => Some(list),
+            Err(why) => {
+                tracing::info!("FSR frame interpolation swap chain providers not listed: {why}");
+                None
+            }
+        }
+    });
+    if let Some(list) = &listed {
+        let names: Vec<&str> = list.iter().map(|p| p.1.as_str()).collect();
+        tracing::info!(providers = ?names, asked = ?asked, "FSR frame interpolation swap chain providers FidelityFX lists (VICTORY_FSR_PROVIDER)");
+    }
+    let analytical = ffx.analytical.map(|(_, id)| id);
+    let first = match asked {
+        SwapChainProvider::Analytical => analytical,
+        SwapChainProvider::Auto => None,
+        SwapChainProvider::Newest => listed
+            .as_deref()
+            .and_then(newest)
+            .map(|p| p.0)
+            .or(analytical),
+    };
+    let (mut context, made) = match swap_chain_with(ffx, factory, queue, hwnd, desc, first) {
+        Ok(made) => made,
+        Err(code) if first != analytical => {
+            tracing::warn!(
+                code,
+                asked = ?asked,
+                "FSR frame generation: FidelityFX did not make the swap chain with the provider asked for (VICTORY_FSR_PROVIDER); made again with the FSR 3.x one"
+            );
+            match swap_chain_with(ffx, factory, queue, hwnd, desc, analytical) {
+                Ok(made) => made,
+                Err(code) => {
+                    tracing::warn!(
+                        code,
+                        "FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off"
+                    );
+                    return None;
+                }
+            }
+        }
+        Err(code) => {
+            tracing::warn!(
+                code,
+                "FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off"
+            );
+            return None;
+        }
+    };
+    // Which provider runs it, as FidelityFX says.
+    let running = ffx.query.and_then(|query| provider_of(query, &mut context));
+    match &running {
+        Some((id, name)) => tracing::info!(
+            provider = %name,
+            id = format_args!("{id:#x}"),
+            "FSR frame interpolation swap chain provider running (4.x: driver-assisted pacing where the driver, display mode and VSync allow; 3.x: its own pacing)"
+        ),
+        None => tracing::info!(
+            "FSR frame interpolation swap chain provider: FidelityFX did not say which"
+        ),
     }
     // SAFETY: the swap chain FidelityFX made, with the reference it gave us.
     let swap_chain = unsafe { IDXGISwapChain4::from_raw(made) };
@@ -835,8 +1176,16 @@ pub(crate) fn swap_chain(
     };
     // Only the FSR 3.x swap chain provider (the analytical one picked with the
     // PC upscaler) is tuned; another provider keeps its own pacing.
-    if ffx.analytical.is_some() {
+    let tuned = match &running {
+        Some((_, name)) => name.starts_with("3."),
+        None => ffx.analytical.is_some() && asked == SwapChainProvider::Analytical,
+    };
+    if tuned && ffx.analytical.is_some() {
         pacing(ffx, &mut context);
+    } else if ffx.analytical.is_some() {
+        tracing::info!(
+            "FSR frame generation: the swap chain keeps its provider's own pacing (VICTORY_FSR_PACING applies to the 3.x provider only)"
+        );
     }
     *live() = Some(Live {
         swap_chain_context: context,
@@ -1330,6 +1679,18 @@ fn create_context(
         tracing::warn!(code, display = ?size, max_render = ?render, format = format.0, "FSR 3 frame generation: its context was not made; presents stay plain");
         return None;
     }
+    // Which provider runs the generation, as FidelityFX says (once).
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed)
+        && let Some(query) = ffx.query
+    {
+        match provider_of(query, &mut context) {
+            Some((id, name)) => {
+                tracing::info!(provider = %name, id = format_args!("{id:#x}"), "FSR frame generation provider running")
+            }
+            None => tracing::info!("FSR frame generation provider: FidelityFX did not say which"),
+        }
+    }
     Some(context)
 }
 
@@ -1671,6 +2032,71 @@ mod tests {
         let mut quiet = facts(true, true, true, false);
         (quiet.dlss_fg_asked, quiet.fsr_asked) = (false, false);
         assert!(notice_of(&quiet, false, false).is_empty());
+    }
+
+    /// `VICTORY_FSR_PROVIDER`: FidelityFX picks unless `3` or `newest`.
+    #[test]
+    fn the_swap_chain_provider_is_fidelityfx_s_pick_unless_asked() {
+        assert_eq!(swap_chain_provider_asked(None), SwapChainProvider::Auto);
+        assert_eq!(
+            swap_chain_provider_asked(Some("analytical")),
+            SwapChainProvider::Analytical
+        );
+        assert_eq!(
+            swap_chain_provider_asked(Some("3")),
+            SwapChainProvider::Analytical
+        );
+        assert_eq!(swap_chain_provider_asked(Some("")), SwapChainProvider::Auto);
+        assert_eq!(
+            swap_chain_provider_asked(Some(" Auto ")),
+            SwapChainProvider::Auto
+        );
+        assert_eq!(
+            swap_chain_provider_asked(Some("newest")),
+            SwapChainProvider::Newest
+        );
+        assert_eq!(version_of("4.0.0"), Some((4, 0, 0)));
+        assert_eq!(version_of("3.1.7"), Some((3, 1, 7)));
+        assert_eq!(version_of("4.1"), Some((4, 1, 0)));
+        assert_eq!(version_of("none"), None);
+        let list = vec![
+            (1, "3.1.7".to_owned()),
+            (2, "4.0.0".to_owned()),
+            (3, "3.1.10".to_owned()),
+            (4, "odd".to_owned()),
+        ];
+        assert_eq!(newest(&list).map(|p| p.0), Some(2));
+        assert_eq!(newest(&list[..1]).map(|p| p.0), Some(1));
+        assert!(newest(&[]).is_none());
+    }
+
+    /// Only samples of adjacent present ids are compared (VIctory-NVIDIA #3913).
+    #[test]
+    fn the_cadence_counts_gaps_between_adjacent_presents() {
+        let mut c = Cadence::default();
+        for s in [
+            Some((10, 100)),
+            Some((11, 101)),
+            Some((11, 101)),
+            Some((12, 104)),
+            Some((15, 110)),
+            None,
+            Some((16, 116)),
+            Some((17, 122)),
+        ] {
+            c.note(s);
+        }
+        let text = c.line();
+        assert!(
+            text.contains("7 samples (1 without statistics, 1 repeated), 3 with the present after the last one, 2 of them over 2 refreshes after it, the longest 6 refreshes"),
+            "{text}"
+        );
+        // Counted again; the last sample is kept.
+        c.note(Some((18, 123)));
+        assert!(
+            c.line()
+                .contains("1 samples (0 without statistics, 0 repeated), 1 with")
+        );
     }
 
     #[test]
