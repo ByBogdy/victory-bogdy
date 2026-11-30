@@ -1218,3 +1218,173 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     }
     eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
 }
+
+/// Builds a 64-thread console wave64 compute program with no lane reads and no LDS where
+/// `writer` loads, increments, and stores `uav[2 * group_id]`, and `reader` subsequently loads
+/// `uav[2 * group_id]` and stores the observed value to `uav[2 * group_id + 1]`.
+/// When `branched` is true, each role sits inside an `s_cbranch_execz` per-lane branch separated
+/// by a convergent join block; when false, both roles execute masked in one convergent block.
+fn cross_half_uav_order_program(writer: u32, reader: u32, branched: bool) -> NativeProgram {
+    assert!(writer < 64 && reader < 64);
+    let mut words = vec![
+        0x7E06_0205, // v_mov_b32 v3, s5 (GroupId.x)
+        0x3406_0683, // v_lshlrev_b32 v3, 3, v3 (byte offset = group_id * 8)
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25,                     // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x7D84_0000 | (0x80 + writer), // v_cmp_eq_u32 vcc, writer, v0
+        0xBE8C_246A,                   // s_and_saveexec_b64 s[12:13], vcc
+    ];
+    if branched {
+        words.push(0xBF88_0005); // s_cbranch_execz over load + add + store (5 words)
+    }
+    words.extend_from_slice(&[
+        0xE030_1000,
+        0x8002_0103, // buffer_load_dword v1, v3, s[8:11], 0 offen
+        0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+        0xE070_1000,
+        0x8002_0103,                   // buffer_store_dword v1, v3, s[8:11], 0 offen
+        0xBEFE_040C,                   // s_mov_b64 exec, s[12:13]
+        0x7D84_0000 | (0x80 + reader), // v_cmp_eq_u32 vcc, reader, v0
+        0xBE8C_246A,                   // s_and_saveexec_b64 s[12:13], vcc
+    ]);
+    if branched {
+        words.push(0xBF88_0004); // s_cbranch_execz over load + store (4 words)
+    }
+    words.extend_from_slice(&[
+        0xE030_1000,
+        0x8002_0203, // buffer_load_dword v2, v3, s[8:11], 0 offen
+        0xE070_1004,
+        0x8002_0203, // buffer_store_dword v2, v3, s[8:11], 0 offen offset:4
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        S_ENDPGM,
+    ]);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (5 << 1) | (1 << 7), // 5 user SGPRs (s0..s4) + GroupId.x in s5
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// Lowers `native` for a host of `host_wave` lanes with `VICTORY_UAV_ORDER` as `on` says:
+/// the wave size the translation asks for, and its DXIL.
+fn lower_uav_order_case(
+    native: &NativeProgram,
+    host_wave: u32,
+    on: Option<bool>,
+) -> (Option<u32>, Vec<u8>) {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let prev_wave = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+    let prev_on = super::UAV_ORDER_FOR_TESTS.replace(on);
+    let lowered = lower::lower(&lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    });
+    super::UAV_ORDER_FOR_TESTS.set(prev_on);
+    lower::TEST_HOST_WAVE.set(prev_wave);
+    let lowered = lowered.expect("lower");
+    (lowered.wave_size, lowered.dxil)
+}
+
+/// From trustno1-coder/VIctory-NVIDIA #2421 (Marvisak/VIctory#3766), its 64-lane part: a
+/// wave64 compute program with no lane reads and no LDS where one half of the wave stores a
+/// UAV dword and the other half loads it afterwards, with no `s_barrier`, asks a 64-lane host
+/// for `WaveSize(64)`; with `VICTORY_UAV_ORDER=0`, or on a 32-lane host (upstream's barriers
+/// there are not ported), it does not.
+#[test]
+fn wave64_uav_write_then_read_keeps_the_console_wave_on_a_64_lane_host() {
+    for &(writer, reader, branched, label) in &[
+        (5u32, 40u32, true, "5->40 branched"),
+        (40u32, 5u32, true, "40->5 branched"),
+        (5u32, 40u32, false, "5->40 masked"),
+        (40u32, 5u32, false, "40->5 masked"),
+    ] {
+        let native = cross_half_uav_order_program(writer, reader, branched);
+        let (wave, dxil) = lower_uav_order_case(&native, 64, None);
+        assert_eq!(
+            wave,
+            Some(64),
+            "{label}: a 64-lane host asks for WaveSize(64)"
+        );
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut dxil.clone())
+                .unwrap_or_else(|e| panic!("{label}: DXIL invalid: {e}"));
+        }
+        let (off, _) = lower_uav_order_case(&native, 64, Some(false));
+        assert_eq!(
+            off, None,
+            "{label}: VICTORY_UAV_ORDER=0 leaves the size to the driver"
+        );
+        let (narrow, _) = lower_uav_order_case(&native, 32, None);
+        assert_eq!(narrow, None, "{label}: a 32-lane host is not asked for 64");
+    }
+}
+
+/// Stores alone, or a load before every store, need no order: the size stays the driver's.
+#[test]
+fn wave64_uav_stores_alone_or_reads_first_leave_the_wave_size() {
+    let mut native = cross_half_uav_order_program(5, 40, true);
+    // the reader's load (`buffer_load_dword v2`) as a plain move: only stores remain after
+    // the writer's load
+    let words: Vec<u32> = native
+        .code
+        .chunks(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let at = words
+        .windows(2)
+        .rposition(|w| w == [0xE030_1000, 0x8002_0203])
+        .expect("the reader's load");
+    let mut words = words;
+    words[at] = 0x7E04_0280; // v_mov_b32 v2, 0
+    words[at + 1] = 0xBF80_0000; // s_nop 0
+    native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let (wave, _) = lower_uav_order_case(&native, 64, None);
+    assert_eq!(wave, None, "a load before the only store needs no order");
+}

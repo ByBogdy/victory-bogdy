@@ -33,7 +33,11 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
         'guard-batch-off','tex-turns','guard-spin','prelude-away','sweep-bounded','cpu-a-all',
         'b14-bcpack-old','b14-bcpack-nosimd','b14-tex-evict','b14-tex-blocks','b14-tex-holes','b14-tex-tight','b14-tex-backlog','b14-tex-small',
         'split','split-rtlite','queue-post','split-post','split-all',
-        'b14-tex-allkinds','b14-unordered-off','b14-pinflips-off','b14-spans-off','split-all-rtlite','b14-cpu-off')][string]$Experiment='none')
+        'b14-tex-allkinds','b14-unordered-off','b14-pinflips-off','b14-spans-off','split-all-rtlite','b14-cpu-off',
+        'rt-lite-b15','rt-lite-geometry','rt-lite-b14rt','rt-lite-glass','rt-lite-faults','rt-lite-exact',
+        'map-once','readback-pool-ab','copy-beside',
+        'pipe-nowait','pipe-nowait-100','fsr-auto','fsr-newest','fsr-cadence-raw','pipe-wait','fsr-3','pipe-nowait-all',
+        'shader-legacy','brdf-old','uav-order-off')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # Named comparison sets; nothing else from the caller's environment reaches the runtime.
@@ -122,6 +126,31 @@ function Get-ExperimentSwitches([string]$Name) {
         'split-all' { return [ordered]@{ VICTORY_SUBMIT_SPLIT = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_QUEUE_POST = '1'; VICTORY_TEXTURE_TURN_MAX = '64'; VICTORY_PRELUDE_AWAY = '1'; VICTORY_GUARD_SPIN = '50' } }
         # beta14 team C part 2: on by default UNORDERED_NOW_KB (foxhound 39e33eb0), SPANS_QUICK (#3514), PIN_FLIPS (#3840); opt-in #3780.
         # beta14 defaults (split-all minus TEXTURE_TURN_MAX) off together: beta13's CPU path.
+        # beta15 ray tracing (FiveNine/victory-proton ae1624b6, f7ace5b8, 86986048; VIctory-NVIDIA issue #2109). The builder barrier is on with RT.
+        'rt-lite-b15' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0'; VICTORY_BVH_FAULTS_ALL = '16384'; VICTORY_EARLY_DEPTH = '0' } }
+        'rt-lite-geometry' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0'; VICTORY_BVH_FAULTS_ALL = '16384'; VICTORY_EARLY_DEPTH = '0'; VICTORY_BVH_GEOMETRY = '1'; VICTORY_BVH_RECLAIM_COLD = '1' } }
+        'rt-lite-b14rt' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0'; VICTORY_BVH_BARRIER = '0' } }
+        'rt-lite-glass' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0'; VICTORY_EARLY_DEPTH = '0' } }
+        'rt-lite-faults' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0'; VICTORY_BVH_FAULTS_ALL = '16384' } }
+        'rt-lite-exact' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0' } }
+        # beta15 team D: READBACK_POOL (foxhound #116) and COPY_OPEN_UNLOCKED (VIctory-NVIDIA #4027) are on; MAP_ONCE (#3850) opt-in.
+        # beta15 team A: pipeline waits cut once the driver compiles (VIctory-NVIDIA #2580, opt-in) and the FSR swap chain provider (GPUOpen FSR SDK 2.4).
+        # beta15 team B: translator fixes on by default (VIctory-NVIDIA #3844, #3894, #2462, #2421, #2479, #2487); A/Bs (each changes the shader cache key).
+        'shader-legacy' { return [ordered]@{ VICTORY_LOOP_TRIPS = '0'; VICTORY_VMEM_ALIGN4 = '0'; VICTORY_CLASS_BITWISE = '0'; VICTORY_UAV_ORDER = '0'; VICTORY_MESH_STRIDE_XYZ = '0'; VICTORY_SCC_CARRY = '0' } }
+        'brdf-old' { return [ordered]@{ VICTORY_LOOP_TRIPS = '0' } }
+        'uav-order-off' { return [ordered]@{ VICTORY_UAV_ORDER = '0' } }
+        'pipe-nowait' { return [ordered]@{ VICTORY_PIPELINE_WAIT_COMPILES = '0' } }
+        'pipe-nowait-100' { return [ordered]@{ VICTORY_PIPELINE_WAIT_COMPILES = '0'; VICTORY_PIPELINE_COMPILE_GRACE_MS = '100' } }
+        'fsr-auto' { return [ordered]@{ VICTORY_FSR_PROVIDER = 'auto' } }
+        # beta15 FINAL defaults: FidelityFX picks the swap chain provider and pipeline waits end at the compile; these restore beta15A.
+        'pipe-wait' { return [ordered]@{ VICTORY_PIPELINE_WAIT_COMPILES = '1' } }
+        'fsr-3' { return [ordered]@{ VICTORY_FSR_PROVIDER = '3' } }
+        'pipe-nowait-all' { return [ordered]@{ VICTORY_PIPELINE_CUT_DISPATCHES = '1' } }
+        'fsr-newest' { return [ordered]@{ VICTORY_FSR_PROVIDER = 'newest' } }
+        'fsr-cadence-raw' { return [ordered]@{ VICTORY_FSR_PRESENT_STATS = '2' } }
+        'map-once' { return [ordered]@{ VICTORY_MAP_ONCE = '1' } }
+        'readback-pool-ab' { return [ordered]@{ VICTORY_READBACK_POOL = 'ab' } }
+        'copy-beside' { return [ordered]@{ VICTORY_COPY_BESIDE = '1' } }
         'b14-cpu-off' { return [ordered]@{ VICTORY_SUBMIT_SPLIT = '0'; VICTORY_RELAY_COPY = '0'; VICTORY_QUEUE_POST = '0'; VICTORY_PRELUDE_AWAY = '0'; VICTORY_GUARD_SPIN = '0' } }
         'split-all-rtlite' { return [ordered]@{ VICTORY_SUBMIT_SPLIT = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_QUEUE_POST = '1'; VICTORY_TEXTURE_TURN_MAX = '64'; VICTORY_PRELUDE_AWAY = '1'; VICTORY_GUARD_SPIN = '50'; VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0' } }
         'b14-tex-allkinds' { return [ordered]@{ VICTORY_NEUTRAL_ALL_KINDS = '1' } }

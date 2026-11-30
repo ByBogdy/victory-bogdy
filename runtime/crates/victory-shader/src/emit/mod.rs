@@ -362,6 +362,114 @@ pub fn gather_l_border() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// [`loop_trips`] for the tests of one thread.
+    pub(crate) static LOOP_TRIPS_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_LOOP_TRIPS` (on; `0`: as before): a loop whose trip count the
+/// program fixes (an SGPR counter from a constant, stepped by constants, to a
+/// constant bound) runs every iteration, past its stage's loop cap, up to
+/// 2^16 (trustno1-coder/VIctory-NVIDIA PR #3844, ff6f5e64: the three
+/// PS_IntegrateEnvBRDF programs' 256 and 512 samples were cut at 128).
+pub fn loop_trips() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LOOP_TRIPS_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_LOOP_TRIPS", true)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`uav_order_wave64`] for the tests of one thread.
+    pub(crate) static UAV_ORDER_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_SCC_CARRY` (on; `0`: as before): resource tracking takes a 64-bit
+/// address whose high half adds the low half's carry by `s_add_u32 hi, base,
+/// src_scc` (or `s_mov_b32 hi, src_scc` for a high half of 0) as it takes
+/// `s_addc_u32`; such programs were refused with "an address with an
+/// untracked high half" (trustno1-coder/VIctory-NVIDIA PR #2487). Programs
+/// that translated before are unchanged.
+pub fn scc_carry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_SCC_CARRY", true)
+}
+
+/// `VICTORY_MESH_STRIDE_XYZ` (on; `0`: as before): a mesh program's group-id
+/// stride takes the HLSL group's NumThreadsX × Y × Z from `PSV0`, not X alone,
+/// and the output maxima also when `PSV0` gives no thread count
+/// (trustno1-coder/VIctory-NVIDIA PR #2479).
+pub fn mesh_stride_xyz() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_MESH_STRIDE_XYZ", true)
+}
+
+/// What a console mesh program's group id arrives multiplied by: max(threads,
+/// vertices, primitives) (the code divides by that); the thread count is in
+/// `psv` (`PSV0`) from runtime info version 2 on.
+/// shortcut: older containers fall back to the program's thread count, right
+/// when the HLSL group fills its waves (the title's do).
+/// From trustno1-coder/VIctory-NVIDIA #2479 (`xyz`): the HLSL count is
+/// NumThreadsX × NumThreadsY × NumThreadsZ (a `[numthreads(8, 8, 1)]` group
+/// was taken as 8), and the output maxima apply to the fallback too.
+fn mesh_stride(psv: Option<&[u8]>, ms: &crate::native::MeshIo, xyz: bool) -> u32 {
+    let psv = psv.filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48));
+    if !xyz {
+        let threads = psv.and_then(|d| crate::dxbc::u32_at(d, 4 + 36).ok());
+        return threads.map_or(ms.threads, |t| {
+            t.max(ms.max_vertices).max(ms.max_primitives)
+        });
+    }
+    let threads = psv
+        .and_then(|d| {
+            let x = crate::dxbc::u32_at(d, 4 + 36).ok()?;
+            let y = crate::dxbc::u32_at(d, 4 + 40).ok()?;
+            let z = crate::dxbc::u32_at(d, 4 + 44).ok()?;
+            x.checked_mul(y)?.checked_mul(z).filter(|&n| n > 0)
+        })
+        .unwrap_or(ms.threads);
+    threads.max(ms.max_vertices).max(ms.max_primitives)
+}
+
+/// `VICTORY_UAV_ORDER` (on; `0`: as before): on a 64-lane host a console wave64
+/// compute program of more than 32 threads whose UAV loads may follow its UAV
+/// stores with no barrier between asks for `WaveSize(64)`, so the driver keeps
+/// the console wave whole and its two halves in program order
+/// (trustno1-coder/VIctory-NVIDIA PR #2421, 46e7ee98; Marvisak/VIctory#3766).
+pub fn uav_order_wave64() -> bool {
+    #[cfg(test)]
+    if let Some(on) = UAV_ORDER_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_UAV_ORDER", true)
+}
+
+/// `VICTORY_CLASS_BITWISE` (on; `0`: as before): `v_cmp_class_f32`'s abs and
+/// neg modifiers clear and flip the source's sign bit, as the hardware does,
+/// instead of a float abs/negate a host may flush a denormal in
+/// (trustno1-coder/VIctory-NVIDIA PR #2462).
+pub fn class_bitwise() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_CLASS_BITWISE", true)
+}
+
+/// `VICTORY_VMEM_ALIGN4` (on; `0`: as before): dword-or-wider
+/// `buffer_load_*`/`buffer_store_*` and scalar loads by address or from a
+/// buffer clear the two low bits of their byte address, as the console does
+/// in DWORD alignment mode (RDNA2 ISA 7 and 8.1.7; trustno1-coder/VIctory-NVIDIA
+/// PR #3894, misaligned accesses under Aftermath). A console that runs in
+/// UNALIGNED mode reads a dword at any byte, so the switch tells the two
+/// apart.
+pub fn vmem_align4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_VMEM_ALIGN4", true)
+}
+
+#[cfg(test)]
+thread_local! {
     /// [`compute_lod`] and [`cube_arrays`] for the tests of one thread.
     pub(crate) static FIDELITY_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -1449,13 +1557,7 @@ fn emit_program_plain(
     // when the HLSL group fills its waves (the title's do).
     let mesh_stride = match &native.io {
         crate::native::StageIo::Ms(ms) => {
-            let psv = c.part(FourCC::PSV0).map(|p| p.data);
-            let threads = psv
-                .filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48))
-                .and_then(|d| crate::dxbc::u32_at(d, 4 + 36).ok());
-            threads.map_or(ms.threads, |t| {
-                t.max(ms.max_vertices).max(ms.max_primitives)
-            })
+            mesh_stride(c.part(FourCC::PSV0).map(|p| p.data), ms, mesh_stride_xyz())
         }
         _ => 0,
     };
@@ -1833,6 +1935,53 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("127")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
+    }
+
+    /// From trustno1-coder/VIctory-NVIDIA #2479: the mesh group-id stride
+    /// multiplies PSV0's three thread dimensions and takes the output maxima
+    /// with or without them; `VICTORY_MESH_STRIDE_XYZ=0` is as before.
+    #[test]
+    fn mesh_stride_multiplies_psv_thread_dimensions_and_applies_output_maxima() {
+        let psv = |info_size: u32, threads: Option<[u32; 3]>| {
+            let mut out = vec![0u8; 4 + info_size as usize];
+            out[0..4].copy_from_slice(&info_size.to_le_bytes());
+            if let Some(dims) = threads {
+                for (k, n) in dims.into_iter().enumerate() {
+                    out[4 + 36 + 4 * k..4 + 40 + 4 * k].copy_from_slice(&n.to_le_bytes());
+                }
+            }
+            out
+        };
+        let ms = |threads, max_vertices, max_primitives| crate::native::MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads,
+            max_vertices,
+            max_primitives,
+            topology: 2,
+            lds_bytes: 0,
+        };
+        let stride =
+            |d: Option<&[u8]>, threads, v, p| super::mesh_stride(d, &ms(threads, v, p), true);
+        assert_eq!(stride(Some(&psv(48, Some([24, 1, 1]))), 32, 16, 16), 24);
+        assert_eq!(stride(Some(&psv(48, Some([8, 8, 1]))), 64, 32, 32), 64);
+        assert_eq!(stride(Some(&psv(52, Some([4, 4, 4]))), 64, 16, 16), 64);
+        assert_eq!(stride(Some(&psv(48, Some([1, 1, 128]))), 128, 3, 1), 128);
+        assert_eq!(stride(Some(&psv(48, Some([8, 4, 1]))), 32, 64, 128), 128);
+        // No PSV0, or one before version 2: the program's count, and the maxima.
+        assert_eq!(stride(None, 32, 16, 16), 32);
+        assert_eq!(stride(None, 64, 128, 256), 256);
+        assert_eq!(stride(Some(&psv(36, None)), 64, 128, 32), 128);
+        // Zeroed or overflowing dimensions fall back.
+        assert_eq!(stride(Some(&psv(48, Some([0, 0, 0]))), 64, 16, 16), 64);
+        assert_eq!(
+            stride(Some(&psv(48, Some([u32::MAX, 2, 1]))), 64, 16, 16),
+            64
+        );
+        // Off: X alone, and no maxima without PSV0 (as before).
+        let d = psv(48, Some([8, 8, 1]));
+        assert_eq!(super::mesh_stride(Some(&d), &ms(64, 32, 32), false), 32);
+        assert_eq!(super::mesh_stride(None, &ms(64, 128, 256), false), 64);
     }
 
     #[test]

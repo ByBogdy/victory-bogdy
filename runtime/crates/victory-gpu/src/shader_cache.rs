@@ -95,6 +95,18 @@ fn build() -> [u8; 32] {
             "VICTORY_GATHER_L_BORDER",
             "VICTORY_COMPUTE_LOD",
             "VICTORY_CUBE_ARRAYS",
+            // VIctory-NVIDIA #3844 (`emit::loop_trips`).
+            "VICTORY_LOOP_TRIPS",
+            // VIctory-NVIDIA #3894 (`emit::vmem_align4`).
+            "VICTORY_VMEM_ALIGN4",
+            // VIctory-NVIDIA #2462 (`emit::class_bitwise`).
+            "VICTORY_CLASS_BITWISE",
+            // VIctory-NVIDIA #2421 (`emit::uav_order_wave64`).
+            "VICTORY_UAV_ORDER",
+            // VIctory-NVIDIA #2479 (`emit::mesh_stride_xyz`).
+            "VICTORY_MESH_STRIDE_XYZ",
+            // VIctory-NVIDIA #2487 (`emit::scc_carry`).
+            "VICTORY_SCC_CARRY",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -237,6 +249,11 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     // limit; every other program keeps the one it had.
     let limit = program_loop_limit(container);
     let translate = |c: &[u8]| {
+        // From trustno1-coder/VIctory-NVIDIA #2580 (c07ab7de): not in the
+        // translations on disk, up to half a second here; what waits for the
+        // pipeline this thread builds waits as for a compile.
+        #[cfg(windows)]
+        crate::pipeline::translation_begins();
         victory_shader::emit::with_program_loop_limit(limit, || victory_shader::emit::translate(c))
             .map_err(|e| e.to_string())
     };

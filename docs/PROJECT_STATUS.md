@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.15 AMD — 2026-12-01
+
+Steadier FSR presentation (late presents from ~25 % to under 10 %), draw waits that end when the driver compile begins, six shader fixes and a capped read-back pool. Short sessions on the test PC: cutscenes ~26–26.5 real FPS (beta.14 24–26), 20–20.8 at 2,000–2,999 draws, submitting thread ~30.5 ms, 0 errors. rt-lite slower than beta.14 (beta.16 work). See [audit 019](reports/AUDIT_019_BETA15_SOURCE.md).
+
 ## Beta.14 AMD — 2026-11-30
 
 Submissions sent by a thread of their own, lighter guarding, posted texture-queue notes, a BCPack decoder about twice as fast, texture flip and terrain fixes. Short sessions on the test PC: about 2 real FPS more than beta.13 at medium load (19.5 at 3,000–4,000 draws), submitting thread 31.9 ms (36.9), 0 errors; rt-lite also better. Long sessions and 30 real FPS not verified. See [audit 018](reports/AUDIT_018_BETA14_SOURCE.md).

@@ -1830,8 +1830,31 @@ pub(crate) fn nothing_put(block: usize) -> bool {
         && count.fetch_add(1, Relaxed) < crate::titlewrite::MOST
 }
 
-/// The title is about to write block by block around `at`: as by a fault.
+/// The title is about to write block by block around `at`: as by a fault,
+/// and, where faults take no lock ([`unlocked`]), as a fault does, without
+/// the guards' lock ([`open_unlocked`]; `VICTORY_COPY_OPEN_UNLOCKED=0`:
+/// under it, as before).
+///
+/// From trustno1-coder/VIctory-NVIDIA #4027 (e5cefb5f): the title's copies
+/// (`crate::titlewrite`, `VICTORY_COPY_BESIDE=1`) come here for a block that
+/// has had its share of copies beside the guard. Under the lock, the title's
+/// threads waited here more than anywhere else upstream (346 ms in 764 calls
+/// over three frames, behind refreshes guarding; RTX 5080 + 9800X3D: frame
+/// median 41.3-42.6 -> 40.0 ms; not measured on our PC). Only reached with
+/// `VICTORY_COPY_BESIDE=1`, which our profile does not set.
 pub(crate) fn opened_for_writing(at: usize) {
+    if crate::toggled!("VICTORY_COPY_OPEN_UNLOCKED") && unlocked() {
+        let block = at / BLOCK;
+        // Not guarded now, or another thread is opening it, or it is to be
+        // opened with every view of its page: the copy's write is left to
+        // fault, and the handler does what it does for any write (waits for
+        // the other opening, or opens it under the lock). Nothing is lost:
+        // this only spares the lock where it can.
+        if PROTECTED.any(block, block + 1) {
+            open_unlocked(block);
+        }
+        return;
+    }
     let mut g = guards();
     if open(&mut g, at, at + 1) != 0 {
         g.opened(at / BLOCK);
@@ -3761,6 +3784,17 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         at,
         at.saturating_add(len),
     );
+}
+
+/// Runs `f`, in which this thread changes many mappings of title memory
+/// with [`Remapping`] held throughout (the runtime's page-mapping copies,
+/// `VICTORY_MAP_ONCE=1`): what [`title_memory_remapped`] and
+/// [`title_memory_unmapping`] note for the texture pass is recorded at its
+/// end at once (`crate::descriptor::host::remapped_gathered`). Everything
+/// else they do is done at once, as without it. From
+/// trustno1-coder/VIctory-NVIDIA #3850 (281c6bae).
+pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
+    crate::descriptor::host::remapped_gathered(f)
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is

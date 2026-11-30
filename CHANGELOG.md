@@ -4,6 +4,13 @@
 
 - Finds the player's own BCPack tables: when none are set, it looks in the game folder, Downloads, Desktop and Documents (and OneDrive copies), two folders deep, checks a file by its exact size and frequency models, and copies a valid one to its usual place. *Find* button next to *Choose…*; a chosen file that is not a table file is reported; clear ES/EN message when none is found. The tables stay outside the project: nothing is downloaded or uploaded.
 
+## Beta.15 AMD — 2026-12-01
+
+- Presentation, on: FSR swap chain from the newest FidelityFX provider available (`VICTORY_FSR_PROVIDER` unset = auto; set `fsr-3` restores beta.14); providers and present cadence logged (VIctory-NVIDIA #3913, #3999).
+- Pipelines, on: draw waits end when the driver compile begins, dispatches still wait in full (#2580, #2414; sets `pipe-wait`, `pipe-nowait-all`); out-of-memory refusals asked for again (#2616).
+- Shader, on: fixed-trip loops, dword alignment, `v_cmp_class` bits, wave64 UAV order, mesh group stride, SCC carry (#3844, #3894, #2462, #2421, #2479, #2487; set `shader-legacy`).
+- Textures, on: read-back pool capped at 64 buffers / 256 MiB (foxhound #116, audit F4), copies beside the guards without the lock (#4027). Opt-in `map-once` (#3850), RT sets `rt-lite-b15`, `rt-lite-geometry`, `rt-lite-b14rt` (victory-proton).
+
 ## Beta.14 AMD — 2026-11-30
 
 - CPU, on: submissions sent by a thread of their own (foxhound `662ed959` = VIctory-NVIDIA #1418, #3881 before-hash snapshot), preludes recorded away (foxhound #89), batched guarding (foxhound `dd8c48ab`), guard spin 50 µs (#3523), posted texture-queue notes (#3476), spans lock skipped where exact (#3514). Set `b14-cpu-off` turns the new path off.

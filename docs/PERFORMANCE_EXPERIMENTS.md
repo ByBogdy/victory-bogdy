@@ -68,6 +68,11 @@
 | `b14-unordered-off`, `b14-pinflips-off`, `b14-spans-off` | one switch `=0` each | Beta.14's texture defaults off |
 | `rt-lite-rays-off`, `rt-lite-water-off` | `rt-lite` + `VICTORY_ACTIVATE_RAYS=0`; + `VICTORY_WATER_LIGHT=0` | **Changes the picture (ray tracing)** |
 | `port-constants` | `VICTORY_PORT_CONSTANTS=1` | The title's constants heap in place (AMD reports disagree) |
+| `fsr-3`, `fsr-newest`, `fsr-cadence-raw` | `VICTORY_FSR_PROVIDER=3`; `=newest`; `VICTORY_FSR_PRESENT_STATS=2` | Beta.14's FSR swap chain provider; newest only; raw cadence log |
+| `pipe-wait`, `pipe-nowait-all`, `pipe-nowait-100` | `VICTORY_PIPELINE_WAIT_COMPILES=1`; `VICTORY_PIPELINE_CUT_DISPATCHES=1`; grace 100 ms | Beta.14's full waits; dispatches also stop waiting (black shadows on an empty cache); a grace |
+| `shader-legacy`, `brdf-old`, `uav-order-off` | beta.15 shader switches `=0` | Beta.14's translations (**changes the picture**) |
+| `map-once`, `readback-pool-ab`, `copy-beside` | `VICTORY_MAP_ONCE=1`; `VICTORY_READBACK_POOL=ab`; `VICTORY_COPY_BESIDE=1` | Beta.15 team D A/Bs |
+| `rt-lite-b15`, `rt-lite-geometry`, `rt-lite-b14rt`, `rt-lite-glass`, `rt-lite-faults`, `rt-lite-exact` | rt-lite + victory-proton switches | **Changes the picture (ray tracing)**; rt-lite-b15 was slower on the test PC |
 
 Beta.9's portable profile uses the NVIDIA reference's values (`CARD_AWAKE=0`, `PLACED_ORDER=1`, `FAULT_UNLOCKED=1`, `PASSES_HOT=1`, `TEXSPK_PASS_MS=8`) after a same-place comparison on an RX 9060 XT + 6-core Zen 2 (audit 013). What each trades, from the code's own notes: `CARD_AWAKE=0` stops the compute job kept running between submissions (the reference measured it slower on its card); `PLACED_ORDER=1` refuses a submission for a placed copy only when the copy really sits behind card work; `FAULT_UNLOCKED=1` lets write faults open a guarded block without the guards' lock; `PASSES_HOT=1` keeps helpers awake through a submission; `TEXSPK_PASS_MS=8` caps a frame's passes over index-picked textures at 8 ms, so such a texture may show a frame or more later in a burst. None changes resolution, shaders or textures' quality.
 

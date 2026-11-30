@@ -799,6 +799,13 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+/// A shader of the pipeline this thread builds is translated afresh: what
+/// waits for that pipeline waits as for a compile (`make::compile_begins`;
+/// from trustno1-coder/VIctory-NVIDIA #2580, c07ab7de).
+#[cfg(windows)]
+pub(crate) fn translation_begins() {
+    make::compile_begins();
+}
 #[cfg(windows)]
 pub(crate) mod samplers;
 
