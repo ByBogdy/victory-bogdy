@@ -1,5 +1,9 @@
 # Changelog
 
+## Launcher 0.1.4 — 2026-11-30
+
+- Finds the player's own BCPack tables: when none are set, it looks in the game folder, Downloads, Desktop and Documents (and OneDrive copies), two folders deep, checks a file by its exact size and frequency models, and copies a valid one to its usual place. *Find* button next to *Choose…*; a chosen file that is not a table file is reported; clear ES/EN message when none is found. The tables stay outside the project: nothing is downloaded or uploaded.
+
 ## Beta.14 AMD — 2026-11-30
 
 - CPU, on: submissions sent by a thread of their own (foxhound `662ed959` = VIctory-NVIDIA #1418, #3881 before-hash snapshot), preludes recorded away (foxhound #89), batched guarding (foxhound `dd8c48ab`), guard spin 50 µs (#3523), posted texture-queue notes (#3476), spans lock skipped where exact (#3514). Set `b14-cpu-off` turns the new path off.
