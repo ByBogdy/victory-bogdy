@@ -28,7 +28,12 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
         'pool-pipelines4','pool-thin4','pool-under3','pool-land2','cpu-exact','watch-gaps','safe-diff-send','ccd-near','ccd-far','unguarded-old',
         'fsr-spin','fg-blur-off','fg-hud-off','fsr1080-bias','rt','rt-lite','fidelity-extra',
         'fg-debug-pacing','cpu-b13-off','cpu-b13','cpu-b13-settle','rebar','heap-set-partial',
-        'upload-pool','guards-off','rt-textures-old','rt-lite-b13','rt-b13','b13-tex-old','b13-defaults-off','b13-tex-new')][string]$Experiment='none')
+        'upload-pool','guards-off','rt-textures-old','rt-lite-b13','rt-b13','b13-tex-old','b13-defaults-off','b13-tex-new',
+        'rt-lite-rays-off','rt-lite-water-off','port-constants',
+        'guard-batch-off','tex-turns','guard-spin','prelude-away','sweep-bounded','cpu-a-all',
+        'b14-bcpack-old','b14-bcpack-nosimd','b14-tex-evict','b14-tex-blocks','b14-tex-holes','b14-tex-tight','b14-tex-backlog','b14-tex-small',
+        'split','split-rtlite','queue-post','split-post','split-all',
+        'b14-tex-allkinds','b14-unordered-off','b14-pinflips-off','b14-spans-off','split-all-rtlite','b14-cpu-off')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # Named comparison sets; nothing else from the caller's environment reaches the runtime.
@@ -88,6 +93,42 @@ function Get-ExperimentSwitches([string]$Name) {
         # beta13: upload buffers placed in pooled upload blocks (opt-in), and the new safety defaults off.
         # beta13 bisection: the new texture-room defaults (and the old warm-bad list) off; then every new default off.
         'b13-tex-old' { return [ordered]@{ VICTORY_PC_HOLES = '0'; VICTORY_POOL_TIGHT_FIT = '0'; VICTORY_RESTING_NOT_ROOM = '0'; VICTORY_COMMIT_GROWTH = '0'; VICTORY_WARM_BAD = '0' } }
+        # beta14: ray tracing A/Bs from Project-VC (RX 9070 XT: ACTIVATE_RAYS=0 78.5-83.8 -> 64.7 ms; picture not judged) and the
+        # contested renderer port constants (VIctory-NVIDIA #3859 vs cool_fox 42b4af3f / eikkapine: settle on this PC).
+        'rt-lite-rays-off' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0'; VICTORY_ACTIVATE_RAYS = '0' } }
+        'rt-lite-water-off' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0'; VICTORY_WATER_LIGHT = '0' } }
+        # beta14 team A: GUARD_BATCH is on (foxhound dd8c48ab); the rest opt-in (foxhound #83, VIctory-NVIDIA #3523, foxhound #89, #3858).
+        'guard-batch-off' { return [ordered]@{ VICTORY_GUARD_BATCH = '0' } }
+        'tex-turns' { return [ordered]@{ VICTORY_TEXTURE_TURN_MAX = '64' } }
+        'guard-spin' { return [ordered]@{ VICTORY_GUARD_SPIN = '50' } }
+        'prelude-away' { return [ordered]@{ VICTORY_PRELUDE_AWAY = '1' } }
+        'sweep-bounded' { return [ordered]@{ VICTORY_SWEEP_BOUNDED = '1'; VICTORY_SWEEP_SPREAD = '1' } }
+        'cpu-a-all' { return [ordered]@{ VICTORY_TEXTURE_TURN_MAX = '64'; VICTORY_GUARD_SPIN = '50'; VICTORY_PRELUDE_AWAY = '1'; VICTORY_SWEEP_BOUNDED = '1'; VICTORY_SWEEP_SPREAD = '1' } }
+        # beta14 team C: the faster BCPack decoder is on (elaboratecl 88b714c2, Zen 2 safe); the reworked texture-room switches opt-in.
+        'b14-bcpack-old' { return [ordered]@{ VICTORY_BCPACK_OLD = '1' } }
+        'b14-bcpack-nosimd' { return [ordered]@{ VICTORY_BCPACK_SIMD = '0' } }
+        'b14-tex-evict' { return [ordered]@{ VICTORY_RESTING_NOT_ROOM = '1' } }
+        'b14-tex-blocks' { return [ordered]@{ VICTORY_ROOM_BY_BLOCKS = '1' } }
+        'b14-tex-holes' { return [ordered]@{ VICTORY_PC_HOLES = '1' } }
+        'b14-tex-tight' { return [ordered]@{ VICTORY_POOL_TIGHT_FIT = '1' } }
+        'b14-tex-backlog' { return [ordered]@{ VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_TEXSPK_BACKLOG = '1' } }
+        'b14-tex-small' { return [ordered]@{ VICTORY_SMALL_WHEN_FULL = '1' } }
+        # beta14 team B: submissions sent by a thread of their own (foxhound 662ed959 = VIctory-NVIDIA #1418, #3881 fix) and posted
+        # texture-queue notes (#3476). Never with SETTLE_UNLOCKED (VIctory-NVIDIA #3103 not ported).
+        'split' { return [ordered]@{ VICTORY_SUBMIT_SPLIT = '1'; VICTORY_RELAY_COPY = '1' } }
+        'split-rtlite' { return [ordered]@{ VICTORY_SUBMIT_SPLIT = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0' } }
+        'queue-post' { return [ordered]@{ VICTORY_QUEUE_POST = '1' } }
+        'split-post' { return [ordered]@{ VICTORY_SUBMIT_SPLIT = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_QUEUE_POST = '1' } }
+        'split-all' { return [ordered]@{ VICTORY_SUBMIT_SPLIT = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_QUEUE_POST = '1'; VICTORY_TEXTURE_TURN_MAX = '64'; VICTORY_PRELUDE_AWAY = '1'; VICTORY_GUARD_SPIN = '50' } }
+        # beta14 team C part 2: on by default UNORDERED_NOW_KB (foxhound 39e33eb0), SPANS_QUICK (#3514), PIN_FLIPS (#3840); opt-in #3780.
+        # beta14 defaults (split-all minus TEXTURE_TURN_MAX) off together: beta13's CPU path.
+        'b14-cpu-off' { return [ordered]@{ VICTORY_SUBMIT_SPLIT = '0'; VICTORY_RELAY_COPY = '0'; VICTORY_QUEUE_POST = '0'; VICTORY_PRELUDE_AWAY = '0'; VICTORY_GUARD_SPIN = '0' } }
+        'split-all-rtlite' { return [ordered]@{ VICTORY_SUBMIT_SPLIT = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_QUEUE_POST = '1'; VICTORY_TEXTURE_TURN_MAX = '64'; VICTORY_PRELUDE_AWAY = '1'; VICTORY_GUARD_SPIN = '50'; VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0' } }
+        'b14-tex-allkinds' { return [ordered]@{ VICTORY_NEUTRAL_ALL_KINDS = '1' } }
+        'b14-unordered-off' { return [ordered]@{ VICTORY_UNORDERED_NOW_KB = '0' } }
+        'b14-pinflips-off' { return [ordered]@{ VICTORY_PIN_FLIPS = '0' } }
+        'b14-spans-off' { return [ordered]@{ VICTORY_SPANS_QUICK = '0' } }
+        'port-constants' { return [ordered]@{ VICTORY_PORT_CONSTANTS = '1' } }
         'b13-tex-new' { return [ordered]@{ VICTORY_PC_HOLES = '1'; VICTORY_POOL_TIGHT_FIT = '1'; VICTORY_RESTING_NOT_ROOM = '1'; VICTORY_COMMIT_GROWTH = '1'; VICTORY_WARM_BAD = '1' } }
         'b13-defaults-off' { return [ordered]@{ VICTORY_PC_HOLES = '0'; VICTORY_POOL_TIGHT_FIT = '0'; VICTORY_RESTING_NOT_ROOM = '0'; VICTORY_COMMIT_GROWTH = '0'; VICTORY_WARM_BAD = '0'; VICTORY_COMPILER_GUARD = '0'; VICTORY_REFUSED_KEEP = '0'; VICTORY_PRESENT_ALONE = '0'; VICTORY_XMA_PRIORITY = '0'; VICTORY_LATENCY_OWED = '0'; VICTORY_ALIAS_COMMITTED = '1'; VICTORY_LAND_KEEP_ANSWERED = '0' } }
         'upload-pool' { return [ordered]@{ VICTORY_UPLOAD_POOL = '1' } }

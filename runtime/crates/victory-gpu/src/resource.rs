@@ -1345,6 +1345,12 @@ struct Hosted {
     /// stand-in or another texture, until [`grow_small`] lets it have the
     /// levels its views ask for. Always 0 with `VICTORY_SMALL_WHEN_FULL` off.
     small: std::sync::atomic::AtomicU32,
+    /// Until when (`crate::host::coarse_ms`; 0: not) the bounded sweep
+    /// (`crate::sweeping::bounded`) passes this texture by: it looked idle,
+    /// and its copy was found held (a slot, a list), gone, or written by
+    /// the host (`crate::sweeping::HELD_MS`). From
+    /// trustno1-coder/VIctory-NVIDIA PR #3858.
+    held_until: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2023,6 +2029,64 @@ fn fills(desc: &ResourceDesc) -> bool {
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
+}
+
+// From readmet3xt-lab/foxhound 39e33eb0 (= VIctory-NVIDIA cfa18bfb,
+// seabed-dev): small unordered-access textures get their host copies with
+// their views (the terrain's page table).
+/// Whether a texture described by `desc` gets its host copy when a view of
+/// it is written into a view heap, instead of on its first use: one the
+/// host writes through unordered access alone (no target or depth flag)
+/// whose texels take `most` bytes or fewer.
+///
+/// A host copy is made when a list names its texture. A texture written
+/// through unordered access may never be named: the title's programs can
+/// take both the view they write and the view they read from the view heap
+/// by index. The terrain's virtual texture page table (256x256 R16_UINT, six
+/// levels) is written by `terrain_indirection_texture:CS_UpdateIndirection`
+/// and read by the terrain's `PS_TexturedDeferred` that way; its slot read
+/// as a null view for a whole run, so every lookup gave page 0 (one atlas
+/// tile repeated over the ground beside water). Upstream: of 39 such
+/// textures not made after 4,200 frames at a beach, 33 were under 1 MiB
+/// (1.9 MiB together), the other six 91 MiB.
+#[cfg(windows)]
+fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    const UNORDERED: u32 = 0x4;
+    if desc.dimension == BUFFER || desc.flags & TARGET_DEPTH_UNORDERED != UNORDERED {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else {
+        return false;
+    };
+    let first = desc.width.div_ceil(block)
+        * u64::from(desc.height).div_ceil(block)
+        * bytes
+        * u64::from(desc.depth_or_array_size.max(1))
+        * u64::from(desc.sample_count.max(1));
+    // (All levels are a third more than the first.)
+    let all = if desc.mip_levels == 1 {
+        first
+    } else {
+        first + first / 3
+    };
+    all <= most
+}
+
+/// Whether texture `this` gets its host copy when a view of it is written
+/// into a view heap ([`made_with_view`]). `VICTORY_UNORDERED_NOW_KB` is the
+/// most its texels take, 1024 by default; 0: none does, as before.
+#[cfg(windows)]
+pub(crate) fn made_with_its_view(this: This) -> bool {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_UNORDERED_NOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            << 10
+    });
+    !this.is_null() && most > 0 && made_with_view(&resource(this).desc, most)
 }
 
 /// Whether `this` is a texture whose host copy is not made yet (and may
@@ -2839,14 +2903,34 @@ pub(crate) fn card_accounting(
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
+///
+/// Bounded (`crate::sweeping::bounded`, `VICTORY_SWEEP_BOUNDED=1`; from
+/// trustno1-coder/VIctory-NVIDIA PR #3858): over the card's line it no
+/// longer walks and sorts every texture at each sweep. A window of at most
+/// `crate::sweeping::PART` textures from where the last sweep stopped is
+/// looked at within half the time budget (`VICTORY_SWEEP_BUDGET_MS`), its
+/// copies idle long enough sorted, the longest idle first, and let go
+/// until the limit or the whole budget is reached; those not reached are
+/// looked at again by the next sweep, which begins at the first of them. A
+/// copy found held (a slot, a list) or written by the host is passed by for
+/// `crate::sweeping::HELD_MS`. So "longest idle first" holds within a
+/// window, not across the table. A walk of the part of the table without a
+/// limit is cut at the budget too and goes on at the next sweep.
+///
+/// With `whole_sweep` the slot eviction runs here too, as before; without
+/// it (`crate::sweeping::spread`) it is the caller's to run in turn
+/// ([`slot_evict_part`]) with what is returned. `None`: nothing more to run.
 #[cfg(windows)]
-pub(crate) fn let_go_idle() {
+pub(crate) fn let_go_idle(whole_sweep: bool) -> Option<SweepRest> {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    let called = std::time::Instant::now();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
-        return;
+        return None;
     }
+    let bounded = crate::sweeping::bounded();
+    let time_budget = crate::sweeping::budget();
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2869,7 +2953,9 @@ pub(crate) fn let_go_idle() {
     });
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+            // (`VICTORY_RESTING_NOT_ROOM` / `VICTORY_ROOM_BY_BLOCKS`: less
+            // room counted here only, never in `room`.)
+            let used = used.saturating_sub(crate::pool::texture_room_for_eviction())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
             crate::host::vram_keep_below(budget, used, room_line(budget))
@@ -2882,7 +2968,38 @@ pub(crate) fn let_go_idle() {
     let all = textures();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
+    // Bounded, with a limit: of a window of the table from where the last
+    // sweep stopped, in at most half the budget (the doc above). Where the
+    // next window begins.
+    let limited = bounded && most != u64::MAX;
+    let now_coarse = crate::host::coarse_ms();
+    static WINDOW_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut window_next = 0usize;
+    if limited {
+        let half = called + time_budget / 2;
+        let walked = crate::sweeping::walk(
+            all.range(WINDOW_FROM.load(Relaxed)..).copied(),
+            crate::sweeping::PART,
+            || std::time::Instant::now() >= half,
+            |at| {
+                // SAFETY: as below (`all` is held while the walk runs).
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if used != 0
+                    && fills(&r.desc)
+                    && r.host.held_until.load(Relaxed) <= now_coarse
+                    && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                {
+                    by_age.push((used & 0xffff_ffff, at));
+                }
+            },
+        );
+        if walked.timed_out {
+            crate::sweeping::hit_budget(crate::sweeping::Part::Resource);
+        }
+        window_next = walked.resume;
+        by_age.sort_unstable();
+    } else if most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
@@ -2909,8 +3026,14 @@ pub(crate) fn let_go_idle() {
         PART
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-    let mut looked = 0;
+    let mut looked = 0usize;
     let began = std::time::Instant::now();
+    // Bounded: the whole budget from the call, the clock read at each
+    // candidate with a limit (each takes a lock) and every so often in the
+    // part of the table without one. (A walk of all, `usize::MAX`, starts
+    // at the beginning each time: it is not cut short.)
+    let deadline = called + time_budget;
+    let held_until = now_coarse + crate::sweeping::HELD_MS;
     for at in all
         .range(from..)
         .take(part)
@@ -2918,6 +3041,27 @@ pub(crate) fn let_go_idle() {
         .chain(by_age.iter().map(|&(_, at)| at))
     {
         if bytes >= most {
+            break;
+        }
+        if bounded
+            && looked > 0
+            && (limited || (part == PART && looked.is_multiple_of(crate::sweeping::CLOCK_EVERY)))
+            && std::time::Instant::now() >= deadline
+        {
+            crate::sweeping::hit_budget(crate::sweeping::Part::Resource);
+            if part == PART {
+                // On from this one next time.
+                FROM.store(at, Relaxed);
+            }
+            if limited {
+                // The next window begins at the first copy not reached
+                // (`looked` of `by_age` were), to come to them first.
+                window_next = by_age[looked..]
+                    .iter()
+                    .map(|&(_, at)| at)
+                    .min()
+                    .unwrap_or(window_next);
+            }
             break;
         }
         looked += 1;
@@ -2934,6 +3078,10 @@ pub(crate) fn let_go_idle() {
             || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
             || crate::texture::host_wrote(at)
         {
+            if limited && used != 0 {
+                // (Written by the host, mostly: kept, so passed by a while.)
+                r.host.held_until.store(held_until, Relaxed);
+            }
             continue;
         }
         let gone = {
@@ -2956,6 +3104,12 @@ pub(crate) fn let_go_idle() {
                 r.host.used.store(0, Relaxed);
                 made.take()
             } else {
+                if limited {
+                    // Held (a slot, a list) or without a copy: most of those
+                    // looked at over the line were, at every sweep again.
+                    // Passed by a while; only the look is put off.
+                    r.host.held_until.store(held_until, Relaxed);
+                }
                 None
             }
         };
@@ -2976,12 +3130,13 @@ pub(crate) fn let_go_idle() {
     // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
     // card passed its line).
     drop(all);
+    if limited {
+        WINDOW_FROM.store(window_next, Relaxed);
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
-    // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
-    // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
-    slot_evict(memory, idle_ms, IDLE_FRAMES);
+    crate::sweeping::took(crate::sweeping::Part::Resource, called);
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2991,6 +3146,38 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+    let rest = SweepRest {
+        memory,
+        idle_ms,
+        frames: IDLE_FRAMES,
+    };
+    if !whole_sweep {
+        return Some(rest);
+    }
+    // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
+    // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
+    slot_evict_part(&rest);
+    None
+}
+
+/// What the slot eviction needs of [`let_go_idle`] when it runs in turn
+/// (`crate::sweeping::spread`): the card's memory as it read it, and the
+/// idle time (from trustno1-coder/VIctory-NVIDIA PR #3858).
+#[cfg(windows)]
+pub(crate) struct SweepRest {
+    memory: Option<[u64; 4]>,
+    idle_ms: u64,
+    frames: u64,
+}
+
+/// The slot eviction as a part of the sweep, with what [`let_go_idle`]
+/// read: whether it looked at textures.
+#[cfg(windows)]
+pub(crate) fn slot_evict_part(rest: &SweepRest) -> bool {
+    let at = std::time::Instant::now();
+    let worked = slot_evict(rest.memory, rest.idle_ms, rest.frames);
+    crate::sweeping::took(crate::sweeping::Part::SlotEvict, at);
+    worked
 }
 
 // Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -3133,10 +3320,10 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
 /// not yet recorded its use is protected by the idle time alone.
 /// Called by the sweep with the table of textures let go; holds it itself.
 #[cfg(windows)]
-fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let (Some((high, low, cap)), Some([budget, used, ..])) = (slot_evict_settings(), video) else {
-        return;
+        return false;
     };
     static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -3158,11 +3345,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     EVICTING.store(on, Relaxed);
     SLOT_STATE[0].store(u64::from(on), Relaxed);
     if need == 0 {
-        return;
+        return false;
     }
     // Not yet a frame `idle_ms` back: nothing is known idle by its slots.
     let Some(cutoff) = cutoff else {
-        return;
+        return false;
     };
     // Held to the end: a texture leaves the table before it is freed, under
     // this lock (`Drop for Resource`).
@@ -3192,7 +3379,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         }
     }
     if copies.is_empty() {
-        return;
+        return true;
     }
     let (slots, kept, blocked) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
@@ -3252,6 +3439,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             )
         });
     }
+    true
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -3873,6 +4061,7 @@ fn hand_out_resource(
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             small: std::sync::atomic::AtomicU32::new(0),
+            held_until: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4721,6 +4910,41 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    /// (foxhound 39e33eb0) The terrain's page table (unordered access alone,
+    /// 175 KiB with its levels) is made with its view; a target, a depth
+    /// texture, a texture the title fills, a buffer and a big
+    /// unordered-access texture wait for their first use; a limit of 0
+    /// leaves all to wait.
+    #[test]
+    fn small_unordered_textures_are_made_with_their_views() {
+        const MIB: u64 = 1 << 20;
+        let with = |d: ResourceDesc, flags: u32| ResourceDesc { flags, ..d };
+        let page_table = with(texture(256, 256, 57, 6), 0x4);
+        assert!(made_with_view(&page_table, MIB));
+        assert!(!made_with_view(&page_table, 0));
+        // 256 x 256 x 2 bytes and a third: over 170 KiB, under 175.
+        assert!(!made_with_view(&page_table, 170 << 10));
+        assert!(made_with_view(&page_table, 175 << 10));
+        for flags in [0x1, 0x2, 0x5] {
+            assert!(
+                !made_with_view(&with(texture(256, 256, 57, 6), flags), MIB),
+                "flags {flags:#x}"
+            );
+        }
+        assert!(!made_with_view(&texture(256, 256, 57, 6), MIB));
+        assert!(!made_with_view(&with(buffer(4096), 0x4), MIB));
+        assert!(!made_with_view(&with(texture(2560, 1440, 10, 1), 0x4), MIB));
+        // Block-compressed: by blocks (1024x1024 BC1 is 512 KiB).
+        assert!(made_with_view(
+            &with(texture(1024, 1024, 71, 1), 0x4),
+            512 << 10
+        ));
+        assert!(!made_with_view(
+            &with(texture(1024, 1024, 71, 1), 0x4),
+            (512 << 10) - 1
+        ));
     }
 
     /// A texture made for want of room keeps the small levels only: a

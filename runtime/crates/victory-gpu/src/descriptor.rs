@@ -69,6 +69,13 @@ pub(crate) mod queue_site {
 pub(crate) static QUEUE_LOCK: [[std::sync::atomic::AtomicU64; queue_site::COUNT]; 4] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; queue_site::COUNT] }; 4];
 
+/// Since the last 5-second line, of the changes to the texture queue noted
+/// without waiting for its lock (`VICTORY_QUEUE_POST=1`): left to be made,
+/// of them found the lock held (made by its holder), and made. (From
+/// trustno1-coder/VIctory-NVIDIA #3476.)
+pub(crate) static QUEUE_POSTED: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 const HEAP_IIDS: [Iid; 4] = [
     guid(
         0x8efb471d,
@@ -1738,7 +1745,24 @@ fn wait_for(resource: usize, handle: u64) {
         }
         slots.len() > MOST
     };
-    if many {
+    // From readmet3xt-lab/foxhound 39e33eb0 (= VIctory-NVIDIA cfa18bfb,
+    // VICTORY_UNORDERED_NOW_KB): a small texture written through unordered
+    // access alone may be taken from the heap by index only, by the programs
+    // that write it and those that read it (the terrain's page table): no
+    // list would ever name it, and the slot would wait for ever
+    // (`crate::resource::made_with_its_view`).
+    static UNORDERED_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = !many && crate::resource::made_with_its_view(resource as This);
+    if now {
+        let n = UNORDERED_NOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                "host copies made for small unordered-access textures when their views were written into the view heap, since the start (VICTORY_UNORDERED_NOW_KB)"
+            );
+        }
+    }
+    if many || now {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {

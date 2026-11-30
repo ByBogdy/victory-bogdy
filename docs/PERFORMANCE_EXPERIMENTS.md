@@ -57,6 +57,17 @@
 | `b13-tex-old` | `VICTORY_PC_HOLES=0`, `VICTORY_POOL_TIGHT_FIT=0`, `VICTORY_RESTING_NOT_ROOM=0`, `VICTORY_COMMIT_GROWTH=0`, `VICTORY_WARM_BAD=0` | The release defaults written out (as the test that chose them) |
 | `b13-tex-new` | the same five `=1` | Beta.13's texture-room changes on: textures loaded late in tests; for beta.14 work |
 | `b13-defaults-off` | `b13-tex-old` + `VICTORY_COMPILER_GUARD=0`, `VICTORY_REFUSED_KEEP=0`, `VICTORY_PRESENT_ALONE=0`, `VICTORY_XMA_PRIORITY=0`, `VICTORY_LATENCY_OWED=0`, `VICTORY_ALIAS_COMMITTED=1`, `VICTORY_LAND_KEEP_ANSWERED=0` | Every beta.13 default change off (bisection) |
+| `b14-cpu-off` | `VICTORY_SUBMIT_SPLIT=0`, `VICTORY_RELAY_COPY=0`, `VICTORY_QUEUE_POST=0`, `VICTORY_PRELUDE_AWAY=0`, `VICTORY_GUARD_SPIN=0` | Beta.14's default CPU path off (beta.13's) |
+| `split`, `split-post`, `split-all`, `split-rtlite`, `split-all-rtlite` | the split and its companions (split-all adds `VICTORY_TEXTURE_TURN_MAX=64`) | The beta.14 test runs; now mostly the defaults |
+| `queue-post`, `guard-spin`, `prelude-away` | one switch each | Now defaults |
+| `guard-batch-off` | `VICTORY_GUARD_BATCH=0` | Per-refresh guarding as before |
+| `tex-turns` | `VICTORY_TEXTURE_TURN_MAX=64` | Unchanged textures hashed less often (foxhound #83); a write through another view can be seen up to 64 frames late |
+| `sweep-bounded` | `VICTORY_SWEEP_BOUNDED=1`, `VICTORY_SWEEP_SPREAD=1` | Bounded once-a-second sweep (#3858) |
+| `b14-bcpack-old`, `b14-bcpack-nosimd` | `VICTORY_BCPACK_OLD=1`; `VICTORY_BCPACK_SIMD=0` | The old BCPack decoder; the new one without AVX2 |
+| `b14-tex-evict`, `b14-tex-blocks`, `b14-tex-holes`, `b14-tex-tight`, `b14-tex-backlog`, `b14-tex-small`, `b14-tex-allkinds` | one texture switch each | Reworked texture-room switches, backlog pass time, small levels when full, gray stand-ins (**changes the picture**) |
+| `b14-unordered-off`, `b14-pinflips-off`, `b14-spans-off` | one switch `=0` each | Beta.14's texture defaults off |
+| `rt-lite-rays-off`, `rt-lite-water-off` | `rt-lite` + `VICTORY_ACTIVATE_RAYS=0`; + `VICTORY_WATER_LIGHT=0` | **Changes the picture (ray tracing)** |
+| `port-constants` | `VICTORY_PORT_CONSTANTS=1` | The title's constants heap in place (AMD reports disagree) |
 
 Beta.9's portable profile uses the NVIDIA reference's values (`CARD_AWAKE=0`, `PLACED_ORDER=1`, `FAULT_UNLOCKED=1`, `PASSES_HOT=1`, `TEXSPK_PASS_MS=8`) after a same-place comparison on an RX 9060 XT + 6-core Zen 2 (audit 013). What each trades, from the code's own notes: `CARD_AWAKE=0` stops the compute job kept running between submissions (the reference measured it slower on its card); `PLACED_ORDER=1` refuses a submission for a placed copy only when the copy really sits behind card work; `FAULT_UNLOCKED=1` lets write faults open a guarded block without the guards' lock; `PASSES_HOT=1` keeps helpers awake through a submission; `TEXSPK_PASS_MS=8` caps a frame's passes over index-picked textures at 8 ms, so such a texture may show a frame or more later in a burst. None changes resolution, shaders or textures' quality.
 

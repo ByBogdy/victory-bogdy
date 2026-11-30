@@ -61,6 +61,9 @@ pub(crate) struct Host {
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    /// With [`relay_copy`]: the card's copy queue and the list for it, made
+    /// once ([`Host::relay_copying`]); `None` inside if they could not be.
+    relay_copying: OnceLock<Option<(Prelude, ID3D12CommandQueue)>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -527,6 +530,7 @@ fn sweep() {
     {
         return;
     }
+    let began = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
@@ -534,10 +538,48 @@ fn sweep() {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    // From trustno1-coder/VIctory-NVIDIA PR #3858: the parts timed for the
+    // frame-rate report (`crate::sweeping::line`), and with
+    // `VICTORY_SWEEP_SPREAD=1` run in turn while `VICTORY_SWEEP_BUDGET_MS`
+    // lasts, counted from the sweep's start: the host copies of textures at
+    // every sweep, then the windows and staging buffers and the slot
+    // eviction one after the other, at least one a sweep.
+    use crate::sweeping::{Part, took};
+    took(Part::Light, began);
+    let at = std::time::Instant::now();
     crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    took(Part::Pipeline, at);
+    let windows_and_staging = || {
+        let at = std::time::Instant::now();
+        crate::shadow::let_go_idle();
+        took(Part::Shadow, at);
+        let at = std::time::Instant::now();
+        crate::texture::let_go_idle();
+        took(Part::Staging, at);
+    };
+    if !crate::sweeping::spread() {
+        // All at every sweep, in this order, as before.
+        windows_and_staging();
+        let _ = crate::resource::let_go_idle(true);
+    } else {
+        let rest = crate::resource::let_go_idle(false);
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let budget = crate::sweeping::budget();
+        let next = crate::sweeping::in_turn(
+            NEXT.load(Ordering::Relaxed),
+            2,
+            || began.elapsed() < budget,
+            |part| match part {
+                0 => {
+                    windows_and_staging();
+                    true
+                }
+                _ => rest.as_ref().is_some_and(crate::resource::slot_evict_part),
+            },
+        );
+        NEXT.store(next, Ordering::Relaxed);
+    }
+    crate::sweeping::swept(began);
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -1301,6 +1343,7 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            relay_copying: OnceLock::new(),
         })
     }
 }
@@ -1684,6 +1727,217 @@ impl Drop for HostList {
 
 /// The most preludes [`PRELUDES`] keeps.
 const PRELUDES_KEPT: usize = 256;
+
+// From readmet3xt-lab/foxhound PR #89 (mgrein): a submission's preludes are
+// recorded on a thread of their own (`VICTORY_PRELUDE_AWAY`).
+
+/// A list's prelude as decided at submission ([`HostList::prelude_work`]),
+/// to be recorded.
+struct PreludeWork {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    /// The allocator is new and empty ([`allocator_refresh`]): no reset.
+    fresh: bool,
+    aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    syncs: Vec<(
+        std::sync::Arc<crate::resource::HostTexture>,
+        std::sync::Arc<crate::resource::Twin>,
+        bool,
+    )>,
+    uploads: Vec<(crate::texture::PreludeUpload, bool)>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    /// The textures `barriers` names from the list's states (they borrow),
+    /// alive until it is recorded: the title may reset the list meanwhile.
+    _keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the barriers borrow resources that
+// `syncs`, `uploads` and `_keep` hold, and the work is recorded by one thread.
+unsafe impl Send for PreludeWork {}
+
+impl PreludeWork {
+    /// Records the prelude into its list.
+    fn record(&self) -> windows::core::Result<()> {
+        let (allocator, list) = (&self.allocator, &self.list);
+        // SAFETY: the prelude is not executing (every submission is waited
+        // for); the textures are live (held by `self`). A fresh allocator is
+        // new and empty.
+        unsafe {
+            if !self.fresh {
+                allocator.Reset()?;
+            }
+            list.Reset(allocator, None)?;
+            if !self.aliasing.is_empty() {
+                list.ResourceBarrier(&self.aliasing);
+            }
+            if !self.to_copy.is_empty() {
+                list.ResourceBarrier(&self.to_copy);
+            }
+            for (depth, twin, colour) in &self.syncs {
+                record_twin_copy(list, &depth.texture, twin, *colour);
+            }
+            for (upload, _) in &self.uploads {
+                upload.record(list);
+            }
+            if !self.barriers.is_empty() {
+                list.ResourceBarrier(&self.barriers);
+            }
+            list.Close()
+        }
+    }
+
+    /// Records it on this thread: the list to execute.
+    fn record_here(self) -> Option<ID3D12CommandList> {
+        if let Err(e) = self.record() {
+            fail(format_args!("a host state prelude did not record ({e})"));
+        }
+        self.list.cast().ok()
+    }
+}
+
+/// Whether a submission's preludes are recorded on a thread of their own
+/// while the submitting thread goes on (`VICTORY_PRELUDE_AWAY=1`; off by
+/// default here: recorded where they are decided, as before; `ab`: on and
+/// off by turns every 20 seconds, said in the log, for a comparison inside
+/// one run). The textures' states still move at submission, in order; only
+/// the driver's recording moves.
+///
+/// Upstream (RTX 4070 + Ryzen 5 5600X, Series S): ~226 prelude lists a
+/// frame in the world at ~16 us each of driver time on the submitting
+/// thread; in-run A/B every 20 s: submitting thread about -2 ms (23 of 26
+/// pairs), frame about -1 ms. Upstream has it on; here it is opt-in: command
+/// lists recorded on another thread are a new path for AMD's driver, and a
+/// mistake there is a device loss, not a wrong pixel.
+fn prelude_away() -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    // 0 off, 1 on, 2 by turns.
+    let mode = *MODE.get_or_init(|| {
+        let mode = prelude_away_mode(std::env::var("VICTORY_PRELUDE_AWAY").ok().as_deref());
+        if mode == 2 {
+            tracing::info!(
+                "preludes recorded on a thread of their own by turns, 20 seconds each (VICTORY_PRELUDE_AWAY=ab)"
+            );
+        }
+        mode
+    });
+    if mode != 2 {
+        return mode == 1;
+    }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    let on = (now_ms() / 20_000).is_multiple_of(2);
+    if STATE.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+        tracing::info!(
+            "prelude-away switch at {} ms: {}",
+            now_ms(),
+            if on { "on" } else { "off" }
+        );
+    }
+    on
+}
+
+/// [`prelude_away`]'s mode from the variable: 0 off, 1 on, 2 by turns.
+fn prelude_away_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("ab") => 2,
+        // On by default since beta14 play tests (split-all); VICTORY_PRELUDE_AWAY=0: inline.
+        Some("0") => 0,
+        _ => 1,
+    }
+}
+
+/// A prelude being recorded on the thread kept for it ([`record_away`]).
+type RecordingCell = (
+    Mutex<Option<Result<Option<ID3D12CommandList>, String>>>,
+    std::sync::Condvar,
+);
+struct Recording(std::sync::Arc<RecordingCell>);
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Recording {}
+
+impl Recording {
+    /// The recorded list, once it is.
+    fn wait(self) -> Option<ID3D12CommandList> {
+        let (done, moved) = &*self.0;
+        let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match done.take() {
+                Some(Ok(list)) => return list,
+                Some(Err(e)) => fail(format_args!("a host state prelude did not record ({e})")),
+                None => done = moved.wait(done).unwrap_or_else(|e| e.into_inner()),
+            }
+        }
+    }
+}
+
+/// Puts the recorded preludes in their places among `lists`.
+fn place_preludes(lists: &mut [Option<ID3D12CommandList>], preludes: Vec<(usize, Recording)>) {
+    for (at, recording) in preludes {
+        lists[at] = recording.wait();
+    }
+}
+
+/// Records `work` on the thread kept for preludes ([`prelude_away`]); here
+/// if there is none.
+fn record_away(work: PreludeWork) -> Recording {
+    type Job = (PreludeWork, Recording);
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
+    let recording = Recording(std::sync::Arc::new((
+        Mutex::new(None),
+        std::sync::Condvar::new(),
+    )));
+    let told = Recording(recording.0.clone());
+    let thread = THREAD.get_or_init(|| {
+        let (send, jobs) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("victory-prelude".into())
+            .spawn(move || {
+                crate::cores::keep_helper_on_fast_cores("victory-prelude");
+                for (work, told) in jobs {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        work.record()
+                            .map(|()| work.list.cast::<ID3D12CommandList>().ok())
+                            .map_err(|e| e.to_string())
+                    }))
+                    .unwrap_or_else(|_| Err("recording it panicked".into()));
+                    // (The work, and what it holds, goes before the list is
+                    // handed over.)
+                    drop(work);
+                    let (done, moved) = &*told.0;
+                    *done.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+                    moved.notify_all();
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    let unsent = match thread {
+        Some(send) => send
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send((work, told))
+            .err()
+            .map(|e| e.0),
+        None => Some((work, told)),
+    };
+    if let Some((work, told)) = unsent {
+        let list = work.record_here();
+        *told.0.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(list));
+    }
+    recording
+}
+
+#[cfg(test)]
+#[test]
+fn prelude_away_is_on_unless_turned_off() {
+    assert_eq!(prelude_away_mode(None), 1);
+    assert_eq!(prelude_away_mode(Some(" 0 ")), 0);
+    assert_eq!(prelude_away_mode(Some("yes")), 1);
+    assert_eq!(prelude_away_mode(Some(" 1 ")), 1);
+    assert_eq!(prelude_away_mode(Some("ab")), 2);
+}
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3353,7 +3607,8 @@ fn relay_exact() -> bool {
 /// may be in what is fetched, as before.
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+    // On by default since beta14 (SUBMIT_SPLIT needs it); VICTORY_RELAY_COPY=0: as before.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_none_or(|v| v != "0"))
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -3755,6 +4010,261 @@ struct Sent {
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// Published ([`split_send`]): what the thread that sends it does.
+    handoff: Option<Box<Handoff>>,
+}
+
+// From readmet3xt-lab/foxhound 662ed959 (= trustno1-coder/VIctory-NVIDIA
+// #1418, Biskwit/VIctory-reloaded d5bd9d8, GPL-3.0-or-later): a submission's
+// preparing and its sending by two threads in a row (VICTORY_SUBMIT_SPLIT=1).
+/// Whether a submission's preparing and its sending are done by two threads
+/// in a row (opt-in with `VICTORY_SUBMIT_SPLIT=1`; unset or anything else:
+/// one thread does both, exactly as before): the line's thread prepares the
+/// next submission while [`sender`] sends this one. Only with the relay's
+/// second stage, its fetches on the copy queue and the sends taken at
+/// preparing (`relay_exact`, `relay_copy` = `VICTORY_RELAY_COPY=1`,
+/// `send::own`); without any of those the switch does nothing. The copy
+/// queue must really be there ([`Host::relay_copying`]): if the card gave
+/// none, the fetches go to the drawing queue, and one of those takes every
+/// flight in the line as given to the queue already (`line().target`,
+/// [`QUEUE_ORDER`]), which a published one is not until it is sent. Not with
+/// `upcheck` (diagnostics), whose record reads the sends' lists on the
+/// preparing thread.
+///
+/// The line's thread prepares as before, takes what goes up to copies in the
+/// card's memory (`card_take`, numbered in the queue's order) and puts the
+/// placed copies' bytes into their references. Then it *publishes* the
+/// submission under the submission lock: its fence value, and its flight,
+/// bottom-of-pipe writes and declared ranges in [`LINE`]; the rest goes to
+/// [`SENDS`]. The sender takes them in that order, records what was taken
+/// (`card_record`), gives the flight its compare plan, waits for the heaps'
+/// records, makes the slots that waited for textures, sends the lists and
+/// signals the fence value.
+///
+/// What the next submission's preparing may assume of a published one:
+/// - It is in the air. Whatever asks what flights write (the line's ranges,
+///   the copies done on the card, bottom-of-pipe writes) sees it, so the next
+///   one waits for it to land where it would have. Such a wait ends: the
+///   relay lands it once the card reached its fence, and the sender needs
+///   nothing the waiter holds (below).
+/// - Its CPU work is done: title memory its steps wrote, its declared ranges
+///   and snapshots, its bytes for copies in the card's memory (taken, so the
+///   next one's refreshes of those CPU sides do not reach it), its placed
+///   copies' references.
+/// - Not done: nothing of it is on the queue, its compare plan is not made
+///   (only [`Host::relay_land`] reads it, once the card ran it), its slots
+///   that wait for textures are not made.
+///
+/// Order: no submission of ours goes to the queue ahead of a published one.
+/// Every other one (waited for, the present's copy) first waits, under the
+/// submission lock, until every one published was sent ([`wait_sent`]), and
+/// gets a higher fence value. The relay's fetches go to the copy queue and
+/// know their order from their plans' numbers, not from the drawing queue.
+///
+/// Locks: the sender never takes the submission lock nor waits for the
+/// line's thread, only for landings of flights it sent (`card_results_low`)
+/// and for the heaps' records' thread. So a holder of the submission lock
+/// may wait for published flights to land.
+///
+/// A published submission is sent or the host fails: the sender alone takes
+/// from [`SENDS`] and does every one; a failed send or signal, a lost card or
+/// a panic on it is [`fail`], as on the one thread before.
+fn split_send() -> bool {
+    // The copy queue is asked for last: only a run with the switch on makes
+    // it here, before the first submission is published, and the answer
+    // stays (the thread that lands flights takes the same one).
+    split_asked()
+        && relay_exact()
+        && relay_copy()
+        && send::own()
+        && !upcheck::on()
+        && host_made().is_some_and(|host| host.relay_copying().is_some())
+}
+
+/// `VICTORY_SUBMIT_SPLIT=1` (upstream's name), read once.
+fn split_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // On by default since beta14 play tests on a Ryzen 5 3600X + RX 9060 XT (with the rest of
+    // split-all: submitting thread 36.9 -> 31.9 ms, 17.4 -> 19.5 real FPS at 3,000-4,000 draws, 0 errors);
+    // VICTORY_SUBMIT_SPLIT=0: sent where prepared, as before.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_SPLIT").is_none_or(|v| v != "0"))
+}
+
+/// What [`Host::submit`] took for copies in the card's memory, for
+/// [`Host::card_record`].
+struct CardTake {
+    declared: Vec<Declared>,
+    looked: Vec<crate::picked::Range>,
+    sent_as: u64,
+    dirty: Vec<(
+        std::sync::Arc<crate::shadow::Shadow>,
+        crate::shadow::DirtyRanges,
+    )>,
+    whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    own: Option<send::Own>,
+    /// Each copy's hashes as the take saw them, by its address
+    /// ([`befores_once`]); `None`: looked at when recording.
+    befores: Option<std::collections::HashMap<usize, Option<ID3D12Resource>>>,
+}
+
+/// Whether [`Host::card_record`] goes by each copy's hashes as the take saw
+/// them, looked at once (`VICTORY_SPLIT_BEFORES`, on; `0`: looked at each
+/// time when recording, as before). From trustno1-coder/VIctory-NVIDIA #3881
+/// (Biskwit/VIctory-reloaded 4d3eae2). Without [`split_send`] both are the
+/// same: takes and records are made one after the other by one thread under
+/// the submission lock, and nothing else makes hashes.
+fn befores_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_BEFORES").is_none_or(|v| v != "0"))
+}
+
+/// A published submission ([`split_send`]), for [`sender`].
+struct Handoff {
+    /// Its number among the submissions started, and its fence value.
+    number: u64,
+    fence: u64,
+    lists: Vec<Option<ID3D12CommandList>>,
+    /// Where each run's lists begin in `lists`, and the runs at which
+    /// another part begins.
+    firsts: Vec<usize>,
+    parts: Vec<usize>,
+    take: Option<CardTake>,
+    flown: bool,
+    heaps: crate::descriptor::SyncedHeaps,
+    /// With `VICTORY_PRELUDE_AWAY`: the preludes being recorded on their
+    /// thread and their places in `lists` (`None` there until placed).
+    preludes: Vec<(usize, Recording)>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
+// thread that publishes it and then by the sender alone.
+unsafe impl Send for Handoff {}
+
+/// With [`split_send`]: the submissions published and not taken by [`sender`]
+/// yet, oldest first; how many were published, and how many sent.
+static SENDS: Mutex<(std::collections::VecDeque<Box<Handoff>>, u64, u64)> =
+    Mutex::new((std::collections::VecDeque::new(), 0, 0));
+static SENDS_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Since the last frame-rate line, of [`sender`]: submissions sent,
+/// microseconds it worked, of them waiting for landings; microseconds other
+/// submissions waited for it ([`wait_sent`]).
+static SEND_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A submission is published ([`split_send`]): the sender sends it.
+fn publish(handoff: Box<Handoff>) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if let Err(e) = std::thread::Builder::new()
+            .name("victory-send".into())
+            .spawn(sender)
+        {
+            fail(format_args!(
+                "no thread to send prepared submissions (VICTORY_SUBMIT_SPLIT): {e}"
+            ));
+        }
+        tracing::info!(
+            "submissions are sent by a thread of their own, the next one prepared meanwhile (VICTORY_SUBMIT_SPLIT)"
+        );
+    });
+    EVER_PUBLISHED.store(true, Ordering::Relaxed);
+    let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    sends.0.push_back(handoff);
+    sends.1 += 1;
+    drop(sends);
+    SENDS_MOVED.notify_all();
+}
+
+/// Whether anything was ever published ([`publish`]); until then
+/// [`wait_sent`] has nothing to wait for and does not take [`SENDS`], so a run
+/// without `VICTORY_SUBMIT_SPLIT` never touches it.
+static EVER_PUBLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Waits until [`sender`] has sent every submission published so far.
+fn wait_sent() {
+    // (Set by the thread that publishes, under the submission lock, which
+    // every caller of this holds: never missed by one that must wait.)
+    if !EVER_PUBLISHED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if sends.1 == sends.2 {
+        return;
+    }
+    let waiting = std::time::Instant::now();
+    let _waiting = crate::timeline::span("waiting for published submissions to be sent");
+    while sends.1 != sends.2 {
+        sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
+    }
+    SEND_STATS[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// The thread that sends published submissions ([`split_send`]), in order.
+fn sender() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // SAFETY: this thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    crate::cores::keep_on_fast_cores("victory-send");
+    // It does work the line of the title's submissions waits for.
+    crate::queue::no_drain_here();
+    let Some(host) = host() else {
+        return;
+    };
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        loop {
+            let handoff = {
+                let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(handoff) = sends.0.pop_front() {
+                        break handoff;
+                    }
+                    sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            host.send_published(*handoff);
+            SENDS.lock().unwrap_or_else(|e| e.into_inner()).2 += 1;
+            SENDS_MOVED.notify_all();
+        }
+    }));
+    if ended.is_err() {
+        // Nothing published would ever be sent, nor land.
+        fail(format_args!(
+            "the thread that sends prepared submissions panicked (VICTORY_SUBMIT_SPLIT)"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod split_send_tests {
+    use super::*;
+
+    /// Unset (the default), nothing is published and a submission that is
+    /// sent where it is prepared does not wait or take [`SENDS`].
+    #[test]
+    fn should_send_where_prepared_when_the_split_is_not_asked_for() {
+        if std::env::var_os("VICTORY_SUBMIT_SPLIT").is_some() {
+            return;
+        }
+        assert!(!split_send());
+        assert!(!EVER_PUBLISHED.load(Ordering::Relaxed));
+        wait_sent();
+        let sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(sends.0.is_empty());
+        assert_eq!(sends.1, sends.2);
+    }
+
+    /// Without a host (no copy queue to fetch on) the split stays off even
+    /// if asked for: the relay's fetches would go to the drawing queue.
+    #[test]
+    fn should_stay_off_without_a_copy_queue() {
+        if host_made().is_some() {
+            return;
+        }
+        assert!(!split_send());
+    }
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -4689,6 +5199,23 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     blamed(why, us);
 }
 
+/// As [`relay_wait`], for [`sender`], which does not hold the submission
+/// lock: the wait alone. None of that thread's counts are touched, which are
+/// the lock holder's and may be moving on its thread at this moment
+/// ([`WORKING`], [`LATE_STATS`], `LATE_WAITED`, `SUBMISSION_US`). The
+/// sender's wait has its own count ([`SEND_STATS`]). (From foxhound
+/// 662ed959.)
+fn sender_wait(done: impl Fn(&Line) -> bool) {
+    let mut line = line();
+    if done(&line) {
+        return;
+    }
+    let _waiting = crate::timeline::span("waiting for landings: lists in the air");
+    while !done(&line) {
+        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// What the thread that lands flights fetches card copies' pieces with
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
@@ -4902,6 +5429,20 @@ impl RelayBack {
 fn late_line(frames: f64) {
     if !late() {
         return;
+    }
+    let sends: Vec<f64> = SEND_STATS
+        .iter()
+        .map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames)
+        .collect();
+    if sends[0] > 0.0 || EVER_PUBLISHED.load(Ordering::Relaxed) {
+        tracing::info!(
+            "the thread that sends prepared submissions, per frame (VICTORY_SUBMIT_SPLIT): {:.1} sent, it worked {:.1} ms, \
+             {:.1} of them waiting for landings; other submissions waited {:.1} ms for it",
+            sends[0],
+            sends[1] / 1000.0,
+            sends[2] / 1000.0,
+            sends[3] / 1000.0
+        );
     }
     let s: Vec<f64> = LATE_STATS
         .iter()
@@ -5684,6 +6225,24 @@ impl Host {
         picked: &crate::picked::Ranges,
         flown: bool,
     ) -> Option<CardPlan> {
+        // With the relay: the order of the queue is held from here until
+        // what is taken is on the queue, and the taking is numbered.
+        let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+        let take = self.card_take(declared, picked, order.as_deref_mut())?;
+        self.card_record(take, order, flown)
+    }
+
+    /// [`Host::card_before`]'s first half: what changed on the copies' CPU
+    /// sides is taken, numbered with `order` (the order of the queue, which
+    /// the caller holds), with its bytes as they are now ([`send`]); copies
+    /// declared for the first time get the buffers of their hashes. (Split
+    /// from `card_before` as in foxhound 662ed959, for [`split_send`].)
+    fn card_take(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        order: Option<&mut u64>,
+    ) -> Option<CardTake> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -5700,18 +6259,16 @@ impl Host {
             declared
         };
         // (Of a copy with a declared range here, that says it.)
-        let looked: Vec<&crate::picked::Range> = picked
+        let looked: Vec<crate::picked::Range> = picked
             .looked
             .iter()
             .filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0)))
+            .cloned()
             .collect();
-        // With the relay: the order of the queue is held from here until
-        // what is taken is on the queue, and the taking is numbered.
-        let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-        let sent_as = match order.as_mut() {
+        let sent_as = match order {
             Some(order) => {
-                **order += 1;
-                **order
+                *order += 1;
+                *order
             }
             None => 0,
         };
@@ -5724,7 +6281,7 @@ impl Host {
         // (`CARD_WORK` only for a moment where its lists and its results'
         // dwords are taken: the relay thread's gather and `card_done` wait
         // for it. The submission lock keeps the plans in order.)
-        let shared = CARD_SHARED.get()?;
+        CARD_SHARED.get()?;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -5746,8 +6303,6 @@ impl Host {
                 }
             }
         }
-        let mut used: Vec<(bool, Prelude)> = Vec::new();
-        let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() {
@@ -5756,6 +6311,78 @@ impl Host {
             None
         };
         taking.end();
+        // From trustno1-coder/VIctory-NVIDIA #3881 (Biskwit/VIctory-reloaded
+        // 4d3eae2): each copy's hashes as they are now, looked at once, for
+        // the whole of `card_record`. With `VICTORY_SUBMIT_SPLIT` a later
+        // submission's take may make a copy's hashes while this one is
+        // recorded on the sending thread; the sends' transitions, the hash
+        // passes and the compare must go by one answer, or a pass runs over
+        // a copy left in COPY_DEST or UNORDERED_ACCESS with no barrier to a
+        // read state, or a compare reads hashes not filled yet. A copy whose
+        // hashes come later is hashed whole by the take that made them,
+        // behind this on the queue. (Looked at here, at the take, not when
+        // recording as upstream: then also hashes made after this take and
+        // before this record are left out, which only that later take
+        // fills.)
+        let befores = befores_once().then(|| {
+            let mut befores: std::collections::HashMap<usize, Option<ID3D12Resource>> =
+                std::collections::HashMap::new();
+            for shadow in dirty
+                .iter()
+                .map(|d| &d.0)
+                .chain(declared.iter().map(|d| &d.0))
+                .chain(looked.iter().map(|l| &l.0))
+            {
+                befores
+                    .entry(Arc::as_ptr(shadow) as usize)
+                    .or_insert_with(|| shadow.card_sides().and_then(|(_, before, _)| before));
+            }
+            befores
+        });
+        Some(CardTake {
+            declared,
+            looked,
+            sent_as,
+            dirty,
+            whole,
+            own,
+            befores,
+        })
+    }
+
+    /// [`Host::card_before`]'s second half: the list that sends what was
+    /// taken goes to the queue (`order`, if held, is let go once it is
+    /// there), and the compare of the declared ranges is recorded.
+    fn card_record(
+        &self,
+        take: CardTake,
+        order: Option<std::sync::MutexGuard<'_, u64>>,
+        flown: bool,
+    ) -> Option<CardPlan> {
+        use std::sync::Arc;
+        let CardTake {
+            declared,
+            looked,
+            sent_as,
+            dirty,
+            whole,
+            own,
+            befores,
+        } = take;
+        // A copy's hashes as the take saw them ([`befores_once`]); without
+        // that, as they are now (looked at each time, as before).
+        let before_of = |shadow: &crate::shadow::Shadow| -> Option<ID3D12Resource> {
+            match &befores {
+                Some(befores) => befores
+                    .get(&(std::ptr::from_ref(shadow) as usize))
+                    .cloned()
+                    .flatten(),
+                None => shadow.card_sides().and_then(|(_, before, _)| before),
+            }
+        };
+        let shared = CARD_SHARED.get()?;
+        let mut used: Vec<(bool, Prelude)> = Vec::new();
+        let mut looks = None;
         if !dirty.is_empty() {
             let sync = CARD_WORK
                 .lock()
@@ -5785,14 +6412,19 @@ impl Host {
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
                     if let Some(own) = &own {
-                        own.record(self, list, &dirty, |shadow| {
-                            looks.as_ref().is_some_and(|l| l.hold(shadow))
-                        });
+                        own.record(
+                            self,
+                            list,
+                            &dirty,
+                            |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
+                            |shadow| before_of(shadow).is_some(),
+                        );
                     }
                     for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
+                        let Some((staging, _, _)) = shadow.card_sides() else {
                             continue;
                         };
+                        let before = before_of(shadow);
                         if own.is_none() {
                             for &(a, b) in ranges.iter() {
                                 list.CopyBufferRegion(
@@ -5832,8 +6464,7 @@ impl Host {
                         shared.differs.0.GetGPUVirtualAddress(),
                     );
                     for (shadow, ranges) in &dirty {
-                        let (Some((_, Some(before), _)), size) =
-                            (shadow.card_sides(), shadow.card_hash_size())
+                        let (Some(before), size) = (before_of(shadow), shadow.card_hash_size())
                         else {
                             continue;
                         };
@@ -5918,9 +6549,7 @@ impl Host {
                     _ => spans.push((from, to)),
                 }
             }
-            let twin = shadow
-                .card_sides()
-                .is_some_and(|(_, before, _)| before.is_some());
+            let twin = before_of(shadow).is_some();
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
@@ -5928,10 +6557,8 @@ impl Host {
                 prepared.push((shadow.clone(), (from, to), span, twin, false));
             }
         }
-        for (shadow, from, len) in looked {
-            let twin = shadow
-                .card_sides()
-                .is_some_and(|(_, before, _)| before.is_some());
+        for (shadow, from, len) in &looked {
+            let twin = before_of(shadow).is_some();
             if let Some(span) = shadow.card_span(*from, from + len)
                 && twin
             {
@@ -5999,8 +6626,8 @@ impl Host {
                         shared.differs.0.GetGPUVirtualAddress(),
                     );
                     for r in plan.ranges.iter().filter(|r| r.compared) {
-                        let (Some((_, Some(before), _)), size) =
-                            (r.shadow.card_sides(), r.shadow.card_hash_size())
+                        let (Some(before), size) =
+                            (before_of(&r.shadow), r.shadow.card_hash_size())
                         else {
                             continue;
                         };
@@ -6079,36 +6706,56 @@ impl Host {
         }
     }
 
+    /// With [`relay_copy`]: the card's copy queue and the list that goes to
+    /// it, for the fetches of [`Host::relay_card_back`]; `None` if they could
+    /// not be made (said once), and the fetches go to the drawing queue.
+    /// Made once, by whoever asks first: the thread that lands flights at
+    /// its first fetch, as before, or [`split_send`] before anything is
+    /// published, which must know that the fetches will not be on the
+    /// drawing queue. Only the thread that lands flights uses the list.
+    /// (From foxhound 662ed959.)
+    fn relay_copying(&self) -> Option<&(Prelude, ID3D12CommandQueue)> {
+        self.relay_copying
+            .get_or_init(|| {
+                // SAFETY: plain object creation.
+                let made = unsafe {
+                    (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
+                        let allocator: ID3D12CommandAllocator = self
+                            .device
+                            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                        let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                            0,
+                            D3D12_COMMAND_LIST_TYPE_COPY,
+                            &allocator,
+                            None,
+                        )?;
+                        list.Close()?;
+                        let queue: ID3D12CommandQueue =
+                            self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                                ..Default::default()
+                            })?;
+                        Ok(((allocator, list), queue))
+                    })()
+                };
+                made.inspect_err(|e| {
+                    tracing::warn!(error = %e, "no copy queue: what shaders wrote to the card's memory is fetched on the drawing queue");
+                })
+                .ok()
+            })
+            .as_ref()
+    }
+
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
-        // SAFETY: plain object creation.
-        let copying = relay_copy().then(|| unsafe {
-            (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
-                let allocator: ID3D12CommandAllocator = self
-                    .device
-                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                    0,
-                    D3D12_COMMAND_LIST_TYPE_COPY,
-                    &allocator,
-                    None,
-                )?;
-                list.Close()?;
-                let queue: ID3D12CommandQueue =
-                    self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                        Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
-                        ..Default::default()
-                    })?;
-                Ok(((allocator, list), queue))
-            })()
-        });
+        let copying = if relay_copy() {
+            self.relay_copying()
+        } else {
+            None
+        };
         let (list, queue) = match copying {
-            Some(Ok((list, queue))) => (list, Some(queue)),
-            Some(Err(e)) => {
-                tracing::warn!(error = %e, "no copy queue: what shaders wrote to the card's memory is fetched on the drawing queue");
-                (self.make_prelude()?, None)
-            }
+            Some((list, queue)) => (list.clone(), Some(queue.clone())),
             None => (self.make_prelude()?, None),
         };
         // SAFETY: plain objects of our own.
@@ -6800,7 +7447,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        let _ = self.submit(runs, &[], false, false);
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -6808,7 +7455,7 @@ impl Host {
     /// when invoked from `VICTORY_THIN=1` worker threads. Settles in-flight
     /// GPU work and waits for the upload list's fence before returning.
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
-        let _ = self.submit(&[list], &[], false);
+        let _ = self.submit(&[list], &[], false, false);
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -6857,9 +7504,12 @@ impl Host {
     }
 
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+        // Published ([`split_send`]): the thread that sends submissions
+        // sends this one, after the flight is in the line.
+        let apart = split_send();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true)
+            self.submit(&runs, parts, true, apart)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -6914,6 +7564,10 @@ impl Host {
             }
             (*flying >= late_most(), helper_lands, poked)
         };
+        // Published: in the air from here on; the sender sends it.
+        if let Some(handoff) = sent.handoff {
+            publish(handoff);
+        }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         if poked {
@@ -6949,7 +7603,7 @@ impl Host {
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
         OWN_LIST.set(own_needs_no_records());
-        let submitted = self.submit(&[list], &[], true);
+        let submitted = self.submit(&[list], &[], true, false);
         OWN_LIST.set(false);
         let Some((submitted, sent)) = submitted else {
             return 0;
@@ -6994,6 +7648,120 @@ impl Host {
         RELAY_MOVED.notify_one();
         drop(submitted);
         number
+    }
+
+    /// [`sender`]: the rest of [`Host::submit`] for a published submission
+    /// ([`split_send`]), without the submission lock. (From foxhound
+    /// 662ed959, fitted to this tree's sending.)
+    fn send_published(&self, mut h: Handoff) {
+        let began = std::time::Instant::now();
+        let split = Split::begin_sending();
+        let mut stage = crate::timeline::span("sending: copies in the card's memory");
+        // The compare's results start from the beginning only when no plan
+        // is out: until every flight ahead of this one has landed (those
+        // published behind it have no plan yet, and only this thread sends
+        // them). Ahead of it is every flight with a lower fence value, and
+        // each has been sent by now, so the wait ends: the values are given
+        // under the submission lock in the order of publishing, this thread
+        // sends the published ones in that order, and one sent under the
+        // lock (the present's copy, a submission from before the split was
+        // switched on) was on the queue before the lock was let go, which is
+        // before this one was published.
+        if h.flown && self.card_results_low() {
+            let waiting = std::time::Instant::now();
+            sender_wait(|line| {
+                !line.settling
+                    && !line
+                        .line
+                        .iter()
+                        .any(|l| matches!(l, Late::Run(f) if f.fence < h.fence))
+            });
+            SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        let card = h
+            .take
+            .take()
+            .and_then(|take| self.card_record(take, None, h.flown));
+        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+            h.lists.push(Some(check));
+        }
+        // The plan goes with its flight before the card can reach it.
+        if let Some(card) = card {
+            let mut line = line();
+            match line.line.iter_mut().find_map(|l| match l {
+                Late::Run(f) if f.number == h.number => Some(f),
+                _ => None,
+            }) {
+                Some(flight) => flight.card = Some(card),
+                None => fail(format_args!(
+                    "a published submission is not in the line (VICTORY_SUBMIT_SPLIT)"
+                )),
+            }
+        }
+        split.part(4);
+        stage.next("sending: waiting for the heaps' records");
+        let heaps_began = std::time::Instant::now();
+        drop(h.heaps);
+        if crate::heap_marks::on() {
+            crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
+        }
+        // The slots that waited for a texture's host copy, before the
+        // lists that may read them run.
+        crate::descriptor::make_waiting();
+        // (`VICTORY_PRELUDE_AWAY`: the preludes recorded meanwhile, in their
+        // places, as a submission sent where it is prepared does.)
+        place_preludes(&mut h.lists, std::mem::take(&mut h.preludes));
+        split.part(15);
+        stage.next("sending: the lists");
+        // When it runs on the card, for the timeline.
+        #[cfg(feature = "diagnostics")]
+        let stamp = stamps::take();
+        #[cfg(feature = "diagnostics")]
+        if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
+            h.lists.insert(0, Some(ahead));
+            h.lists.push(Some(behind));
+            h.firsts.iter_mut().for_each(|first| *first += 1);
+        }
+        #[cfg(feature = "diagnostics")]
+        let sending = crate::timeline::ticks();
+        #[cfg(feature = "diagnostics")]
+        if let Some([front, behind]) = self.span_lists() {
+            h.lists.insert(0, Some(front));
+            h.lists.push(Some(behind));
+            h.firsts.iter_mut().for_each(|first| *first += 1);
+        }
+        let cuts: Vec<usize> = h
+            .parts
+            .iter()
+            .filter_map(|&n| h.firsts.get(n).copied())
+            .collect();
+        // SAFETY: closed lists; the fence is ours, and its value was given
+        // under the submission lock, in the order of this thread's sends.
+        let signalled = unsafe {
+            let mut from = 0;
+            for to in cuts.into_iter().chain([h.lists.len()]) {
+                self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                from = to;
+            }
+            self.queue.Signal(&self.fence, h.fence)
+        };
+        awake::sent(&self.device);
+        #[cfg(feature = "diagnostics")]
+        crate::timeline::sent(
+            sending,
+            h.fence,
+            stamp,
+            two_queues::title_kind() == Some(two_queues::COMPUTE),
+        );
+        self.card_sent();
+        if let Err(e) = signalled {
+            fail(format_args!(
+                "a submission sent ahead could not be followed by a signal ({e})"
+            ));
+        }
+        split.part(5);
+        SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
+        SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -7208,11 +7976,16 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
+    ///
+    /// `publish` ([`split_send`], with `late`): the submission is prepared and
+    /// published, and the thread that sends submissions sends it
+    /// (`Sent::handoff`); else it is sent here, after every one published.
     fn submit<'a>(
         &'a self,
         runs: &[&HostList],
         parts: &[usize],
         late: bool,
+        publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -7221,6 +7994,12 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // What goes to the queue from here goes behind what was published
+        // (with `VICTORY_SUBMIT_SPLIT` unset nothing ever is, and this
+        // returns at once).
+        if !publish {
+            wait_sent();
+        }
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
         for run in runs {
@@ -7378,6 +8157,12 @@ impl Host {
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
+            // From readmet3xt-lab/foxhound dd8c48ab (VICTORY_GUARD_BATCH):
+            // the view memory its lists refresh, guarded in one go; the
+            // refreshes then find it published.
+            if crate::watch::guard_batch() {
+                crate::watch::guard_ahead(&guarded_refreshes(runs));
+            }
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -7417,6 +8202,16 @@ impl Host {
             });
         }
         stage.next("submit: the lists' steps");
+        // From readmet3xt-lab/foxhound PR #89: preludes recorded on their
+        // own thread (`VICTORY_PRELUDE_AWAY=1`), placed before the lists are
+        // sent; not if a list comes twice (its one prelude would be recorded
+        // twice at once).
+        let away = prelude_away()
+            && runs
+                .iter()
+                .enumerate()
+                .all(|(i, a)| runs[..i].iter().all(|b| !std::ptr::eq(*a, *b)));
+        let mut preludes: Vec<(usize, Recording)> = Vec::new();
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| {
                 own.as_ref().is_some_and(|own| own.takes(list, i))
@@ -7424,7 +8219,12 @@ impl Host {
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            if away {
+                if let Some(work) = list.prelude_work(uploads) {
+                    preludes.push((lists.len(), record_away(work)));
+                    lists.push(None);
+                }
+            } else if let Some(prelude) = list.prelude(uploads) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -7472,7 +8272,8 @@ impl Host {
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
         let flown = late && relay();
-        if flown && self.card_results_low() {
+        // (Published: the thread that sends it waits, for the flights it sent.)
+        if flown && !publish && self.card_results_low() {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
@@ -7488,13 +8289,21 @@ impl Host {
         } else {
             declared_writes(runs)
         };
-        let card = self.card_before(&declared, &picked, flown);
+        // Published: what goes up is taken here, before the next
+        // submission's steps and refreshes write the CPU sides ([`send`]);
+        // the list that sends it is recorded by the thread that sends.
+        let (card, take) = if publish {
+            let mut order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            (None, self.card_take(&declared, &picked, Some(&mut *order)))
+        } else {
+            (self.card_before(&declared, &picked, flown), None)
+        };
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(
                 probe,
                 this_submission,
-                card.is_some(),
+                card.is_some() || take.is_some(),
                 own.is_some(),
                 runs.len(),
                 finished,
@@ -7509,6 +8318,56 @@ impl Host {
             lists.push(Some(check));
         }
         split.part(4);
+        if publish {
+            // Its fence value now, under the lock: what is sent later, by
+            // any thread, signals a higher one.
+            *submitted += 1;
+            let back = crate::picked::with(declared, &picked.written);
+            let mut texture_back_ranges = Vec::new();
+            for list in runs {
+                texture_back_ranges.extend(
+                    list.deferred()
+                        .texture_backs
+                        .iter()
+                        .map(crate::texback::Back::range),
+                );
+            }
+            let writes = runs
+                .iter()
+                .flat_map(|l| l.deferred().writes.clone())
+                .collect();
+            SUBMISSION_US[0].fetch_add(
+                started.elapsed().saturating_sub(settled).as_micros() as u64,
+                Ordering::Relaxed,
+            );
+            submitting(0, 0);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::submission_ends(lock);
+            let handoff = Handoff {
+                number: this_submission,
+                fence: *submitted,
+                lists,
+                firsts,
+                parts,
+                take,
+                flown,
+                heaps: heaps_synced,
+                // (Placed by the sender, after the heaps' records, as below.)
+                preludes,
+            };
+            let sent = Sent {
+                number: this_submission,
+                card: None,
+                back,
+                own,
+                texture_back_ranges,
+                writes,
+                handoff: Some(Box::new(handoff)),
+            };
+            batch.give_back();
+            working(was_working);
+            return Some((submitted, sent));
+        }
         stage.next("submit: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
@@ -7518,6 +8377,8 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // (`VICTORY_PRELUDE_AWAY`: the preludes recorded meanwhile.)
+        place_preludes(&mut lists, preludes);
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -7597,6 +8458,7 @@ impl Host {
                 own,
                 texture_back_ranges,
                 writes,
+                handoff: None,
             };
             batch.give_back();
             working(was_working);
@@ -8740,8 +9602,19 @@ impl HostList {
     /// 5d6bd84).
     fn prelude(
         &self,
-        uploads: &[(crate::texture::PreludeUpload, bool)],
+        uploads: Vec<(crate::texture::PreludeUpload, bool)>,
     ) -> Option<ID3D12CommandList> {
+        self.prelude_work(uploads)
+            .and_then(PreludeWork::record_here)
+    }
+
+    /// [`HostList::prelude`] without the recording: what goes in the list,
+    /// and the list ([`PreludeWork::record`]). The textures' states move
+    /// here, in submission order (from readmet3xt-lab/foxhound PR #89).
+    fn prelude_work(
+        &self,
+        uploads: Vec<(crate::texture::PreludeUpload, bool)>,
+    ) -> Option<PreludeWork> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -8800,7 +9673,7 @@ impl HostList {
         // destination state, and from there to the state the list starts
         // with (back to its real state if the list does not use it).
         let mut aliasing = Vec::new();
-        for (upload, first_upload) in uploads {
+        for (upload, first_upload) in &uploads {
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the
@@ -8840,12 +9713,18 @@ impl HostList {
             }
             copying.insert(key, COPY_DEST);
         }
+        // (The textures these barriers name, held until they are recorded:
+        // the barriers borrow.)
+        let mut keep = Vec::new();
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            (real != *first).then(|| {
+                keep.push(copy.clone());
+                transition(&copy.texture, host_state(real), host_state(*first))
+            })
         }));
+        drop(states);
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
@@ -8865,34 +9744,17 @@ impl HostList {
         // before the prelude records again; memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
         let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
-        let (allocator, list) = (&*allocator, &*list);
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live. A fresh allocator is new and empty.
-        let recorded = unsafe {
-            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
-                list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                for (upload, _) in uploads {
-                    upload.record(list);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                list.Close()
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
-        list.cast().ok()
+        Some(PreludeWork {
+            allocator: allocator.clone(),
+            list: list.clone(),
+            fresh,
+            aliasing,
+            to_copy,
+            syncs,
+            uploads,
+            barriers,
+            _keep: keep,
+        })
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -9024,6 +9886,19 @@ impl HostList {
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The ranges `(start, end)` this list's steps refresh of copies of
+    /// view memory, which they guard ([`crate::shadow::Shadow::guarded_copy`]),
+    /// added to `out` (from readmet3xt-lab/foxhound dd8c48ab).
+    fn guarded_refreshes_into(&self, out: &mut Vec<(usize, usize)>) {
+        for step in &self.deferred().copies {
+            if let Step::Refresh(shadow, at, len) = step
+                && shadow.guarded_copy()
+            {
+                out.push((*at, *at + *len));
+            }
+        }
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
@@ -9915,12 +10790,38 @@ fn heap_sync_first() -> bool {
 static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Counts into [`SPLIT`].
-struct Split(std::cell::Cell<std::time::Instant>);
+/// The ranges `(start, end)` the steps of `runs` refresh of copies of view
+/// memory, which they guard: what [`crate::watch::guard_ahead`] guards in
+/// one go (from readmet3xt-lab/foxhound dd8c48ab).
+fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for list in runs {
+        list.guarded_refreshes_into(&mut out);
+    }
+    out
+}
+
+/// [`SPLIT`]'s parts of a published submission done by the thread that sends
+/// it ([`Host::send_published`]), apart from the submitting thread's: what
+/// goes up to copies in the card's memory recorded (4), the wait for the
+/// heaps' records with the slots after it (15), the lists sent (5).
+static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+/// Counts into [`SPLIT`], or [`SEND_SPLIT`].
+struct Split(
+    std::cell::Cell<std::time::Instant>,
+    &'static [std::sync::atomic::AtomicU64; 16],
+);
 
 impl Split {
     fn begin() -> Split {
-        Split(std::cell::Cell::new(std::time::Instant::now()))
+        Split(std::cell::Cell::new(std::time::Instant::now()), &SPLIT)
+    }
+
+    /// On the thread that sends published submissions.
+    fn begin_sending() -> Split {
+        Split(std::cell::Cell::new(std::time::Instant::now()), &SEND_SPLIT)
     }
 
     /// Nanoseconds since the last part.
@@ -9931,7 +10832,7 @@ impl Split {
     /// What came since the last part was part `i`.
     fn part(&self, i: usize) {
         let now = std::time::Instant::now();
-        SPLIT[i].fetch_add(
+        self.1[i].fetch_add(
             (now - self.0.replace(now)).as_nanos() as u64,
             Ordering::Relaxed,
         );
@@ -9986,6 +10887,18 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    let sent: [f64; 16] =
+        std::array::from_fn(|i| SEND_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    if sent.iter().any(|&ms| ms > 0.0) {
+        tracing::info!(
+            "the sending thread's part of the preparing per frame (VICTORY_SUBMIT_SPLIT): {:.1} ms recording what goes up to copies in \
+             the card's memory, {:.1} ms until the heaps' records were made (and the slots after them), {:.1} ms putting the lists on \
+             the queue",
+            sent[4],
+            sent[15],
+            sent[5],
+        );
+    }
     let [first, again] =
         [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
@@ -11680,6 +12593,7 @@ impl Meter {
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
+        crate::sweeping::line();
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
@@ -12030,6 +12944,15 @@ impl Meter {
                         skipped[5],
                         crate::descriptor::host::TABLED_WRITES[2].load(Ordering::Relaxed),
                         crate::descriptor::host::HOST_TEXTURES_LEFT_OUT.load(Ordering::Relaxed),
+                    );
+                }
+                let [posted, posted_held, posted_made] = crate::descriptor::QUEUE_POSTED
+                    .each_ref()
+                    .map(|n| n.swap(0, Ordering::Relaxed));
+                if posted + posted_made > 0 {
+                    tracing::info!(
+                        "texture queue changes noted without waiting for its lock in the last 5 seconds (VICTORY_QUEUE_POST=1): \
+                         {posted}, {posted_held} of them left for the lock's holder, {posted_made} made"
                     );
                 }
             }

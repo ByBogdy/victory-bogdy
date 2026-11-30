@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.14 AMD — 2026-11-30
+
+Submissions sent by a thread of their own, lighter guarding, posted texture-queue notes, a BCPack decoder about twice as fast, texture flip and terrain fixes. Short sessions on the test PC: about 2 real FPS more than beta.13 at medium load (19.5 at 3,000–4,000 draws), submitting thread 31.9 ms (36.9), 0 errors; rt-lite also better. Long sessions and 30 real FPS not verified. See [audit 018](reports/AUDIT_018_BETA14_SOURCE.md).
+
 ## Beta.13 AMD — 2026-11-30
 
 Real and generated FPS on the FPS line with frame generation, the beta.12 audit's bug fixes, a guard against AMD driver compiler crashes, two exact CPU cuts, ray tracing memory giving way to textures and BVH page reclaim, and many opt-in comparison sets; launcher 0.1.3. Short sessions: about 1 FPS more than beta.12 at medium load, 0 errors; long sessions and 30 real FPS not verified. See [audit 017](reports/AUDIT_017_BETA13_SOURCE.md).

@@ -3565,6 +3565,7 @@ impl State {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
+                let cap = texspk_backlog_cap(cap, on_time, texspk_backlog());
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
@@ -3679,7 +3680,12 @@ impl State {
             let mut partly = None;
             let mut there = None;
             // The view the slot holds now, read once for the looks below.
-            let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
+            // (With its record's key: a flip of this upload belongs to that
+            // record, `VICTORY_PIN_FLIPS`, VIctory-NVIDIA #3840.)
+            let (held, held_key) = rest(1, || {
+                heap.handle(index)
+                    .map_or((None, 0), crate::descriptor::host::view_and_key)
+            });
             if let Some(View::Placed(false, resource, desc)) = &held {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
@@ -3979,7 +3985,9 @@ impl State {
                         && !crate::texture::ahead::there(resource)
                     {
                         if let Some(handle) = heap.handle(index) {
-                            shown(1, || host.texture_slot_show_after(list, index, handle));
+                            shown(1, || {
+                                host.texture_slot_show_after(list, index, handle, held_key)
+                            });
                         }
                     } else {
                         at_once(false);
@@ -4024,7 +4032,7 @@ impl State {
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
                     if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_ahead(job, index, handle);
+                        host.texture_slot_show_ahead(job, index, handle, held_key);
                     }
                     if let Taken::New(job) = ahead {
                         crate::texture::ahead::send(job);
@@ -4065,10 +4073,12 @@ impl State {
                 sync.publish.push((index, handle, key));
             }
             if shows_other && let Some(handle) = heap.handle(index) {
-                shown(2, || host.texture_slot_flip(list, index, handle));
+                shown(2, || host.texture_slot_flip(list, index, handle, held_key));
             }
             if late && let Some(handle) = heap.handle(index) {
-                shown(1, || host.texture_slot_show_after(list, index, handle));
+                shown(1, || {
+                    host.texture_slot_show_after(list, index, handle, held_key)
+                });
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -6895,6 +6905,32 @@ fn texspk_pass_ms() -> Option<u64> {
     })
 }
 
+// From VIctory-NVIDIA PR #3478 (paales): a backlog of the texture pass gets
+// three times the frame's cap, also on a full card or under RAM pressure
+// (RTX 5070 Ti, intro cutscene: 229k-381k -> 132k-152k slot-seconds due;
+// 10th-percentile fps lower in the frames of the cut). Our tree had no
+// backlog factor at all.
+/// `VICTORY_TEXSPK_BACKLOG=1` (opt-in: more time on the submitting thread
+/// in the frames of a backlog, textures in time sooner; unmeasured here).
+fn texspk_backlog() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXSPK_BACKLOG").is_some_and(|v| v == "1"))
+}
+
+/// Slots due at once from which a frame's pass gets [`texspk_backlog_cap`].
+const TEXSPK_BACKLOG_SLOTS: usize = 1024;
+
+/// The frame's cap of the pass, `cap_ms`, with `due` slots due: three times
+/// it for a backlog when `on`, memory limits untouched (bytes per frame and
+/// the room check stay as they are).
+fn texspk_backlog_cap(cap_ms: u64, due: usize, on: bool) -> u64 {
+    if on && due >= TEXSPK_BACKLOG_SLOTS {
+        (cap_ms * 3).min(1000)
+    } else {
+        cap_ms
+    }
+}
+
 /// A run's time within the frame's cap of `cap_ms` milliseconds when the
 /// frame's runs took `spent_ns` nanoseconds already: no more than `span`.
 fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
@@ -6918,6 +6954,17 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    /// (`VICTORY_TEXSPK_BACKLOG`, NVIDIA #3478) A backlog gets three times
+    /// the cap, only with the switch.
+    #[test]
+    fn a_backlog_gets_three_times_the_texspk_cap() {
+        use super::texspk_backlog_cap;
+        assert_eq!(texspk_backlog_cap(8, 1023, true), 8);
+        assert_eq!(texspk_backlog_cap(8, 1024, true), 24);
+        assert_eq!(texspk_backlog_cap(8, 4096, false), 8);
+        assert_eq!(texspk_backlog_cap(900, 4096, true), 1000);
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {
