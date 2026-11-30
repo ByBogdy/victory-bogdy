@@ -259,6 +259,117 @@ fn tables_path(c: &Config) -> Option<PathBuf> {
     default_tables().ok().filter(|p| p.is_file())
 }
 
+/// The size of a BCPack table file the runtime accepts (victory-formats `TABLES_SIZE`):
+/// 128 x 9 u16 model frequencies, the rank tables, 512 u16 BC7 control words and
+/// 255 dictionary entries per format.
+const TABLES_SIZE: u64 = (128 * 9 * 2 + 256 + 64 + 256 + 64 + 64 + 512 * 2 + 255 * (6 + 16 + 8 + 32 + 2 + 16 + 4 + 32 + 25 + 33 + 50 + 66)) as u64;
+
+/// Whether `bytes` look like the runtime's table file: the exact size, and every
+/// frequency model tiles 65536 with no empty bucket (the runtime's own first check).
+fn tables_bytes_valid(bytes: &[u8]) -> bool {
+    if bytes.len() as u64 != TABLES_SIZE {
+        return false;
+    }
+    (0..128).all(|m| {
+        let used = m / 16 + 2;
+        let mut at = 0u32;
+        for b in 0..used {
+            let at_byte = (m * 9 + b) * 2;
+            let f = u32::from(u16::from_le_bytes([bytes[at_byte], bytes[at_byte + 1]]));
+            if f == 0 {
+                return false;
+            }
+            at += f << b.saturating_sub(1);
+        }
+        at == 1 << 16
+    })
+}
+
+fn tables_file_valid(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == TABLES_SIZE)
+        && std::fs::read(path).is_ok_and(|b| tables_bytes_valid(&b))
+}
+
+/// Looks for the player's own table file where people usually leave it: the game
+/// folder, Downloads, Desktop and Documents (and their OneDrive copies), two
+/// folders deep. Only `.bin` files of the exact size are read; nothing is
+/// downloaded and nothing leaves the PC.
+fn find_own_tables(c: &Config) -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if !c.game_dir.is_empty() {
+        roots.push(PathBuf::from(&c.game_dir));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        for d in ["Downloads", "Desktop", "Documents", "OneDrive/Desktop", "OneDrive/Documents", "OneDrive/Escritorio", "OneDrive/Documentos", "Escritorio", "Documentos", "Descargas"] {
+            roots.push(home.join(d));
+        }
+    }
+    let mut budget = 20_000usize;
+    fn walk(dir: &Path, depth: u32, budget: &mut usize) -> Option<PathBuf> {
+        let entries = std::fs::read_dir(dir).ok()?;
+        let mut dirs = Vec::new();
+        for e in entries.flatten() {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            let path = e.path();
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() && !kind.is_symlink() {
+                dirs.push(path);
+            } else if kind.is_file()
+                && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("bin"))
+                && e.metadata().is_ok_and(|m| m.len() == TABLES_SIZE)
+                && tables_file_valid(&path)
+            {
+                return Some(path);
+            }
+        }
+        if depth == 0 {
+            return None;
+        }
+        dirs.into_iter().find_map(|d| walk(&d, depth - 1, budget))
+    }
+    roots.iter().filter(|r| r.is_dir()).find_map(|r| walk(r, 2, &mut budget))
+}
+
+#[derive(Serialize)]
+pub struct TablesFound {
+    /// "ok" (already in place), "copied" (found and put in place), "invalid" (the
+    /// chosen file is not a table file), "missing" (none found).
+    status: &'static str,
+    path: String,
+    state: State,
+}
+
+/// Puts the player's own tables in the launcher's place if they are anywhere usual.
+#[tauri::command]
+fn detect_tables() -> Result<TablesFound, String> {
+    let mut c = read_config();
+    if let Some(p) = tables_path(&c) {
+        if tables_file_valid(&p) {
+            return Ok(TablesFound { status: "ok", path: p.display().to_string(), state: get_state() });
+        }
+        if !c.tables_path.is_empty() {
+            return Ok(TablesFound { status: "invalid", path: p.display().to_string(), state: get_state() });
+        }
+    }
+    let Some(found) = find_own_tables(&c) else {
+        return Ok(TablesFound { status: "missing", path: String::new(), state: get_state() });
+    };
+    let target = default_tables()?;
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::copy(&found, &target).map_err(|e| e.to_string())?;
+    if !tables_file_valid(&target) {
+        return Err("the copied table file does not read back".into());
+    }
+    c.tables_path = target.display().to_string();
+    write_atomic(&config_file()?, serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?.as_bytes())?;
+    Ok(TablesFound { status: "copied", path: found.display().to_string(), state: get_state() })
+}
+
 /// The installed PowerShell 7, by absolute path from PATH (never the current folder).
 fn pwsh() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -274,7 +385,7 @@ fn get_state() -> State {
     State {
         launcher_version: LAUNCHER_VERSION,
         game_ok: game_ok(&config.game_dir),
-        tables_ok: tables_path(&config).is_some(),
+        tables_ok: tables_path(&config).is_some_and(|p| tables_file_valid(&p)),
         pwsh_ok: pwsh().is_some(),
         settings: read_settings(),
         installed: installed_tags(),
@@ -718,7 +829,8 @@ pub fn run() {
             open_folder,
             experiments,
             latest_news,
-            launcher_update
+            launcher_update,
+            detect_tables
         ])
         .run(tauri::generate_context!())
         .expect("error while running the launcher");
@@ -727,6 +839,52 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table file of the right shape: each used bucket shares 65536 evenly
+    /// enough to tile it (synthetic numbers, not the format's tables).
+    fn synthetic_tables() -> Vec<u8> {
+        let mut t = vec![0u8; TABLES_SIZE as usize];
+        for m in 0..128 {
+            let used = m / 16 + 2;
+            // Buckets b > 0 count 2^(b-1) symbols; give bucket 0 the rest.
+            let mut freqs = vec![0u32; used];
+            let mut rest = 1u32 << 16;
+            for b in (1..used).rev() {
+                freqs[b] = 1;
+                rest -= 1 << (b - 1);
+            }
+            freqs[0] = rest;
+            if freqs[0] > u32::from(u16::MAX) {
+                // Move weight into bucket 1 (one symbol) until bucket 0 fits a u16.
+                let over = freqs[0] - u32::from(u16::MAX);
+                freqs[0] -= over;
+                freqs[1] += over;
+            }
+            for (b, f) in freqs.iter().enumerate() {
+                let at = (m * 9 + b) * 2;
+                t[at..at + 2].copy_from_slice(&(*f as u16).to_le_bytes());
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn table_files_are_recognised_by_size_and_models() {
+        let good = synthetic_tables();
+        assert!(tables_bytes_valid(&good));
+        assert!(!tables_bytes_valid(&good[..good.len() - 1]));
+        let mut empty_bucket = good.clone();
+        empty_bucket[0] = 0;
+        empty_bucket[1] = 0;
+        assert!(!tables_bytes_valid(&empty_bucket));
+        assert!(!tables_bytes_valid(&vec![0u8; TABLES_SIZE as usize]));
+    }
+
+    #[test]
+    fn the_table_size_is_the_runtimes() {
+        assert_eq!(TABLES_SIZE, 77_982);
+    }
+
 
     #[test]
     fn tags_are_checked() {

@@ -17,7 +17,8 @@ const STRINGS = {
     'versions.title': 'Versiones', 'versions.all': 'Todas', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
     'versions.installed': 'Instaladas', 'versions.refresh': 'Actualizar', loading: 'Cargando…',
     'settings.title': 'Ajustes', 'settings.folders': 'Carpetas', 'settings.game': 'Carpeta del juego (con game_scarlett_master.exe)',
-    'settings.tables': 'Tablas de texturas BCPack (tuyas, no incluidas)', pick: 'Elegir…',
+    'settings.tables': 'Tablas de texturas BCPack (tuyas, no incluidas)', pick: 'Elegir…', findTables: 'Buscar',
+    'tables.copied': 'Tablas BCPack encontradas y colocadas: ', 'tables.ok': 'Tablas BCPack correctas.', 'tables.invalid': 'Ese archivo no es una tabla BCPack válida (tamaño o contenido). Elige tu archivo bcpack-tables.bin.', 'tables.missing': 'No se encontraron tus tablas BCPack. No vienen con el proyecto (no se pueden redistribuir): necesitas tu propio archivo bcpack-tables.bin. Déjalo en Descargas, el Escritorio, Documentos o la carpeta del juego y pulsa «Buscar», o elígelo con «Elegir…».',
     'open.game': 'Abrir juego', 'open.versions': 'Abrir versiones', 'open.logs': 'Abrir registros',
     'settings.picture': 'Imagen y texturas', 'settings.fsrq': 'Calidad AMD FSR', 'q.quality': 'Calidad', 'q.balanced': 'Equilibrado',
     'q.performance': 'Rendimiento', 'settings.fg': 'Generación de fotogramas (Series S + FSR)', off: 'Apagada',
@@ -46,7 +47,8 @@ const STRINGS = {
     'versions.title': 'Versions', 'versions.all': 'All', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
     'versions.installed': 'Installed', 'versions.refresh': 'Refresh', loading: 'Loading…',
     'settings.title': 'Settings', 'settings.folders': 'Folders', 'settings.game': 'Game folder (holding game_scarlett_master.exe)',
-    'settings.tables': 'BCPack texture tables (yours, not included)', pick: 'Choose…',
+    'settings.tables': 'BCPack texture tables (yours, not included)', pick: 'Choose…', findTables: 'Find',
+    'tables.copied': 'BCPack tables found and put in place: ', 'tables.ok': 'BCPack tables are fine.', 'tables.invalid': 'That file is not a valid BCPack table file (size or content). Choose your bcpack-tables.bin.', 'tables.missing': 'Your BCPack tables were not found. They do not come with the project (they cannot be redistributed): you need your own bcpack-tables.bin. Leave it in Downloads, Desktop, Documents or the game folder and press Find, or pick it with Choose….',
     'open.game': 'Open game', 'open.versions': 'Open versions', 'open.logs': 'Open logs',
     'settings.picture': 'Picture and textures', 'settings.fsrq': 'AMD FSR quality', 'q.quality': 'Quality', 'q.balanced': 'Balanced',
     'q.performance': 'Performance', 'settings.fg': 'Frame generation (Series S + FSR)', off: 'Off',
@@ -287,8 +289,9 @@ function wire() {
   };
   $('#pick-tables').onclick = async () => {
     const f = await T.dialog.open({ title: t('settings.tables'), filters: [{ name: 'BCPack', extensions: ['bin'] }] });
-    if (f) { await saveConfig({ tables_path: f }); toast(t('saved'), 'ok'); }
+    if (f) { await saveConfig({ tables_path: f }); await findTables(true); }
   };
+  $('#find-tables').onclick = () => findTables(true);
   $$('[data-folder]').forEach((b) => { b.onclick = () => invoke('open_folder', { which: b.dataset.folder }).catch((e) => toast(String(e), 'err')); });
   $('#btn-reset').onclick = async () => {
     try {
@@ -306,9 +309,22 @@ function wire() {
   };
 }
 
+// Puts the player's own BCPack tables in place if they are anywhere usual; `loud`: say so even when all is fine.
+async function findTables(loud) {
+  try {
+    const r = await invoke('detect_tables');
+    state = r.state; renderSettings(); renderChecks();
+    if (r.status === 'copied') toast(t('tables.copied') + r.path, 'ok');
+    else if (r.status === 'invalid') toast(t('tables.invalid'), 'err');
+    else if (r.status === 'missing') toast(t('tables.missing'), 'err');
+    else if (loud) toast(t('tables.ok'), 'ok');
+  } catch (e) { toast(String(e), 'err'); }
+}
+
 (async () => {
   wire();
   state = await invoke('get_state');
+  if (!state.tables_ok) await findTables(false);
   renderSettings(); applyLang();
   checkUpdate();
   loadExperiments();
