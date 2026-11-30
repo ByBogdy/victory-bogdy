@@ -166,17 +166,16 @@ pub fn structure_extent(start: u64, len: u64) {
     if !native() {
         return;
     }
-    // Title memory the directory covers, and a length worth believing.
-    if start < 1 << 32
-        || len == 0
-        || len > EXTENT_MOST
-        || start + len > u64::from(MEMORY_PAGES) * PAGE
-    {
+    // Title memory the directory covers, and a length worth believing. (An
+    // end past 2^64 is refused, not wrapped: a wrapped end panicked
+    // `BTreeMap::range` below, across the builder's FFI; beta13 audit F5.)
+    let Some(end) = start.checked_add(len).filter(|&end| {
+        start >= 1 << 32 && len != 0 && len <= EXTENT_MOST && end <= u64::from(MEMORY_PAGES) * PAGE
+    }) else {
         count(REFUSED, 1);
         return;
-    }
+    };
     count(NAMED, 1);
-    let end = start + len;
     {
         let mut extents = EXTENTS.write().unwrap_or_else(|e| e.into_inner());
         // (The same structure named again, frame after frame.)
@@ -406,6 +405,95 @@ pub(crate) fn keep_answered(at: usize, was: &[u8], merged: &[u8]) -> Option<Vec<
     kept
 }
 
+/// Whether the default relay landing (`crate::land::piece`) keeps the slots
+/// the CPU answered as well (`VICTORY_LAND_KEEP_ANSWERED=0`: only
+/// `shadow::put_changed` does, as before). Nothing without [`sizes_cpu`].
+///
+/// From the beta13 audit (F2, VIctory-AMD): [`keep_answered`] was called
+/// only from `shadow::put_changed`; the landing that is on by default merges
+/// the card's changed dwords straight into title memory, so the builder's
+/// late store (or another structure's size) went over the CPU's answer,
+/// which is the overlap [`sizes_cpu`] is there to stop.
+fn land_keeps_answered() -> bool {
+    sizes_cpu() && crate::toggled!("VICTORY_LAND_KEEP_ANSWERED")
+}
+
+/// For a landing of `now` over `held` (the CPU side's copy) at title address
+/// `title`, offsets `from..to`: the bytes of slots the CPU answered lately
+/// that the card changed are given to `held` too, so that the merge, which
+/// stores only bytes of `now` that differ from `held`, leaves title memory's
+/// answer as it is. The slots absorbed.
+///
+/// # Safety
+/// `now` and `held` are ours from `from` to `to`, as for `crate::land::piece`.
+pub(crate) unsafe fn absorb_answered(
+    title: usize,
+    now: *const u8,
+    held: *mut u8,
+    from: usize,
+    to: usize,
+) -> usize {
+    if from >= to || !land_keeps_answered() {
+        return 0;
+    }
+    let answered = ANSWERED.read().unwrap_or_else(|e| e.into_inner());
+    if answered.is_empty() {
+        return 0;
+    }
+    // SAFETY: the caller's.
+    let (now, held) = unsafe {
+        (
+            std::slice::from_raw_parts(now.add(from), to - from),
+            std::slice::from_raw_parts_mut(held.add(from), to - from),
+        )
+    };
+    absorb_in(
+        &answered,
+        crate::frame::current(),
+        (title as u64).saturating_add(from as u64),
+        now,
+        held,
+    )
+}
+
+/// [`absorb_answered`] on slices: `now` and `held` lie at title address `at`.
+fn absorb_in(
+    answered: &BTreeMap<u64, (u64, u64)>,
+    frame: u64,
+    at: u64,
+    now: &[u8],
+    held: &mut [u8],
+) -> usize {
+    let Some(to) = at.checked_add(now.len() as u64) else {
+        return 0;
+    };
+    let mut absorbed = 0;
+    for (&slot, &(then, size)) in answered.range(at.saturating_sub(7)..to) {
+        if then.saturating_add(ANSWERED_FRAMES) <= frame {
+            continue;
+        }
+        let (a, b) = (slot.max(at), slot.saturating_add(8).min(to));
+        if a >= b {
+            continue;
+        }
+        let (a, b) = ((a - at) as usize, (b - at) as usize);
+        if now[a..b] == held[a..b] {
+            continue;
+        }
+        if b - a == 8 {
+            let real = u64::from_le_bytes(now[a..b].try_into().unwrap_or_default());
+            SIZES[3].fetch_add(real, Relaxed);
+            if real > size {
+                SIZES[4].fetch_add(1, Relaxed);
+            }
+        }
+        SIZES[2].fetch_add(1, Relaxed);
+        held[a..b].copy_from_slice(&now[a..b]);
+        absorbed += 1;
+    }
+    absorbed
+}
+
 impl Memory {
     /// Under the mutex, at a dispatch ([`lengths`] with KNOWN or AHEAD): the
     /// extents named since go into the registry as sized structures (a view
@@ -549,5 +637,40 @@ mod tests {
         assert!(!sizes_cpu());
         size_answered(0x5_0000_0000, 64);
         assert_eq!(keep_answered(0x5_0000_0000, &[0; 8], &[1; 8]), None);
+        let (now, mut held) = ([1u8; 16], [0u8; 16]);
+        // SAFETY: both ours, 16 bytes.
+        let absorbed =
+            unsafe { absorb_answered(0x5_0000_0000, now.as_ptr(), held.as_mut_ptr(), 0, 16) };
+        assert_eq!(absorbed, 0);
+        assert_eq!(held, [0; 16]);
+    }
+
+    /// A slot answered lately that the card changed is absorbed into `held`
+    /// (the merge then stores nothing there); other bytes, slots answered
+    /// too long ago and slots the card left alone stay.
+    #[test]
+    fn the_landing_keeps_slots_answered_lately() {
+        let at = 0x5_0000_1000u64;
+        let mut answered = BTreeMap::new();
+        answered.insert(at + 8, (900, 4096)); // lately, inside
+        answered.insert(at + 24, (1, 64)); // too long ago
+        answered.insert(at - 4, (900, 64)); // straddles the start
+        answered.insert(at + 40, (900, 64)); // the card left it alone
+        let now: Vec<u8> = (0..48u8)
+            .map(|i| if (40..48).contains(&i) { 0 } else { i + 1 })
+            .collect();
+        let mut held = vec![0u8; 48];
+        let absorbed = absorb_in(&answered, 1000, at, &now, &mut held);
+        assert_eq!(absorbed, 2);
+        assert_eq!(&held[8..16], &now[8..16]);
+        assert_eq!(&held[0..4], &now[0..4]);
+        assert!(held[4..8].iter().all(|&b| b == 0));
+        assert!(held[16..40].iter().all(|&b| b == 0));
+        // Near the top of the address space nothing wraps.
+        let mut held = [0u8; 8];
+        assert_eq!(
+            absorb_in(&answered, 1000, u64::MAX - 3, &[1; 8], &mut held),
+            0
+        );
     }
 }

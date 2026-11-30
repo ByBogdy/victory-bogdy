@@ -295,6 +295,9 @@ struct Lower<'a> {
     /// they are globally coherent; a load in a loop that only waits would
     /// be made once otherwise.
     coherent: HashSet<(usize, u32)>,
+    /// Whether the program loads or stores past its wave's cache
+    /// ([`past_wave_cache`]; `VICTORY_BVH_COHERENT_GLC`).
+    past_cache: bool,
     /// In the instruction being lowered: the host copy its root view's bytes
     /// are in ([`Lower::root_memory`]).
     root_copy: Option<V>,
@@ -2190,6 +2193,7 @@ impl<'a> Lower<'a> {
             read_phis: HashSet::new(),
             stale: HashSet::new(),
             coherent: HashSet::new(),
+            past_cache: past_wave_cache(p),
             root_copy: None,
             page_there: None,
             fault_kind: super::FaultKind::Unknown,
@@ -3843,8 +3847,14 @@ impl<'a> Lower<'a> {
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) {
+        // refit climbs from children to parents): globally coherent. From
+        // trustno1-coder/VIctory-NVIDIA #3063 (`VICTORY_BVH_COHERENT_GLC=1`):
+        // only in the builder's programs that load or store past their
+        // wave's cache (3 of its 52), the others' views stay in the card's
+        // first-level cache.
+        let coherent = if crate::spill::is_spilled(self.x.native)
+            && (!super::builder_coherent_glc() || self.past_cache)
+        {
             0x4000
         } else {
             0
@@ -14445,6 +14455,13 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
+        // From trustno1-coder/VIctory-NVIDIA #3063: a program named with a
+        // limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`, set by the host
+        // around its translation) has it in place of its stage's.
+        let limit = match super::loop_limit() {
+            LOOP_LIMIT => super::translating_loop_limit().unwrap_or(limit),
+            _ => limit,
+        };
         let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)
@@ -14663,6 +14680,27 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
     })
 }
 
+/// Whether `p` loads or stores past its wave's cache: `glc` or `dlc` on a
+/// buffer or memory load or store (on an atomic, `glc` asks for the value
+/// from before instead). The console's compiler sets them where other groups
+/// of the dispatch write what the program reads, or read what it writes
+/// (`globallycoherent` in the source). From trustno1-coder/VIctory-NVIDIA
+/// #3063.
+fn past_wave_cache(p: &Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let n = i.name();
+        let access = ["buffer_", "tbuffer_", "global_", "flat_"].iter().any(|k| {
+            n.strip_prefix(k)
+                .is_some_and(|r| r.starts_with("load") || r.starts_with("store"))
+        });
+        let cache = match &i.fields {
+            Fields::Buffer { cache, .. } | Fields::Flat { cache, .. } => Some(cache),
+            _ => None,
+        };
+        access && cache.is_some_and(|c| c.glc || c.dlc)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
@@ -14672,6 +14710,30 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn a_load_or_store_past_the_wave_cache_is_found_and_an_atomic_return_is_not() {
+        use super::past_wave_cache;
+        // buffer_load_dword, buffer_store_dword or buffer_atomic_add v17,
+        // v20, s[8:11], 0 offen offset:48, with and without glc (bit 14 of
+        // the first word) or dlc (bit 15); VIctory-NVIDIA #3063's test.
+        let past = |w0: u32| {
+            let code: Vec<u8> = [w0, 0x8002_1114, S_ENDPGM]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            past_wave_cache(&ir::build(&code, false, 32).expect("ir::build"))
+        };
+        assert!(!past(0xE030_1030), "a plain load");
+        assert!(past(0xE030_5030), "a glc load");
+        assert!(past(0xE030_9030), "a dlc load");
+        assert!(!past(0xE070_1030), "a plain store");
+        assert!(past(0xE070_5030), "a glc store");
+        assert!(
+            !past(0xE0C8_5030),
+            "an atomic's glc asks for the value from before"
+        );
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {

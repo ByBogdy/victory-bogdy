@@ -147,10 +147,13 @@ fn add(stats: &[AtomicU64], i: usize, n: u64) {
 
 /// A range worth believing in title memory the directory covers.
 fn believed(start: u64, len: u64) -> bool {
+    // (Checked: an end past 2^64 is refused, not wrapped; beta13 audit F5.)
     start >= 1 << 32
         && len != 0
         && len <= EXTENT_MOST
-        && start + len <= u64::from(MEMORY_PAGES) * PAGE
+        && start
+            .checked_add(len)
+            .is_some_and(|end| end <= u64::from(MEMORY_PAGES) * PAGE)
 }
 
 /// A build is to read `len` bytes of title memory from `start`
@@ -558,5 +561,7 @@ mod tests {
         assert!(!believed(0x1000, 8));
         assert!(believed(0x5_0000_0000, 8));
         assert!(!believed(0x5_0000_0000, 0));
+        // An end past 2^64 is refused, not wrapped.
+        assert!(!believed(u64::MAX - 7, 16));
     }
 }

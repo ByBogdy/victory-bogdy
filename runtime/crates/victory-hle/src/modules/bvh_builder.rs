@@ -763,23 +763,34 @@ fn geometry_reads(desc: &[u8]) -> Vec<(u64, u64)> {
                 reads.push((index_buffer, index_count * index_size));
             }
             let vertex_size = vertex_bytes(vertex_format);
-            if vertices != 0 && vertex_count != 0 {
-                reads.push((
-                    vertices,
-                    (vertex_count - 1) * stride.max(vertex_size) + vertex_size,
-                ));
+            // (Checked: a title stride near 2^64 is no read, not a wrapped
+            // length; beta13 audit F5.)
+            if vertices != 0
+                && vertex_count != 0
+                && let Some(len) = spanned(vertex_count, stride.max(vertex_size), vertex_size)
+            {
+                reads.push((vertices, len));
             }
         }
         // Boxes: AABBCount, AABBs (start, stride); 24 bytes each.
         1 => {
             let (count, start, stride) = (u64_at(8), u64_at(16), u64_at(24));
-            if start != 0 && count != 0 {
-                reads.push((start, (count - 1) * stride.max(24) + 24));
+            if start != 0
+                && count != 0
+                && let Some(len) = spanned(count, stride.max(24), 24)
+            {
+                reads.push((start, len));
             }
         }
         _ => {}
     }
     reads
+}
+
+/// The bytes `count` (at least 1) elements of `size` bytes, `stride` apart,
+/// span; None past 2^64.
+fn spanned(count: u64, stride: u64, size: u64) -> Option<u64> {
+    count.checked_sub(1)?.checked_mul(stride)?.checked_add(size)
 }
 
 /// Bytes of a vertex of a format a build takes (DXGI): R32G32B32_FLOAT 12;
@@ -1074,6 +1085,11 @@ mod tests {
         put64(&mut b, 16, 0x5_0003_0000);
         put64(&mut b, 24, 32);
         assert_eq!(geometry_reads(&b), vec![(0x5_0003_0000, 3 * 32 + 24)]);
+        // A stride past what 2^64 holds is no read (it wrapped before).
+        put64(&mut b, 24, u64::MAX / 2);
+        assert!(geometry_reads(&b).is_empty());
+        put64(&mut d, 48, u64::MAX / 4);
+        assert!(geometry_reads(&d).is_empty());
         put64(&mut b, 8, 0);
         assert!(geometry_reads(&b).is_empty());
         assert!(geometry_reads(&b[..8]).is_empty());

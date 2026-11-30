@@ -8,6 +8,8 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     [ValidateSet('quality','balanced','performance','ultra-quality')][string]$FsrQuality='quality',
     [string]$FidelityFxDirectory,
     [switch]$FrameGenerationStartOff,
+    # Start without PC FSR (the title's own picture) when AMD's PC SDK is missing, instead of stopping (the AMD launcher passes it).
+    [switch]$FsrFallback,
     [ValidateRange(50,97)][Nullable[int]]$TextureRoomPercent,
     [ValidateRange(0,8192)][Nullable[int]]$TextureTargetReserveMB,
     [ValidateSet('profile','direct')][string]$RecordingMode='profile',
@@ -24,7 +26,9 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     [ValidateSet('none','ro-off','beta8-defaults','fewer-threads','listed-batch','beta10-extra','fault-ask-old','sky-log','force-linear','stale-off','stale-old','textures-extra','sky-sharp',
         'cutscene-24','cap-20','cap-30','latency-2','room-real','early-list-old','rdna4-cull-keep','plane-pin-old','head-map-old',
         'pool-pipelines4','pool-thin4','pool-under3','pool-land2','cpu-exact','watch-gaps','safe-diff-send','ccd-near','ccd-far','unguarded-old',
-        'fsr-spin','fg-blur-off','fg-hud-off','fsr1080-bias','rt','rt-lite','fidelity-extra')][string]$Experiment='none')
+        'fsr-spin','fg-blur-off','fg-hud-off','fsr1080-bias','rt','rt-lite','fidelity-extra',
+        'fg-debug-pacing','cpu-b13-off','cpu-b13','cpu-b13-settle','rebar','heap-set-partial',
+        'upload-pool','guards-off','rt-textures-old','rt-lite-b13','rt-b13','b13-tex-old','b13-defaults-off','b13-tex-new')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # Named comparison sets; nothing else from the caller's environment reaches the runtime.
@@ -75,6 +79,24 @@ function Get-ExperimentSwitches([string]$Name) {
         'rt' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_REHYDRATE_INPUTS = '1'; VICTORY_RT_INPUTS = '1'; VICTORY_BVH_AHEAD = '1'; VICTORY_SEAM_LOADS = '1'; VICTORY_D3D12_DRED = '0'; VICTORY_EARLY_DEPTH = '0' } }
         'rt-lite' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0' } }
         'fidelity-extra' { return [ordered]@{ VICTORY_COMPUTE_LOD = '1'; VICTORY_CUBE_ARRAYS = '1' } }
+        'fg-debug-pacing' { return [ordered]@{ VICTORY_FSR_FRAMEGEN_DEBUG = '1' } }
+        'cpu-b13-off' { return [ordered]@{ VICTORY_REFUSED_KEEP = '0'; VICTORY_PRESENT_ALONE = '0' } }
+        'cpu-b13' { return [ordered]@{ VICTORY_PLACED_THROUGH = '1'; VICTORY_SCOPED_WRITES = '1'; VICTORY_TITLE_SUBMIT_MERGE = '1'; VICTORY_WAIT_SPIN = '500' } }
+        'cpu-b13-settle' { return [ordered]@{ VICTORY_PLACED_THROUGH = '1'; VICTORY_SCOPED_WRITES = '1'; VICTORY_TITLE_SUBMIT_MERGE = '1'; VICTORY_WAIT_SPIN = '500'; VICTORY_SETTLE_UNLOCKED = '1' } }
+        'rebar' { return [ordered]@{ VICTORY_REBAR_STAGING = '1' } }
+        'heap-set-partial' { return [ordered]@{ VICTORY_WAIT_SPIN = '500'; VICTORY_SETTLE_UNLOCKED = '1'; VICTORY_FILL_TITLE = '1' } }
+        # beta13: upload buffers placed in pooled upload blocks (opt-in), and the new safety defaults off.
+        # beta13 bisection: the new texture-room defaults (and the old warm-bad list) off; then every new default off.
+        'b13-tex-old' { return [ordered]@{ VICTORY_PC_HOLES = '0'; VICTORY_POOL_TIGHT_FIT = '0'; VICTORY_RESTING_NOT_ROOM = '0'; VICTORY_COMMIT_GROWTH = '0'; VICTORY_WARM_BAD = '0' } }
+        'b13-tex-new' { return [ordered]@{ VICTORY_PC_HOLES = '1'; VICTORY_POOL_TIGHT_FIT = '1'; VICTORY_RESTING_NOT_ROOM = '1'; VICTORY_COMMIT_GROWTH = '1'; VICTORY_WARM_BAD = '1' } }
+        'b13-defaults-off' { return [ordered]@{ VICTORY_PC_HOLES = '0'; VICTORY_POOL_TIGHT_FIT = '0'; VICTORY_RESTING_NOT_ROOM = '0'; VICTORY_COMMIT_GROWTH = '0'; VICTORY_WARM_BAD = '0'; VICTORY_COMPILER_GUARD = '0'; VICTORY_REFUSED_KEEP = '0'; VICTORY_PRESENT_ALONE = '0'; VICTORY_XMA_PRIORITY = '0'; VICTORY_LATENCY_OWED = '0'; VICTORY_ALIAS_COMMITTED = '1'; VICTORY_LAND_KEEP_ANSWERED = '0' } }
+        'upload-pool' { return [ordered]@{ VICTORY_UPLOAD_POOL = '1' } }
+        'guards-off' { return [ordered]@{ VICTORY_COMPILER_GUARD = '0'; VICTORY_COMMIT_GROWTH = '0' } }
+        # beta13 ray tracing: textures before BVH arenas (default on) turned off, and the RT sets with the
+        # opt-in RT speed switches (VIctory-NVIDIA #3067, #3063, #2993; RT_INPUTS/REHYDRATE per #3265).
+        'rt-textures-old' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0'; VICTORY_RT_TEXTURES_FIRST = '0'; VICTORY_PC_HOLES = '0'; VICTORY_BVH_RECLAIM = '0'; VICTORY_POOL_TIGHT_FIT = '0'; VICTORY_RESTING_NOT_ROOM = '0' } }
+        'rt-lite-b13' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0'; VICTORY_RT_INPUTS = '1'; VICTORY_REHYDRATE_INPUTS = '1'; VICTORY_BVH_INVERTED_MISS = '1'; VICTORY_BVH_COHERENT_GLC = '1'; VICTORY_SHADER_LOOP_LIMIT_OF = 'caa78b8ca62bc3d6:32,28918b7150a7aad5:32' } }
+        'rt-b13' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_REHYDRATE_INPUTS = '1'; VICTORY_RT_INPUTS = '1'; VICTORY_BVH_AHEAD = '1'; VICTORY_SEAM_LOADS = '1'; VICTORY_D3D12_DRED = '0'; VICTORY_EARLY_DEPTH = '0'; VICTORY_BVH_INVERTED_MISS = '1'; VICTORY_BVH_COHERENT_GLC = '1'; VICTORY_SHADER_LOOP_LIMIT_OF = 'caa78b8ca62bc3d6:32,28918b7150a7aad5:32'; VICTORY_LOADED_JOINS_DATA = '1' } }
         default { return [ordered]@{} }
     }
 }
@@ -112,6 +134,8 @@ if ($menuSaved.Contains('VICTORY_ANISOTROPY')) { $Anisotropy = $(if ($menuSaved[
 if ($menuSaved.Contains('VICTORY_MENU_FSR_QUALITY')) { $FsrQuality = $menuSaved['VICTORY_MENU_FSR_QUALITY'] }
 if ($menuSaved.Count) { Write-Host ('F1 menu settings applied: ' + (@($menuSaved.Keys | ForEach-Object { $_ + '=' + $menuSaved[$_] }) -join ', ') + '. Use -IgnoreSavedSettings to start without them.') }
 # The 1080p scene upscaled by PC FSR picks its own scale (1.33x: 1920x1080 to 2560x1440).
+# The F1 menu keeps showing the player's own FSR choice (its list has no 'ultra-quality').
+$menuFsrQuality = $(if ($FsrQuality -eq 'ultra-quality') { 'quality' } else { $FsrQuality })
 if ($Picture -eq '1080p-fsr') {
     if (!$FsrUpscale -and !$FsrFrameGeneration) { $FsrUpscale = $true }
     $FsrQuality = 'ultra-quality'
@@ -181,6 +205,10 @@ if (!$InspectOnly -and !$SkipPreparation -and $CacheProfile -eq 'amd-preload-v1'
     # A start given its own log folder keeps the preparation log there too.
     if ($LogDirectory) { $prepareArgs['LogDirectory'] = $LogDirectory }
     & (Join-Path $PSScriptRoot 'PREPARE_AMD.ps1') @prepareArgs
+    # Completed (PREPARE_AMD.ps1 throws otherwise): the AMD launcher counts ray tracing preparations from this file.
+    if ($Experiment -ne 'none') {
+        try { Add-Content -LiteralPath (Join-Path (Split-Path $Executable -Parent) 'prepared-sets.txt') -Value $Experiment -Encoding utf8 } catch { Write-Warning ('Could not note the completed preparation: ' + $_.Exception.Message) }
+    }
 }
 if ($FsrUpscale -or $FsrFrameGeneration) {
     if (!$FidelityFxDirectory) { $FidelityFxDirectory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy/providers/fidelityfx-v2.4.0' }
@@ -189,8 +217,8 @@ if ($FsrUpscale -or $FsrFrameGeneration) {
     foreach ($name in $required) {
         if (!(Test-Path -LiteralPath (Join-Path $FidelityFxDirectory $name) -PathType Leaf)) {
             # Asked by the F1 menu alone (not by this start's own switches): start without PC FSR.
-            if ($menuSaved['VICTORY_MENU_PICTURE'] -in 'series-s-fsr','1080p-fsr' -and !$launchParameters.ContainsKey('FsrUpscale') -and !$launchParameters.ContainsKey('FsrFrameGeneration')) {
-                Write-Warning 'The F1 menu asked for AMD FSR, but the AMD PC SDK is missing (scripts/INSTALL_AMD_FSR.ps1). Starting without PC FSR.'
+            if ($FsrFallback -or ($menuSaved['VICTORY_MENU_PICTURE'] -in 'series-s-fsr','1080p-fsr' -and !$launchParameters.ContainsKey('FsrUpscale') -and !$launchParameters.ContainsKey('FsrFrameGeneration'))) {
+                Write-Warning 'AMD FSR was asked for, but the AMD PC SDK is missing (scripts/INSTALL_AMD_FSR.ps1). Starting without PC FSR.'
                 $FsrUpscale = $false; $FsrFrameGeneration = $false; $FrameGenerationStartOff = $false
                 # The title's own 1080p-to-1440p instead of the PC FSR one.
                 if ($Picture -eq '1080p-fsr') {
@@ -235,7 +263,7 @@ try {
     # switches, and how it starts this launcher again with the same arguments.
     $env:VICTORY_MENU_FILE = $SettingsFile
     $env:VICTORY_MENU_PICTURE = $(if ($Picture -ne 'default') { $Picture } elseif ($Console -eq 'series-x') { 'series-x' } elseif ($FsrUpscale -or $FsrFrameGeneration) { 'series-s-fsr' } else { 'series-s' })
-    $env:VICTORY_MENU_FSR_QUALITY = $FsrQuality
+    $env:VICTORY_MENU_FSR_QUALITY = $menuFsrQuality
     $env:VICTORY_MENU_FRAMEGEN = $(if ($FsrFrameGeneration -and !$FrameGenerationStartOff) { '2' } else { '0' })
     # Shown as they are: the FPS line is on and the stats panel off unless saved otherwise.
     $env:VICTORY_FPS_LINE = $(if ($menuSaved.Contains('VICTORY_FPS_LINE')) { $menuSaved['VICTORY_FPS_LINE'] } else { '1' })

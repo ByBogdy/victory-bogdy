@@ -301,6 +301,18 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Whether the ray-tracing node test reads the second half of a 128-byte box
+/// node through the first half's copy of title memory when both lie in one
+/// 64 KiB page (all but nodes that start in a page's last 64 bytes), instead
+/// of looking at the directory and taking a copy's view again
+/// (`VICTORY_BVH_PAGE_REUSE=0`: always looked at again, as before). The
+/// same bytes either way. From ReTerryDavis/ReVIctory d6b7c52d. Part of the
+/// translation: the shader cache keys on it.
+pub fn bvh_page_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_PAGE_REUSE").is_none_or(|v| v != "0"))
+}
+
 /// A translator switch read once (beta12 team d's fidelity ports): `NAME=0`
 /// off, `NAME=1` on, unset `default`. Each is part of the translation: the
 /// shader cache keys on them (`victory-gpu`'s `shader_cache`).
@@ -612,6 +624,53 @@ pub mod rdna {
     pub const ALL: u32 = 15;
 }
 
+/// Whether a program refused for a lane mask read as data where not every
+/// lane runs is translated once more with joins fed by a scalar load taken
+/// as data (`VICTORY_LOADED_JOINS_DATA=1`; off by default: it makes the
+/// ray-traced shadow pass `CS_TraceShadowRays_FullAdaptive` translate, not
+/// seen running in a game yet). Every program that translated before is
+/// byte-identical (VIctory-NVIDIA #2993: 25,693 of 25,694 compared).
+pub fn loaded_joins_data() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOADED_JOINS_DATA").is_some_and(|v| v == "1"))
+}
+
+/// Whether the structure builder's views of title memory are globally
+/// coherent only in programs that load or store past their wave's cache
+/// (`VICTORY_BVH_COHERENT_GLC=1`; unset, all of them are, as before). From
+/// trustno1-coder/VIctory-NVIDIA #3063: of the builder's 52 programs 3 do
+/// (the refits that read what other groups wrote); a coherent view is not
+/// kept in the card's first-level cache. With the per-program loop limit
+/// below: 27.4 -> 31.4 fps in play with ray tracing (RTX 5090, 1440p).
+/// Part of the translation: the shader cache keys on it.
+pub fn builder_coherent_glc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_COHERENT_GLC").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// The loop limit of its own of the program translated on this thread
+    /// ([`with_program_loop_limit`]).
+    static PROGRAM_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, which translates one program, with `limit` as the limit of its
+/// loops in place of its stage's (`None`: its stage's). The host names such
+/// programs (`VICTORY_SHADER_LOOP_LIMIT_OF`, `victory-gpu`'s shader cache,
+/// which keys them apart); from trustno1-coder/VIctory-NVIDIA #3063.
+pub fn with_program_loop_limit<R>(limit: Option<u32>, f: impl FnOnce() -> R) -> R {
+    let was = PROGRAM_LOOP_LIMIT.with(|l| l.replace(limit.filter(|&n| n > 0)));
+    let r = f();
+    PROGRAM_LOOP_LIMIT.with(|l| l.set(was));
+    r
+}
+
+/// The loop limit of its own of the program being translated on this
+/// thread, if it has one.
+fn translating_loop_limit() -> Option<u32> {
+    PROGRAM_LOOP_LIMIT.with(std::cell::Cell::get)
+}
+
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
 /// testing.
 fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
@@ -749,6 +808,15 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
+        }
+        // From trustno1-coder/VIctory-NVIDIA #2993 (`VICTORY_LOADED_JOINS_DATA=1`,
+        // off): a value joined from a loaded number and a saved EXEC, read as
+        // a number where not every lane runs: once more with such joins taken
+        // as data ([`structure::with_loaded_joins_data`]).
+        Err(ShaderError::Unsupported { what, .. })
+            if what == lower::MASK_ELSEWHERE && loaded_joins_data() =>
+        {
+            structure::with_loaded_joins_data(|| translate_plain(container))
         }
         other => other,
     }

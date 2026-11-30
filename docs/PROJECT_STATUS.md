@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.13 AMD — 2026-11-30
+
+Real and generated FPS on the FPS line with frame generation, the beta.12 audit's bug fixes, a guard against AMD driver compiler crashes, two exact CPU cuts, ray tracing memory giving way to textures and BVH page reclaim, and many opt-in comparison sets; launcher 0.1.3. Short sessions: about 1 FPS more than beta.12 at medium load, 0 errors; long sessions and 30 real FPS not verified. See [audit 017](reports/AUDIT_017_BETA13_SOURCE.md).
+
 ## Beta.12 AMD — 2026-11-29
 
 Sky pipelines made at first use (banded sky), RDNA 4 meshlet culls left out (cutscene device loss), heads' skin map made at creation, FSR 3 frame generation presenter sleeping instead of spinning, menu-blur history restart, write-watch and lock cuts, exact shader fixes; new `1080p-fsr` picture; opt-in ray tracing (`rt-lite`, `rt`) with preparation using the set's switches; launcher 0.1.2 with a ray tracing option, off by default. Same mode as beta.11 (Series S + FSR quality + FG x2): cutscenes 24–26 base FPS (22–25), 18.3 / 17.9 at 2–4k draws (17.3 / 17.2), heavy load about the same, submitting thread 36.4 ms (40.2), 0 errors; operator: best beta so far, better textures. Ray tracing costs about 5 FPS; `rt` full fills 89.7 % of the card budget. 30 real FPS not reached. See [audit 016](reports/AUDIT_016_BETA12_SOURCE.md).

@@ -198,6 +198,16 @@ fn generated(fps: f64, per: u32) -> String {
     }
 }
 
+/// The frame generation line: FSR frame generation's measured (or
+/// estimated) presented and real rates while it runs (the same source as the
+/// top frame-rate line), else DLSS's `per` frames shown per one rendered.
+fn generation_line(fsr: Option<crate::streamline::fsr::Display>, fps: f64, per: u32) -> String {
+    match fsr {
+        Some(d) => crate::streamline::fsr::panel_text(&d),
+        None => generated(fps, per),
+    }
+}
+
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds.
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
@@ -208,11 +218,11 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
     let fps = 1e3 / ms.max(0.001);
     vec![
         format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
-        if crate::streamline::fsr_generation_enabled() {
-            "FSR ON - DISPLAY RATE UNMEASURED".to_owned()
-        } else {
-            generated(fps, crate::streamline::shown_per_frame())
-        },
+        generation_line(
+            crate::streamline::fsr::display(fps),
+            fps,
+            crate::streamline::shown_per_frame(),
+        ),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
         format!(
             "SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}",
@@ -627,6 +637,44 @@ mod tests {
         assert_eq!(generated(27.5, 1), "FRAME GEN OFF");
         assert_eq!(generated(27.5, 6), "FRAME GEN 6X  SHOWN 165.0 FPS");
         assert!(generated(999.9, 6).len() <= COLUMNS as usize);
+    }
+
+    /// FSR frame generation on: the panel never says "FRAME GEN OFF", and
+    /// tells presented and real frames (measured or marked estimated).
+    #[test]
+    fn fsr_on_is_not_told_as_off() {
+        use crate::streamline::fsr::Display;
+        let measured = Display {
+            shown_fps: 35.6,
+            real_fps: 17.8,
+            multiplier: 2,
+            measured: true,
+        };
+        let line = generation_line(Some(measured), 17.8, 2);
+        assert_eq!(line, "FSR GEN X2  SHOWN 35.6  REAL 17.8");
+        let estimated = Display {
+            measured: false,
+            shown_fps: 999.9,
+            real_fps: 999.9,
+            ..measured
+        };
+        let line = generation_line(Some(estimated), 999.9, 2);
+        assert!(!line.contains("OFF") && line.contains("EST"), "{line}");
+        assert!(line.len() <= COLUMNS as usize, "{line}");
+        // Off (no FSR display): as before.
+        assert_eq!(generation_line(None, 27.5, 1), "FRAME GEN OFF");
+        // The top line: the user's format, in the font's letters.
+        assert_eq!(
+            crate::streamline::fsr::fps_line_text(&measured),
+            "FPS 35.6 (REAL 17.8 - GENERACION X2)"
+        );
+        assert_eq!(
+            crate::streamline::fsr::fps_line_text(&Display {
+                measured: false,
+                ..measured
+            }),
+            "FPS 35.6 (REAL 17.8 - GENERACION X2, EST.)"
+        );
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Exercise FidelityFX 4 Quality through the retail title's descriptions and
 //! console objects, then read back the upscaled colour. Requires a host
-//! GPU and `VICTORY_FIDELITYFX_DIR`.
-#![cfg(windows)]
+//! GPU and `VICTORY_FIDELITYFX_DIR`. Built with the `diagnostics` feature
+//! only: it names the `windows` crate, which only that feature brings
+//! (`cargo test -p victory-hle --features diagnostics --test fidelityfx`).
+#![cfg(all(windows, feature = "diagnostics"))]
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};

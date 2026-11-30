@@ -2385,10 +2385,6 @@ pub(crate) fn shown_per_frame() -> u32 {
     fsr::shown_per_frame().unwrap_or_else(|| FG_PER.load(Relaxed).max(1))
 }
 
-pub(crate) fn fsr_generation_enabled() -> bool {
-    fsr::enabled()
-}
-
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {

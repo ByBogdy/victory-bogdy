@@ -198,6 +198,9 @@ pub(super) fn run(warm: bool) -> anyhow::Result<()> {
     let mut child = Command::new(&runtime);
     if let Some(on) = ray_tracing {
         child.env("VICTORY_RAY_TRACING", if on { "1" } else { "0" });
+        // VICTORY_RAY_TRACING alone is inert (pipeline/ray_tracing.rs is not built): the
+        // structure builder is the real switch (the launch scripts' rt / rt-lite sets).
+        child.env("VICTORY_BVH_BUILDER", if on { "1" } else { "0" });
         writeln!(
             log,
             "Ray tracing requested: {}",

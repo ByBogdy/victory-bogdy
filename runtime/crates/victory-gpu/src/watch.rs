@@ -287,12 +287,147 @@ thread_local! {
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+// From trustno1-coder/VIctory-NVIDIA #2834 (101Leafy, 897b0f92): ranges the
+// kernel refused are not asked about again for a while
+// (`VICTORY_REFUSED_KEEP=0`: every asking goes to the kernel, as before).
+// Measured there: 65.5 refused askings a frame -> 19.6, 2.57 ms -> 0.40 ms of
+// kernel calls a frame, the picture unchanged.
+thread_local! {
+    /// Ranges (first page, past the last) the kernel refused this thread,
+    /// the [`refusals_stand`] they stand under, and how many of the ranges
+    /// in [`GIVEN`] it has looked at.
+    static REFUSED: std::cell::RefCell<(u64, u64, std::collections::HashSet<(usize, usize)>)> =
+        std::cell::RefCell::new((u64::MAX, 0, Default::default()));
+}
+
+/// Memory the title was given near a refused range (pages, first and past
+/// the last), the last [`GIVEN_KEPT`] of it, and how many were ever put in.
+static GIVEN: Mutex<(u64, std::collections::VecDeque<(usize, usize)>)> =
+    Mutex::new((0, std::collections::VecDeque::new()));
+/// [`GIVEN`]'s count, read with no lock.
+static GIVEN_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const GIVEN_KEPT: usize = 256;
+
+/// The MiB of address space a refused range touched, hashed to one bit
+/// each: memory given anywhere else is not put in [`GIVEN`].
+static NEAR: [std::sync::atomic::AtomicU64; 128] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 128];
+
+/// The bits of [`NEAR`] for the MiB of `[at, end)`, `f` called on each
+/// (word, bit) until it says to stop; all of them past 8,192 MiB.
+fn near_bits(at: usize, end: usize, mut f: impl FnMut(usize, u64) -> bool) {
+    let (from, to) = (at >> 20, end.saturating_sub(1).max(at) >> 20);
+    if to - from >= 8192 {
+        for word in 0..NEAR.len() {
+            if !f(word, u64::MAX) {
+                return;
+            }
+        }
+        return;
+    }
+    for mib in from..=to {
+        let hash = (mib as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 51;
+        if !f(hash as usize / 64, 1 << (hash % 64)) {
+            return;
+        }
+    }
+}
+
+/// Whether a range the kernel refused is left unasked for a while
+/// (`VICTORY_REFUSED_KEEP=0`: every asking goes to the kernel, as before).
+fn keep_refusals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFUSED_KEEP").is_none_or(|v| v != "0"))
+}
+
+/// What a refusal stands under: the 64 frames it was made in. Inside that
+/// it stands until the title is given memory over it ([`refusals_given`]):
+/// only memory allocated write-watched turns a refusal into an answer.
+/// Freed memory, and views mapped or unmapped, stay refused. A refusal kept
+/// by mistake costs time, not correctness: the range is guarded, as any
+/// range the kernel refuses, and the asking after finds every page written
+/// since. Every 64 frames all are asked again.
+fn refusals_stand() -> u64 {
+    crate::frame::current() / 64
+}
+
+/// The title was given memory at `[at, at + len)`: refusals of ranges that
+/// overlap it are asked again.
+fn refusals_given(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    if len == 0 || !keep_refusals() {
+        return;
+    }
+    let mut near = false;
+    near_bits(at, at.saturating_add(len), |word, bit| {
+        near = NEAR[word].load(Relaxed) & bit != 0;
+        !near
+    });
+    if !near {
+        return;
+    }
+    let mut g = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    g.1.push_back((at / PAGE, at.saturating_add(len).div_ceil(PAGE)));
+    if g.1.len() > GIVEN_KEPT {
+        g.1.pop_front();
+    }
+    g.0 += 1;
+    GIVEN_TOLD.store(g.0, Release);
+}
+
+/// This thread's refusals as they stand now: all gone with a new
+/// [`refusals_stand`], those the title was given memory over since gone.
+fn refusals<T>(f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) -> T) -> T {
+    refusals_at(refusals_stand(), f)
+}
+
+/// [`refusals`] under `stand` (for tests).
+fn refusals_at<T>(
+    stand: u64,
+    f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) -> T,
+) -> T {
+    use std::sync::atomic::Ordering::Acquire;
+    REFUSED.with(|r| {
+        let mut r = r.borrow_mut();
+        let (at, seen, ranges) = &mut *r;
+        if *at != stand {
+            *at = stand;
+            *seen = GIVEN_TOLD.load(Acquire);
+            ranges.clear();
+        } else if GIVEN_TOLD.load(Acquire) != *seen {
+            let g = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+            let new = (g.0 - *seen) as usize;
+            if new > g.1.len() {
+                ranges.clear();
+            } else {
+                for &(a, b) in g.1.iter().skip(g.1.len() - new) {
+                    ranges.retain(|&(first, last)| b <= first || last <= a);
+                }
+            }
+            *seen = g.0;
+        }
+        f(ranges)
+    })
+}
+
+/// A refusal of `[first, last)` noted ([`kernel_written`]).
+fn refused(first: usize, last: usize) {
+    near_bits(first * PAGE, last * PAGE, |word, bit| {
+        NEAR[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        true
+    });
+    refusals(|r| r.insert((first, last)));
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    if keep_refusals() && refusals(|r| r.contains(&(first, last))) {
+        return None;
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -319,6 +454,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(11, started.elapsed().as_nanos() as u64);
         }
         if failed {
+            if keep_refusals() {
+                refused(first, last);
+            }
             return None;
         }
         #[cfg(feature = "diagnostics")]
@@ -693,6 +831,17 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// Other block addresses (`PAGE` bytes each) the title shows the pages of
+/// `[at, at + len)` at, whatever `VICTORY_VIEW_GUARD` says; `None` if one of
+/// them is shown in very many views (from trustno1-coder/VIctory-NVIDIA
+/// #3109, for `VICTORY_SCOPED_WRITES`).
+pub(crate) fn elsewhere_blocks(at: usize, len: usize) -> Option<Vec<usize>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    crate::inplace::shown_elsewhere_all(at / BLOCK * BLOCK, at.saturating_add(len))
+}
+
 /// The blocks of `[at, at + len)` whose pages the title shows at other
 /// addresses too, and there.
 fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
@@ -934,6 +1083,34 @@ fn wait_open_done_with(
     }
 }
 
+/// The journal, the views and the guards are the process's: the tests that
+/// use them run one at a time (beta13 H4; see `tests::serial`).
+/// Reentrant on its thread: a test that runs other tests' bodies
+/// (`bits_and_holes_with_faults_that_take_no_lock`) holds it once.
+#[cfg(test)]
+struct TestSerial(Option<std::sync::MutexGuard<'static, ()>>);
+#[cfg(test)]
+thread_local! {
+    static TEST_SERIAL_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+impl Drop for TestSerial {
+    fn drop(&mut self) {
+        if self.0.take().is_some() {
+            TEST_SERIAL_HELD.set(false);
+        }
+    }
+}
+#[cfg(test)]
+fn test_serial() -> TestSerial {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if TEST_SERIAL_HELD.get() {
+        return TestSerial(None);
+    }
+    let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    TEST_SERIAL_HELD.set(true);
+    TestSerial(Some(guard))
+}
 #[cfg(test)]
 mod open_wait_tests {
     use super::{OpenWait, wait_open_done_with};
@@ -1738,6 +1915,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    refusals_given(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -3882,6 +4060,54 @@ mod ask_gap_tests {
 }
 
 #[cfg(test)]
+mod refused_keep_tests {
+    use super::*;
+
+    /// A refusal stands within its 64 frames until memory is given over it,
+    /// and a new stand forgets them all (VIctory-NVIDIA #2834).
+    #[test]
+    fn refusals_stand_until_memory_is_given_over_them() {
+        // Far from anything other tests use.
+        let base = 0x6f00_0000_0000usize / PAGE;
+        let (a, b) = ((base, base + 4), (base + 100, base + 108));
+        let stand = u64::MAX - 7;
+        near_bits(a.0 * PAGE, b.1 * PAGE, |word, bit| {
+            NEAR[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+            true
+        });
+        refusals_at(stand, |r| {
+            r.insert(a);
+            r.insert(b);
+        });
+        assert!(refusals_at(stand, |r| r.contains(&a) && r.contains(&b)));
+        // Memory given over the second only.
+        if keep_refusals() {
+            refusals_given((base + 102) * PAGE, PAGE);
+            assert!(refusals_at(stand, |r| r.contains(&a) && !r.contains(&b)));
+        }
+        // Another stand: all are asked again.
+        assert!(refusals_at(stand + 1, |r| r.is_empty()));
+    }
+
+    #[test]
+    fn near_bits_cover_every_mib_or_all_for_huge_ranges() {
+        let mut n = 0;
+        near_bits(0, 3 << 20, |_, _| {
+            n += 1;
+            true
+        });
+        assert_eq!(n, 3);
+        let mut words = 0;
+        near_bits(0, 9000usize << 20, |_, bit| {
+            assert_eq!(bit, u64::MAX);
+            words += 1;
+            true
+        });
+        assert_eq!(words, NEAR.len());
+    }
+}
+
+#[cfg(test)]
 mod parts_tests {
     use super::*;
 
@@ -3921,8 +4147,18 @@ mod tests {
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
+    /// The journal, the views and the guards are the process's: these tests
+    /// run one at a time (in parallel, `unmapped_blocks_are_reported_once_until_mapped`,
+    /// `the_one_asking_holds_everything_once` and
+    /// `what_the_kernel_writes_through_is_not_guarded_for_another_view` failed
+    /// now and then; beta13 H4).
+    fn serial() -> super::TestSerial {
+        super::test_serial()
+    }
+
     #[test]
     fn written_pages_are_reported_to_every_asker() {
+        let _serial = serial();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(
@@ -3963,6 +4199,7 @@ mod tests {
     /// lands and the block counts as written.
     #[test]
     fn kernel_reads_into_guarded_blocks_after_opening() {
+        let _serial = serial();
         use std::io::{Read, Seek, Write};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
@@ -4081,6 +4318,7 @@ mod tests {
     /// read itself leaves it open: the read lands, and is seen.
     #[test]
     fn a_refresh_leaves_open_what_the_kernel_is_writing() {
+        let _serial = serial();
         use std::io::{Read, Seek, Write};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
@@ -4134,6 +4372,7 @@ mod tests {
     /// the runtime has begun to change; after that it is again.
     #[test]
     fn what_is_left_alone_is_no_known_hole() {
+        let _serial = serial();
         let p = placeholder(3);
         let known = |block: usize| published(p + block * BLOCK, p + (block + 1) * BLOCK);
         let ask = || writes(p, p + 3 * BLOCK, true).expect("as a view");
@@ -4174,6 +4413,7 @@ mod tests {
     /// begun to unmap: no note of it stays behind.
     #[test]
     fn nothing_is_guarded_between_our_forgetting_it_and_its_unmapping() {
+        let _serial = serial();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
         };
@@ -4211,6 +4451,7 @@ mod tests {
     /// taken for them: code stays code, private memory is not guarded.
     #[test]
     fn other_memory_at_a_guarded_address_keeps_its_protection() {
+        let _serial = serial();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3,
             PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, UnmapViewOfFile2,
@@ -4290,6 +4531,7 @@ mod tests {
     /// its length or the allocation.
     #[test]
     fn freed_memory_leaves_no_notes() {
+        let _serial = serial();
         let p = placeholder(3);
         let noted = |block: usize| {
             let g = guards();
@@ -4321,6 +4563,7 @@ mod tests {
     /// copied.
     #[test]
     fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
+        let _serial = serial();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(
@@ -4354,6 +4597,7 @@ mod tests {
     /// asked together and one lying alone, with the pages written before.
     #[test]
     fn the_one_asking_holds_everything_once() {
+        let _serial = serial();
         // SAFETY: fresh write-watched allocations, freed at the end.
         let alloc = |pages: usize| unsafe {
             VirtualAlloc(
@@ -4399,6 +4643,7 @@ mod tests {
     /// title code.
     #[test]
     fn a_block_guarded_before_we_were_told_of_its_view_can_be_written() {
+        let _serial = serial();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
@@ -4441,6 +4686,7 @@ mod tests {
 
     #[test]
     fn writes_in_partly_committed_view_blocks_are_reported() {
+        let _serial = serial();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
@@ -4502,6 +4748,7 @@ mod tests {
     /// answered as before. (From trustno1-coder/VIctory-NVIDIA #2745.)
     #[test]
     fn guarded_view_memory_asked_unguarded_asks_no_kernel() {
+        let _serial = serial();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
             UnmapViewOfFile,
@@ -4552,6 +4799,7 @@ mod tests {
     /// or mapped since.
     #[test]
     fn a_range_that_begins_in_an_unmapped_block_is_guarded() {
+        let _serial = serial();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
             MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
@@ -4647,6 +4895,7 @@ mod tests {
     /// again (they cannot be guarded) until the runtime maps them.
     #[test]
     fn unmapped_blocks_are_reported_once_until_mapped() {
+        let _serial = serial();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
             MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
@@ -4780,6 +5029,7 @@ mod tests {
     /// guarded view's next check reports the pages written.
     #[test]
     fn a_write_through_another_view_is_reported_at_the_guarded_one() {
+        let _serial = serial();
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -4806,6 +5056,7 @@ mod tests {
     /// guarded view checks its pages again (and guards the new view).
     #[test]
     fn a_view_mapped_beside_a_guarded_one_makes_it_check_again() {
+        let _serial = serial();
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -4838,6 +5089,7 @@ mod tests {
     /// as written, and it is guarded as any view from then on.
     #[test]
     fn a_view_in_the_books_alone_is_guarded_there() {
+        let _serial = serial();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER,
             MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS,
@@ -4962,6 +5214,7 @@ mod tests {
     /// (`writing`): the other views' next checks report the pages written.
     #[test]
     fn a_write_told_at_one_view_is_reported_at_the_others() {
+        let _serial = serial();
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -4994,6 +5247,7 @@ mod tests {
     /// keep the bytes from before the write.
     #[test]
     fn a_write_is_reported_at_every_checked_view() {
+        let _serial = serial();
         const SIZE: usize = 2 * BLOCK;
         let (section, one, two) = two_views(SIZE);
         let pages = |view: usize, block: usize| (view + block * BLOCK) / PAGE;
@@ -5041,6 +5295,7 @@ mod tests {
     /// read-only, are told as written, and take writes of their own.
     #[test]
     fn a_write_opens_the_view_it_goes_through() {
+        let _serial = serial();
         let (section, one, two) = two_views(BLOCK);
         let page = |view: usize| view / PAGE;
         for view in [one, two] {
@@ -5076,6 +5331,7 @@ mod tests {
     /// as written at each asking, at every view of it, until it has rested.
     #[test]
     fn a_block_just_written_rests() {
+        let _serial = serial();
         let (section, one, two) = two_views(BLOCK);
         let page = one / PAGE;
         let rests = |rests: bool| {
@@ -5113,6 +5369,7 @@ mod tests {
     /// every view, and guarded again when that is over.
     #[test]
     fn a_block_written_again_and_again_rests_longer() {
+        let _serial = serial();
         const KEEP: std::time::Duration = std::time::Duration::from_millis(300);
         let (section, one, two) = two_views(BLOCK);
         let page = |view: usize| view / PAGE;
@@ -5158,6 +5415,7 @@ mod tests {
     /// block stays read-only; until it has had its share.
     #[test]
     fn what_the_title_puts_in_beside_a_guard_is_told() {
+        let _serial = serial();
         let (section, one, two) = two_views(BLOCK);
         crate::title_memory_section(section, BLOCK as u64, true);
         let page = |view: usize| view / PAGE;
@@ -5218,6 +5476,7 @@ mod tests {
     /// after, the block's guard and what the next asking says.
     #[test]
     fn stores_and_copies_of_the_title_leave_the_guard() {
+        let _serial = serial();
         use std::sync::atomic::{AtomicU32, Ordering};
         unsafe extern "system-unwind" fn real(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
             // SAFETY: by the caller.
@@ -5311,6 +5570,7 @@ mod tests {
     /// written since; where they are not known, all of it.
     #[test]
     fn what_is_taken_again_is_what_was_written() {
+        let _serial = serial();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(
@@ -5363,6 +5623,7 @@ mod tests {
     /// The frames pages were last landed in.
     #[test]
     fn landed_pages_are_known_by_their_frame() {
+        let _serial = serial();
         static LANDED: Landed = Landed(
             [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES],
         );
@@ -5396,6 +5657,7 @@ mod tests {
     /// The set of blocks against another of the same.
     #[test]
     fn blocks_are_a_set() {
+        let _serial = serial();
         let (mut set, mut other) = (Blocks::new(), BTreeSet::new());
         let mut seed = 1u64;
         let mut next = |n: usize| {
@@ -5435,6 +5697,7 @@ mod tests {
     /// the write through one takes the bits of all.
     #[test]
     fn bits_go_at_every_view() {
+        let _serial = serial();
         const SIZE: usize = 2 * BLOCK;
         let (section, one, two) = two_views(SIZE);
         let ask = |at: usize| writes(at, at + SIZE, true).expect("a view");
@@ -5465,6 +5728,7 @@ mod tests {
     /// is told as written at every asking, and the first is not guarded.
     #[test]
     fn what_the_kernel_writes_through_is_not_guarded_for_another_view() {
+        let _serial = serial();
         let (section, one, two) = two_views(BLOCK);
         let page = one / PAGE;
         assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
@@ -5494,6 +5758,7 @@ mod tests {
     /// wrote while a submission's one asking stands.
     #[test]
     fn what_is_put_in_beside_the_guards_is_told_at_every_view() {
+        let _serial = serial();
         let (section, one, two) = two_views(BLOCK);
         writes(two, two + BLOCK, true).expect("a view");
         let (before, _) = writes(two, two + BLOCK, true).expect("a view");
@@ -5512,6 +5777,7 @@ mod tests {
     /// count as written wherever else they are shown.
     #[test]
     fn a_view_being_split_leaves_its_pages_unguarded_elsewhere() {
+        let _serial = serial();
         const SIZE: usize = 3 * BLOCK;
         let (section, one, two) = two_views(SIZE);
         let pages: Vec<usize> = (0..3).map(|k| one / PAGE + k).collect();
@@ -5543,6 +5809,7 @@ mod tests {
     /// itself: the others stay writable, and nothing looks through them all.
     #[test]
     fn a_page_of_many_views_is_guarded_one_view_at_a_time() {
+        let _serial = serial();
         let (section, one, two) = two_views(BLOCK);
         let filler = one + (1 << 45);
         for n in 0..MANY_VIEWS {
@@ -5562,6 +5829,7 @@ mod tests {
     /// to overflow. Up there no test has guarded blocks.
     #[test]
     fn ranges_past_the_address_space_end_do_not_overflow() {
+        let _serial = serial();
         let top = usize::MAX - 16;
         writing(top, PAGE);
         title_memory_remapped(top, usize::MAX);
@@ -5577,6 +5845,7 @@ mod tests {
     /// 2 and 0.)
     #[test]
     fn faults_that_take_no_lock_tell_the_same() {
+        let _serial = serial();
         UNLOCKED_IN_TEST.set(true);
         a_write_through_another_view_is_reported_at_the_guarded_one();
         a_write_is_reported_at_every_checked_view();
@@ -5596,6 +5865,7 @@ mod tests {
     /// before that.
     #[test]
     fn a_fault_that_takes_no_lock_is_settled_by_the_next_holder() {
+        let _serial = serial();
         let (section, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
         for view in [one, two, one, two] {
@@ -5636,6 +5906,7 @@ mod tests {
     /// nor noted clean or published. Settled, all is as after a fault.
     #[test]
     fn an_unsettled_block_is_told_and_left_alone() {
+        let _serial = serial();
         use std::sync::atomic::Ordering::SeqCst;
         let (section, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
@@ -5696,6 +5967,7 @@ mod tests {
     /// tells them.
     #[test]
     fn faults_at_once_on_one_block_all_go_on() {
+        let _serial = serial();
         const THREADS: usize = 8;
         const ROUNDS: usize = 100;
         let (section, one, two) = two_views(2 * BLOCK);
@@ -5757,6 +6029,7 @@ mod mapping_tests {
     /// a read in place waits for a change of mapping.
     #[test]
     fn reads_in_place_and_remappings_wait_for_each_other() {
+        let _serial = super::test_serial();
         // A reader holds; the change does not begin until it lets go.
         let changed = Arc::new(AtomicBool::new(false));
         let reading = title_memory_reading();
@@ -5812,6 +6085,7 @@ mod many_askers_tests {
     /// its own asking or by one that took the kernel's answer before it).
     #[test]
     fn no_write_is_lost_between_askers() {
+        let _serial = super::test_serial();
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         const PAGES: usize = 48;
         const THREADS: usize = 8;
@@ -5870,12 +6144,14 @@ mod many_askers_tests {
     /// again between.
     #[test]
     fn no_write_to_views_is_lost_between_askers() {
+        let _serial = super::test_serial();
         writes_to_views_are_not_lost::<1>(0, 0);
     }
 
     /// The same with blocks that rest after a write ([`super::rest`]).
     #[test]
     fn no_write_to_resting_views_is_lost_between_askers() {
+        let _serial = super::test_serial();
         writes_to_views_are_not_lost::<1>(50, 0);
         writes_to_views_are_not_lost::<3>(50, 0);
     }
@@ -5887,6 +6163,7 @@ mod many_askers_tests {
     /// for one address only, `VICTORY_VIEW_GUARD=0`.)
     #[test]
     fn no_write_through_another_view_is_lost_between_askers() {
+        let _serial = super::test_serial();
         writes_to_views_are_not_lost::<3>(0, 0);
     }
 
@@ -5895,6 +6172,7 @@ mod many_askers_tests {
     /// view and of three, resting and not.
     #[test]
     fn no_write_is_lost_when_faults_take_no_lock() {
+        let _serial = super::test_serial();
         const ALL: u32 = u32::MAX;
         const HALF: u32 = 0x5555_5555;
         writes_to_views_are_not_lost::<1>(0, ALL);
@@ -6083,6 +6361,7 @@ mod many_askers_tests {
     /// allocated there. A hole that is no placeholder's is asked about.
     #[test]
     fn holes_are_known_until_the_runtime_tells() {
+        let _serial = super::test_serial();
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const BLOCKS: usize = 8;
         // SAFETY (all): a placeholder and a section of our own, which stay.
@@ -6191,6 +6470,7 @@ mod many_askers_tests {
     /// whoever asks after it, and blocks are known by their bits meanwhile.
     #[test]
     fn no_mapping_is_lost_between_askers() {
+        let _serial = super::test_serial();
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const BLOCKS: usize = 12;
@@ -6313,6 +6593,7 @@ mod many_askers_tests {
     /// The two tests around, with write faults that take no lock.
     #[test]
     fn bits_and_holes_with_faults_that_take_no_lock() {
+        let _serial = super::test_serial();
         super::UNLOCKED_IN_TEST.set(true);
         bits_go_with_the_guard();
         holes_are_known_until_the_runtime_tells();
@@ -6323,6 +6604,7 @@ mod many_askers_tests {
     /// or forgets it.
     #[test]
     fn bits_go_with_the_guard() {
+        let _serial = super::test_serial();
         // SAFETY: a view of a section of our own, which stays.
         let at = unsafe {
             let section = CreateFileMappingW(
@@ -6364,6 +6646,7 @@ mod many_askers_tests {
     /// A range's bits are all of its blocks', whatever lies beside them.
     #[test]
     fn bits_of_ranges() {
+        let _serial = super::test_serial();
         static BITS: super::Bits = super::Bits::new();
         let blocks = [
             0usize,
@@ -6418,6 +6701,7 @@ mod fault_ask_tests {
     /// row for one address, then asked about; another address starts anew.
     #[test]
     fn a_fault_is_sent_back_at_most_so_often_in_a_row() {
+        let _serial = super::test_serial();
         let at = 0x7000_1234usize;
         for _ in 0..8 {
             assert!(again(at, 8));
@@ -6436,6 +6720,7 @@ mod fault_ask_tests {
     /// cleared on its own, beside the opening bit (`settle` clears it first).
     #[test]
     fn the_open_done_bit_is_its_own() {
+        let _serial = super::test_serial();
         static OPENING: Bits = Bits::new();
         static DONE: Bits = Bits::new();
         assert!(!OPENING.swap_on(42));

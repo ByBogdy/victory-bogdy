@@ -266,7 +266,7 @@ const SWEEP: usize = 128;
 mod known;
 pub(crate) use known::{Inputs, LOAD_TRIANGLES, RELOAD_TRIANGLES, order_after};
 mod calls;
-pub(crate) use calls::{builder_asked, keep_answered};
+pub(crate) use calls::{absorb_answered, builder_asked, keep_answered};
 mod at_submit;
 mod land_sent;
 pub(crate) use land_sent::{landed, landed_read};
@@ -275,6 +275,8 @@ mod ready_skip;
 mod title_writes;
 // (`VICTORY_RT_POINTED`, `VICTORY_RT_INPUTS`.)
 mod rt_inputs;
+// (`VICTORY_BVH_RECLAIM`, from monte-alt/vesper 23d3cc21.)
+mod reclaim;
 pub use calls::{
     size_answered, sizes_cpu, structure_copied, structure_copied_answered, structure_extent,
     structure_extent_from, structure_rehydrated,
@@ -366,6 +368,8 @@ struct Held {
     /// The frame it was last looked at in, and the one it came in.
     looked: u64,
     born: u64,
+    /// The last frame a dispatch named it ([`Memory::map`]; [`reclaim`]).
+    used: u64,
     /// Packed structures that have bytes in it, and whether it is held for
     /// them alone.
     owners: u32,
@@ -413,6 +417,9 @@ struct Memory {
     packed_sweep: usize,
     /// Places of pages that are free: the copy, the address in the arena.
     free: Vec<(usize, usize)>,
+    /// Places of pages given back by [`reclaim`], and the frame from which
+    /// each is free: (frame, copy, address in the arena).
+    retiring: std::collections::VecDeque<(u64, usize, usize)>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
@@ -534,6 +541,9 @@ struct Stats {
     /// (`VICTORY_SEAM_LOADS`, diagnostic builds.) Accesses by title address
     /// that crossed a 64 KiB page.
     seams: u64,
+    /// (`VICTORY_BVH_RECLAIM`.) Pages given back: their title memory went;
+    /// cold (`VICTORY_BVH_RECLAIM_COLD`).
+    reclaimed: [u64; 2],
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -584,6 +594,7 @@ impl Memory {
             packed_order: Vec::new(),
             packed_sweep: 0,
             free: Vec::new(),
+            retiring: Default::default(),
             open: Default::default(),
             faulted: 0,
             heaps: HashMap::new(),
@@ -692,6 +703,9 @@ impl Memory {
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
         if self.copy_of(page).is_some() {
+            if let Some(held) = self.pages.get_mut(&page) {
+                held.used = self.frame;
+            }
             return true;
         }
         if !self.possible(page) {
@@ -742,6 +756,9 @@ impl Memory {
                 return true;
             }
             return false;
+        }
+        if self.pages.len() >= most() && reclaim::on() && reclaim::cold() {
+            self.reclaim_for_room();
         }
         if self.pages.len() >= most() {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -808,7 +825,8 @@ impl Memory {
             failed(0);
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s))
+        let Some(n) =
+            crate::shadow::arena_by_address(at as u64, ARENA).and_then(|s| self.number(s))
         else {
             failed(1);
             // SAFETY: the reservation just made, which nothing else knows of.
@@ -841,6 +859,7 @@ impl Memory {
                 taken: 0,
                 looked: u64::MAX,
                 born: self.frame,
+                used: self.frame,
                 owners: 0,
                 theirs: false,
                 wrote: false,
@@ -852,6 +871,99 @@ impl Memory {
             copy,
             at as u64 - self.copies[copy].span().0,
         );
+    }
+
+    /// (`VICTORY_BVH_RECLAIM`, [`reclaim`].) The places whose quarantine is
+    /// over are free again.
+    fn drain_retiring(&mut self) {
+        while let Some(&(from, copy, at)) = self.retiring.front() {
+            if from > self.frame {
+                break;
+            }
+            self.retiring.pop_front();
+            self.free.push((copy, at));
+        }
+    }
+
+    /// (`VICTORY_BVH_RECLAIM`, [`reclaim`].) `page` is given back: its
+    /// directory entry is emptied as [`Memory::gone`] does, and its place
+    /// is free again after [`reclaim::QUARANTINE`] frames (lists already
+    /// on the card may still read it).
+    fn retire(&mut self, page: u64) {
+        let Some(held) = self.pages.remove(&page) else {
+            return;
+        };
+        // SAFETY: an entry of the directory, under the mutex.
+        unsafe { self.entry(page).write_volatile(0) };
+        if land_sent::land_sent() {
+            let entry = self.entry(page) as usize;
+            crate::watch::wrote(entry, 8);
+            land_sent::note_landed(&self.directory.1, entry, entry + 8, 8);
+        }
+        if late::on() && self.landing {
+            let entry = self.entry(page) as usize;
+            self.late
+                .stored(late::Kind::Entry, &self.directory.1, entry, entry + 8);
+            self.late.entry_at_submission(false);
+        }
+        self.retiring.push_back((
+            self.frame.saturating_add(reclaim::QUARANTINE),
+            held.copy,
+            held.at,
+        ));
+    }
+
+    /// (`VICTORY_BVH_RECLAIM_COLD=1`, [`reclaim`].) At the bound of pages
+    /// held: the pages no dispatch named for [`reclaim::COLD`] frames are
+    /// given back, the longest unnamed first, down to [`reclaim::TARGET`]
+    /// hundredths of the bound; only pages no packed structure has and the
+    /// builder was not given to write. Once a frame at most, and after a look
+    /// that gave none back not again for [`SWEEP`] frames. (Pages whose title
+    /// memory went are given back by the sweep, [`Memory::look_again`].)
+    fn reclaim_for_room(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        self.drain_retiring();
+        let (frame, cap) = (self.frame, most());
+        if !reclaim::cold() || self.pages.len() < cap || NEXT.load(Relaxed) > frame {
+            return;
+        }
+        let mut out: Vec<(u64, u64)> = self
+            .pages
+            .iter()
+            .filter(|(_, held)| {
+                reclaim::may_retire(held.owners, held.wrote) && reclaim::is_cold(frame, held.used)
+            })
+            .map(|(&page, held)| (held.used, page))
+            .collect();
+        out.sort_unstable();
+        let target = cap / 100 * reclaim::TARGET;
+        let mut freed = 0u64;
+        for (_, page) in out {
+            if self.pages.len() <= target {
+                break;
+            }
+            self.retire(page);
+            freed += 1;
+        }
+        self.stats.reclaimed[1] += freed;
+        NEXT.store(
+            if freed == 0 {
+                frame.saturating_add(SWEEP as u64)
+            } else {
+                frame.saturating_add(1)
+            },
+            Relaxed,
+        );
+        if freed > 0 {
+            tracing::info!(
+                frame,
+                freed,
+                held = self.pages.len(),
+                cap,
+                "title memory by address: cold pages given back at the bound of pages held (VICTORY_BVH_RECLAIM_COLD=1)"
+            );
+        }
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -915,9 +1027,24 @@ impl Memory {
     /// Looks at some of the pages and packed structures again.
     fn look_again(&mut self) {
         self.watch_ctx("the sweep");
+        let reclaiming = reclaim::on();
+        if reclaiming {
+            self.drain_retiring();
+        }
         for _ in 0..self.order.len().div_ceil(SWEEP) {
             self.sweep = (self.sweep + 1) % self.order.len();
             let page = self.order[self.sweep];
+            // (`VICTORY_BVH_RECLAIM`: a page whose title memory is no longer
+            // committed is given back.)
+            if reclaiming
+                && self.pages.get(&page).is_some_and(|held| {
+                    reclaim::may_retire(held.owners, held.wrote)
+                        && !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize)
+                })
+            {
+                self.retire(page);
+                self.stats.reclaimed[0] += 1;
+            }
             if self.pages.contains_key(&page) {
                 self.bring(page, page + 1);
             } else {
@@ -1508,6 +1635,17 @@ impl Memory {
             faults_frame(),
             faults_all()
         );
+        rt_texture_line(self.pages.len(), self.free.len());
+        if s.reclaimed != [0; 2] || !self.retiring.is_empty() {
+            tracing::info!(
+                "title memory by address (VICTORY_BVH_RECLAIM={}, _COLD={}): since the last line {} pages given back as their title memory                  went, {} as cold; {} places in quarantine",
+                u8::from(reclaim::on()),
+                u8::from(reclaim::cold()),
+                s.reclaimed[0],
+                s.reclaimed[1],
+                self.retiring.len()
+            );
+        }
         if let Some(line) = land_sent::report_line(frames) {
             tracing::info!("{line}");
         }
@@ -1526,6 +1664,37 @@ impl Memory {
         }
         self.stats.from = Some((now, self.frame));
     }
+}
+
+/// Every ten seconds with ray tracing on (beta13 team d): what the
+/// structures hold of the card and what the textures wait for, side by side,
+/// to measure "textures fail with ray tracing on" (`held` pages held, `free`
+/// pages free in arenas).
+fn rt_texture_line(held: usize, free: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [on_card, in_pc] = crate::shadow::ARENA_BYTES
+        .each_ref()
+        .map(|b| b.load(Relaxed) >> 20);
+    let memory = crate::host::host().and_then(|h| h.video_memory());
+    let [budget, used] = memory.map_or([0, 0], |m| [m[0] >> 20, m[1] >> 20]);
+    let line = memory.map_or(0, |m| crate::resource::room_line(m[0]) >> 20);
+    let room = crate::resource::room_lately();
+    let away = crate::draw::HEAP_TEXTURES_QUEUE[2].load(Relaxed);
+    let held_slots = crate::draw::HEAP_TEXTURES_HELD_ROOM.load(Relaxed);
+    let full_passes = crate::draw::HEAP_TEXTURES_FULL.load(Relaxed);
+    tracing::info!(
+        "ray tracing and textures: BVH pages held {} MB of {} MB at most (VICTORY_BVH_HELD_MB), {} MB free in arenas; arenas {on_card} MB          on the card, {in_pc} MB in the PC's memory (VICTORY_RT_TEXTURES_FIRST={}, reserve {} MB); the card {used} MB in use of a budget          of {budget} MB, the textures' line {line} MB: {}; textures waiting for title memory {away}; since the start {held_slots}          texture slots held for want of card room, {full_passes} texture passes found no room",
+        (held as u64 * PAGE) >> 20,
+        (most() as u64 * PAGE) >> 20,
+        (free as u64 * PAGE) >> 20,
+        u8::from(crate::shadow::rt_textures_first()),
+        crate::shadow::rt_texture_reserve() >> 20,
+        if room {
+            "room"
+        } else {
+            "no room, new textures wait"
+        },
+    );
 }
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
@@ -1699,7 +1868,11 @@ pub(crate) fn ready(
         m.calls_named();
         m.sizes_named(written, constants, threads);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < most() && m.another() {}
+    while builds
+        && m.free.len() < SPARE
+        && m.pages.len() + m.free.len() + m.retiring.len() < most()
+        && m.another()
+    {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.

@@ -93,6 +93,15 @@ const RT_PREPARED_STARTS: u32 = 2;
 
 /// The release script's arguments for a picture of the F1 menu (or the launcher).
 fn picture_args(picture: &str, script_text: &str) -> Vec<String> {
+    let mut args = picture_args_only(picture, script_text);
+    // A script that can start without PC FSR when AMD's SDK is missing, instead of stopping.
+    if script_text.contains("FsrFallback") && args.iter().any(|a| a == "-FsrFrameGeneration") {
+        args.push("-FsrFallback".to_string());
+    }
+    args
+}
+
+fn picture_args_only(picture: &str, script_text: &str) -> Vec<String> {
     let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
     match picture {
         // The 1080p scene upscaled to 1440p by AMD FSR (frame generation as saved: VICTORY_MENU_FRAMEGEN).
@@ -547,6 +556,13 @@ fn play(tag: String) -> Result<bool, String> {
     }
     let shell = pwsh().ok_or("PowerShell 7 is required")?;
     let script_text = std::fs::read_to_string(&script).unwrap_or_default();
+    // Ray tracing preparations counted when they complete (the script's marker), not when started.
+    let marker_counts = script_text.contains("prepared-sets.txt");
+    let mut config = config;
+    if marker_counts {
+        let done = completed_preparations(&dir.join("prepared-sets.txt"), RT_SET);
+        config.rt_prepared.insert(tag.clone(), done);
+    }
     let picture = read_settings().get("VICTORY_MENU_PICTURE").cloned().unwrap_or_else(|| "1080p-to-1440p".into());
     let mut args: Vec<String> = vec![
         "-NoProfile".into(),
@@ -577,12 +593,19 @@ fn play(tag: String) -> Result<bool, String> {
     // A console of its own, as the release's .cmd launchers have: what the start says stays readable.
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
     cmd.creation_flags(CREATE_NEW_CONSOLE).spawn().map_err(|e| e.to_string())?;
-    if rt_prepare {
+    if rt_prepare && !marker_counts {
         let mut c = read_config();
         *c.rt_prepared.entry(tag).or_insert(0) += 1;
         write_atomic(&config_file()?, serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?.as_bytes())?;
     }
     Ok(rt_prepare)
+}
+
+/// How many preparations with `set` a version's script noted as completed.
+fn completed_preparations(marker: &std::path::Path, set: &str) -> u32 {
+    std::fs::read_to_string(marker)
+        .map(|t| t.lines().filter(|l| l.trim().trim_start_matches('\u{feff}') == set).count() as u32)
+        .unwrap_or(0)
 }
 
 #[tauri::command]
@@ -737,13 +760,19 @@ mod tests {
         let script = include_str!("../../../scripts/PLAY_AMD.ps1");
         assert_eq!(
             picture_args("1080p-fsr", script),
-            ["-Console", "series-x", "-Picture", "1080p-fsr", "-FsrFrameGeneration", "-FrameGenerationStartOff"]
+            ["-Console", "series-x", "-Picture", "1080p-fsr", "-FsrFrameGeneration", "-FrameGenerationStartOff", "-FsrFallback"]
         );
         // A script without the picture: the Series X default, never an argument it would refuse.
         let old = "[ValidateSet('default','1080p-to-1440p','native-1440p')][string]$Picture='default'";
         assert_eq!(picture_args("1080p-fsr", old), ["-Console", "series-x"]);
         assert_eq!(picture_args("1080p-to-1440p", script), ["-Console", "series-x", "-Picture", "1080p-to-1440p"]);
-        assert_eq!(picture_args("series-s-fsr", script), ["-Console", "series-s", "-FsrFrameGeneration", "-FrameGenerationStartOff"]);
+        assert_eq!(picture_args("series-s-fsr", script), ["-Console", "series-s", "-FsrFrameGeneration", "-FrameGenerationStartOff", "-FsrFallback"]);
+        // An older script without the fallback switch never gets it.
+        let older = "[ValidateSet('default','1080p-to-1440p','native-1440p','1080p-fsr')][string]$Picture='default'";
+        assert!(!picture_args("series-s-fsr", older).iter().any(|a| a == "-FsrFallback"));
+        let fallback = script;
+        assert_eq!(picture_args("series-s-fsr", fallback).last().map(String::as_str), Some("-FsrFallback"));
+        assert!(!picture_args("series-x", fallback).iter().any(|a| a == "-FsrFallback"));
         assert_eq!(picture_args("series-s", script), ["-Console", "series-s"]);
     }
 
@@ -781,5 +810,18 @@ mod tests {
                 assert!(script.contains(&format!("'{v}'")), "{key}={v} not accepted by PLAY_AMD.ps1");
             }
         }
+    }
+
+    /// Only preparations the script noted as completed count (a start closed while preparing does not).
+    #[test]
+    fn rt_preparations_count_when_completed() {
+        let dir = std::env::temp_dir().join(format!("victory-launcher-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("prepared-sets.txt");
+        assert_eq!(completed_preparations(&marker, RT_SET), 0);
+        std::fs::write(&marker, "\u{feff}rt-lite\r\nrt\r\nrt-lite\r\n").unwrap();
+        assert_eq!(completed_preparations(&marker, RT_SET), 2);
+        assert_eq!(completed_preparations(&marker, "rt"), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

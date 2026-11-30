@@ -1,5 +1,21 @@
 # Changelog
 
+## Launcher 0.1.3 — 2026-11-30
+
+- Ray tracing preparations count only when they finish (a marker next to the executable), so an interrupted one is done again.
+- PC FSR pictures fall back to the plain picture when the FidelityFX SDK is missing, instead of failing.
+- The F1 menu shows the FSR quality you chose (no raw `ultra-quality`); `--rt` / `--no-rt` drive the real ray tracing switch.
+
+## Beta.13 AMD — 2026-11-30
+
+- FPS line and panel: real and generated FPS with FSR 3 frame generation (ReVIctory `81a5b56a`); panel "FRAME GEN OFF" fixed. More than x2 is not possible with FidelityFX SDK 2.4.0.
+- Audit fixes: aliasing barriers only on pooled textures (ReVIctory `da9a8083`, foxhound `cdacce26`, KLBF `c58e7cbb`, plus the title-list site), CPU-answered BVH sizes kept out of the landing relay, no latency wait after a failed Present, present list before the latency object, checked range arithmetic in the BVH builder.
+- Stability: live pipeline compiles guarded against driver compiler crashes (eikkapine/victory-amd `2b88c2e8`); XMA decoder thread time-critical; write-watch tests serialized.
+- CPU, on: keep write-watch refusals (VIctory-NVIDIA #2834), present list alone (ReVIctory `57aa7d10`). Opt-in: WAIT_SPIN, SETTLE_UNLOCKED (klbf-lab `2ab64043`), PLACED_THROUGH (ReVIctory `5e22f833`), SCOPED_WRITES (#3109), TITLE_SUBMIT_MERGE (ReVIctory `59143e23`, `caaa1354`), REBAR_STAGING (vesper), UPLOAD_POOL.
+- Ray tracing: textures before BVH arenas with an RT memory line, BVH page reclaim (vesper `23d3cc21`), box node page reuse (ReVIctory `d6b7c52d`); opt-in INVERTED_MISS (#3067), COHERENT_GLC and loop limits (#3063), LOADED_JOINS_DATA (#2993).
+- Opt-in after play tests (textures loaded late): PC_HOLES (foxhound `97f379ee`), POOL_TIGHT_FIT and RESTING_NOT_ROOM (foxhound PR #54), COMMIT_GROWTH (#2392), WARM_BAD in play.
+- New comparison sets: `fg-debug-pacing`, `cpu-b13-off`, `cpu-b13`, `cpu-b13-settle`, `rebar`, `heap-set-partial`, `upload-pool`, `guards-off`, `rt-textures-old`, `rt-lite-b13`, `rt-b13`, `b13-tex-old`, `b13-defaults-off`, `b13-tex-new`. Issue templates for bugs and performance reports.
+
 ## Launcher 0.1.2 — 2026-11-29
 
 - Picture "1440p (1080p scene) + AMD FSR (+FG)" (`1080p-fsr`) where the version's script knows it.

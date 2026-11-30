@@ -589,10 +589,186 @@ pub(crate) fn live_swap_chain() -> bool {
     SWAP_CHAIN.load(Acquire)
 }
 
-/// No independent FSR display counter is available. Keep base FPS intact;
-/// callback recording counters are reported separately, without multiplying.
+/// Frames shown for each one rendered while FidelityFX's swap chain has the
+/// presents: [`multiplier`] while frame generation runs, 1 while it is off;
+/// `None` without that swap chain (DLSS Frame Generation's count then).
+/// (Was `Some(1)` whenever the swap chain existed: the F3 panel said
+/// "FRAME GEN OFF" with FSR frame generation on.)
 pub(crate) fn shown_per_frame() -> Option<u32> {
-    SWAP_CHAIN.load(Relaxed).then_some(1)
+    SWAP_CHAIN
+        .load(Relaxed)
+        .then(|| if enabled() { multiplier() } else { 1 })
+}
+
+/// Frames generated per real one by the last accepted generation dispatch
+/// (`numGeneratedFrames` as the swap chain asked it; 0: none yet).
+static LAST_REQUESTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Frames presented for each one rendered with frame generation on: one
+/// plus what the swap chain asks the callback to generate. FidelityFX SDK
+/// 2.4.0's frame interpolation swap chain (3.1.7) always asks for one
+/// (FrameInterpolationSwapchainDX12.cpp: `desc.numGeneratedFrames = 1`), so
+/// 2 (and 2 before the first dispatch); never more than its 4 outputs + 1.
+fn multiplier() -> u32 {
+    multiplier_of(LAST_REQUESTED.load(Relaxed))
+}
+
+fn multiplier_of(requested: u32) -> u32 {
+    1 + requested.clamp(1, 4)
+}
+
+/// What the frame-rate texts show while FSR frame generation runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Display {
+    /// Frames presented a second, real and generated.
+    pub(crate) shown_fps: f64,
+    /// Frames the title rendered a second.
+    pub(crate) real_fps: f64,
+    /// Frames presented per real one ([`multiplier`]).
+    pub(crate) multiplier: u32,
+    /// `shown_fps` is the swap chain's own count; else an estimate from
+    /// the presents with frame generation on.
+    pub(crate) measured: bool,
+}
+
+/// The frame-rate meter of [`after_present`]: since when, real presents and
+/// those with frame generation on, and the swap chain's counts then.
+struct Meter {
+    since: Option<std::time::Instant>,
+    real: u32,
+    generated: u32,
+    counts: Counts,
+}
+
+/// The swap chain's present counts: `GetFrameStatistics`' `PresentCount`,
+/// and `GetLastPresentCount` (when statistics are not available, e.g.
+/// windowed or disjoint). FidelityFX's swap chain forwards both to the real
+/// DXGI swap chain, which its presenter thread presents real and generated
+/// frames on.
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    statistics: Option<u32>,
+    last: Option<u32>,
+}
+
+static METER: Mutex<Meter> = Mutex::new(Meter {
+    since: None,
+    real: 0,
+    generated: 0,
+    counts: Counts {
+        statistics: None,
+        last: None,
+    },
+});
+static DISPLAY: Mutex<Option<Display>> = Mutex::new(None);
+
+// From ReTerryDavis/ReVIctory 81a5b56a framegen.rs (`presented_rate`,
+// `Swap::after_present`): the presented frame rate from the swap chain's own
+// count over about a second, kept only if plausible; else an estimate,
+// marked as one.
+/// Frames presented a second from counts `before`..`after` over `seconds`,
+/// if plausible for `real` frames rendered with up to `multiplier` shown per
+/// one (a frame's worth of slack each way: the presenter thread runs behind).
+fn presented_rate(
+    before: u32,
+    after: u32,
+    real: u32,
+    multiplier: u32,
+    seconds: f64,
+) -> Option<f64> {
+    let shown = after.wrapping_sub(before);
+    let low = real.saturating_sub(multiplier);
+    let high = real.saturating_mul(multiplier).saturating_add(multiplier);
+    (seconds > 0.0 && real > 0 && (low..=high).contains(&shown)).then(|| f64::from(shown) / seconds)
+}
+
+/// Frames presented a second without a count: each present with frame
+/// generation on (`share` of them) shows `multiplier - 1` generated ones.
+fn estimated_rate(real_fps: f64, share: f64, multiplier: u32) -> f64 {
+    real_fps * (1.0 + share.clamp(0.0, 1.0) * f64::from(multiplier.saturating_sub(1)))
+}
+
+/// After each of our Presents on FidelityFX's swap chain: counts it, and
+/// about once a second reads how many the swap chain presented.
+pub(crate) fn after_present(swap_chain: &IDXGISwapChain3) {
+    if !SWAP_CHAIN.load(Relaxed) {
+        return;
+    }
+    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let since = *meter.since.get_or_insert(now);
+    meter.real += 1;
+    meter.generated += u32::from(ON.load(Relaxed));
+    let seconds = now.duration_since(since).as_secs_f64();
+    if seconds < 1.0 {
+        return;
+    }
+    let mut stats = DXGI_FRAME_STATISTICS::default();
+    // SAFETY: plain queries of our live swap chain.
+    let counts = Counts {
+        statistics: unsafe { swap_chain.GetFrameStatistics(&mut stats) }
+            .ok()
+            .map(|()| stats.PresentCount),
+        last: unsafe { swap_chain.GetLastPresentCount() }.ok(),
+    };
+    let multiplier = multiplier();
+    let rate = |before: Option<u32>, after: Option<u32>| {
+        presented_rate(before?, after?, meter.real, multiplier, seconds)
+    };
+    let measured = rate(meter.counts.statistics, counts.statistics)
+        .or_else(|| rate(meter.counts.last, counts.last));
+    let real_fps = f64::from(meter.real) / seconds;
+    let share = f64::from(meter.generated) / f64::from(meter.real.max(1));
+    *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = (meter.generated > 0).then(|| Display {
+        shown_fps: measured.unwrap_or_else(|| estimated_rate(real_fps, share, multiplier)),
+        real_fps,
+        multiplier,
+        measured: measured.is_some(),
+    });
+    *meter = Meter {
+        since: Some(now),
+        real: 0,
+        generated: 0,
+        counts,
+    };
+}
+
+/// The frame-rate texts' numbers while FSR frame generation runs (`None`
+/// while it is off): the meter's, or before its first second an estimate
+/// from `real_fps` (the caller's frame rate).
+pub(crate) fn display(real_fps: f64) -> Option<Display> {
+    if !enabled() {
+        return None;
+    }
+    let metered = *DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    Some(metered.unwrap_or_else(|| {
+        let multiplier = multiplier();
+        Display {
+            shown_fps: estimated_rate(real_fps, 1.0, multiplier),
+            real_fps,
+            multiplier,
+            measured: false,
+        }
+    }))
+}
+
+/// The top frame-rate line's text while FSR frame generation runs (the
+/// font has capitals, digits and a few marks only).
+pub(crate) fn fps_line_text(d: &Display) -> String {
+    let estimated = if d.measured { "" } else { ", EST." };
+    format!(
+        "FPS {:.1} (REAL {:.1} - GENERACION X{}{estimated})",
+        d.shown_fps, d.real_fps, d.multiplier
+    )
+}
+
+/// The F3 panel's frame generation line (at most 40 columns).
+pub(crate) fn panel_text(d: &Display) -> String {
+    let estimated = if d.measured { "" } else { " EST" };
+    format!(
+        "FSR GEN X{}  SHOWN {:.1}{estimated}  REAL {:.1}",
+        d.multiplier, d.shown_fps, d.real_fps
+    )
 }
 
 pub(crate) fn enabled() -> bool {
@@ -853,6 +1029,9 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
     // named; `params` the swap chain's dispatch description.
     let code = unsafe { (ffx.dispatch)(user.cast(), params) };
     GENERATION.record(code, requested, reset, began.elapsed().as_micros() as u64);
+    if code == OK && requested > 0 {
+        LAST_REQUESTED.store(requested, Relaxed);
+    }
     if code != OK {
         once!(
             warn,
@@ -1492,6 +1671,40 @@ mod tests {
         let mut quiet = facts(true, true, true, false);
         (quiet.dlss_fg_asked, quiet.fsr_asked) = (false, false);
         assert!(notice_of(&quiet, false, false).is_empty());
+    }
+
+    #[test]
+    fn presented_rates_must_be_plausible() {
+        // 2x: 17 real frames, 34 presented over a second.
+        assert_eq!(presented_rate(100, 134, 17, 2, 1.0), Some(34.0));
+        // The count wraps.
+        assert_eq!(presented_rate(u32::MAX - 9, 25, 17, 2, 1.0), Some(35.0));
+        // A frame's worth of slack either way (the presenter runs behind).
+        assert_eq!(presented_rate(0, 36, 17, 2, 1.0), Some(36.0));
+        assert_eq!(presented_rate(0, 15, 17, 2, 1.0), Some(15.0));
+        // Implausible: more than the multiplier allows, far fewer, none rendered.
+        assert_eq!(presented_rate(0, 40, 17, 2, 1.0), None);
+        assert_eq!(presented_rate(0, 10, 17, 2, 1.0), None);
+        assert_eq!(presented_rate(0, 34, 0, 2, 1.0), None);
+        assert_eq!(presented_rate(0, 34, 17, 2, 0.0), None);
+    }
+
+    #[test]
+    fn estimates_follow_the_share_generated() {
+        assert_eq!(estimated_rate(17.0, 1.0, 2), 34.0);
+        assert_eq!(estimated_rate(17.0, 0.5, 2), 25.5);
+        assert_eq!(estimated_rate(17.0, 0.0, 2), 17.0);
+        assert_eq!(estimated_rate(10.0, 2.0, 2), 20.0);
+    }
+
+    #[test]
+    fn the_multiplier_is_what_the_swap_chain_asks() {
+        // Nothing dispatched yet, or SDK 2.4.0's one frame: 2x.
+        assert_eq!(multiplier_of(0), 2);
+        assert_eq!(multiplier_of(1), 2);
+        // Should a swap chain ever ask for more, it is shown (outputs[4] at most).
+        assert_eq!(multiplier_of(3), 4);
+        assert_eq!(multiplier_of(9), 5);
     }
 
     #[test]
