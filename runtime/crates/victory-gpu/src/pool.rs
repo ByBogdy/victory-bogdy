@@ -17,7 +17,7 @@
 //! goes (an object of ours the texture holds says so), a staging buffer's
 //! when the last list that recorded its copy is reset.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -146,8 +146,13 @@ static UNRIPE: AtomicU64 = AtomicU64::new(0);
 // its texture-pool part: pieces take the tightest free range, and pieces
 // resting before reuse are not room.
 
-/// Whether a piece takes the tightest free range of a block
-/// (`VICTORY_POOL_TIGHT_FIT=1`, opt-in since beta13 tests: textures loaded late; unset: the lowest one, as before). First-fit cut
+/// Whether a piece takes the tightest free range of all ripe blocks
+/// (`VICTORY_POOL_TIGHT_FIT=1`, opt-in since beta13 tests: textures loaded
+/// late; unset: the lowest place of the first block, as before). Beta14: the
+/// tightest of all blocks (VIctory-NVIDIA #3711), found by length
+/// ([`Ranges::tightest`]) instead of a walk over every range of the block
+/// under the pool's lock; beta13 took the tightest of the first block that
+/// had a place at all. First-fit cut
 /// small pieces from a block's big ranges while its small holes stayed: the
 /// holes never joined into a whole block to give back, and 1.1 to 1.9 GB
 /// stood free in blocks while new textures went elsewhere (foxhound,
@@ -157,22 +162,63 @@ fn tight_fit() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_TIGHT_FIT").is_some_and(|v| v == "1"))
 }
 
-/// Whether pieces resting before reuse ([`REST`]) are left out of
-/// [`texture_room`] (`VICTORY_RESTING_NOT_ROOM=1`, opt-in since beta13 tests; unset: counted as room, as
-/// before). They are free only once each has rested; counted as room, they
-/// let the texture queue fill the card past its line while their holes could
-/// not be taken yet.
+/// Whether pieces resting before reuse ([`REST`]) are left out of the room
+/// the idle sweep counts ([`texture_room_for_eviction`];
+/// `VICTORY_RESTING_NOT_ROOM=1`, opt-in; unset: counted as room, as before).
+/// They are free only once each has rested.
+///
+/// Beta13 took them out of [`texture_room`] itself, which also feeds the
+/// texture queue's admission (`resource::room`): fewer new textures were
+/// admitted and they loaded late (up to 18,770 slots due). Beta14, in the
+/// style of VIctory-NVIDIA PR #3754: the correction applies only where idle
+/// textures are let go; the room for new textures is as in beta12.
 fn resting_not_room() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RESTING_NOT_ROOM").is_some_and(|v| v == "1"))
 }
 
-/// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+// From VIctory-NVIDIA PR #3754 (Trillazill, VICTORY_ROOM_BY_BLOCKS, #3680):
+// at the eviction site count as room only what is room.
+/// Whether the idle sweep counts as room only empty blocks (whole) and the
+/// free part of blocks at least half held ([`room_by_blocks`];
+/// `VICTORY_ROOM_BY_BLOCKS=1`, opt-in, not measured). A block goes back only
+/// when empty, so a copy freed inside a sparse block lowers the counted use
+/// and leaves the card's real use as it was: the sweep stopped while the
+/// card was still over its line. Admission is unchanged: a new texture that
+/// fits a hole does take it.
+fn room_by_blocks_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOM_BY_BLOCKS").is_some_and(|v| v == "1"))
+}
+
+/// The free ranges of a block: start and length, never two that touch; and
+/// the same by length ([`Ranges::by_size`]), so that the largest range, the
+/// test for a place ([`Ranges::fits`]) and the tightest place
+/// ([`tight_fit`]) do not walk every range of a fragmented block.
+#[derive(Clone)]
+struct Ranges {
+    by_start: BTreeMap<u64, u64>,
+    /// (length, start) of every free range.
+    by_size: BTreeSet<(u64, u64)>,
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges {
+            by_start: BTreeMap::from([(0, size)]),
+            by_size: BTreeSet::from([(size, 0)]),
+        }
+    }
+
+    fn insert(&mut self, start: u64, len: u64) {
+        self.by_start.insert(start, len);
+        self.by_size.insert((len, start));
+    }
+
+    fn remove(&mut self, start: u64) -> Option<u64> {
+        let len = self.by_start.remove(&start)?;
+        self.by_size.remove(&(len, start));
+        Some(len)
     }
 
     /// The place for `len` bytes at a multiple of `align`: with
@@ -186,66 +232,96 @@ impl Ranges {
     /// [`Ranges::take`], tightest (`tight`) or lowest place.
     fn take_as(&mut self, len: u64, align: u64, tight: bool) -> Option<u64> {
         let (start, size, at) = self.place(len, align, tight)?;
-        self.0.remove(&start);
-        if at > start {
-            self.0.insert(start, at - start);
-        }
-        if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
-        }
+        self.cut(start, size, at, len);
         Some(at)
     }
 
+    /// Takes `len` bytes at `at` from the free range `start`, `size`.
+    fn cut(&mut self, start: u64, size: u64, at: u64, len: u64) {
+        self.remove(start);
+        if at > start {
+            self.insert(start, at - start);
+        }
+        if at + len < start + size {
+            self.insert(at + len, start + size - at - len);
+        }
+    }
+
     fn give(&mut self, mut start: u64, mut len: u64) {
-        if let Some((&before, &size)) = self.0.range(..start).next_back()
+        if let Some((&before, &size)) = self.by_start.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.remove(before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.remove(start + len) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.insert(start, len);
     }
 
     fn whole(&self, size: u64) -> bool {
-        self.0.get(&0) == Some(&size)
+        self.by_start.get(&0) == Some(&size)
+    }
+
+    /// Bytes of all free ranges.
+    fn free(&self) -> u64 {
+        self.by_start.values().sum()
     }
 
     /// Where [`Ranges::take_as`] takes `len` bytes: the free range's start
     /// and length, and the place.
     fn place(&self, len: u64, align: u64, tight: bool) -> Option<(u64, u64, u64)> {
         if !tight {
-            return self.0.iter().find_map(|(&start, &size)| {
+            return self.by_start.iter().find_map(|(&start, &size)| {
                 let at = start.next_multiple_of(align);
                 (at + len <= start + size).then_some((start, size, at))
             });
         }
+        self.tightest(len, align)
+            .map(|(_, start, size, at)| (start, size, at))
+    }
+
+    /// The tightest place for `len` bytes at a multiple of `align`: what is
+    /// left over in its range, the range's start and length, and the place;
+    /// the lowest start on a tie. The ranges are looked at from the shortest
+    /// one that can hold `len` up; one that leaves at least `align - 1`
+    /// more than the best so far even when it needs no padding, and all
+    /// longer ones, cannot do better.
+    fn tightest(&self, len: u64, align: u64) -> Option<(u64, u64, u64, u64)> {
+        let pad = align.saturating_sub(1);
         let mut best: Option<(u64, u64, u64, u64)> = None;
-        for (&start, &size) in &self.0 {
+        for &(size, start) in self.by_size.range((len, 0)..) {
+            if best.is_some_and(|(least, ..)| (size - len).saturating_sub(pad) > least) {
+                break;
+            }
             let at = start.next_multiple_of(align);
             if at + len > start + size {
                 continue;
             }
             let left = start + size - at - len;
-            if left == 0 {
-                return Some((start, size, at));
-            }
-            // Ascending starts: a strict less keeps the lowest on a tie.
-            if best.is_none_or(|(least, ..)| left < least) {
+            if best.is_none_or(|(least, lowest, ..)| (left, start) < (least, lowest)) {
                 best = Some((left, start, size, at));
             }
         }
-        best.map(|(_, start, size, at)| (start, size, at))
+        best
     }
 
     /// Whether [`Ranges::take`] would find a place for `len` bytes at a
-    /// multiple of `align` (nothing is taken).
+    /// multiple of `align` (nothing is taken). A range of `len + align - 1`
+    /// bytes always holds one; only shorter ones are looked at.
     fn fits(&self, len: u64, align: u64) -> bool {
-        self.0
-            .iter()
-            .any(|(&start, &size)| start.next_multiple_of(align) + len <= start + size)
+        let pad = align.saturating_sub(1);
+        if self
+            .by_size
+            .last()
+            .is_some_and(|&(size, _)| size >= len.saturating_add(pad))
+        {
+            return true;
+        }
+        self.by_size
+            .range((len, 0)..)
+            .any(|&(size, start)| start.next_multiple_of(align) + len <= start + size)
     }
 }
 
@@ -320,8 +396,9 @@ impl<B: Clone> Pool<B> {
         self.take_ripe_as(len, align, now, ripe, true, make)
     }
 
-    /// Whether a block already made has a place for `len` bytes at a
-    /// multiple of `align` ([`Pool::take_ripe_as`] without growing).
+    /// Whether a block already made that holds something has a place for
+    /// `len` bytes at a multiple of `align` ([`Pool::take_ripe_as`] without
+    /// growing).
     fn fits(&self, len: u64, align: u64) -> bool {
         len > 0
             && len <= BLOCK / 2
@@ -329,7 +406,36 @@ impl<B: Clone> Pool<B> {
                 .blocks
                 .iter()
                 .flatten()
-                .any(|block| block.free.fits(len, align))
+                .any(|block| !block.free.whole(BLOCK) && block.free.fits(len, align))
+    }
+
+    /// From VIctory-NVIDIA PR #3711 (VICTORY_POOL_BEST_FIT): the tightest
+    /// place for `len` bytes at a multiple of `align` of all ripe blocks
+    /// (without `grow`, of those that hold something), not the tightest of
+    /// the first block that has one; the lowest block on a tie. The block,
+    /// the free range's start and length, and the place.
+    fn tightest(
+        &self,
+        len: u64,
+        align: u64,
+        ripe: Ripe,
+        grow: bool,
+    ) -> Option<(usize, u64, u64, u64)> {
+        let mut best: Option<(u64, usize, u64, u64, u64)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
+            if let Some(block) = block
+                && ripe.is(block)
+                && (grow || !block.free.whole(BLOCK))
+                && let Some((left, start, size, at)) = block.free.tightest(len, align)
+                && best.is_none_or(|(least, ..)| left < least)
+            {
+                best = Some((left, i, start, size, at));
+                if left == 0 {
+                    break;
+                }
+            }
+        }
+        best.map(|(_, i, start, size, at)| (i, start, size, at))
     }
 
     /// [`Pool::take_ripe`]; `grow`: blocks may be made (for this piece and
@@ -350,14 +456,28 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
+        // From DoubleGhosty/cool_fox PR #166 (00806d73): without growth
+        // (`VICTORY_PC_HOLES`, for want of room) only blocks that hold
+        // something are cut. An empty block is what the pool gives back when
+        // the card is short (`reclaim`); a texture put in it keeps that
+        // memory taken and the card short of room for longer.
+        let in_use = |b: &Block<B>| grow || !b.free.whole(BLOCK);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        if tight_fit() {
+            if let Some((i, start, size, at)) = self.tightest(len, align, ripe, grow) {
+                self.blocks[i].as_mut()?.free.cut(start, size, at, len);
+                found = Some((i, at));
+            }
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && in_use(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -366,7 +486,7 @@ impl<B: Clone> Pool<B> {
                 .blocks
                 .iter()
                 .enumerate()
-                .filter_map(|(i, b)| Some((b.as_ref()?.made, i)))
+                .filter_map(|(i, b)| Some((b.as_ref().filter(|b| in_use(b))?.made, i)))
                 .collect();
             unripe.sort_unstable();
             found = unripe
@@ -509,17 +629,49 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes of the texture blocks no texture holds (and, with
-/// [`resting_not_room`], no piece lies resting in): the card's memory in use
-/// by us that new textures take first.
+/// Bytes of the texture blocks no texture holds: the card's memory in use
+/// by us that new textures take first. (Pieces resting count: the room for
+/// new textures is as in beta12; see [`texture_room_for_eviction`].)
 pub(crate) fn texture_room() -> u64 {
     let pool = lock(&TEXTURES);
-    let free = (pool.blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed));
-    if resting_not_room() {
-        free.saturating_sub(pool.resting_bytes)
-    } else {
-        free
+    (pool.blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+/// The room the idle sweep takes off the card's use before it compares it
+/// with its line (`resource::let_go_idle`): [`texture_room`], or with
+/// `VICTORY_ROOM_BY_BLOCKS=1` [`room_by_blocks`], or with
+/// `VICTORY_RESTING_NOT_ROOM=1` [`texture_room`] less the pieces resting.
+/// Counting less room here lets more idle copies go; it never refuses a new
+/// texture.
+pub(crate) fn texture_room_for_eviction() -> u64 {
+    if !room_by_blocks_on() && !resting_not_room() {
+        return texture_room();
     }
+    let pool = lock(&TEXTURES);
+    if room_by_blocks_on() {
+        // (Resting pieces are not in a block's free ranges yet: never room.)
+        return room_by_blocks(pool.blocks.iter().flatten().map(|b| b.free.free()));
+    }
+    (pool.blocks() as u64 * BLOCK)
+        .saturating_sub(HELD.load(Ordering::Relaxed))
+        .saturating_sub(pool.resting_bytes)
+}
+
+/// Of blocks with `free` bytes each in their free ranges: all of an empty
+/// block (it goes back under pressure), the free part of a block at least
+/// half held (new pieces fill it), nothing of a block less than half held
+/// (the card keeps it for its last piece).
+fn room_by_blocks(free: impl Iterator<Item = u64>) -> u64 {
+    free.map(|free| {
+        if free >= BLOCK {
+            BLOCK
+        } else if BLOCK - free >= BLOCK / 2 {
+            free
+        } else {
+            0
+        }
+    })
+    .sum()
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -1049,6 +1201,12 @@ fn give_back_to(texture: &ID3D12Resource, piece: Piece, to: u32) {
 /// Whether a texture the queue holds back for want of room goes into free
 /// space of a texture block already made, if one has a place for it
 /// (`VICTORY_PC_HOLES=1`, opt-in since beta13 tests: textures loaded late; unset: it waits, as before).
+/// Beta14 (DoubleGhosty/cool_fox PR #166): only blocks that hold something
+/// count and are cut, never an empty block the pool would give back to a
+/// short card ([`Pool::fits`], [`Pool::take_ripe_as`]); the test for a place
+/// looks at each block's free ranges by length ([`Ranges::fits`]), not at
+/// every range of every block under the pool's lock, once per texture held
+/// back.
 pub(crate) fn holes_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PC_HOLES").is_some_and(|v| v == "1"))
@@ -1246,7 +1404,7 @@ mod tests {
         assert_eq!(r.take_as(1536, 1, true), Some(2304));
         r.give(0, 2048);
         // Free: the big [0, 2048) and the exact hole [3840, 4096).
-        let mut first = Ranges(r.0.clone());
+        let mut first = r.clone();
         assert_eq!(first.take_as(256, 1, false), Some(0), "first-fit");
         assert_eq!(r.take_as(256, 1, true), Some(3840));
         assert_eq!(r.take_as(2048, 1, true), Some(0), "the big range untouched");
@@ -1258,6 +1416,152 @@ mod tests {
         t.give(0, 256);
         t.give(512, 256);
         assert_eq!(t.take_as(128, 1, true), Some(0));
+    }
+
+    /// The first version's tightest place: a walk over every range by start.
+    fn tightest_by_walk(r: &Ranges, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for (&start, &size) in &r.by_start {
+            let at = start.next_multiple_of(align);
+            if at + len > start + size {
+                continue;
+            }
+            let left = start + size - at - len;
+            if left == 0 {
+                return Some((start, size, at));
+            }
+            if best.is_none_or(|(least, ..)| left < least) {
+                best = Some((left, start, size, at));
+            }
+        }
+        best.map(|(_, start, size, at)| (start, size, at))
+    }
+
+    /// The length index finds what a walk over every range found: the same
+    /// tightest place, the same answer to "fits", and the two maps agree,
+    /// through random cuts and returns at assorted alignments.
+    #[test]
+    fn ranges_by_length_match_a_walk_over_every_range() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..20 {
+            let size = 1 << 20;
+            let mut r = Ranges::new(size);
+            let mut taken: Vec<(u64, u64)> = Vec::new();
+            for _ in 0..3000 {
+                let big = next(4) == 0;
+                let len = 1 + next(if big { 65536 } else { 4096 });
+                let align = [1, 4, 512, 4096, 65536][next(5) as usize];
+                assert_eq!(
+                    r.place(len, align, true),
+                    tightest_by_walk(&r, len, align),
+                    "{len} {align}"
+                );
+                let walk_fits = r
+                    .by_start
+                    .iter()
+                    .any(|(&s, &n)| s.next_multiple_of(align) + len <= s + n);
+                assert_eq!(r.fits(len, align), walk_fits, "{len} {align}");
+                if next(3) != 0 || taken.is_empty() {
+                    if let Some(at) = r.take_as(len, align, next(2) == 0) {
+                        taken.push((at, len));
+                    }
+                } else {
+                    let k = next(taken.len() as u64) as usize;
+                    let (at, len) = taken.swap_remove(k);
+                    r.give(at, len);
+                }
+                assert_eq!(r.by_start.len(), r.by_size.len());
+                assert!(
+                    r.by_size
+                        .iter()
+                        .all(|&(n, s)| r.by_start.get(&s) == Some(&n))
+                );
+            }
+            for (at, len) in taken {
+                r.give(at, len);
+            }
+            assert!(r.whole(size));
+        }
+    }
+
+    /// (`VICTORY_POOL_TIGHT_FIT`) The tightest place of all blocks, not of
+    /// the first one with a place.
+    #[test]
+    fn the_tightest_hole_of_all_blocks_is_taken() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        // Block 0: a hole of 4 MiB; block 1: a hole of exactly 1 MiB.
+        let a = pool.take(BLOCK / 2, 1, 0, make).unwrap().0;
+        let _b = pool.take(BLOCK / 2 - (4 << 20), 1, 0, make).unwrap().0;
+        let c = pool.take(BLOCK / 2, 1, 0, make).unwrap().0;
+        let _d = pool.take(BLOCK / 2 - (1 << 20), 1, 0, make).unwrap().0;
+        assert_eq!((a.block, c.block), (0, 1));
+        let (block, _, size, _) = pool.tightest(1 << 20, 1, Ripe::ALL, true).unwrap();
+        assert_eq!((block, size), (1, 1 << 20), "the exact hole of block 1");
+        let (block, _, size, _) = pool.tightest(2 << 20, 1, Ripe::ALL, true).unwrap();
+        assert_eq!((block, size), (0, 4 << 20), "only block 0 has 2 MiB");
+        // An empty block is used only with growth.
+        pool.add(7, 0);
+        assert!(pool.tightest(8 << 20, 1, Ripe::ALL, false).is_none());
+        assert_eq!(pool.tightest(8 << 20, 1, Ripe::ALL, true).unwrap().0, 2);
+    }
+
+    /// (`VICTORY_PC_HOLES`, cool_fox #166) Without growth only blocks that
+    /// hold something are cut: an empty block is not a hole.
+    #[test]
+    fn holes_are_only_in_blocks_that_hold_something() {
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let (held, ..) = pool.take(BLOCK / 2, 4096, 0, make).unwrap();
+        pool.add(99, 0);
+        assert_eq!(pool.blocks(), 2);
+        // The empty block 1 has room for anything; block 0 for half.
+        assert!(!pool.fits(BLOCK / 2 + 4096, 4096));
+        assert!(pool.fits(BLOCK / 4, 4096));
+        let (p, ..) = pool
+            .take_ripe_as(BLOCK / 4, 4096, 0, Ripe::ALL, false, make)
+            .unwrap();
+        assert_eq!(p.block, held.block, "cut from the block in use");
+        assert!(
+            pool.take_ripe_as(BLOCK / 2, 4096, 0, Ripe::ALL, false, make)
+                .is_none(),
+            "the empty block is not cut"
+        );
+        // With growth, as before: the empty block takes it.
+        let (q, ..) = pool
+            .take_ripe_as(BLOCK / 2, 4096, 0, Ripe::ALL, true, make)
+            .unwrap();
+        assert_eq!(q.block, 1);
+        assert_eq!(made.get(), 1);
+    }
+
+    /// (`VICTORY_ROOM_BY_BLOCKS`, NVIDIA #3754) Room for the sweep: empty
+    /// blocks whole, holes of blocks at least half held, nothing of blocks
+    /// less than half held.
+    #[test]
+    fn only_empty_blocks_and_holes_in_half_held_ones_count_as_room() {
+        assert_eq!(room_by_blocks([BLOCK].into_iter()), BLOCK);
+        assert_eq!(room_by_blocks([BLOCK / 4].into_iter()), BLOCK / 4);
+        assert_eq!(room_by_blocks([BLOCK / 2].into_iter()), BLOCK / 2);
+        assert_eq!(room_by_blocks([BLOCK / 2 + 1].into_iter()), 0);
+        assert_eq!(
+            room_by_blocks([BLOCK, BLOCK / 8, BLOCK * 3 / 4, 0].into_iter()),
+            BLOCK + BLOCK / 8
+        );
     }
 
     /// Pieces resting are counted until they have rested.

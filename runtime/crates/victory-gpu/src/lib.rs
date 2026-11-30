@@ -91,6 +91,8 @@ mod shadow;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
+#[cfg(windows)]
+mod sweeping;
 mod switch;
 #[cfg(windows)]
 mod tdr;

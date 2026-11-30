@@ -1,5 +1,10 @@
 # Verified test record
 
+## 2026-11-30 — beta.14 source and sessions (test executable `a084954d…f5f2`, local `44051f2`)
+
+- Required source validation passes; `victory-gpu` 607, `victory-hle` 196, `victory-shader` 306, `victory-loader` 46, `victory-formats` 49 library tests pass; `victory-gpu` also with the split, posted notes, preludes away and batched guards set; launcher script 42 cases. Exact-executable probes pass.
+- Same-mode sessions (Series S + FSR quality + FG x2, room 80 %), 0 errors and 0 device removals each: first defaults 17.3 / 16.5 real FPS at 2k / 3k draws, submitting 40.3 ms; split 17.7 at 3k, 35.4 ms; split-all 20.0 / 19.5, 31.9 ms; split-all + rt-lite 16.4 / 16.5, 44.3 ms, cutscenes 21–23. Split-all without texture turns became the default. See [audit 018](reports/AUDIT_018_BETA14_SOURCE.md).
+
 ## 2026-11-30 — beta.13 source and sessions (test executable `d8943b64…5523`, local `5c59617`)
 
 - Required source validation passes; `victory-gpu` 583, `victory-hle` 196, `victory-shader` 306, `victory-loader` 46, `victory-formats` 41 library tests pass; launcher app 7 tests; launcher script 42 cases. Exact-executable probes pass.

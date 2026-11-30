@@ -226,6 +226,14 @@ pub(crate) struct HostHeap {
     textures: Mutex<TextureQueue>,
     /// What `textures` holds, read without its lock ([`QueueMarks`]).
     marks: std::sync::Arc<QueueMarks>,
+    /// Changes to `textures` noted while its lock was held, left for the
+    /// next to hold it, which makes them before anything else
+    /// (`VICTORY_QUEUE_POST=1`, [`HostHeap::post`]); `posted_len`: how many.
+    posted_ops: Mutex<Vec<PostedOp>>,
+    posted_len: std::sync::atomic::AtomicUsize,
+    /// Per title slot, how many of `posted_ops` are its: while any are, its
+    /// marks are not read and a new note of it waits for them to be made.
+    posted: Box<[std::sync::atomic::AtomicU16]>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -257,8 +265,14 @@ pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
-/// when the slot is not in it ([`HostHeap::spanned`]; `VICTORY_SPANS_QUICK=1`;
-/// off by default: its lock is taken for every write, as before).
+/// when the slot is not in it ([`HostHeap::spanned`]; on; `VICTORY_SPANS_QUICK=0`:
+/// its lock is taken for every write, as before).
+///
+/// On by default since beta14, as in VIctory-NVIDIA PR #3514 (danielibabet)
+/// and Belobug: exact. `spanned` holds every slot `placed` knows (`note` and
+/// `shows` are reached only after `spanned.put`, under the slot's lock), so
+/// the skipped `placed.forget` of a slot not in `spanned` would change
+/// nothing.
 ///
 /// Ported from Belobug/VIctory-Belobug-AMD a284ca7 (on by default there).
 /// Every record the pass over records copied as bytes mirrors went by that
@@ -273,7 +287,7 @@ fn spans_quick() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_none_or(|v| v != "0"))
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -449,144 +463,270 @@ const _: () = assert!(
     "an alpha test at one half must discard it"
 );
 
-/// A 1x1 gray texture, in the place of one that is not there yet.
-fn neutral() -> Option<&'static ID3D12Resource> {
-    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    TEXTURE
-        .get_or_init(|| {
-            let host = host()?;
-            let device = &host.device;
-            let (from, data) = host.upload_buffer(256)?;
-            // SAFETY: the buffer's mapping; plain creation and recording,
-            // waited for before what it names goes.
-            unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
-                // Alpha just under one half: an alpha-tested leaf or grass card whose texture is
-                // still coming discards (shows nothing) instead of drawing a gray quad; opaque
-                // surfaces ignore alpha (elaboratecl 94a1aedfcf, GPL-3).
-                data.add(3).write(NEUTRAL_ALPHA);
-                let mut made: Option<ID3D12Resource> = None;
-                device
-                    .CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES {
-                            Type: D3D12_HEAP_TYPE_DEFAULT,
-                            ..Default::default()
-                        },
-                        D3D12_HEAP_FLAG_NONE,
-                        &D3D12_RESOURCE_DESC {
-                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                            Width: 1,
-                            Height: 1,
-                            DepthOrArraySize: 1,
-                            MipLevels: 1,
-                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                            SampleDesc: DXGI_SAMPLE_DESC {
-                                Count: 1,
-                                Quality: 0,
-                            },
-                            ..Default::default()
-                        },
-                        D3D12_RESOURCE_STATE_COMMON,
-                        None,
-                        &mut made,
-                    )
-                    .ok()?;
-                let made = made?;
-                let queue: ID3D12CommandQueue = device
-                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                        ..Default::default()
-                    })
-                    .ok()?;
-                let allocator: ID3D12CommandAllocator = device
-                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
-                    .ok()?;
-                let list: ID3D12GraphicsCommandList = device
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
-                    .ok()?;
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&made),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        SubresourceIndex: 0,
-                    },
-                };
-                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                        Width: 1,
-                        Height: 1,
-                        Depth: 1,
-                        RowPitch: 256,
-                    },
-                };
-                let source = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&from),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: footprint,
-                    },
-                };
-                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
-                list.Close().ok()?;
-                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
-                queue.Signal(&fence, 1).ok()?;
-                // (Without an event: this waits.)
-                fence
-                    .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
-                    .ok()?;
-                Some(made)
-            }
-        })
+// From VIctory-NVIDIA PR #3780 (VICTORY_NEUTRAL_ALL_KINDS): 1D, 3D and cube
+// slots waiting for their texture show a gray stand-in of their kind.
+/// The kinds of texture a gray stand-in is made for, in the place of one
+/// that is not there yet ([`neutral_of`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Neutral {
+    /// 1x1, for 2D views and arrays.
+    Flat,
+    /// 1 texel wide, for 1D views and arrays.
+    Line,
+    /// 1x1x1, for 3D views.
+    Volume,
+    /// 1x1 with six faces, for cube views and cube arrays.
+    Cube,
+}
+
+/// Whether 1D, 3D and cube views get a neutral stand-in of their kind too,
+/// not a null view (`VICTORY_NEUTRAL_ALL_KINDS=1`; off: only 2D views and
+/// arrays, as before). A null view reads zeros: a cube or volume sampled
+/// while its texture is not there yet reads black where a 2D one already
+/// reads gray. Opt-in here: it changes the picture (a missing reflection
+/// cube reads gray, not black), and upstream did not tie it to a seen fault.
+pub(crate) fn neutral_all_kinds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NEUTRAL_ALL_KINDS").is_some_and(|v| v == "1"))
+}
+
+/// The gray stand-in texture of `kind`, made once.
+fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
+    static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] =
+        [const { std::sync::OnceLock::new() }; 4];
+    TEXTURES[kind as usize]
+        .get_or_init(|| make_neutral(kind))
         .as_ref()
 }
 
-/// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
-/// view is a 2D texture's or an array's; else a null one of its kind.
-fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+/// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
+/// R8G8B8A8 0x80 with alpha [`NEUTRAL_ALPHA`], every face of a cube filled.
+fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
+    let (dimension, depth_or_array) = match kind {
+        Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
+        Neutral::Line => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
+        Neutral::Volume => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1),
+        Neutral::Cube => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6),
+    };
+    let host = host()?;
+    let device = &host.device;
+    let (from, data) = host.upload_buffer(256)?;
+    // SAFETY: the buffer's mapping; plain creation and recording,
+    // waited for before what it names goes.
+    unsafe {
+        std::ptr::write_bytes(data, 0x80, 256);
+        // Alpha just under one half: an alpha-tested leaf or grass card whose texture is
+        // still coming discards (shows nothing) instead of drawing a gray quad; opaque
+        // surfaces ignore alpha (elaboratecl 94a1aedfcf, GPL-3).
+        data.add(3).write(NEUTRAL_ALPHA);
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: dimension,
+                    Width: 1,
+                    Height: 1,
+                    DepthOrArraySize: depth_or_array,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+        let made = made?;
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
+            .ok()?;
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
+            .ok()?;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Width: 1,
+                Height: 1,
+                Depth: 1,
+                RowPitch: 256,
+            },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&from),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
+        };
+        // Every face of a cube from the same texel (3D: its one slice).
+        let subresources = if dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(depth_or_array)
+        };
+        for sub in 0..subresources {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&made),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: sub,
+                },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+        }
+        list.Close().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
+        queue.Signal(&fence, 1).ok()?;
+        // (Without an event: this waits.)
+        fence
+            .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+            .ok()?;
+        if kind != Neutral::Flat {
+            tracing::info!(
+                "textures: gray stand-in made for {kind:?} views (VICTORY_NEUTRAL_ALL_KINDS=1)"
+            );
+        }
+        Some(made)
+    }
+}
+
+/// The view dimension (D3D12_SRV_DIMENSION) to stand-in kind, and the view's
+/// description of it; `None`: a null view ([`neutral_for`]). 1D, 3D and
+/// cube kinds only when `all`.
+fn neutral_view(dimension: u32, all: bool) -> Option<(Neutral, D3D12_SHADER_RESOURCE_VIEW_DESC)> {
+    const TEXTURE1D: u32 = 2;
+    const TEXTURE1D_ARRAY: u32 = 3;
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
+    const TEXTURE3D: u32 = 8;
+    const TEXTURECUBE: u32 = 9;
+    const TEXTURECUBE_ARRAY: u32 = 10;
+    let srv = |kind, dimension, anonymous| {
+        Some((
+            kind,
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: dimension,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: anonymous,
+            },
+        ))
     };
-    let desc = match dimension {
-        TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+    match dimension {
+        TEXTURE2D => srv(
+            Neutral::Flat,
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Texture2D: D3D12_TEX2D_SRV {
                     MipLevels: 1,
                     ..Default::default()
                 },
             },
-        },
-        TEXTURE2D_ARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+        ),
+        TEXTURE2D_ARRAY => srv(
+            Neutral::Flat,
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
                     MipLevels: 1,
                     ArraySize: 1,
                     ..Default::default()
                 },
             },
-        },
-        _ => {
-            null_for(view, at);
-            return None;
-        }
+        ),
+        TEXTURE1D if all => srv(
+            Neutral::Line,
+            D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        TEXTURE1D_ARRAY if all => srv(
+            Neutral::Line,
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        TEXTURE3D if all => srv(
+            Neutral::Volume,
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        TEXTURECUBE if all => srv(
+            Neutral::Cube,
+            D3D12_SRV_DIMENSION_TEXTURECUBE,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        TEXTURECUBE_ARRAY if all => srv(
+            Neutral::Cube,
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                    MipLevels: 1,
+                    NumCubes: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        _ => None,
+    }
+}
+
+/// Makes the descriptor of a gray stand-in ([`neutral_of`]) for a slot of
+/// `view` at `at`, if the view is a 2D texture's or an array's (with
+/// [`neutral_all_kinds`] also a 1D, 3D or cube texture's, of a stand-in of
+/// that kind); else a null one of its kind.
+fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    let dimension = match view {
+        View::Shader(_, Some(desc)) => desc[1],
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
+        _ => 0,
     };
-    let (Some(texture), Some(host)) = (neutral(), host()) else {
+    let Some((kind, desc)) = neutral_view(dimension, neutral_all_kinds()) else {
         null_for(view, at);
         return None;
     };
-    // SAFETY: a slot of our heap, a live texture.
+    let (Some(texture), Some(host)) = (neutral_of(kind), host()) else {
+        null_for(view, at);
+        return None;
+    };
+    // SAFETY: a slot of our heap, a live texture of the view's kind.
     unsafe {
         host.device
             .CreateShaderResourceView(texture, Some(&desc), at)
@@ -656,6 +796,42 @@ mod kept;
 pub(crate) use kept::kept_line;
 
 /// The key of the record at `handle`, a view's descriptor slot; 0: none.
+// From VIctory-NVIDIA PR #3840 (Yoruiopz; race found by mint17, #720): pin
+// deferred texture flips to the uploaded descriptor.
+/// Whether a deferred slot flip carries the record its upload was made from
+/// (`VICTORY_PIN_FLIPS`, on; `=0`: the record the slot holds when the flip
+/// is scheduled, as before). The title can rewrite a slot between the read
+/// that prepared an upload of view A and the scheduling of its flip: the
+/// flip then named view B, whose texture was not uploaded, and B's slot was
+/// shown before its levels were in.
+pub(crate) fn pin_flips() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIN_FLIPS").is_none_or(|v| v != "0"))
+}
+
+/// The record a flip of `handle` belongs to: `key` (read with the view the
+/// upload was made from) with [`pin_flips`], else what `handle` holds now.
+fn pinned_key(handle: u64, key: u64) -> u64 {
+    pinned_key_as(pin_flips(), key, || record_key(handle))
+}
+
+fn pinned_key_as(pin: bool, key: u64, now: impl FnOnce() -> u64) -> u64 {
+    if pin { key } else { now() }
+}
+
+/// The view a title slot `handle` holds and its record's key, read together
+/// (`crate::descriptor::view` and the key of the same record).
+pub(crate) fn view_and_key(handle: u64) -> (Option<View>, u64) {
+    if handle == 0 {
+        return (None, 0);
+    }
+    let key = record_key(handle);
+    let view = (key != 0)
+        .then(|| view_at(key as u32, (key >> 32) as u32))
+        .flatten();
+    (view, key)
+}
+
 fn record_key(handle: u64) -> u64 {
     // SAFETY: the handle is a descriptor slot in title memory.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -1295,6 +1471,47 @@ impl QueueMarks {
 fn queue_marks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_MARKS").is_none_or(|v| v != "0"))
+}
+
+// From trustno1-coder/VIctory-NVIDIA PR #3476 (nyxctura, head 8bd0f8a8):
+// texture-queue notes that find the lock busy leave their change for the
+// holder (VICTORY_QUEUE_POST). Re-implemented on this tree's queue, which
+// has no QueueBatch/slot states: a posted change is a slot's `written` or
+// `remove`, made in the order posted.
+/// Whether a note of a slot's record that finds the queue's lock held
+/// leaves its change for the holder instead of waiting for it
+/// (`VICTORY_QUEUE_POST=1`; off by default: it waits, as before;
+/// [`HostHeap::post`]).
+fn queue_post() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // On by default since beta14 play tests (split-all); VICTORY_QUEUE_POST=0: as before.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_POST").is_none_or(|v| v != "0"))
+}
+
+/// A change to the queue of textures left for the holder of its lock
+/// ([`HostHeap::post`]): what [`HostHeap::queue_texture`] would have made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostedOp {
+    /// [`TextureQueue::written`]: slot, frame, due, seen.
+    Written(u32, u64, u64, bool),
+    /// [`TextureQueue::remove`].
+    Remove(u32),
+}
+
+impl PostedOp {
+    fn index(self) -> u32 {
+        match self {
+            PostedOp::Written(index, ..) | PostedOp::Remove(index) => index,
+        }
+    }
+
+    /// Made, under the queue's lock.
+    fn make(self, textures: &mut TextureQueue) {
+        match self {
+            PostedOp::Written(index, frame, due, seen) => textures.written(index, frame, due, seen),
+            PostedOp::Remove(index) => textures.remove(index),
+        }
+    }
 }
 
 /// The queue's lock was not taken at place `site` (`super::queue_site`), as
@@ -2761,6 +2978,11 @@ impl HostHeap {
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
             marks,
+            posted_ops: Mutex::new(Vec::new()),
+            posted_len: std::sync::atomic::AtomicUsize::new(0),
+            posted: (0..if sampler { 0 } else { count as usize })
+                .map(|_| std::sync::atomic::AtomicU16::new(0))
+                .collect(),
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -2875,6 +3097,9 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 struct QueueGuard<'a> {
     queue: std::sync::MutexGuard<'a, TextureQueue>,
     held: Option<(usize, std::time::Instant)>,
+    /// The heap whose changes left for the holder are made when the lock is
+    /// taken and again before it is let go ([`HostHeap::post`]).
+    host: &'a HostHeap,
 }
 
 impl std::ops::Deref for QueueGuard<'_> {
@@ -2892,6 +3117,8 @@ impl std::ops::DerefMut for QueueGuard<'_> {
 
 impl Drop for QueueGuard<'_> {
     fn drop(&mut self) {
+        // What was left meanwhile, before the lock is let go.
+        self.host.make_posted(&mut self.queue);
         if let Some((site, since)) = self.held {
             super::QUEUE_LOCK[2][site].fetch_add(
                 since.elapsed().as_nanos() as u64,
@@ -2909,7 +3136,7 @@ impl HostHeap {
     fn queue(&self, site: usize) -> QueueGuard<'_> {
         use super::queue_site::{DUE, MADE_DUE, STALE};
         use std::sync::atomic::Ordering::Relaxed;
-        let queue = match self.textures.try_lock() {
+        let mut queue = match self.textures.try_lock() {
             Ok(queue) => queue,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -2920,16 +3147,108 @@ impl HostHeap {
             }
         };
         super::QUEUE_LOCK[0][site].fetch_add(1, Relaxed);
+        // What was left for the holder comes before anything this one asks
+        // or changes ([`HostHeap::post`]).
+        self.make_posted(&mut queue);
         let held =
             matches!(site, DUE | MADE_DUE | STALE).then(|| (site, std::time::Instant::now()));
-        QueueGuard { queue, held }
+        QueueGuard {
+            queue,
+            held,
+            host: self,
+        }
+    }
+
+    /// Whether `index` is a slot whose changes may be left for the queue's
+    /// lock's holder (`VICTORY_QUEUE_POST=1`, [`HostHeap::post`]).
+    fn posts(&self, index: u32) -> bool {
+        #[cfg(test)]
+        let on = queue_post() || post_tests::POST_HERE.get();
+        #[cfg(not(test))]
+        let on = queue_post();
+        on && (index as usize) < self.posted.len()
+    }
+
+    /// Makes `op` without waiting for the queue's lock (From
+    /// trustno1-coder/VIctory-NVIDIA #3476): it joins the changes left for
+    /// the lock's holder, then the lock is tried; taken, it is made now,
+    /// else by whoever holds it before letting it go, or by the next to take
+    /// it before it asks or changes anything. While a slot's change waits,
+    /// its marks are not read ([`HostHeap::queued`]) and a new note of the
+    /// slot takes the lock first ([`HostHeap::queue_texture`]), so what is
+    /// asked of the queue is as if the change had been made at once. The
+    /// caller checked [`HostHeap::posts`].
+    fn post(&self, op: PostedOp) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        {
+            let mut posted = self.posted_ops.lock().unwrap_or_else(|e| e.into_inner());
+            self.posted[op.index() as usize].fetch_add(1, Relaxed);
+            posted.push(op);
+            self.posted_len.store(posted.len(), Release);
+        }
+        super::QUEUE_POSTED[0].fetch_add(1, Relaxed);
+        let queue = match self.textures.try_lock() {
+            Ok(queue) => queue,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                super::QUEUE_POSTED[1].fetch_add(1, Relaxed);
+                return;
+            }
+        };
+        super::QUEUE_LOCK[0][super::queue_site::WRITE].fetch_add(1, Relaxed);
+        // Made as the guard is let go.
+        drop(QueueGuard {
+            queue,
+            held: None,
+            host: self,
+        });
+    }
+
+    /// Makes the changes left for the queue's lock's holder, in the order
+    /// they were left ([`HostHeap::post`]); `textures` is the locked queue.
+    fn make_posted(&self, textures: &mut TextureQueue) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if self.posted_len.load(Acquire) == 0 {
+            return;
+        }
+        let ops = std::mem::take(&mut *self.posted_ops.lock().unwrap_or_else(|e| e.into_inner()));
+        for &op in &ops {
+            op.make(textures);
+        }
+        {
+            let posted = self.posted_ops.lock().unwrap_or_else(|e| e.into_inner());
+            self.posted_len.store(posted.len(), Release);
+        }
+        // Only once they are made may their slots' marks be read again.
+        for op in &ops {
+            if let Some(n) = self.posted.get(op.index() as usize) {
+                n.fetch_sub(1, Release);
+            }
+        }
+        super::QUEUE_POSTED[2].fetch_add(ops.len() as u64, Relaxed);
+        // The buffer back for the next changes, if none came meanwhile.
+        let mut ops = ops;
+        ops.clear();
+        let mut posted = self.posted_ops.lock().unwrap_or_else(|e| e.into_inner());
+        if posted.is_empty() && posted.capacity() < ops.capacity() {
+            std::mem::swap(&mut *posted, &mut ops);
+        }
+    }
+
+    /// Whether changes of title slot `index` wait for the queue's lock's
+    /// holder ([`HostHeap::post`]).
+    fn slot_posted(&self, index: u32) -> bool {
+        self.posted
+            .get(index as usize)
+            .is_some_and(|n| n.load(std::sync::atomic::Ordering::Acquire) != 0)
     }
 
     /// Whether the queue holds title slot `index`, by its marks
     /// ([`QueueMarks`]), without its lock; `None`: ask the queue (the marks
-    /// are not used, or do not reach the slot).
+    /// are not used, or do not reach the slot, or a change of the slot waits
+    /// for the lock's holder, [`HostHeap::post`]).
     fn queued(&self, index: u32) -> Option<bool> {
-        if !queue_marks() {
+        if !queue_marks() || self.slot_posted(index) {
             return None;
         }
         self.marks.get(index).map(|write| write != 0)
@@ -3056,7 +3375,8 @@ impl HostHeap {
     /// The write of the entry the queue holds for title slot `index`, by its
     /// marks (0: none; [`QueueMarks`]); `None`: not known so (ask the queue).
     pub(crate) fn texture_slot_write(&self, index: u32) -> Option<u64> {
-        if !queue_marks() {
+        // (Nor while a change of it waits for the lock's holder.)
+        if !queue_marks() || self.slot_posted(index) {
             return None;
         }
         self.marks.get(index)
@@ -3552,8 +3872,19 @@ impl HostHeap {
     /// when `list`, which holds the upload of what that view shows, has run:
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
-    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        self.flip(list, index, handle, None);
+    ///
+    /// `key`: the record the upload was made from ([`view_and_key`]); with
+    /// [`pin_flips`] the flip belongs to it, not to what `handle` holds by
+    /// then.
+    pub(crate) fn texture_slot_flip(
+        &self,
+        list: &crate::host::HostList,
+        index: u32,
+        handle: u64,
+        key: u64,
+    ) {
+        let key = pinned_key(handle, key);
+        self.flip(list, index, handle, key, None);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
@@ -3564,17 +3895,20 @@ impl HostHeap {
         list: &crate::host::HostList,
         index: u32,
         handle: u64,
+        key: u64,
     ) {
-        if self.show_later(index, handle) {
-            self.flip(list, index, handle, Some(crate::frame::current()));
+        let key = pinned_key(handle, key);
+        if self.show_later(index, handle, key) {
+            self.flip(list, index, handle, key, Some(crate::frame::current()));
         }
     }
 
     /// What slot `index` shows until the texture the record at `handle` views
     /// is shown. False: it shows it, or there is none.
-    fn show_later(&self, index: u32, handle: u64) -> bool {
+    /// With [`pin_flips`], `key` is the uploaded record: a slot whose record
+    /// changed since is left alone with its pending work.
+    fn show_later(&self, index: u32, handle: u64, key: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let key = record_key(handle);
         let view = view_at(key as u32, (key >> 32) as u32);
         let (true, Some(view)) = (key != 0, view) else {
             return false;
@@ -3584,7 +3918,7 @@ impl HostHeap {
             let Some(shown) = self.made.get(index) else {
                 return false;
             };
-            if shown == key {
+            if shown == key || (pin_flips() && record_key(handle) != key) {
                 return false;
             }
             // (As `mirror`.)
@@ -3621,11 +3955,13 @@ impl HostHeap {
         job: &crate::texture::ahead::Job,
         index: u32,
         handle: u64,
+        key: u64,
     ) {
-        if !self.show_later(index, handle) {
+        let key = pinned_key(handle, key);
+        if !self.show_later(index, handle, key) {
             return;
         }
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let heap = std::ptr::from_ref(self) as usize;
         let late = Some(crate::frame::current());
         job.then(move || {
             let flip = Flip {
@@ -3648,21 +3984,28 @@ impl HostHeap {
             && !crate::texture::BAKING.get()
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
-            && let Some(view) = super::view(handle)
+            && let (Some(view), key) = view_and_key(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
             && crate::resource::host_resource(resource as crate::object::This)
                 .is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
-            return self.texture_slot_show_after(list, index, handle);
+            return self.texture_slot_show_after(list, index, handle, key);
         }
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
+    fn flip(
+        &self,
+        list: &crate::host::HostList,
+        index: u32,
+        handle: u64,
+        key: u64,
+        late: Option<u64>,
+    ) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let heap = std::ptr::from_ref(self) as usize;
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
         {
@@ -4081,6 +4424,11 @@ impl HostHeap {
     /// Whether title slot `index` is in the queue of textures picked by
     /// index, by its marks ([`QueueMarks`]; false if they are not used).
     pub(crate) fn texture_slot_queued(&self, index: u32) -> bool {
+        // A change of it left for the queue's lock's holder is made first
+        // ([`HostHeap::post`]). (Never called with the lock held.)
+        if self.slot_posted(index) {
+            drop(self.queue(super::queue_site::OTHER));
+        }
         self.queued(index) == Some(true)
     }
 
@@ -4131,17 +4479,43 @@ impl HostHeap {
             not_taken(super::queue_site::WRITE);
             return;
         }
+        if self.posts(index) {
+            // A change of the slot left for the queue's lock's holder is
+            // made first, and this one decided after it
+            // ([`HostHeap::post`]).
+            if self.slot_posted(index) {
+                drop(self.queue(super::queue_site::WRITE));
+                if unchanged_if_queued.is_some() && self.queued(index) == unchanged_if_queued {
+                    not_taken(super::queue_site::WRITE);
+                    return;
+                }
+            }
+            let op = if keeps {
+                PostedOp::Written(index, frame, self.tabled_due(lately, seen, frame), seen)
+            } else {
+                PostedOp::Remove(index)
+            };
+            self.post(op);
+            return;
+        }
         let mut textures = self.queue(super::queue_site::WRITE);
         if keeps {
-            let due = if lately && !seen {
-                TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                frame + TABLED_GRACE
-            } else {
-                0
-            };
+            let due = self.tabled_due(lately, seen, frame);
             textures.written(index, frame, due, seen);
         } else {
             textures.remove(index);
+        }
+    }
+
+    /// The frame from which a write of a slot is due: a table's lately
+    /// (`lately`) and written now, `TABLED_GRACE` frames on; else at once
+    /// (0).
+    fn tabled_due(&self, lately: bool, seen: bool, frame: u64) -> u64 {
+        if lately && !seen {
+            TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            frame + TABLED_GRACE
+        } else {
+            0
         }
     }
 
@@ -7126,9 +7500,62 @@ mod tests {
                 |dimension| View::Shader(0, Some([98, dimension, 5768, 0, 0, 1, 0, 1, 0, 0]));
             assert!(neutral_for(&view(4), at).is_some());
             assert!(neutral_for(&view(5), at).is_some());
-            assert!(neutral_for(&view(9), at).is_none());
-            assert!(neutral_for(&view(8), at).is_none());
+            for dimension in [2, 3, 8, 9, 10] {
+                assert_eq!(
+                    neutral_for(&view(dimension), at).is_some(),
+                    neutral_all_kinds(),
+                    "dimension {dimension}"
+                );
+            }
+            // Multisampled views never.
+            assert!(neutral_for(&view(6), at).is_none());
+            // (`VICTORY_NEUTRAL_ALL_KINDS`, NVIDIA #3780) Every kind's
+            // stand-in is made and viewed as its kind, whatever the switch.
+            for dimension in [2, 3, 4, 5, 8, 9, 10] {
+                let (kind, desc) = neutral_view(dimension, true).unwrap();
+                let texture = neutral_of(kind).expect("a stand-in");
+                host.device
+                    .CreateShaderResourceView(texture, Some(&desc), at);
+            }
             assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+    }
+
+    /// (`VICTORY_PIN_FLIPS`, NVIDIA #3840) A flip belongs to the uploaded
+    /// record when pinned; else to what the slot holds now (read only then).
+    #[test]
+    fn flips_are_pinned_to_the_uploaded_record() {
+        let read = std::cell::Cell::new(false);
+        let now = || {
+            read.set(true);
+            0x2_0000_0007
+        };
+        assert_eq!(pinned_key_as(true, 0x1_0000_0005, now), 0x1_0000_0005);
+        assert!(!read.get(), "pinned: the slot is not read again");
+        assert_eq!(pinned_key_as(false, 0x1_0000_0005, now), 0x2_0000_0007);
+        assert!(read.get());
+        assert_eq!(view_and_key(0), (None, 0));
+    }
+
+    /// Which view dimensions get which stand-in, with and without the switch.
+    #[test]
+    fn stand_ins_by_view_dimension() {
+        let kind = |d, all| neutral_view(d, all).map(|(k, _)| k);
+        for all in [false, true] {
+            assert_eq!(kind(4, all), Some(Neutral::Flat));
+            assert_eq!(kind(5, all), Some(Neutral::Flat));
+            for (d, k) in [
+                (2, Neutral::Line),
+                (3, Neutral::Line),
+                (8, Neutral::Volume),
+                (9, Neutral::Cube),
+                (10, Neutral::Cube),
+            ] {
+                assert_eq!(kind(d, all), all.then_some(k), "dimension {d}");
+            }
+            for d in [0, 1, 6, 7, 11] {
+                assert_eq!(kind(d, all), None, "dimension {d}");
+            }
         }
     }
 
@@ -9042,5 +9469,142 @@ mod bake_flip_tests {
             take_pending_list_flip(id2).is_none(),
             "dropping uncalled closure cleans up entry"
         );
+    }
+}
+
+/// `VICTORY_QUEUE_POST` (From trustno1-coder/VIctory-NVIDIA #3476, adapted):
+/// notes left for the queue's lock's holder leave the queue as notes that
+/// waited for the lock would have.
+#[cfg(test)]
+pub(super) mod post_tests {
+    use super::*;
+
+    std::thread_local! {
+        /// Notes of this thread are posted whatever `VICTORY_QUEUE_POST` says.
+        pub(super) static POST_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn plan(i: u32) -> (u32, bool, bool, u64) {
+        (i % 97, i % 5 != 0, i % 7 == 0, 50 + u64::from(i / 40))
+    }
+
+    fn due(h: &HostHeap) -> Vec<(u32, u64)> {
+        // (All of them: up to 3,600 are queued below.)
+        h.texture_slots_due(u64::MAX, usize::MAX).0
+    }
+
+    /// Notes made while the lock is held are left for its holder; the slot
+    /// then reads as unknown by its marks; once anything takes the lock the
+    /// queue is what notes that waited would have made it.
+    #[test]
+    fn should_match_waiting_notes_when_notes_are_left_for_the_holder() {
+        let (Some(a), Some(b)) = (HostHeap::new(false, 256), HostHeap::new(false, 256)) else {
+            return; // no host GPU
+        };
+        POST_HERE.set(true);
+        for round in 0..4u32 {
+            let held = a.textures.lock().unwrap();
+            for i in round * 97..round * 97 + 97 {
+                let (slot, texture, seen, frame) = plan(i);
+                a.queue_texture(slot, texture, seen, frame);
+                POST_HERE.set(false);
+                b.queue_texture(slot, texture, seen, frame);
+                POST_HERE.set(true);
+            }
+            let posted: Vec<u32> = (0..97).filter(|&s| a.slot_posted(s)).collect();
+            assert!(
+                !posted.is_empty(),
+                "nothing was left for the holder in round {round}"
+            );
+            for &slot in &posted {
+                assert_eq!(a.queued(slot), None, "a posted slot's marks are read");
+                assert_eq!(a.texture_slot_write(slot), None);
+            }
+            drop(held);
+            // Notes while the lock is free are made at once.
+            for i in 0..20u32 {
+                let (slot, texture, seen, frame) = plan(i * 13 + round);
+                let slot = 100 + slot % 100;
+                a.queue_texture(slot, texture, seen, frame);
+                POST_HERE.set(false);
+                b.queue_texture(slot, texture, seen, frame);
+                POST_HERE.set(true);
+            }
+            assert_eq!(due(&a), due(&b), "round {round}");
+            assert!((0..256).all(|s| !a.slot_posted(s)));
+            assert_eq!(a.texture_news().0, b.texture_news().0);
+            for slot in 0..256u32 {
+                assert_eq!(
+                    a.texture_slot_write(slot),
+                    b.texture_slot_write(slot),
+                    "slot {slot}"
+                );
+            }
+        }
+        POST_HERE.set(false);
+    }
+
+    /// Notes from many threads, each its own slots, while another thread
+    /// takes the lock over and over, leave the queue holding each slot as the
+    /// same notes made one at a time would.
+    #[test]
+    fn should_match_notes_one_at_a_time_when_threads_post_against_a_holder() {
+        let (Some(a), Some(b)) = (HostHeap::new(false, 4096), HostHeap::new(false, 4096)) else {
+            return; // no host GPU
+        };
+        const THREADS: u32 = 6;
+        let plan = |t: u32, i: u32| {
+            let slot = t * 600 + (i * 7) % 600;
+            (slot, (i + t) % 3 != 0, i % 11 == 0, 10 + u64::from(i / 100))
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let holder = s.spawn(|| {
+                let mut takes = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let q = a.queue(super::super::queue_site::DUE);
+                    std::hint::black_box(q.writes);
+                    drop(q);
+                    takes += 1;
+                }
+                takes
+            });
+            let notes: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let a = &a;
+                    s.spawn(move || {
+                        POST_HERE.set(true);
+                        for i in 0..3000u32 {
+                            let (slot, texture, seen, frame) = plan(t, i);
+                            a.queue_texture(slot, texture, seen, frame);
+                        }
+                    })
+                })
+                .collect();
+            for n in notes {
+                n.join().unwrap();
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(holder.join().unwrap() > 0);
+        });
+        for t in 0..THREADS {
+            for i in 0..3000u32 {
+                let (slot, texture, seen, frame) = plan(t, i);
+                b.queue_texture(slot, texture, seen, frame);
+            }
+        }
+        // Anything left is made by the next take.
+        drop(a.queue(super::super::queue_site::OTHER));
+        assert!((0..4096).all(|s| !a.slot_posted(s)));
+        for slot in 0..THREADS * 600 {
+            assert_eq!(a.queued(slot), b.queued(slot), "slot {slot}");
+        }
+        // (The write numbers follow the order the threads' notes were made.)
+        let slots = |h: &HostHeap| {
+            let mut s: Vec<u32> = due(h).into_iter().map(|d| d.0).collect();
+            s.sort_unstable();
+            s
+        };
+        assert_eq!(slots(&a), slots(&b));
     }
 }

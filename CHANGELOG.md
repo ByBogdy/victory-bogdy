@@ -1,5 +1,11 @@
 # Changelog
 
+## Beta.14 AMD — 2026-11-30
+
+- CPU, on: submissions sent by a thread of their own (foxhound `662ed959` = VIctory-NVIDIA #1418, #3881 before-hash snapshot), preludes recorded away (foxhound #89), batched guarding (foxhound `dd8c48ab`), guard spin 50 µs (#3523), posted texture-queue notes (#3476), spans lock skipped where exact (#3514). Set `b14-cpu-off` turns the new path off.
+- Textures, on: BCPack decoder up to about twice as fast, byte-identical, Zen 2-safe (elaboratecl `88b714c2`); flips pinned to the uploaded record (#3840); terrain page table in time (foxhound `39e33eb0`). Opt-in: texture hash turns (foxhound #83), bounded sweep (#3858), reworked texture-room switches (#3754, #3711, cool_fox #166), backlog pass time (#3478), gray stand-ins for all kinds (#3780).
+- New comparison sets for each change, RT A/Bs (`rt-lite-rays-off`, `rt-lite-water-off`) and `port-constants`.
+
 ## Launcher 0.1.3 — 2026-11-30
 
 - Ray tracing preparations count only when they finish (a marker next to the executable), so an interrupted one is done again.

@@ -318,8 +318,10 @@ pub(super) fn take(
 
 impl Own {
     /// Records the sends into `list`; the copies that `looked` says are in
-    /// `COPY_DEST`, the others in the common state. Those with a "before" are
-    /// left readable by compute shaders.
+    /// `COPY_DEST`, the others in the common state. Those with a "before"
+    /// (`hashed`, as the caller's hash passes see it: one answer per copy,
+    /// trustno1-coder/VIctory-NVIDIA #3881) are left readable by compute
+    /// shaders.
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
@@ -329,6 +331,7 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
+        hashed: impl Fn(&Shadow) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -354,11 +357,8 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow
-                .card_sides()
-                .is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
-                && hashed
+                && hashed(shadow)
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
