@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.13 AMD and launcher 0.1.3 released — 2026-11-30
+
+[v0.2.0-beta.13](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.13) (signed `34399c7`, EXE `23f52328…f4de`): real + generated FPS on the FPS line, the beta.12 audit fixes, a guard against AMD driver compiler crashes, exact CPU cuts, ray tracing memory giving way to textures. Release EXE on the test PC (Series S + FSR quality + FG x2): 17.4 real FPS at 3,000–4,000 draws, 16.6 at 4,000–5,000, submitting thread 36.9 ms, 0 errors; `rt-lite` 15.8 at 3,000–4,000 (beta.12: 13.0). [Launcher 0.1.3](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.3). Next: beta.14, more real FPS and cutscenes toward 30.
+
 ## Beta.12 AMD and launcher 0.1.2 released — 2026-11-29
 
 [v0.2.0-beta.12](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.12): signed source `c911af088e3bacde56e3ac8b67b518491af4ada4`, executable SHA-256 `d598fa81e53cd8ba02779b8b0a62071c873d18b331adbd5091d63a4f11d87eb6`, ZIP SHA-256 `735d2d5acc55919dd57689e82b2a14e7e6382d9be6178be5fc180763c0d931f0`; all assets verified against the server's digests. [Launcher 0.1.2](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.2) adds the 1080p + AMD FSR picture and an optional ray tracing switch.
