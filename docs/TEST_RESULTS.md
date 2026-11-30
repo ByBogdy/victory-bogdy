@@ -1,5 +1,10 @@
 # Verified test record
 
+## 2026-11-30 — beta.13 source and sessions (test executable `d8943b64…5523`, local `5c59617`)
+
+- Required source validation passes; `victory-gpu` 583, `victory-hle` 196, `victory-shader` 306, `victory-loader` 46, `victory-formats` 41 library tests pass; launcher app 7 tests; launcher script 42 cases. Exact-executable probes pass.
+- Same-mode sessions (Series S + FSR + FG x2, room 80 %), 0 errors and 0 device removals each: as first built, with FSR balanced, textures showed late (queue up to 18,770 slots due) and fine detail flickered; with the texture-room switches off (`b13-tex-old`, now the default) textures loaded in time; with FSR quality there was no flicker. That last session: 18.9 real FPS at 3,000–3,999 draws (beta.12 17.9), 17.6 at 2,000–2,999 (18.3), 15.1 at 4,000–4,999 (15.4). See [audit 017](reports/AUDIT_017_BETA13_SOURCE.md).
+
 ## 2026-11-29 — beta.12 source and sessions (executable `435105b7…ff5b`, local `3949086`)
 
 - Required source validation passes; `victory-gpu` 558, `victory-hle` 196, `victory-shader` 302 (intermittent only in parallel, passes rerun), `victory-formats` 41 library tests pass; launcher script 42 cases after the preparation change (scripts only, runtime unchanged); launcher app 6 tests. Exact-executable probes and used-pipeline preparation pass (25,782 shaders, 203 untranslatable).

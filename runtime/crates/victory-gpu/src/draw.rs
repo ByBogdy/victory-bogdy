@@ -1057,6 +1057,10 @@ mod slot_outcome {
     pub(super) const TABLED: usize = 9;
 }
 
+/// Since the start: texture slots held back for want of card room
+/// ([`slot_outcome::HELD`]), for the ray-tracing memory line (`memory.rs`).
+pub(crate) static HEAP_TEXTURES_HELD_ROOM: AtomicU64 = AtomicU64::new(0);
+
 fn outcome(which: usize) {
     HEAP_TEXTURE_SLOTS[which].fetch_add(1, Ordering::Relaxed);
 }
@@ -3732,7 +3736,29 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            // `VICTORY_PC_HOLES` (from readmet3xt-lab/foxhound 97f379ee; on,
+            // `=0` off): without room, a texture that free space of a block
+            // already made has a place for is made there, not held back: it
+            // adds nothing to the card's memory in use. While this slot is
+            // served no block is made (`pool::HolesOnly`).
+            let in_holes = !room
+                && crate::pool::holes_first()
+                && match &held {
+                    Some(View::Shader(object, _)) => {
+                        let object = *object as This;
+                        rest(1, || crate::resource::fits_in_holes(object))
+                    }
+                    Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
+                        rest(1, || {
+                            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                            crate::resource::texture_at(address, resource)
+                                .is_some_and(crate::resource::fits_in_holes)
+                        })
+                    }
+                    _ => false,
+                };
+            let _holes = in_holes.then(crate::pool::HolesOnly::enter);
+            if !room && !in_holes {
                 let has_its_texture = reupload_when_full()
                     && rest(1, || {
                         heap.handle(index)
@@ -3786,6 +3812,7 @@ impl State {
                 } else if !has_its_texture {
                     refused += 1;
                     outcome(slot_outcome::HELD);
+                    HEAP_TEXTURES_HELD_ROOM.fetch_add(1, Ordering::Relaxed);
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass

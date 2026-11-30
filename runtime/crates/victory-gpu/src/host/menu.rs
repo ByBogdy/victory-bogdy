@@ -255,8 +255,10 @@ fn fps_line() -> Option<String> {
     if fps <= 0.0 {
         return None;
     }
-    if crate::streamline::fsr_generation_enabled() {
-        return Some(format!("FPS BASE: {fps:.1}  FSR: ON"));
+    // FSR frame generation: presented and real frames, from the same source
+    // as the F3 panel (`fsr::display`).
+    if let Some(d) = crate::streamline::fsr::display(fps) {
+        return Some(crate::streamline::fsr::fps_line_text(&d));
     }
     Some(match crate::streamline::shown_per_frame() {
         1 => format!("FPS: {fps:.1}"),

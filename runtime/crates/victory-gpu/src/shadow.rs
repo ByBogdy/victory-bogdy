@@ -2033,6 +2033,12 @@ fn spin(there: impl Fn() -> bool) {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0)
     });
+    spin_for(most, there);
+}
+
+/// Waits awake until `there` says so, `most` microseconds at most (0: not at
+/// all).
+pub(crate) fn spin_for(most: u64, there: impl Fn() -> bool) {
     if most == 0 {
         return;
     }
@@ -2042,6 +2048,46 @@ fn spin(there: impl Fn() -> bool) {
             std::hint::spin_loop();
         }
     }
+}
+
+// From PastiiJay/klbf-lab 2ab64043 (KLBF_WAIT_SPIN), after
+// trustno1-coder/VIctory-NVIDIA a115e71c (1mosce); part of the set of
+// issues #2192 / #2842 (+38 to +42 % on CPU-bound PCs, with other switches).
+/// `VICTORY_WAIT_SPIN=<microseconds>` (also `KLBF_WAIT_SPIN`; 0, the default:
+/// not at all; at most 2000): how long the thread that spread work over
+/// helpers ([`wide`], `crate::land`'s pools) waits awake for the last of it
+/// before it sleeps.
+///
+/// That thread is the one a frame waits for (the submitting thread): it does
+/// its own share, then sleeps until a helper is done with its last piece,
+/// which is microseconds away more often than not; woken, it runs again 50 us
+/// and more later. `VICTORY_WIDE_SPIN` keeps the helpers awake too, after
+/// every job; this is the one waiting thread, for a bounded time, only while
+/// helpers are at work. Costs CPU time on that core only.
+pub(crate) fn wait_spin() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let value = std::env::var("VICTORY_WAIT_SPIN")
+            .ok()
+            .or_else(|| std::env::var("KLBF_WAIT_SPIN").ok());
+        let most = wait_spin_micros(value.as_deref());
+        if most > 0 {
+            tracing::info!(
+                micros = most,
+                "the thread that spreads work over helpers waits awake for the last of it (VICTORY_WAIT_SPIN)"
+            );
+        }
+        most
+    })
+}
+
+/// [`wait_spin`]'s microseconds from the setting's value: a number, at most
+/// 2000; else 0.
+fn wait_spin_micros(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0u64)
+        .min(2000)
 }
 
 /// How many threads are kept for [`wide`]: three eighths of the logical processors, 2 to 8
@@ -2195,6 +2241,8 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
+    // (`VICTORY_WAIT_SPIN`) Awake a little while for the helpers' last jobs.
+    spin_for(wait_spin(), || left.0.load(Ordering::Acquire) == 0);
     spin(|| left.0.load(Ordering::Acquire) == 0);
     if left.0.load(Ordering::Acquire) > 0 {
         let mut done = left.1.lock().unwrap_or_else(|e| e.into_inner());
@@ -3385,8 +3433,13 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     // stay as title memory has them (`memory::keep_answered`; from
     // BackseatDrivers-Unbound/VIctory-AMD-RT 9492b0dc).
     let kept = crate::memory::keep_answered(at, title, merged);
+    // With a slot kept, not the whole stretch even without exact landings:
+    // that would put back the bytes read before, over a CPU answer written
+    // since (from the beta13 audit F2; `VICTORY_LAND_KEEP_ANSWERED=0`: as
+    // before).
+    let whole = kept.is_none() || !crate::toggled!("VICTORY_LAND_KEEP_ANSWERED");
     let merged = kept.as_deref().unwrap_or(merged);
-    if !exact_back() {
+    if !exact_back() && whole {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
         return merged.len();
     }
@@ -7271,6 +7324,73 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    by_address_as(start, len, false)
+}
+
+/// [`by_address`] for an arena of [`crate::memory`]'s pages (the ray-tracing
+/// structures and what the builder reads and writes): on the card only while
+/// that leaves the textures their room ([`arena_on_card`]).
+pub(crate) fn arena_by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    by_address_as(start, len, true)
+}
+
+/// Bytes of the arenas of [`crate::memory`] on the card, and in the PC's
+/// memory (for the ray-tracing memory line).
+pub(crate) static ARENA_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the ray-tracing arenas give way to textures
+/// (`VICTORY_RT_TEXTURES_FIRST=0`: they may fill the card up to 97 % of its
+/// budget, as before). beta13 team d, from the user's report that with ray
+/// tracing on textures often fail to load (beta12 rt-lite at 84.5 % of the
+/// card, rt at 89.7 % with about 900 textures waiting): an arena of 64 MiB
+/// went on the card while it was under 97 % of the budget, and the texture
+/// queue stops at its line (`resource::room_line`, about 95 %): the arenas,
+/// never given back for the run (`memory.rs`), took the room the textures
+/// wait for. With the switch an arena goes on the card only while the card,
+/// with the arena, stays [`rt_texture_reserve`] under the textures' line;
+/// else it lies in the PC's memory (the rays read it over the bus: the same
+/// bytes, slower ray tracing, no picture change).
+pub(crate) fn rt_textures_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_TEXTURES_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// What [`rt_textures_first`] keeps free for textures under their line:
+/// `VICTORY_RT_TEXTURE_RESERVE_MB` (512; 0 to 4096).
+pub(crate) fn rt_texture_reserve() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_RT_TEXTURE_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(512, |mb| mb.min(4096))
+            << 20
+    })
+}
+
+/// Whether an arena of `len` bytes may go on the card: in use (less the free
+/// part of the texture blocks, which textures take first) with the arena and
+/// `reserve` under the textures' `line`. Pure, for testing.
+fn arena_fits(used: u64, free_in_blocks: u64, len: u64, reserve: u64, line: u64) -> bool {
+    used.saturating_sub(free_in_blocks)
+        .saturating_add(len)
+        .saturating_add(reserve)
+        <= line
+}
+
+/// [`arena_fits`] now, with the card's numbers `[budget, used]`.
+#[cfg(windows)]
+fn arena_on_card(budget: u64, used: u64, len: u64) -> bool {
+    arena_fits(
+        used,
+        crate::pool::texture_room(),
+        len,
+        rt_texture_reserve(),
+        crate::resource::room_line(budget),
+    )
+}
+
+fn by_address_as(start: u64, len: u64, arena: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -7286,15 +7406,34 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             .and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = host
-        .video_memory()
-        .is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| {
+        // (Ray-tracing arenas: under the textures' line, `rt_textures_first`.)
+        if arena && rt_textures_first() {
+            arena_on_card(budget, used, len)
+        } else {
+            used + len < budget / 100 * 97
+        }
+    });
     let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)
     } else {
         None
     };
+    if arena {
+        let n = ARENA_BYTES[usize::from(on_card.is_none())].fetch_add(len, Ordering::Relaxed);
+        if on_card.is_none() && n == 0 {
+            let memory = host.video_memory();
+            tracing::info!(
+                in_use_mb = memory.map_or(0, |m| m[1] >> 20),
+                budget_mb = memory.map_or(0, |m| m[0] >> 20),
+                on_card_mb = ARENA_BYTES[0].load(Ordering::Relaxed) >> 20,
+                textures_first = rt_textures_first(),
+                reserve_mb = rt_texture_reserve() >> 20,
+                "ray tracing: a structure arena goes in the PC's memory, the card keeps its room for textures (VICTORY_RT_TEXTURES_FIRST)"
+            );
+        }
+    }
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
@@ -7745,6 +7884,29 @@ mod window_tests {
     };
 
     #[test]
+    fn a_ray_tracing_arena_goes_on_the_card_only_under_the_textures_line() {
+        use super::arena_fits;
+        const MIB: u64 = 1 << 20;
+        let (arena, reserve, line) = (64 * MIB, 512 * MIB, 15_000 * MIB);
+        // Far under the line: on the card.
+        assert!(arena_fits(10_000 * MIB, 0, arena, reserve, line));
+        // With the arena and the reserve just at the line: still.
+        assert!(arena_fits(line - arena - reserve, 0, arena, reserve, line));
+        // A byte more: in the PC's memory, the room is the textures'.
+        assert!(!arena_fits(
+            line - arena - reserve + 1,
+            0,
+            arena,
+            reserve,
+            line
+        ));
+        // Free space in texture blocks counts as room (textures take it first).
+        assert!(arena_fits(line, arena + reserve, arena, reserve, line));
+        // Past the budget, no overflow.
+        assert!(!arena_fits(u64::MAX, 0, u64::MAX, u64::MAX, line));
+    }
+
+    #[test]
     fn card_limits_scale_with_local_vram_budget() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
@@ -7951,4 +8113,35 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod wait_spin_tests {
+    use super::{spin_for, wait_spin_micros};
+
+    /// (`VICTORY_WAIT_SPIN`, klbf-lab 2ab64043) Off unless a number is given,
+    /// and never more than 2 ms awake; the wait ends as soon as what it waits
+    /// for is there, and at its bound when it never is.
+    #[test]
+    fn the_awake_wait_is_off_by_default_bounded_and_ends_when_done() {
+        assert_eq!(wait_spin_micros(None), 0);
+        assert_eq!(wait_spin_micros(Some("")), 0);
+        assert_eq!(wait_spin_micros(Some("abc")), 0);
+        assert_eq!(wait_spin_micros(Some(" 500 ")), 500);
+        assert_eq!(wait_spin_micros(Some("100000")), 2000);
+        let calls = std::cell::Cell::new(0u32);
+        spin_for(0, || {
+            calls.set(calls.get() + 1);
+            false
+        });
+        assert_eq!(calls.get(), 0, "0: no awake wait at all");
+        spin_for(2000, || {
+            calls.set(calls.get() + 1);
+            true
+        });
+        assert_eq!(calls.get(), 1, "done at once: one look");
+        let began = std::time::Instant::now();
+        spin_for(300, || false);
+        assert!(began.elapsed() >= std::time::Duration::from_micros(300));
+    }
 }

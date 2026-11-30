@@ -78,6 +78,12 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            // ReVIctory d6b7c52d (`emit::bvh_page_reuse`).
+            "VICTORY_BVH_PAGE_REUSE",
+            // VIctory-NVIDIA #3067 (`bvh::inverted_miss`).
+            "VICTORY_BVH_INVERTED_MISS",
+            // VIctory-NVIDIA #2993 (`emit::loaded_joins_data`).
+            "VICTORY_LOADED_JOINS_DATA",
             "VICTORY_BVH_FAULT_SITES",
             "VICTORY_THREAD_TICKET",
             "VICTORY_LDS_LOOP_ATOMICS",
@@ -116,6 +122,24 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // So is whether the structure builder's memory views are coherent
+        // only where it asks (`VICTORY_BVH_COHERENT_GLC`), only when on
+        // (trustno1-coder/VIctory-NVIDIA #3063).
+        if victory_shader::emit::builder_coherent_glc() {
+            tracing::info!(
+                "VICTORY_BVH_COHERENT_GLC=1: the structure builder's memory views are coherent only where it asks"
+            );
+            bytes.extend_from_slice(b"VICTORY_BVH_COHERENT_GLC=1");
+            bytes.push(0);
+        }
+        // (Programs with loop limits of their own are keyed apart:
+        // `host_shader`.)
+        if !program_loop_limits().is_empty() {
+            tracing::info!(
+                programs = ?program_loop_limits(),
+                "VICTORY_SHADER_LOOP_LIMIT_OF: these programs' loops stop sooner"
+            );
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
@@ -126,6 +150,66 @@ fn build() -> [u8; 32] {
         hash.update(&value.to_le_bytes());
     }
     *hash.finalize().as_bytes()
+}
+
+/// Loop limits of single programs (`VICTORY_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`):
+/// the 16 hex digits a run's log names a shader by (the start of the BLAKE3
+/// hash of its container), and the limit of that program's loops in place of
+/// its stage's. From trustno1-coder/VIctory-NVIDIA #3063: the title's BVH
+/// rehydration programs (`caa78b8ca62bc3d6` Box16Rehydration,
+/// `28918b7150a7aad5` Box32Rehydration) go round a node's children as many
+/// times as the top byte of its header says, and the lanes past a
+/// structure's last node read that byte from whatever lies after it, up to
+/// 255 times; a real node has at most 4 children, their other loops at most
+/// 24 rounds. A recorded loading frame there: the two programs 200 ms -> 32
+/// ms with a limit of 32, the same picture.
+fn program_loop_limits() -> &'static [(String, u32)] {
+    static LIMITS: OnceLock<Vec<(String, u32)>> = OnceLock::new();
+    LIMITS.get_or_init(|| {
+        parse_program_loop_limits(
+            std::env::var("VICTORY_SHADER_LOOP_LIMIT_OF")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// The loop limit of its own `VICTORY_SHADER_LOOP_LIMIT_OF` names for the
+/// program in `container`.
+fn program_loop_limit(container: &[u8]) -> Option<u32> {
+    program_loop_limit_in(program_loop_limits(), container)
+}
+
+/// `VICTORY_SHADER_LOOP_LIMIT_OF`'s value: entries that are not a hash of 16
+/// hex digits and a limit (decimal or `0x` hex) of at least 1 are left out.
+fn parse_program_loop_limits(value: Option<&str>) -> Vec<(String, u32)> {
+    value
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|entry| {
+            let (hash, limit) = entry.split_once(':')?;
+            let hash = hash.trim().to_ascii_lowercase();
+            let limit = limit.trim();
+            let limit = match limit.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => limit.parse().ok(),
+            }?;
+            (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && limit > 0)
+                .then_some((hash, limit))
+        })
+        .collect()
+}
+
+/// The limit `limits` names for `container` (hashed only when there are any).
+fn program_loop_limit_in(limits: &[(String, u32)], container: &[u8]) -> Option<u32> {
+    if limits.is_empty() {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex();
+    limits
+        .iter()
+        .find(|(h, _)| h.as_str() == &hash[..16])
+        .map(|&(_, limit)| limit)
 }
 
 /// What tells one set of translations from another ([`build`]).
@@ -148,9 +232,26 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    // A program with a loop limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`)
+    // is translated with it and has its own key: the build's with the
+    // limit; every other program keeps the one it had.
+    let limit = program_loop_limit(container);
+    let translate = |c: &[u8]| {
+        victory_shader::emit::with_program_loop_limit(limit, || victory_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
+    let key = match limit {
+        Some(limit) => {
+            let mut named = blake3::Hasher::new();
+            named.update(&build());
+            named.update(b"VICTORY_SHADER_LOOP_LIMIT_OF=");
+            named.update(&limit.to_le_bytes());
+            *named.finalize().as_bytes()
+        }
+        None => build(),
+    };
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
@@ -417,6 +518,32 @@ mod tests {
                 shift: 5,
             }],
         }
+    }
+
+    #[test]
+    fn programs_named_with_a_loop_limit_are_found_by_the_hash_of_their_container() {
+        use super::{parse_program_loop_limits, program_loop_limit_in};
+        // VIctory-NVIDIA #3063's test.
+        let a = blake3::hash(b"one container").to_hex()[..16].to_owned();
+        let b = blake3::hash(b"another").to_hex()[..16].to_owned();
+        let limits =
+            parse_program_loop_limits(Some(&format!(" {}:32, {b}:0x20,", a.to_uppercase())));
+        assert_eq!(limits, [(a.clone(), 32), (b, 32)]);
+        assert_eq!(program_loop_limit_in(&limits, b"one container"), Some(32));
+        assert_eq!(program_loop_limit_in(&limits, b"another"), Some(32));
+        assert_eq!(program_loop_limit_in(&limits, b"not named"), None);
+        assert_eq!(program_loop_limit_in(&[], b"one container"), None);
+        // A hash that is not 16 hex digits, a limit of 0 or none, no colon.
+        for bad in [
+            format!("{}:32", &a[..15]),
+            format!("{a}z:32"),
+            format!("{a}:0"),
+            format!("{a}:"),
+            a.clone(),
+        ] {
+            assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
+        }
+        assert_eq!(parse_program_loop_limits(None), []);
     }
 
     #[test]

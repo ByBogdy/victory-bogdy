@@ -269,6 +269,15 @@ static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) =
 pub(crate) struct SyncedHeaps(Option<u64>);
 
 #[cfg(windows)]
+impl SyncedHeaps {
+    /// Nothing to wait for (lists that read no title heap). From
+    /// ReTerryDavis/ReVIctory 57aa7d10 (`VICTORY_PRESENT_ALONE`).
+    pub(crate) fn none() -> SyncedHeaps {
+        SyncedHeaps(None)
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     if !sync_aside() {
         sync_heaps();

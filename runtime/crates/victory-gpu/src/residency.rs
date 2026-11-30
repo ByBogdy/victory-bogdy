@@ -15,6 +15,190 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
+/// What is left to commit, as the layer's decisions count it: what is left
+/// under the system's commit limit now, plus what its pagefiles may still
+/// grow by ([`commit_growth`]).
+///
+/// From trustno1-coder/VIctory-NVIDIA #2392 (and #339): with a
+/// system-managed pagefile (Windows' default) the limit of the moment sits
+/// only a few GB above the commit while the world loads, so counting it alone
+/// declared pressure early (free commit 3,929 MB counted, 80,761 MB with the
+/// growth on that PC).
+fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
+    status
+        .ullAvailPageFile
+        .saturating_add(commit_growth(status))
+}
+
+/// How much more the system's commit limit can grow: Windows grows a
+/// system-managed pagefile when commit reaches the limit, up to three times
+/// the RAM (at least 4 GB) and an eighth of its volume, and a custom one up to
+/// its maximum; held to the free space of its volume, less 8 GB. Read from
+/// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory
+/// Management\PagingFiles`; the free space is looked at again every 5 s.
+/// `VICTORY_COMMIT_GROWTH=1` (opt-in since beta13 tests); unset: the limit of the moment alone, as before.
+fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("VICTORY_COMMIT_GROWTH").is_none_or(|v| v != "1")) {
+        return 0;
+    }
+    static FILES: OnceLock<Vec<Pagefile>> = OnceLock::new();
+    let files = FILES.get_or_init(|| {
+        let files = pagefiles();
+        let said: Vec<String> = files
+            .iter()
+            .map(|f| match f.max_mb {
+                Some(mb) => format!("{} up to {mb} MB", f.root),
+                None => format!("{} system-managed", f.root),
+            })
+            .collect();
+        tracing::info!(
+            pagefiles = ?said,
+            commit_limit_mib = status.ullTotalPageFile >> 20,
+            "pagefiles: commit can grow beyond the limit of the moment (VICTORY_COMMIT_GROWTH=1)"
+        );
+        files
+    });
+    if files.is_empty() {
+        return 0;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static GROWTH: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now >= next
+        && NEXT
+            .compare_exchange(
+                next,
+                now.saturating_add(5000),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        let volumes: Vec<Option<(u64, u64)>> =
+            files.iter().map(|f| volume_space(&f.root)).collect();
+        GROWTH.store(growth_of(status, files, &volumes), Ordering::Relaxed);
+    }
+    GROWTH.load(Ordering::Relaxed)
+}
+
+/// [`commit_growth`] of `files`, their volumes' size and free space given.
+fn growth_of(status: &MEMORYSTATUSEX, files: &[Pagefile], volumes: &[Option<(u64, u64)>]) -> u64 {
+    // The pagefiles' size now: the commit limit less the RAM (near enough).
+    let size_now = status.ullTotalPageFile.saturating_sub(status.ullTotalPhys);
+    let (mut most, mut room) = (0u64, 0u64);
+    let mut roots: Vec<&str> = Vec::new();
+    for (file, volume) in files.iter().zip(volumes) {
+        let Some((total, free)) = *volume else {
+            continue;
+        };
+        most = most.saturating_add(match file.max_mb {
+            Some(mb) => mb.saturating_mul(MIB),
+            None => status
+                .ullTotalPhys
+                .saturating_mul(3)
+                .max(4 * GIB)
+                .min(total / 8),
+        });
+        if !roots.contains(&file.root.as_str()) {
+            roots.push(&file.root);
+            room = room.saturating_add(free.saturating_sub(8 * GIB));
+        }
+    }
+    most.saturating_sub(size_now).min(room)
+}
+
+/// A pagefile of the system's: its volume (`C:\`) and its largest size in MB
+/// (`None`: system-managed).
+#[derive(Debug, PartialEq, Eq)]
+struct Pagefile {
+    root: String,
+    max_mb: Option<u64>,
+}
+
+/// The system's pagefiles, from the registry (empty if it cannot be read).
+fn pagefiles() -> Vec<Pagefile> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
+    let value = wide("PagingFiles");
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the read into a buffer of that size.
+    let sized = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_MULTI_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if sized != 0 || bytes == 0 {
+        return Vec::new();
+    }
+    let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
+    // SAFETY: as above; the buffer holds `bytes` bytes.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_MULTI_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if read != 0 {
+        return Vec::new();
+    }
+    let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let len = (bytes as usize / 2).min(buffer.len());
+    String::from_utf16_lossy(&buffer[..len])
+        .split('\0')
+        .filter_map(|entry| parse_pagefile(entry, &system_drive))
+        .collect()
+}
+
+/// One `PagingFiles` entry: `<path> [<initial MB> <max MB>]`. No sizes, or a
+/// maximum of 0: system-managed; `?:\pagefile.sys`: managed automatically,
+/// on the system drive.
+fn parse_pagefile(entry: &str, system_drive: &str) -> Option<Pagefile> {
+    let mut parts = entry.split_whitespace();
+    let path = parts.next()?;
+    let drive = path.get(..2).filter(|d| d.ends_with(':'))?;
+    let drive = if drive.starts_with('?') {
+        system_drive.get(..2)?
+    } else {
+        drive
+    };
+    let sizes: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
+    let max_mb = match sizes.as_slice() {
+        [_, max] if *max > 0 => Some(*max),
+        _ => None,
+    };
+    Some(Pagefile {
+        root: format!(r"{}\", drive.to_ascii_uppercase()),
+        max_mb,
+    })
+}
+
+/// A volume's size and its free space, in bytes.
+fn volume_space(root: &str) -> Option<(u64, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+    let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
+    // SAFETY: a path and three out-values of ours.
+    let ok =
+        unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) } != 0;
+    ok.then_some((total, free))
+}
+
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -58,7 +242,7 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
-        AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_COMMIT.store(available_commit(&status), Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
@@ -116,7 +300,7 @@ pub(crate) fn refresh() {
     let Some(status) = memory_status() else {
         return;
     };
-    let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
@@ -196,6 +380,59 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    #[test]
+    fn pagefile_entries_say_their_volume_and_largest_size() {
+        let file = |root: &str, max_mb| Pagefile {
+            root: root.into(),
+            max_mb,
+        };
+        assert_eq!(
+            parse_pagefile(r"?:\pagefile.sys", "C:"),
+            Some(file(r"C:\", None))
+        );
+        assert_eq!(
+            parse_pagefile(r"d:\pagefile.sys 16384 32768", "C:"),
+            Some(file(r"D:\", Some(32768)))
+        );
+        assert_eq!(
+            parse_pagefile(r"C:\pagefile.sys 0 0", "C:"),
+            Some(file(r"C:\", None))
+        );
+        assert_eq!(parse_pagefile("", "C:"), None);
+        assert_eq!(parse_pagefile("pagefile.sys", "C:"), None);
+    }
+
+    #[test]
+    fn pagefile_growth_is_held_to_its_most_and_the_free_space() {
+        // SAFETY: plain data.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.ullTotalPhys = 32 * GIB;
+        // An 8 GB pagefile now.
+        status.ullTotalPageFile = 40 * GIB;
+        let managed = [Pagefile {
+            root: r"C:\".into(),
+            max_mb: None,
+        }];
+        // 3x RAM = 96 GB, held to an eighth of a 1 TB volume (128 GB) and to
+        // the free space less 8 GB.
+        let tb = 1024 * GIB;
+        assert_eq!(
+            growth_of(&status, &managed, &[Some((tb, 500 * GIB))]),
+            88 * GIB
+        );
+        assert_eq!(
+            growth_of(&status, &managed, &[Some((tb, 20 * GIB))]),
+            12 * GIB
+        );
+        assert_eq!(growth_of(&status, &managed, &[None]), 0);
+        // A custom one at its maximum already: nothing more.
+        let fixed = [Pagefile {
+            root: r"C:\".into(),
+            max_mb: Some(8192),
+        }];
+        assert_eq!(growth_of(&status, &fixed, &[Some((tb, 500 * GIB))]), 0);
     }
 
     #[test]

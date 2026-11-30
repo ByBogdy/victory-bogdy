@@ -1747,6 +1747,30 @@ fn remade_due(r: &Resource) {
     crate::descriptor::host::remapped(r.data() as usize, 1);
 }
 
+/// Whether title texture `this`, which has no host copy yet, would be cut
+/// from a texture block (`host_texture_as_try`) and a block already made has
+/// a place for it (`pool::fits_hole`, by the bytes of its console layout):
+/// the texture queue then makes it although the card has no room for new
+/// ones, as it adds nothing to the card's memory in use
+/// (`VICTORY_PC_HOLES`, from readmet3xt-lab/foxhound 97f379ee).
+#[cfg(windows)]
+pub(crate) fn fits_in_holes(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER
+        || !fills(&r.desc)
+        || r.desc.sample_count > 1
+        || r.host.clear.is_some()
+        || r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+        || !texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+    {
+        return false;
+    }
+    footprint(&r.desc).is_some_and(|f| crate::pool::fits_hole(f.size))
+}
+
 /// Whether the card may still take small copies ([`make_small`]) while it has
 /// no room for whole ones: what is in use, less the free part of the texture
 /// blocks (a small copy is cut from those first: `crate::pool`), under 97
@@ -2091,7 +2115,12 @@ fn hosted_with(
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        // (Not for want of room, `pool::HolesOnly`: the tiles' heaps grow.)
+        if shape_fits
+            && r.host.placed.load(Relaxed)
+            && !crate::pool::holes_only()
+            && crate::tiles::wanted()
+        {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode

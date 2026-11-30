@@ -411,6 +411,11 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        // The title's submission thread puts its cache-flush list in the call
+        // of the lists around it (VICTORY_TITLE_SUBMIT_MERGE=1; off without
+        // it; from ReTerryDavis/ReVIctory 59143e23).
+        // SAFETY: as above.
+        unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given

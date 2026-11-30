@@ -147,10 +147,40 @@ fn latency_of(value: Option<&str>) -> Option<u32> {
     value?.trim().parse().ok().filter(|n| (1..=16).contains(n))
 }
 
+/// Whether failed Presents are made up for (`VICTORY_LATENCY_OWED=0`: not,
+/// as before). From the beta13 audit F3 (VIctory-AMD): the latency object
+/// is a semaphore the swap chain releases once for each frame it finishes;
+/// a wait takes one count, and a Present that fails queues no frame and
+/// never gives it back. Each such count lost cut the latency by a frame
+/// until the waits ran into their quarter-second timeout.
+fn owe_waits() -> bool {
+    crate::toggled!("VICTORY_LATENCY_OWED")
+}
+
+/// Whether the latency object is waited for before this Present: not while
+/// a failed Present owes a wait (`owed`, one fewer of them then).
+pub(super) fn owed_wait(owed: &mut u32) -> bool {
+    if *owed > 0 && owe_waits() {
+        *owed -= 1;
+        return false;
+    }
+    true
+}
+
+/// After a Present: `taken`, a wait took a count before it; `queued`, the
+/// Present (or its retry) succeeded. A count taken for no frame is owed.
+pub(super) fn present_done(owed: &mut u32, taken: bool, queued: bool) {
+    if taken && !queued && owe_waits() {
+        // (At most the deepest latency asked for.)
+        *owed = (*owed + 1).min(16);
+    }
+}
+
 /// Waits for the swap chain's frame latency object (`handle`, from
 /// [`frame_latency`]) before a Present, a quarter of a second at most.
-pub(super) fn wait_latency(handle: usize) {
-    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+/// Whether it was signalled (a count taken).
+pub(super) fn wait_latency(handle: usize) -> bool {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::WaitForSingleObjectEx;
     // SAFETY: the swap chain's own waitable object, alive with it.
     let waited =
@@ -163,11 +193,32 @@ pub(super) fn wait_latency(handle: usize) {
             );
         }
     }
+    waited == WAIT_OBJECT_0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Present that fails after a wait took a count skips the next wait;
+    /// one that succeeds, or failed without a count taken, owes nothing.
+    #[test]
+    fn a_failed_present_owes_one_wait() {
+        let mut owed = 0;
+        present_done(&mut owed, true, true);
+        assert_eq!(owed, 0);
+        present_done(&mut owed, false, false);
+        assert_eq!(owed, 0);
+        present_done(&mut owed, true, false);
+        assert_eq!(owed, 1);
+        assert!(!owed_wait(&mut owed));
+        assert_eq!(owed, 0);
+        assert!(owed_wait(&mut owed));
+        for _ in 0..40 {
+            present_done(&mut owed, true, false);
+        }
+        assert_eq!(owed, 16);
+    }
 
     #[test]
     fn the_cap_is_read_as_frames_a_second() {
