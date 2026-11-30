@@ -1,5 +1,9 @@
 # Verified test record
 
+## 2026-11-30 — beta.14 application release
+
+Required source validation and 1,204 runtime library tests pass (`victory-gpu` 607, `victory-hle` 196, `victory-shader` 306, `victory-loader` 46, `victory-formats` 49); launcher script 42 cases. Release EXE `95da4b80…a2e2` from signed `c4dbea2`: exact probes pass; play on the test PC (Series S + AMD FSR quality + FG x2, about 3 minutes) 19.2 / 19.6 / 16.0 real FPS at 2k / 3k / 4k draws, median 18.8, submitting thread 34.5 ms, cutscenes about 25.6, 0 errors, 0 device removals; `rt-lite` (about 4.5 minutes) 19.0 / 15.9, cutscenes about 22, card memory 82.8 %, 0 errors. Asset digests verified on GitHub. Details: [audit 018](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_018_BETA14_SOURCE.md).
+
 ## 2026-11-30 — beta.13 application release and launcher 0.1.3
 
 Required source validation and 1,172 runtime library tests pass (`victory-gpu` 583, `victory-hle` 196, `victory-shader` 306, `victory-loader` 46, `victory-formats` 41); launcher script 42 cases; launcher app 7 tests. Release EXE `23f52328…f4de` from signed `34399c7`: exact probes pass; play on the test PC (Series S + AMD FSR quality + FG x2, about 5 minutes) 17.3 / 17.4 / 16.6 / 15.0 real FPS at 2k / 3k / 4k / 5k draws, submitting thread 36.9 ms, 0 errors, 0 device removals, no flicker in cutscenes; `rt-lite` (about 6 minutes) 15.8 at 3k draws, card memory 84.5 %, 0 errors. Asset digests verified on GitHub. Details: [audit 017](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_017_BETA13_SOURCE.md).

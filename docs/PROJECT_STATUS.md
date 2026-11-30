@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.14 AMD released — 2026-11-30
+
+[v0.2.0-beta.14](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.14) (signed `c4dbea2`, EXE `95da4b80…a2e2`): submissions sent by a thread of their own, lighter guarding, posted texture-queue notes, a BCPack decoder about twice as fast, texture fixes. Release EXE on the test PC (Series S + FSR quality + FG x2): 19.2 / 19.6 real FPS at 2,000–4,000 draws (beta.13: 17.3 / 17.4), submitting thread 34.5 ms (36.9), cutscenes about 25–26, 0 errors; `rt-lite` 19.0 / 15.9, cutscenes about 22. Launcher 0.1.3 unchanged. Next: beta.15, fluid cutscenes, shaders and pipelines, textures.
+
 ## Beta.13 AMD and launcher 0.1.3 released — 2026-11-30
 
 [v0.2.0-beta.13](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.13) (signed `34399c7`, EXE `23f52328…f4de`): real + generated FPS on the FPS line, the beta.12 audit fixes, a guard against AMD driver compiler crashes, exact CPU cuts, ray tracing memory giving way to textures. Release EXE on the test PC (Series S + FSR quality + FG x2): 17.4 real FPS at 3,000–4,000 draws, 16.6 at 4,000–5,000, submitting thread 36.9 ms, 0 errors; `rt-lite` 15.8 at 3,000–4,000 (beta.12: 13.0). [Launcher 0.1.3](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.3). Next: beta.14, more real FPS and cutscenes toward 30.
