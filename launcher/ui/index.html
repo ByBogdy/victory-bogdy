@@ -29,6 +29,8 @@
     <nav class="sidebar">
       <button class="nav active" data-view="play"><span class="ico">&#x25B6;</span><span data-i18n="nav.play">Jugar</span></button>
       <button class="nav" data-view="versions"><span class="ico">&#x29C9;</span><span data-i18n="nav.versions">Versiones</span></button>
+      <button class="nav" data-view="pc"><span class="ico">&#x25A3;</span><span data-i18n="nav.pc">Mi PC</span></button>
+      <button class="nav" data-view="perf"><span class="ico">&#x2197;</span><span data-i18n="nav.perf">Rendimiento</span></button>
       <button class="nav" data-view="settings"><span class="ico">&#x2699;</span><span data-i18n="nav.settings">Ajustes</span></button>
       <button class="nav" data-view="news"><span class="ico">&#x2709;</span><span data-i18n="nav.news">Noticias</span></button>
       <div class="spacer"></div>
@@ -70,6 +72,22 @@
           <button id="btn-play" class="play" data-i18n="play.button">JUGAR</button>
         </div>
 
+        <div class="panel profile-panel">
+          <div class="field">
+            <label data-i18n="profile.label">Perfil</label>
+            <select id="profile"></select>
+          </div>
+          <button class="ghost" id="profile-apply" data-i18n="profile.apply">Aplicar</button>
+          <button class="ghost" id="profile-save" data-i18n="profile.save">Guardar actual…</button>
+          <button class="ghost" id="profile-delete" data-i18n="profile.delete">Borrar</button>
+          <button class="ghost" id="btn-rollback" hidden></button>
+        </div>
+
+        <div class="panel prep" id="prep" hidden>
+          <div class="prep-text" id="prep-text"></div>
+          <div class="bar"><div id="prep-bar"></div></div>
+        </div>
+
         <div class="update" id="new-version" hidden></div>
         <div class="checks" id="checks"></div>
         <div class="update" id="launcher-update" hidden></div>
@@ -88,6 +106,47 @@
           <button class="ghost" id="btn-refresh" data-i18n="versions.refresh">Actualizar</button>
         </div>
         <div id="release-list" class="release-list"><div class="muted" data-i18n="loading">Cargando…</div></div>
+      </section>
+
+      <!-- MY PC -->
+      <section class="view" id="view-pc">
+        <div class="view-head">
+          <h2 data-i18n="pc.title">Analizar mi PC</h2>
+          <button class="ghost" id="btn-analyse" data-i18n="pc.analyse">Analizar</button>
+        </div>
+        <p class="muted small" data-i18n="pc.note">Se lee con las herramientas de Windows (DXGI, D3D12, registro). Nada sale de tu PC.</p>
+        <div class="settings-grid">
+          <div class="panel">
+            <h3 data-i18n="pc.hw">Tu equipo</h3>
+            <dl class="facts" id="pc-facts"><dd class="muted" data-i18n="pc.none">Pulsa «Analizar».</dd></dl>
+          </div>
+          <div class="panel">
+            <h3 data-i18n="pc.rec">Recomendado para tu PC</h3>
+            <div id="pc-rec" class="rec"><div class="muted" data-i18n="pc.none">Pulsa «Analizar».</div></div>
+            <div class="row-buttons"><button class="ghost" id="btn-apply-rec" data-i18n="pc.apply" disabled>Aplicar</button></div>
+          </div>
+          <div class="panel">
+            <h3 data-i18n="pc.check">Comprobación del sistema</h3>
+            <div id="pc-checks" class="rec"><div class="muted" data-i18n="pc.none">Pulsa «Analizar».</div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PERFORMANCE -->
+      <section class="view" id="view-perf">
+        <div class="view-head">
+          <h2 data-i18n="perf.title">Rendimiento</h2>
+          <button class="ghost" id="btn-report-view" data-i18n="perf.view">Ver informe</button>
+          <button class="ghost" id="btn-report-copy" data-i18n="perf.copy">Copiar</button>
+          <button class="ghost" id="btn-report-issue" data-i18n="perf.issue">Abrir issue en GitHub</button>
+        </div>
+        <p class="muted small" data-i18n="perf.note">Medido con el registro del propio juego al cerrarlo: FPS reales (mediana de ventanas de 5 s). «Escenas ligeras» = pocas llamadas de dibujo por fotograma (cinemáticas y planos cerrados). El informe no lleva tu nombre, rutas ni identificadores, y nada se envía solo.</p>
+        <div class="panel" id="perf-last"></div>
+        <div class="panel">
+          <h3 data-i18n="perf.compare">Comparar betas instaladas</h3>
+          <div class="table-wrap"><table class="cmp" id="perf-table"></table></div>
+        </div>
+        <pre class="panel report" id="perf-report" hidden></pre>
       </section>
 
       <!-- SETTINGS -->
@@ -146,6 +205,16 @@
               <select id="experiment"><option value="" data-i18n="exp.none">Ninguno (recomendado)</option></select></div>
             <p class="muted small" data-i18n="settings.expnote">Activa un conjunto de opciones de la versión elegida para comparar rendimiento. Déjalo en «Ninguno» para jugar normal.</p>
           </div>
+
+          <div class="panel">
+            <h3 data-i18n="clean.title">Liberar espacio</h3>
+            <p class="muted small" data-i18n="clean.note">Solo lo que puso el launcher: versiones no elegidas, descargas a medias y registros de más de 30 días. Nunca las cachés de shaders.</p>
+            <div id="clean-list" class="rec"></div>
+            <div class="row-buttons">
+              <button class="ghost" id="clean-scan" data-i18n="clean.scan">Buscar</button>
+              <button class="ghost" id="clean-delete" data-i18n="clean.delete" disabled>Borrar lo marcado</button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -156,6 +225,12 @@
       </section>
     </main>
   </div>
+
+  <dialog id="fps-dialog" class="panel">
+    <h3 data-i18n="fps.title">Resumen de la partida</h3>
+    <div id="fps-body" class="rec"></div>
+    <div class="row-buttons"><button class="ghost" id="fps-close" data-i18n="close">Cerrar</button></div>
+  </dialog>
 
   <div class="toast" id="toast" hidden></div>
   <script src="app.js"></script>
