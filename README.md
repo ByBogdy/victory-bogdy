@@ -17,7 +17,9 @@
 
 ## Launcher (recommended)
 
-The **[VIctory Bogdy Launcher 0.1.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.4)** (release tag `launcher-v…`; older launchers offer the update when opened) installs any release or beta from this page, checks each download's SHA-256 against GitHub's digest and the executable against its build manifest, keeps the F1 menu's settings, asks for your game folder and tables once and starts the game with one button. Its settings include the **1440p (1080p scene) + AMD FSR (+FG)** picture and an optional **Ray tracing (experimental)** switch. It ships no game files. [Guide](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md).
+The **[VIctory Bogdy Launcher 0.1.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.5)** (release tag `launcher-v…`; older launchers offer the update when opened) installs any release or beta from this page, checks each download's SHA-256 against GitHub's digest and the executable against its build manifest, keeps the F1 menu's settings, asks for your game folder and tables once and starts the game with one button. Its settings include the **1440p (1080p scene) + AMD FSR (+FG)** picture and an optional **Ray tracing (experimental)** switch. It ships no game files. [Guide](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md).
+
+**New in 0.1.5:** *My PC* reads your CPU, graphics card (VRAM, driver), RAM, display, Resizable BAR/SAM, hardware GPU scheduling, Game Mode and free space and recommends picture, FSR quality, frame generation, ray tracing and texture room with a reason for each (*Apply*); a system check with how-to-fix texts; the first start of each mode prepares shaders with a progress bar; an FPS summary when the game closes, kept per beta, and a *Performance* tab to compare betas and go back to one in a click; an anonymous performance report you can copy or open as a prefilled GitHub issue (nothing is sent automatically); profiles and *Free space*. `VIctory-Bogdy-Launcher.exe` SHA-256: `9b180955cdf7b982f16baf8655b6c33834adab138d4236a3f011f074d3937d66`.
 
 ## Test PC
 
