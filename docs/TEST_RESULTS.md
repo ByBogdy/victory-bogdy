@@ -1,5 +1,9 @@
 # Verified test record
 
+## 2026-12-01 — beta.16 application release
+
+Required source validation, 1,302 runtime library tests and 51 launcher-script cases pass. Release EXE `35185cf5…9417` from signed `4e1be9a` (byte-identical to the tested build), ZIP `2062763e…bc49` (digests verified on GitHub): play on the test PC (Series S + AMD FSR quality + FG x2, room 80 %, short sessions) cutscenes about 27.5 real FPS (peaks 28–29; beta.15 about 26), 19.7–21.6 in the world depending on the area, 0 errors, 0 device removals; `b16-normal` median 41.5 ms = 24.1 real FPS (beta.15 43.9 ms = 22.8), p95 70.9 ms (70.7), 17 frames over 100 ms (26), cutscenes about 27. Details: [audit 020](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_020_BETA16_SOURCE.md).
+
 ## 2026-12-01 — beta.15 application release and launcher 0.1.4
 
 Required source validation and 1,233 runtime library tests pass (`victory-gpu` 625, `victory-hle` 197, `victory-shader` 316, `victory-loader` 46, `victory-formats` 49); launcher script 42 cases. Release EXE `d79f66ed…d60d` from signed `9245be8`, ZIP `816649e3…8d89` (digests verified on GitHub): play on the test PC (Series S + AMD FSR quality + FG x2) cutscenes about 26 real FPS (25.2–27), 19–23 in the world, at most 1–2 frames over 100 ms per 5 s, 0 errors; `rt-lite` cutscenes about 20–21, 15–17 in the world, no black first start; `rt-lite-b14rt` about 20.2. Details: [audit 019](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_019_BETA15_SOURCE.md).
