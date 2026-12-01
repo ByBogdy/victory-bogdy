@@ -1,5 +1,9 @@
 # Project status
 
+## Launcher 0.1.5 released — 2026-12-01
+
+[Launcher 0.1.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.5) (signed `8bc6774`, EXE `9b180955…7d66`): *My PC* analysis and recommendations, system check, auto-prepare per version and mode, FPS summary per beta with a *Performance* tab and one-click rollback, anonymous performance report (nothing sent automatically), profiles and *Free space*. Runtime unchanged (beta.15).
+
 ## Beta.15 AMD and launcher 0.1.4 released — 2026-12-01
 
 [v0.2.0-beta.15](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.15) (signed `9245be8`, EXE `d79f66ed…d60d`): FSR presentation from the newest FidelityFX provider (late presents from about a quarter to under a tenth), draw waits that end when the driver compile begins, six shader fixes from VIctory-NVIDIA and a capped read-back pool. Release EXE on the test PC (Series S + FSR quality + FG x2): cutscenes about 26 real FPS (25.2–27; beta.14 24–26), 19–23 in the world, at most 1–2 frames over 100 ms per 5 s, 0 errors; `rt-lite` cutscenes about 20–21, 15–17 in the world, no black first start. [Launcher 0.1.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.4). Next: beta.16, sharper textures (render 1280×720 → 1080p), ray tracing speed back, dropped cutscene draws, more real FPS.
