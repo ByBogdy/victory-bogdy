@@ -6,7 +6,7 @@
 
 > Proyecto comunitario independiente, sin relación con Rockstar Games, Take-Two, Microsoft ni AMD. Todas las releases son prereleases experimentales.
 
-## Descarga
+## Descargas
 
 | | |
 | --- | --- |
