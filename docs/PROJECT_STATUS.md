@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.15 AMD and launcher 0.1.4 released — 2026-12-01
+
+[v0.2.0-beta.15](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.15) (signed `9245be8`, EXE `d79f66ed…d60d`): FSR presentation from the newest FidelityFX provider (late presents from about a quarter to under a tenth), draw waits that end when the driver compile begins, six shader fixes from VIctory-NVIDIA and a capped read-back pool. Release EXE on the test PC (Series S + FSR quality + FG x2): cutscenes about 26 real FPS (25.2–27; beta.14 24–26), 19–23 in the world, at most 1–2 frames over 100 ms per 5 s, 0 errors; `rt-lite` cutscenes about 20–21, 15–17 in the world, no black first start. [Launcher 0.1.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.4). Next: beta.16, sharper textures (render 1280×720 → 1080p), ray tracing speed back, dropped cutscene draws, more real FPS.
+
 ## Beta.14 AMD released — 2026-11-30
 
 [v0.2.0-beta.14](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.14) (signed `c4dbea2`, EXE `95da4b80…a2e2`): submissions sent by a thread of their own, lighter guarding, posted texture-queue notes, a BCPack decoder about twice as fast, texture fixes. Release EXE on the test PC (Series S + FSR quality + FG x2): 19.2 / 19.6 real FPS at 2,000–4,000 draws (beta.13: 17.3 / 17.4), submitting thread 34.5 ms (36.9), cutscenes about 25–26, 0 errors; `rt-lite` 19.0 / 15.9, cutscenes about 22. Launcher 0.1.3 unchanged. Next: beta.15, fluid cutscenes, shaders and pipelines, textures.
