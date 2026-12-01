@@ -85,20 +85,31 @@ impl Fields {
     }
 }
 
-/// `VICTORY_ANISOTROPY=N` (2..=16, the launcher's `-Anisotropy 16` or the F1 menu): a sampler
+/// `VICTORY_ANISOTROPY=N` (2..=16, the launcher's `-Anisotropy` or the F1 menu): a sampler
 /// the title made anisotropic, and plain (not comparison, minimum or maximum), filters with at
-/// least N; unset or another value: the title's own (4x, 2x and 8x were seen). Point, linear and
-/// shadow samplers are never changed. Costs GPU time only, of which the card has spare.
+/// least N. Unset or empty (beta16B default): 16; `title`/`off`/`0`/another value: the title's
+/// own (4x, 2x and 8x were seen). Point, linear and shadow samplers are never changed. Costs GPU
+/// time only, of which the card has spare.
 pub(crate) fn raised_anisotropy(filter: u32, anisotropy: u32) -> u32 {
     static AT_LEAST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let at_least = *AT_LEAST.get_or_init(|| {
-        std::env::var("VICTORY_ANISOTROPY")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .filter(|n| (2..=16).contains(n))
-            .unwrap_or(0)
-    });
+    let at_least = *AT_LEAST
+        .get_or_init(|| anisotropy_asked(std::env::var("VICTORY_ANISOTROPY").ok().as_deref()));
     raised(filter, anisotropy, at_least)
+}
+
+/// [`raised_anisotropy`]'s default (user-tested in beta16: sharper, no FPS lost).
+const ANISOTROPY_DEFAULT: u32 = 16;
+
+/// [`raised_anisotropy`]'s least anisotropy from the switch's text (0: the title's own).
+fn anisotropy_asked(text: Option<&str>) -> u32 {
+    let text = text.map_or("", str::trim);
+    if text.is_empty() {
+        return ANISOTROPY_DEFAULT;
+    }
+    text.parse::<u32>()
+        .ok()
+        .filter(|n| (2..=16).contains(n))
+        .unwrap_or(0)
 }
 
 /// `VICTORY_FORCE_LINEAR=1` (an experiment, off by default; a picture change): a plain
@@ -170,9 +181,150 @@ pub(crate) fn upscale_bias(filter: u32, bias: f32) -> f32 {
                 "VICTORY_UPSCALE_LOD_BIAS left out: it needs VICTORY_RENDER_1080P=1 and a value from -16 to below 0"
             );
         }
-        asked
+        // (`VICTORY_UPSCALE_LOD_BIAS`, the older switch, wins when it is taken.)
+        asked.or_else(fsr_mip_bias)
     });
+    note_title_bias(filter, bias);
     extra.map_or(bias, |extra| with_upscale_bias(filter, bias, extra))
+}
+
+/// The most negative bias `VICTORY_FSR_MIP_BIAS` adds: past -3 a texture is
+/// read eight times sharper than its footprint, which only shimmers.
+const FSR_MIP_BIAS_MOST: f32 = -3.0;
+
+/// `VICTORY_FSR_MIP_BIAS` unset (user-tested in beta16: sharper, no FPS lost).
+const FSR_MIP_BIAS_DEFAULT: f32 = -0.5;
+
+/// `VICTORY_FSR_MIP_BIAS=auto|off|<value>` (unset or empty, the beta16B
+/// default: -0.5, only when the scene is upscaled (scale below 1); `0`/`off`:
+/// none; a picture change): the LOD bias AMD's FSR manual asks of the scene an upscaler
+/// takes, `log2(render / display) - 1.0` (`auto`: -1.585 for the Series S
+/// 1280x720 scene upscaled to 1920x1080, -1.415 for 1920x1080 to
+/// 2560x1440, -1.0 at native AA), or a value of its own (from -3 to below
+/// 0), added to every plain sampler that filters (the same ones as
+/// `VICTORY_UPSCALE_LOD_BIAS`: never point, comparison/shadow, minimum or
+/// maximum samplers; a sampler without mips has its LOD range at its base,
+/// where the bias changes nothing). `auto` needs the upscaler path
+/// (`VICTORY_FSR_PATH=1`, `VICTORY_PC_FSR=1` or `VICTORY_DLSS=1`, at
+/// `VICTORY_DLSS_MODE`'s scale) or `VICTORY_RENDER_1080P=1` (3/4); without
+/// one it does nothing. Static samplers change root signatures with it, so
+/// their pipelines are compiled again the first time (as
+/// `VICTORY_FORCE_LINEAR`). The title's own bias is kept and this is added:
+/// see the once-said line of the title's biases ([`note_title_bias`]).
+fn fsr_mip_bias() -> Option<f32> {
+    let text = std::env::var("VICTORY_FSR_MIP_BIAS").unwrap_or_default();
+    let on = |name: &str| std::env::var(name).as_deref() == Ok("1");
+    let scale = if on("VICTORY_FSR_PATH") || on("VICTORY_PC_FSR") || on("VICTORY_DLSS") {
+        Some(
+            std::env::var("VICTORY_DLSS_MODE")
+                .ok()
+                .and_then(|m| crate::streamline::plan::Mode::from_name(&m))
+                .unwrap_or(crate::streamline::plan::Mode::Quality)
+                .scale(),
+        )
+    } else if on("VICTORY_RENDER_1080P") {
+        Some(0.75)
+    } else {
+        None
+    };
+    let asked = fsr_mip_bias_asked(&text, scale);
+    match asked {
+        Some(extra) => tracing::info!(
+            extra,
+            ?scale,
+            "samplers' LOD bias lowered for the upscaled scene (VICTORY_FSR_MIP_BIAS={text})"
+        ),
+        None => tracing::info!(
+            ?scale,
+            "VICTORY_FSR_MIP_BIAS={text} left out: off, not a value from -3 to below 0, or auto without an upscaled scene"
+        ),
+    }
+    asked
+}
+
+/// [`fsr_mip_bias`]'s switch from its text, with the scene's scale of the
+/// output (`None`: no upscaler).
+fn fsr_mip_bias_asked(text: &str, scale: Option<f32>) -> Option<f32> {
+    let text = text.trim().to_ascii_lowercase();
+    let extra = match text.as_str() {
+        // The default: only for a scene the upscaler enlarges.
+        "" => {
+            scale.filter(|s| s.is_finite() && *s > 0.0 && *s < 1.0)?;
+            FSR_MIP_BIAS_DEFAULT
+        }
+        "0" | "off" | "no" => return None,
+        "auto" | "on" | "1" | "amd" => {
+            let scale = scale.filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0)?;
+            scale.log2() - 1.0
+        }
+        _ => text
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v < 0.0)?,
+    };
+    Some(extra.clamp(FSR_MIP_BIAS_MOST, 0.0)).filter(|v| *v < 0.0)
+}
+
+/// Counts of the LOD biases the title gives its plain filtering samplers
+/// (negative, zero, positive), and the most negative and most positive
+/// (as bits of an order-keeping key), said once after 4,096 samplers: so
+/// that a test run shows whether the title already lowers its own bias for
+/// its upscaler, and how far `VICTORY_FSR_MIP_BIAS` should go on top
+/// (`VICTORY_SAMPLER_WORDS_LOG=0`: not counted).
+fn note_title_bias(filter: u32, bias: f32) {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    static LOW: AtomicU32 = AtomicU32::new(u32::MAX);
+    static HIGH: AtomicU32 = AtomicU32::new(0);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    const NOT_PLAIN: u32 = 0x180;
+    const NOT_POINT: u32 = 0x54;
+    const SAY_AT: u64 = 4096;
+    if filter & NOT_PLAIN != 0 || filter & NOT_POINT == 0 || bias.is_nan() {
+        return;
+    }
+    // Once said, nothing more is counted (the hot path stays one load).
+    if TOTAL.load(Relaxed) >= SAY_AT {
+        return;
+    }
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_WORDS_LOG").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let i = if bias < 0.0 {
+        0
+    } else if bias == 0.0 {
+        1
+    } else {
+        2
+    };
+    let key = order_key(bias);
+    LOW.fetch_min(key, Relaxed);
+    HIGH.fetch_max(key, Relaxed);
+    COUNTS[i].fetch_add(1, Relaxed);
+    // (Exactly one caller sees the count reach it.)
+    if TOTAL.fetch_add(1, Relaxed) + 1 == SAY_AT {
+        let [neg, zero, pos] = COUNTS.each_ref().map(|c| c.load(Relaxed));
+        tracing::info!(
+            negative = neg,
+            zero,
+            positive = pos,
+            lowest = from_order_key(LOW.load(Relaxed)),
+            highest = from_order_key(HIGH.load(Relaxed)),
+            "the title's own LOD bias on its first {SAY_AT} plain filtering samplers (before VICTORY_FSR_MIP_BIAS / VICTORY_UPSCALE_LOD_BIAS)"
+        );
+    }
+}
+
+/// An `f32`'s bits as a key whose unsigned order is the floats' order.
+fn order_key(v: f32) -> u32 {
+    let b = v.to_bits();
+    if b >> 31 != 0 { !b } else { b | 1 << 31 }
+}
+
+/// [`order_key`] back.
+fn from_order_key(k: u32) -> f32 {
+    f32::from_bits(if k >> 31 != 0 { k & !(1 << 31) } else { !k })
 }
 
 /// [`upscale_bias`]'s switch from its text, with `VICTORY_RENDER_1080P`.
@@ -426,6 +578,60 @@ mod tests {
         }
         // Within D3D12's bounds.
         assert_eq!(with_upscale_bias(0x15, -15.5, -1.0), D3D12_MIP_LOD_BIAS_MIN);
+    }
+
+    /// `VICTORY_FSR_MIP_BIAS`: AMD's formula with `auto` and an upscaled
+    /// scene, a value of its own from -3 to below 0, nothing otherwise.
+    #[test]
+    fn fsr_mip_bias_follows_amd_and_stays_bounded() {
+        let near = |a: Option<f32>, b: f32| a.is_some_and(|a| (a - b).abs() < 1e-4);
+        // Series S: 1280x720 -> 1920x1080 (2/3): log2(2/3) - 1.
+        assert!(near(fsr_mip_bias_asked("auto", Some(2.0 / 3.0)), -1.585));
+        assert!(near(fsr_mip_bias_asked(" AUTO ", Some(0.75)), -1.415));
+        assert!(near(fsr_mip_bias_asked("auto", Some(1.0)), -1.0));
+        assert!(near(fsr_mip_bias_asked("auto", Some(0.5)), -2.0));
+        // Ultra performance would ask -2.585; deeper ones are cut at -3.
+        assert!(near(
+            fsr_mip_bias_asked("auto", Some(0.1)),
+            FSR_MIP_BIAS_MOST
+        ));
+        // No upscaler: auto does nothing.
+        assert_eq!(fsr_mip_bias_asked("auto", None), None);
+        assert_eq!(fsr_mip_bias_asked("auto", Some(1.5)), None);
+        // Values.
+        assert!(near(fsr_mip_bias_asked("-0.5", None), -0.5));
+        assert!(near(fsr_mip_bias_asked("-9", Some(0.5)), FSR_MIP_BIAS_MOST));
+        for off in ["0", "off", "OFF", "no", "0.5", "x", "NaN", "-inf"] {
+            assert_eq!(fsr_mip_bias_asked(off, Some(2.0 / 3.0)), None, "{off:?}");
+        }
+        // Unset (beta16B default): -0.5, only for an upscaled scene.
+        assert!(near(fsr_mip_bias_asked("", Some(2.0 / 3.0)), -0.5));
+        assert!(near(fsr_mip_bias_asked(" ", Some(0.75)), -0.5));
+        assert_eq!(fsr_mip_bias_asked("", Some(1.0)), None);
+        assert_eq!(fsr_mip_bias_asked("", None), None);
+    }
+
+    /// `VICTORY_ANISOTROPY`: 16 unset (beta16B default), the title's own
+    /// for `title`/`off`/`0`/unknown values, N for 2..=16.
+    #[test]
+    fn anisotropy_defaults_to_16_and_title_restores() {
+        assert_eq!(anisotropy_asked(None), 16);
+        assert_eq!(anisotropy_asked(Some("")), 16);
+        assert_eq!(anisotropy_asked(Some(" 8 ")), 8);
+        for title in ["title", "off", "0", "1", "17", "x"] {
+            assert_eq!(anisotropy_asked(Some(title)), 0, "{title:?}");
+        }
+    }
+
+    #[test]
+    fn order_keys_keep_the_floats_order() {
+        let values = [-16.0f32, -1.585, -0.5, -0.0, 0.0, 0.25, 15.99];
+        for w in values.windows(2) {
+            assert!(order_key(w[0]) <= order_key(w[1]), "{w:?}");
+        }
+        for v in values {
+            assert_eq!(from_order_key(order_key(v)).to_bits(), v.to_bits());
+        }
     }
 
     /// #2465's cases: the console's whole 6.8 range comes into D3D12's.

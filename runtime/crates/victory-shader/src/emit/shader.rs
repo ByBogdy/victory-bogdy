@@ -29,6 +29,13 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The root SRV of title addresses by resource-heap slot, for shaders that
+/// pick a buffer descriptor by a computed index and read only its address
+/// (`lower/heap_address.rs`; trustno1-coder/VIctory-NVIDIA #1809): 64-bit
+/// entries, the first the count of title slots, then one address per slot
+/// (where its view starts; 0: none), then a zero entry that indices past the
+/// slots read. The host binds the tail of the [`SLOT_STRIDES`] buffer here.
+pub const SLOT_VIEW_ADDRESSES: u8 = 250;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -576,6 +583,11 @@ impl Shader {
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // From trustno1-coder/VIctory-NVIDIA #4595: before the flags are read
+        // from the module (no feature comes or goes with the loops).
+        if super::lds_neg_cas() {
+            self.m.atomic_subtracts();
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).

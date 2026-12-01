@@ -19,8 +19,8 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     [ValidateSet('default','1080p-to-1440p','native-1440p','1080p-fsr')][string]$Picture='default',
     # The F1 menu's saved choices (applied over this launcher's own unless -IgnoreSavedSettings).
     [string]$SettingsFile, [switch]$IgnoreSavedSettings,
-    # Texture filtering: the title's own, or 16x where the title already filters anisotropically.
-    [ValidateSet('title','16')][string]$Anisotropy='title',
+    # Texture filtering: 16x where the title already filters anisotropically (the default since beta16B), or the title's own.
+    [ValidateSet('title','16')][string]$Anisotropy='16',
     # Comparison runs only: a fixed, named set of runtime switches (see docs/PERFORMANCE_EXPERIMENTS.md).
     # (No comments inside this ValidateSet: the AMD launcher reads its names from the text.)
     [ValidateSet('none','ro-off','beta8-defaults','fewer-threads','listed-batch','beta10-extra','fault-ask-old','sky-log','force-linear','stale-off','stale-old','textures-extra','sky-sharp',
@@ -37,11 +37,32 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
         'rt-lite-b15','rt-lite-geometry','rt-lite-b14rt','rt-lite-glass','rt-lite-faults','rt-lite-exact',
         'map-once','readback-pool-ab','copy-beside',
         'pipe-nowait','pipe-nowait-100','fsr-auto','fsr-newest','fsr-cadence-raw','pipe-wait','fsr-3','pipe-nowait-all',
-        'shader-legacy','brdf-old','uav-order-off')][string]$Experiment='none')
+        'tex-bias','tex-sharp','tex-aniso','tex-cold','held-ab','held-copy-off','rt-lite-b16','rtoff-skip','pace-free','fg-bars','hang-safe','packed-off','sections64','map-aside','mem-d','b16-tex',
+        'compact','stencil','ldsneg','e-off','copyfit-off','askgap512','refresh-adaptive','detile-bands','texture-extras','mesh-link','rt-lite-bound','map-aside-split','split-6core-off','mem-peel','batch-trust','batch-trust-fenced','rt-lite-ambcap','mesh-old','guardrest-ab','guardrest500','askfirst','askfirst-ab','offline','composer','fssm','loopguard-off',
+        'shader-legacy','brdf-old','uav-order-off','tex-off','b16-best','b16-normal','fg-nosnap','fg-min28')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # Named comparison sets; nothing else from the caller's environment reaches the runtime.
 # The portable profile keeps a value set here instead of its own.
+# Beta.16 defaults (the operator's preferred best-of set): applied unless the chosen set names the switch.
+# VICTORY_BVH_SKIP only without the structure builder (ray tracing sets); the runtime also ignores it there.
+# VICTORY_LOOP_GUARD is in the shader cache key, so the preparation receives the same values (PREPARE_AMD.ps1).
+function Get-DefaultSwitches([System.Collections.IDictionary]$Chosen) {
+    $defaults = [ordered]@{ VICTORY_BVH_SKIP = '1'; VICTORY_ASK_FIRST = '1'; VICTORY_BATCH_TRUST = '1'; VICTORY_BATCH_EXACT = '1'; VICTORY_GUARD_REST = '500'; VICTORY_LOOP_GUARD = '0' }
+    $out = [ordered]@{}
+    foreach ($key in $defaults.Keys) {
+        if ($Chosen.Contains($key)) { continue }
+        if ($key -eq 'VICTORY_BVH_SKIP' -and ($Chosen.Contains('VICTORY_BVH_BUILDER') -or $Chosen.Contains('VICTORY_RT_NATIVE'))) { continue }
+        $out[$key] = $defaults[$key]
+    }
+    return $out
+}
+function Get-RunSwitches([string]$Name) {
+    $chosen = Get-ExperimentSwitches $Name
+    $run = Get-DefaultSwitches $chosen
+    foreach ($key in $chosen.Keys) { $run[$key] = $chosen[$key] }
+    return $run
+}
 function Get-ExperimentSwitches([string]$Name) {
     switch ($Name) {
         'ro-off' { return [ordered]@{ VICTORY_GPU_RO_SKIP = '0' } }
@@ -146,7 +167,58 @@ function Get-ExperimentSwitches([string]$Name) {
         'pipe-wait' { return [ordered]@{ VICTORY_PIPELINE_WAIT_COMPILES = '1' } }
         'fsr-3' { return [ordered]@{ VICTORY_FSR_PROVIDER = '3' } }
         'pipe-nowait-all' { return [ordered]@{ VICTORY_PIPELINE_CUT_DISPATCHES = '1' } }
-        'fsr-newest' { return [ordered]@{ VICTORY_FSR_PROVIDER = 'newest' } }
+        # beta16 A/B sets (teams A-D)
+        'tex-bias' { return [ordered]@{ VICTORY_FSR_MIP_BIAS = '-0.5'; VICTORY_ANISOTROPY = '16' } }
+        'tex-sharp' { return [ordered]@{ VICTORY_FSR_SHARPNESS = '0.4'; VICTORY_ANISOTROPY = '16' } }
+        'tex-aniso' { return [ordered]@{ VICTORY_ANISOTROPY = '16' } }
+        'b16-tex' { return [ordered]@{ VICTORY_FSR_MIP_BIAS = '-0.5'; VICTORY_FSR_SHARPNESS = '0.4'; VICTORY_ANISOTROPY = '16' } }
+        # beta16B: the texture set is the default; these restore the title's, the best CPU set and FG A/Bs.
+        'tex-off' { return [ordered]@{ VICTORY_FSR_MIP_BIAS = '0'; VICTORY_FSR_SHARPNESS = 'title'; VICTORY_ANISOTROPY = 'title' } }
+        # beta16 final: these are the defaults (Get-DefaultSwitches), so 'b16-best' changes nothing;
+        # 'b16-normal' returns to the earlier defaults.
+        'b16-best' { return [ordered]@{ VICTORY_BVH_SKIP = '1'; VICTORY_ASK_FIRST = '1'; VICTORY_BATCH_TRUST = '1'; VICTORY_BATCH_EXACT = '1'; VICTORY_GUARD_REST = '500'; VICTORY_LOOP_GUARD = '0' } }
+        'b16-normal' { return [ordered]@{ VICTORY_BVH_SKIP = '0'; VICTORY_ASK_FIRST = '0'; VICTORY_BATCH_TRUST = '0'; VICTORY_BATCH_EXACT = '0'; VICTORY_GUARD_REST = '3000'; VICTORY_LOOP_GUARD = '1' } }
+        'fg-nosnap' { return [ordered]@{ VICTORY_FG_SNAPSHOT = '0' } }
+        'fg-min28' { return [ordered]@{ VICTORY_FG_MIN_FPS = '28' } }
+        'tex-cold' { return [ordered]@{ VICTORY_TEXTURE_COLD_START = '1' } }
+        'held-ab' { return [ordered]@{ VICTORY_HELD_LEVELS = '0' } }
+        'held-copy-off' { return [ordered]@{ VICTORY_HELD_COPY_LEVELS = '0' } }
+        'rt-lite-b16' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0'; VICTORY_BVH_BARRIER = 'batch' } }
+        'rtoff-skip' { return [ordered]@{ VICTORY_BVH_SKIP = '1' } }
+        'pace-free' { return [ordered]@{ VICTORY_FRAME_PACE = 'free'; VICTORY_TIMER_LOG = '1'; VICTORY_GPU_TIMES = '1' } }
+        'fg-bars' { return [ordered]@{ VICTORY_FG_BARS = '1' } }
+        'hang-safe' { return [ordered]@{ VICTORY_LEAVE_OUT = 'f16876929fa64f9f' } }
+        'packed-off' { return [ordered]@{ VICTORY_PACKED_STORE = '0' } }
+        'sections64' { return [ordered]@{ VICTORY_SECTION_MB = '64' } }
+        'map-aside' { return [ordered]@{ VICTORY_ASYNC_SUBMIT = '1'; VICTORY_PAGE_MAP_ASIDE = '1' } }
+        'mem-d' { return [ordered]@{ VICTORY_SECTION_MB = '64'; VICTORY_ASYNC_SUBMIT = '1'; VICTORY_PAGE_MAP_ASIDE = '1' } }        'fsr-newest' { return [ordered]@{ VICTORY_FSR_PROVIDER = 'newest' } }
+        # beta16 A/B sets (teams E-I)
+        'compact' { return [ordered]@{ VICTORY_COMPACT_SPARSE = '1' } }
+        'stencil' { return [ordered]@{ VICTORY_STENCIL_GATHER = '1' } }
+        'ldsneg' { return [ordered]@{ VICTORY_LDS_NEG_CAS = '1' } }
+        'e-off' { return [ordered]@{ VICTORY_PLACE_BARRIERS = '0'; VICTORY_LANE_MASK = '0' } }
+        'copyfit-off' { return [ordered]@{ VICTORY_COPY_FIT = '0' } }
+        'askgap512' { return [ordered]@{ VICTORY_ASK_GAP_KB = '512' } }
+        'refresh-adaptive' { return [ordered]@{ VICTORY_REFRESH_ADAPTIVE = '1' } }
+        'detile-bands' { return [ordered]@{ VICTORY_DETILE_BANDS = '1' } }
+        'texture-extras' { return [ordered]@{ VICTORY_ASK_GAP_KB = '512'; VICTORY_REFRESH_ADAPTIVE = '1'; VICTORY_DETILE_BANDS = '1' } }
+        'mesh-link' { return [ordered]@{ VICTORY_MESH_LINK = '1' } }
+        'rt-lite-bound' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0'; VICTORY_RT_REFLECT_BOUND = '1' } }
+        'map-aside-split' { return [ordered]@{ VICTORY_PAGE_MAP_ASIDE = '1' } }
+        'split-6core-off' { return [ordered]@{ VICTORY_SPLIT_MIN_CORES = '8' } }
+        'mem-peel' { return [ordered]@{ VICTORY_MEMORY_PEEL = '2'; VICTORY_MEMORY_UINT4 = '1' } }
+        'batch-trust' { return [ordered]@{ VICTORY_BATCH_TRUST = '1'; VICTORY_BATCH_EXACT = '1' } }
+        'batch-trust-fenced' { return [ordered]@{ VICTORY_BATCH_TRUST = '1'; VICTORY_BATCH_EXACT = '1'; VICTORY_CLAMP_FENCED = '1' } }
+        'rt-lite-ambcap' { return [ordered]@{ VICTORY_RT_NATIVE = '1'; VICTORY_RT_SIZES_CPU = '1'; VICTORY_RT_UPDATE_KEEPS = '1'; VICTORY_BVH_HELD_MB = '1536'; VICTORY_D3D12_DRED = '0'; VICTORY_AMBIENT = '1'; VICTORY_AMBIENT_RT = '4' } }
+        'mesh-old' { return [ordered]@{ VICTORY_MESH_ONE_DIM = '0' } }
+        'guardrest-ab' { return [ordered]@{ VICTORY_GUARD_REST_AB = '3000:500' } }
+        'guardrest500' { return [ordered]@{ VICTORY_GUARD_REST = '500' } }
+        'askfirst' { return [ordered]@{ VICTORY_ASK_FIRST = '1' } }
+        'askfirst-ab' { return [ordered]@{ VICTORY_ASK_FIRST = '1'; VICTORY_ASK_PRIORITY = 'ab' } }
+        'offline' { return [ordered]@{ VICTORY_ASK_FIRST = '1'; VICTORY_OFF_LINE = '1' } }
+        'composer' { return [ordered]@{ VICTORY_COMPOSER_ASIDE = '1' } }
+        'fssm' { return [ordered]@{ VICTORY_FSSM_PLAIN = '1' } }
+        'loopguard-off' { return [ordered]@{ VICTORY_LOOP_GUARD = '0' } }
         'fsr-cadence-raw' { return [ordered]@{ VICTORY_FSR_PRESENT_STATS = '2' } }
         'map-once' { return [ordered]@{ VICTORY_MAP_ONCE = '1' } }
         'readback-pool-ab' { return [ordered]@{ VICTORY_READBACK_POOL = 'ab' } }
@@ -180,7 +252,7 @@ $menuAllowed = [ordered]@{
     VICTORY_FPS_LINE = @('0','1'); VICTORY_PANEL = @('0','1')
     VICTORY_FULLSCREEN = @('','1'); VICTORY_MOUSE_CAPTURE = @('','1'); VICTORY_IME_ENGLISH = @('','1')
     VICTORY_DISCORD_PRESENCE = @('','0')
-    VICTORY_ANISOTROPY = @('','16')
+    VICTORY_ANISOTROPY = @('','16','title')
 }
 $menuSaved = [ordered]@{}
 if (!$IgnoreSavedSettings -and (Test-Path -LiteralPath $SettingsFile -PathType Leaf)) {
@@ -200,7 +272,8 @@ switch ($menuSaved['VICTORY_MENU_PICTURE']) {
 }
 # Frame generation alone (the picture unchanged): on or off at the start where it can run.
 if ($menuSaved.Contains('VICTORY_MENU_FRAMEGEN') -and $FsrFrameGeneration) { $FrameGenerationStartOff = $menuSaved['VICTORY_MENU_FRAMEGEN'] -ne '2' }
-if ($menuSaved.Contains('VICTORY_ANISOTROPY')) { $Anisotropy = $(if ($menuSaved['VICTORY_ANISOTROPY'] -eq '16') { '16' } else { 'title' }) }
+# '' (older saves, the launcher's recommended) and '16': 16x, the default since beta16B; 'title': the game's own.
+if ($menuSaved.Contains('VICTORY_ANISOTROPY')) { $Anisotropy = $(if ($menuSaved['VICTORY_ANISOTROPY'] -eq 'title') { 'title' } else { '16' }) }
 if ($menuSaved.Contains('VICTORY_MENU_FSR_QUALITY')) { $FsrQuality = $menuSaved['VICTORY_MENU_FSR_QUALITY'] }
 if ($menuSaved.Count) { Write-Host ('F1 menu settings applied: ' + (@($menuSaved.Keys | ForEach-Object { $_ + '=' + $menuSaved[$_] }) -join ', ') + '. Use -IgnoreSavedSettings to start without them.') }
 # The 1080p scene upscaled by PC FSR picks its own scale (1.33x: 1920x1080 to 2560x1440).
@@ -270,7 +343,7 @@ if (!$InspectOnly -and !$SkipPreparation -and $CacheProfile -eq 'amd-preload-v1'
     # VICTORY_EARLY_DEPTH) and the ray tracing sets make pipelines a run without them never records,
     # so a set prepared without its switches would make them during play instead.
     $prepareArgs = @{ Executable = $Executable; GameDirectory = $folder.FullName; PerformanceProfile = $PerformanceProfile }
-    $experimentSwitches = Get-ExperimentSwitches $Experiment
+    $experimentSwitches = Get-RunSwitches $Experiment
     if ($experimentSwitches.Count) { $prepareArgs['RuntimeSwitches'] = $experimentSwitches }
     # A start given its own log folder keeps the preparation log there too.
     if ($LogDirectory) { $prepareArgs['LogDirectory'] = $LogDirectory }
@@ -359,8 +432,8 @@ try {
         elseif ($null -ne $value -and [string]$value -ne '') { $relaunch += @("-$name",(& $quote $value)) }
     }
     $env:VICTORY_MENU_ARGS = $relaunch -join ' '
-    if ($Anisotropy -eq '16') { $env:VICTORY_ANISOTROPY = '16' }
-    foreach ($pair in (Get-ExperimentSwitches $Experiment).GetEnumerator()) { [Environment]::SetEnvironmentVariable($pair.Key,$pair.Value,'Process') }
+    $env:VICTORY_ANISOTROPY = $Anisotropy
+    foreach ($pair in (Get-RunSwitches $Experiment).GetEnumerator()) { [Environment]::SetEnvironmentVariable($pair.Key,$pair.Value,'Process') }
     # One-variable experiment: translation settings, PSOs and frame generation are unchanged.
     if ($TextureNoWait) { $env:VICTORY_TEXTURE_NO_WAIT = '1' }
     $capture = [ordered]@{
@@ -394,8 +467,8 @@ try {
             if ($Picture -eq '1080p-to-1440p') { $o['VICTORY_RENDER_1080P'] = '1' }
             if ($Picture -eq '1080p-fsr') { $o['VICTORY_RENDER_1080P'] = '1' }
             if ($Picture -eq 'native-1440p') { $o['VICTORY_NATIVE_1440P'] = '1' }
-            if ($Anisotropy -eq '16') { $o['VICTORY_ANISOTROPY'] = '16' }
-            foreach ($pair in (Get-ExperimentSwitches $Experiment).GetEnumerator()) { $o[$pair.Key] = $pair.Value }
+            $o['VICTORY_ANISOTROPY'] = $Anisotropy
+            foreach ($pair in (Get-RunSwitches $Experiment).GetEnumerator()) { $o[$pair.Key] = $pair.Value }
             $o
         )
         Notes='Private launch metadata. Requests are not proof of feature activation. Correlate runtime provider and presentation counters; no FPS inferred.'

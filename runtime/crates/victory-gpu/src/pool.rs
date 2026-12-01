@@ -1163,6 +1163,58 @@ pub(crate) fn placed(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetPrivateData(&PIECE_KEY, &mut size, None) }.is_ok() && size != 0
 }
 
+// From trustno1-coder/VIctory-NVIDIA #4581 (e7ebbcfb, 506c283e): the texture
+// compaction of `crate::resource` (`VICTORY_COMPACT_SPARSE=1`).
+
+/// The texture block `texture` was cut from (its index), `None` when it was
+/// not cut from one. No pool is locked.
+pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<usize> {
+    let mut size = std::mem::size_of::<*mut c_void>() as u32;
+    let mut unknown: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the private data under `PIECE_KEY` is only ever a `Reclaim` of
+    // ours (`give_back_to`); D3D12 hands the interface back with a reference
+    // added, which `release` takes away again. The texture keeps its own
+    // reference throughout, so this never frees the piece.
+    unsafe {
+        texture
+            .GetPrivateData(&PIECE_KEY, &mut size, Some((&raw mut unknown).cast()))
+            .ok()?;
+        if unknown.is_null() {
+            return None;
+        }
+        let reclaim = &*unknown.cast::<Reclaim>();
+        let at = (reclaim.to == TEXTURE_PIECE).then_some(reclaim.piece.block);
+        release(unknown);
+        at
+    }
+}
+
+/// The texture blocks that hold something but are less than `per_mille`
+/// thousandths full, as [`block_of`] names them: those that letting their
+/// idle textures go may empty and give back.
+pub(crate) fn sparse_texture_blocks(per_mille: u64) -> std::collections::HashSet<usize> {
+    let pool = lock(&TEXTURES);
+    sparse_of(
+        pool.blocks
+            .iter()
+            .map(|b| b.as_ref().map(|b| BLOCK.saturating_sub(b.free.free()))),
+        per_mille,
+    )
+}
+
+/// Of blocks holding these bytes each (`None`: no block there), those that
+/// hold something under `per_mille` thousandths of [`BLOCK`].
+fn sparse_of(
+    held: impl Iterator<Item = Option<u64>>,
+    per_mille: u64,
+) -> std::collections::HashSet<usize> {
+    held.enumerate()
+        .filter_map(|(i, held)| {
+            let held = held?;
+            (held > 0 && held.saturating_mul(1000) < BLOCK.saturating_mul(per_mille)).then_some(i)
+        })
+        .collect()
+}
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     give_back_to(texture, piece, TEXTURE_PIECE);
@@ -1369,6 +1421,24 @@ pub(crate) unsafe fn texture(
 mod tests {
     use super::*;
 
+    /// VIctory-NVIDIA #4581: blocks that hold something under the line are
+    /// sparse; empty blocks, places without a block and fuller ones are not.
+    #[test]
+    fn sparse_blocks_hold_something_under_the_line() {
+        let held = [
+            Some(0),
+            Some(BLOCK / 10),
+            None,
+            Some(BLOCK / 2),
+            Some(BLOCK),
+        ];
+        let sparse = sparse_of(held.into_iter(), 350);
+        assert_eq!(sparse, [1].into_iter().collect());
+        let sparse = sparse_of(held.into_iter(), 500);
+        assert_eq!(sparse, [1].into_iter().collect());
+        let sparse = sparse_of(held.into_iter(), 501);
+        assert_eq!(sparse, [1, 3].into_iter().collect());
+    }
     /// (`VICTORY_REBAR_STAGING`) A block goes to the card's memory only while
     /// it stays under 85 % of the budget with it.
     #[test]

@@ -133,6 +133,10 @@ enum Command {
         #[arg(long, default_value_t = 2)]
         pipeline_jobs: usize,
     },
+    /// Whether `preload` ended well for this build, driver and set of switches
+    /// (ray tracing or not): exit code 0 if so, 3 if a preparation is needed.
+    #[cfg(windows)]
+    Prepared,
     /// Bind the local title, or execute with --execute. Defaults to the existing Series X baseline.
     Run {
         exe: PathBuf,
@@ -219,6 +223,9 @@ enum FsrQuality {
     /// ratio FSR takes: with the Series X 1440p output (VICTORY_RENDER_1080P=1
     /// or VICTORY_NATIVE_1440P=1), a 1920x1080 scene upscaled to 2560x1440.
     UltraQuality,
+    /// `native`: FSR native AA, the scene at the output's size (1.0x); on
+    /// the Series S 1920x1080 output a 1920x1080 scene instead of 1280x720.
+    Native,
 }
 impl FsrQuality {
     /// The `VICTORY_DLSS_MODE` name (`victory_hle::streamline::Mode`).
@@ -228,8 +235,35 @@ impl FsrQuality {
             Self::Balanced => "balanced",
             Self::Performance => "performance",
             Self::UltraQuality => "ultraquality",
+            Self::Native => "dlaa",
         }
     }
+}
+
+/// `VICTORY_FSR_QUALITY=native|ultraquality|quality|balanced|performance`
+/// (unset: `--fsr-quality`'s, as before): the scene's scale of the output
+/// for the FSR path, over the launcher's argument, so that an experiment
+/// set can raise it (native 1.0 = 1920x1080 on Series S, ultra quality
+/// 0.75 = 1440x810, quality 2/3 = 1280x720). The name for
+/// `VICTORY_DLSS_MODE`, or `None` for an unset or unknown value.
+#[cfg(windows)]
+fn fsr_quality_override(text: Option<&str>) -> Option<&'static str> {
+    let mode = victory_hle::streamline::Mode::from_name(text?)?;
+    Some(mode.name())
+}
+
+/// The FSR mode name kept for the Series S profile (`series_s`): one whose
+/// scene is larger than 2/3 of the output becomes `quality`. Three forks
+/// found the title fixes the Series S scene at 2/3 and stops at its
+/// out-of-memory `int3` (+0x2219650) with a larger one (its pool 2 is
+/// 1,277 MB on S against 2,199 MB on X): Marvisak/VIctory issue #3901,
+/// KyleS98/VIctory-Neo 2b5601af (3 of 3 starts with native/DLAA),
+/// eikkapine/victory-amd 17460c98. Smaller scales are kept.
+#[cfg(windows)]
+fn series_s_scale(name: &'static str, series_s: bool) -> &'static str {
+    let larger = victory_hle::streamline::Mode::from_name(name)
+        .is_some_and(|m| m.scale() > 2.0 / 3.0 + 1e-4);
+    if series_s && larger { "quality" } else { name }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -312,8 +346,12 @@ fn main() -> Result<()> {
             );
             translate::precompile(paths, Some(shader_jobs))?;
             warm::run(Some(pipeline_jobs), None, false, false, None)?;
-            warm::into_library(None)
+            warm::into_library(None)?;
+            // (Beta16 team C: what was prepared, for `prepared` and the runs.)
+            warm::mark_prepared()
         }
+        #[cfg(windows)]
+        Command::Prepared => warm::prepared(),
         Command::Run {
             exe,
             unimplemented,
@@ -352,7 +390,26 @@ fn main() -> Result<()> {
                         std::env::set_var("VICTORY_FIDELITYFX_DIR", dir);
                         std::env::set_var("VICTORY_PC_FSR", "1");
                         std::env::set_var("VICTORY_FSR_PATH", "1");
-                        std::env::set_var("VICTORY_DLSS_MODE", fsr_quality.name());
+                        let asked = std::env::var("VICTORY_FSR_QUALITY").ok();
+                        let mode = fsr_quality_override(asked.as_deref());
+                        if let Some(text) = asked.as_deref().filter(|_| mode.is_none()) {
+                            eprintln!(
+                                "VICTORY_FSR_QUALITY={text} is not one of native, ultraquality, quality, balanced, performance: --fsr-quality is kept"
+                            );
+                        }
+                        let any_scale =
+                            std::env::var("VICTORY_FSR_ANY_SCALE").as_deref() == Ok("1");
+                        let chosen = mode.unwrap_or(fsr_quality.name());
+                        let kept = series_s_scale(
+                            chosen,
+                            matches!(console, Console::SeriesS) && !any_scale,
+                        );
+                        if kept != chosen {
+                            eprintln!(
+                                "FSR {chosen} is not taken on the Series S profile: the title fixes its scene at 2/3 there (1280x720 for 1920x1080) and a larger one stops it at its out-of-memory handler; {kept} is used. For a sharper scene use the Series X profile (VICTORY_FSR_ANY_SCALE=1 forces it)"
+                            );
+                        }
+                        std::env::set_var("VICTORY_DLSS_MODE", kept);
                         std::env::set_var(
                             "VICTORY_FRAMEGEN_X",
                             if fsr_framegen && !framegen_start_off {
@@ -436,6 +493,30 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn fsr_quality_override_takes_known_names_only() {
+        assert_eq!(fsr_quality_override(Some("native")), Some("dlaa"));
+        assert_eq!(
+            fsr_quality_override(Some(" Ultra-Quality ")),
+            Some("ultraquality")
+        );
+        assert_eq!(fsr_quality_override(Some("quality")), Some("quality"));
+        assert_eq!(fsr_quality_override(Some("x")), None);
+        assert_eq!(fsr_quality_override(None), None);
+        assert_eq!(FsrQuality::Native.name(), "dlaa");
+        let cli = Cli::try_parse_from([
+            "victory-amd",
+            "run",
+            "synthetic.exe",
+            "--fsr-upscale",
+            "--fidelityfx-dir",
+            "sdk",
+            "--fsr-quality",
+            "native",
+        ]);
+        assert!(cli.is_ok());
+    }
     #[test]
     fn amd_fsr_cli_requires_an_explicit_sdk_directory() {
         assert!(

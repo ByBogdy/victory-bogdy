@@ -137,7 +137,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // From eikkapine/victory-amd 803a301 (ReVIctory f165475): the counts
+        // after the first mean nothing (`one_dim`).
+        bool one = ONE_DIM && g.x > 0;
+        g = uint3(min(g.x, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -304,15 +307,33 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// Whether an indirect mesh record is its first count alone, run as `(x, 1, 1)`
+/// whatever its other two counts hold (`VICTORY_MESH_ONE_DIM`, on; `0`: as
+/// before). The title's terrain tessellation stores its records as `(n, 0, 0)`:
+/// multiplied out they drew nothing and the ground was shaded black. A direct
+/// mesh dispatch already runs so (`draw.rs`: `DispatchMesh(x, 1, 1)`).
+/// From eikkapine/victory-amd 803a301 (ported there from ReVIctory f165475).
+fn one_dim() -> u32 {
+    u32::from(one_dim_from(
+        std::env::var("VICTORY_MESH_ONE_DIM").ok().as_deref(),
+    ))
+}
+
+/// `VICTORY_MESH_ONE_DIM` read: unset or anything but `0` is on.
+fn one_dim_from(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     #[cfg(feature = "diagnostics")]
     let batched = source == batch::SOURCE;
     let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n{source}",
+        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
         widest(amd(device)),
-        rest()
+        rest(),
+        one_dim()
     );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -597,10 +618,23 @@ fn batch_clamp() -> Option<&'static Clamp> {
 /// and the scratch buffer its places are in. Replaces the list's compute
 /// root signature and pipeline (callers bind theirs after). `None` if the
 /// clamp is not available.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn open_batch(
     list: &HostList,
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
+) -> Option<(batch::Table, ID3D12Resource)> {
+    open_batch_with(list, source, recent, true)
+}
+
+/// [`open_batch`]; `wait`: the pass first waits for every earlier shader
+/// write (false: the title's barrier group just did, `VICTORY_CLAMP_FENCED`;
+/// from eikkapine/victory-amd 803a301).
+pub(crate) fn open_batch_with(
+    list: &HostList,
+    source: (u64, &ID3D12Resource),
+    recent: &[(u64, ID3D12Resource)],
+    wait: bool,
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
@@ -628,7 +662,7 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    batch::record_with(c, &list.list, (&dst, before), budget, sources, jobs, wait);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -664,6 +698,20 @@ pub(crate) mod tests {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
+
+    #[test]
+    fn mesh_one_dim_is_on_unless_zero() {
+        assert!(one_dim_from(None));
+        assert!(one_dim_from(Some("1")));
+        assert!(!one_dim_from(Some("0")));
+        assert!(!one_dim_from(Some(" 0 ")));
+    }
+
+    #[test]
+    fn mesh_one_dim_is_in_both_clamps() {
+        assert!(SOURCE.contains("ONE_DIM && g.x > 0"));
+        assert!(batch::SOURCE.contains("ONE_DIM && record[0] > 0"));
+    }
 
     const WORKER_CS: &str = r#"
 #define RS "UAV(u0)"

@@ -57,6 +57,19 @@ fn cpu_sets_with_cores() -> Vec<(u32, u8, u8)> {
     sets
 }
 
+/// The processor's physical cores in group 0 (sets sharing a core count
+/// once); 0 if the system gives no sets.
+pub(crate) fn physical_cores() -> usize {
+    cores_of(&cpu_sets_with_cores())
+}
+
+fn cores_of(sets: &[(u32, u8, u8)]) -> usize {
+    let mut cores: Vec<u8> = sets.iter().map(|&(_, _, core)| core).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    cores.len()
+}
+
 /// The sets of the fastest class, if there are slower ones too.
 fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);

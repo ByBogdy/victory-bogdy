@@ -504,6 +504,7 @@ pub(crate) fn sync_heaps() {
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
+                    host.copied_view_address(index, start + u64::from(index) * step);
                     of_tables.fetch_add(1, Relaxed);
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
@@ -623,6 +624,9 @@ pub(crate) fn sync_heaps() {
                         // A draw's own table: the draw makes what it
                         // reads of it (`draw.rs` `tables`).
                         if host.copied_tabled(index, frame) {
+                            // (Its title address now, for shaders that pick
+                            // it by an index: VIctory-NVIDIA #1809.)
+                            host.copied_view_address(index, start + u64::from(index) * step);
                             out.tabled += 1;
                             continue;
                         }
@@ -632,6 +636,7 @@ pub(crate) fn sync_heaps() {
                         // draw's table turns out to hold them.
                         if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits()
                         {
+                            host.copied_view_address(index, start + u64::from(index) * step);
                             out.wait.push(index);
                             continue;
                         }

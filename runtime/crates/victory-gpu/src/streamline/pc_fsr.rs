@@ -272,6 +272,7 @@ pub(super) fn record(
         .get_mut(&up.context)
         .ok_or("PC FSR context missing")?;
     let mut handle = ctx.handle as *mut c_void;
+    let sharpness = sharpness_for(up.sharpness);
     let mut dispatch = Dispatch {
         header: header(0x1_0001),
         list: host.list.as_raw(),
@@ -280,8 +281,8 @@ pub(super) fn record(
         motion_scale: up.camera.motion_scale,
         render: up.camera.render,
         output: up.camera.output,
-        sharpening: u8::from(up.sharpness.is_some()),
-        sharpness: up.sharpness.unwrap_or(0.0),
+        sharpening: u8::from(sharpness.is_some()),
+        sharpness: sharpness.unwrap_or(0.0),
         frame_ms: up.frame_ms,
         pre_exposure: up.pre_exposure,
         reset: u8::from(changed || up.camera.reset),
@@ -300,11 +301,51 @@ pub(super) fn record(
         tracing::info!(
             render = ?up.camera.render,
             output = ?up.camera.output,
+            title_sharpness = ?up.sharpness,
+            sharpness = ?sharpness,
             amd_mip_bias = super::plan::fsr_mip_bias(up.camera.render, up.camera.output),
             "AMD PC FSR temporal upscaling recorded; frame-generation inputs retained separately (the title keeps its own sampler bias)"
         );
     }
     Ok(())
+}
+
+/// `VICTORY_FSR_SHARPNESS` unset (user-tested in beta16: sharper, no FPS lost).
+const SHARPNESS_DEFAULT: f32 = 0.4;
+
+/// What `VICTORY_FSR_SHARPNESS` asks of the upscaler's sharpening (RCAS):
+/// [`SHARPNESS_DEFAULT`] unset or empty (beta16B default); `None` for `title`
+/// (the title's own request); `Some(None)` for `off`/`0` (no sharpening);
+/// `Some(Some(v))` for a value in (0, 1].
+fn sharpness_asked(text: Option<&str>) -> Option<Option<f32>> {
+    let text = text.unwrap_or("").trim().to_ascii_lowercase();
+    match text.as_str() {
+        "" => Some(Some(SHARPNESS_DEFAULT)),
+        "title" | "default" => None,
+        "off" | "no" => Some(None),
+        _ => {
+            let v = text.parse::<f32>().ok().filter(|v| v.is_finite())?;
+            Some((v > 0.0).then_some(v.min(1.0)))
+        }
+    }
+}
+
+/// The sharpening the dispatch asks for: the title's (`title`), unless
+/// `VICTORY_FSR_SHARPNESS=off|0..1` says another (unset: 0.4, the beta16B
+/// default; a picture change). AMD's RCAS: 0 is the least and 1 the most sharpening; the
+/// title's request is in the context-creation line. Whether the provider the
+/// DLL picks (FSR 4 or FSR 3.1) applies it is the DLL's.
+fn sharpness_for(title: Option<f32>) -> Option<f32> {
+    static ASKED: OnceLock<Option<Option<f32>>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let text = std::env::var("VICTORY_FSR_SHARPNESS").ok();
+        let asked = sharpness_asked(text.as_deref());
+        if let Some(asked) = asked {
+            tracing::info!(?asked, "AMD PC FSR sharpening set by VICTORY_FSR_SHARPNESS");
+        }
+        asked
+    });
+    asked.unwrap_or(title)
 }
 
 pub(super) fn destroy(context: usize) {
@@ -349,6 +390,21 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Dispatch, resources), 24);
         assert_eq!(std::mem::offset_of!(Dispatch, frame_ms), 400);
         assert_eq!(std::mem::offset_of!(Dispatch, flags), 428);
+    }
+    #[test]
+    fn fsr_sharpness_switch_reads_title_off_and_values() {
+        // Unset (beta16B default): 0.4.
+        assert_eq!(sharpness_asked(None), Some(Some(0.4)));
+        assert_eq!(sharpness_asked(Some(" ")), Some(Some(0.4)));
+        for title in [Some("title"), Some("DEFAULT"), Some("x")] {
+            assert_eq!(sharpness_asked(title), None, "{title:?}");
+        }
+        assert_eq!(sharpness_asked(Some("off")), Some(None));
+        assert_eq!(sharpness_asked(Some("0")), Some(None));
+        assert_eq!(sharpness_asked(Some("-1")), Some(None));
+        assert_eq!(sharpness_asked(Some(" 0.4 ")), Some(Some(0.4)));
+        assert_eq!(sharpness_asked(Some("3")), Some(Some(1.0)));
+        assert_eq!(sharpness_asked(Some("NaN")), None);
     }
     #[test]
     fn pc_fsr_refuses_empty_oversized_or_downscaled_outputs() {

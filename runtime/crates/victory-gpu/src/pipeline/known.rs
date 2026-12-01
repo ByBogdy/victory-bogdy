@@ -234,6 +234,74 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// Compute programs that run only with ray tracing on, by name (besides the
+/// structure builder's, told by their spilled user-data table).
+const RAYS_ONLY: [&[u8]; 4] = [
+    b"CS_Raytracing",
+    b"CS_RayMiss",
+    b"CS_RaytraceShadows",
+    b"CS_TraceShadowRays",
+];
+
+/// Whether a compute container is a program that only a ray-tracing set runs
+/// (the structure builder's stages, the resolves of traced hits, the misses,
+/// the traced shadows): those a run without the builder leaves out or drops,
+/// so no plain run puts them in the early list.
+fn rays_only(container: &[u8]) -> bool {
+    RAYS_ONLY
+        .iter()
+        .any(|name| container.windows(name.len()).any(|w| w == *name))
+        || super::builder_container(container)
+}
+
+/// Whether this process runs a ray-tracing set (the structure builder asked
+/// for: `VICTORY_BVH_BUILDER=1` or `VICTORY_RT_NATIVE=1`).
+pub fn rays_asked() -> bool {
+    crate::memory::builder_asked()
+}
+
+/// The numbers of the pipelines known in `dir` that only a ray-tracing set
+/// runs ([`rays_only`]): single compute programs.
+///
+/// Beta16 team C: `victory preload` with a ray-tracing set (`-Experiment
+/// rt-lite`) puts these in the pipeline library beside the early and slow
+/// ones, so the first ray-tracing start does not make ~1,200 of them during
+/// play (beta15: about a minute of black screen at 3.5 FPS, `made=1208`).
+pub fn rays_only_pipelines(dir: &Path) -> Vec<usize> {
+    const COMPUTE: u8 = 5;
+    let mut places = Vec::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        if stage == COMPUTE {
+            places.push((hash, at, len));
+        }
+    });
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else {
+        return Vec::new();
+    };
+    let mut rays = HashSet::new();
+    let mut bytes = Vec::new();
+    for (hash, at, len) in places {
+        bytes.resize(len as usize, 0);
+        if file.seek(SeekFrom::Start(at)).is_ok()
+            && file.read_exact(&mut bytes).is_ok()
+            && rays_only(&bytes)
+        {
+            rays.insert(hash);
+        }
+    }
+    let mut found = Vec::new();
+    walk_pipelines(dir, |n, entry| {
+        // The key, one shader (stage, hash), no graphics state.
+        if let Some(&[1, COMPUTE]) = entry.get(16..18)
+            && let Some(hash) = entry.get(18..50)
+            && rays.contains(hash)
+        {
+            found.push(n);
+        }
+    });
+    found
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
@@ -246,6 +314,59 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// Beside the library (`dir`, the pipelines folder): one empty file per
+/// preparation that ended well, named for what it prepared
+/// ([`prepared_name`]).
+const PREPARED: &str = "prepared";
+
+/// What a preparation stands for: the translator with its settings and the
+/// driver ([`fingerprint`]), and whether the structure builder ran in the
+/// process (`VICTORY_BVH_BUILDER` / `VICTORY_RT_NATIVE`: the ray-tracing
+/// sets, whose builder, resolve and traversal pipelines a run without it
+/// leaves out and never notes as used).
+///
+/// Beta16 team C, after trustno1-coder/VIctory-NVIDIA e1251c31 (#4176:
+/// "preload whenever the pipeline book has no pipelines made from it"): the
+/// launcher counted ray-tracing preparations per version tag, so a build of
+/// the same tag with another translator (beta15's test builds) started
+/// `rt-lite` unprepared: about a minute of black screen at 3.5 FPS while
+/// ~1,200 pipelines were made (`made=1208` in the library line). A run can
+/// now ask whether its own set was prepared ([`is_prepared`], `victory-amd
+/// prepared`), and a ray-tracing run says so in its log when it was not.
+pub fn prepared_name() -> String {
+    prepared_name_of(&fingerprint(), crate::memory::builder_asked())
+}
+
+fn prepared_name_of(fingerprint: &str, rays: bool) -> String {
+    format!("{fingerprint}-{}", if rays { "rt" } else { "plain" })
+}
+
+/// Notes that a preparation for this process's set ended well in `dir`.
+pub fn mark_prepared(dir: &Path) -> std::io::Result<()> {
+    let marks = dir.join(PREPARED);
+    std::fs::create_dir_all(&marks)?;
+    std::fs::write(marks.join(prepared_name()), b"")
+}
+
+/// Whether a preparation for this process's set ended well in `dir`.
+pub fn is_prepared(dir: &Path) -> bool {
+    dir.join(PREPARED).join(prepared_name()).is_file()
+}
+
+/// A ray-tracing run whose set was not prepared for this translator and
+/// driver: said once, in the log and on the console, at its first pipeline.
+pub(super) fn say_if_unprepared(dir: &Path) {
+    if !crate::memory::builder_asked() || is_prepared(dir) {
+        return;
+    }
+    let text = "ray tracing: this cache was not prepared with the ray-tracing switches for this build and driver \
+                (no mark in pipelines\\prepared): its ~1,000 ray-tracing pipelines are made during play, the first \
+                minute can stay black and slow. Prepare with the same -Experiment set (PREPARE_AMD.ps1 / \
+                `victory-amd prepared` says whether it is needed)";
+    println!("{text}");
+    tracing::warn!("{text}");
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
@@ -256,6 +377,7 @@ pub fn use_translations(dir: PathBuf) {
 /// folder `shaders`'s neighbours: what [`make`] makes from now on is stored in
 /// that library (`victory preload`), which the runs load at their start.
 pub fn use_library(shaders: PathBuf) {
+    super::library::preparing();
     super::library::use_pipeline_cache(shaders.with_file_name("pipelines"));
     crate::shader_cache::use_shader_cache(shaders);
 }
@@ -520,6 +642,34 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    /// A preparation's mark tells the translator and the ray-tracing sets
+    /// apart.
+    #[test]
+    fn a_preparation_is_named_for_its_set() {
+        assert_eq!(
+            prepared_name_of("0123456789abcdef", true),
+            "0123456789abcdef-rt"
+        );
+        assert_eq!(
+            prepared_name_of("0123456789abcdef", false),
+            "0123456789abcdef-plain"
+        );
+        assert_ne!(
+            prepared_name_of("0123456789abcdef", true),
+            prepared_name_of("fedcba9876543210", true)
+        );
+    }
+
+    /// Ray-tracing-only programs are told by name; anything else is not.
+    #[test]
+    fn ray_tracing_programs_are_told_by_name() {
+        assert!(rays_only(b"..x CS_RaytracingResolve_ab12 y.."));
+        assert!(rays_only(b"..CS_RayMiss_de6b91a6_Wrapped.."));
+        assert!(rays_only(b"..CS_TraceShadowRays_Half.."));
+        assert!(!rays_only(b"..CS_TransmissionVolumetrics_Tiled.."));
+        assert!(!rays_only(b""));
     }
 
     #[test]

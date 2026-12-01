@@ -1,5 +1,10 @@
 # Verified test record
 
+## 2026-12-01 — beta.16 source and sessions (runtime `97097db`, test build `BETA16B`; final source `perf/amd-beta16`)
+
+- Required source validation passes; `victory-gpu` 678, `victory-hle` 202, `victory-shader` 326, `victory-loader` 46, `victory-formats` 50 library tests pass; launcher script 51 cases (beta.16 defaults in run and preparation, `b16-normal`, `b16-best`, RT sets without `BVH_SKIP`, `PREPARE_AMD.ps1` alone); Discord presence tests pass.
+- Sessions (Series S + FSR quality + FG x2, room 80 %), 0 errors, 0 device removals each: `BETA16B` median 41.5 ms = 24.1 real FPS, p95 70.9 ms, 17 frames > 100 ms, cutscenes ~27 (peaks 27–29); beta.15 release same mode 43.9 ms = 22.8, p95 70.7, 26 > 100 ms, cutscenes ~26; best-of set (`b16-best`, now the default) cutscenes 27.5 (peaks 29), world 19.7 (possibly another area), 36 > 100 ms. See [audit 020](reports/AUDIT_020_BETA16_SOURCE.md).
+
 ## 2026-12-01 — beta.15 source and sessions (test build `e3da0d56`; final source `perf/amd-beta15`)
 
 - Required source validation passes; `victory-gpu` 625, `victory-hle` 197, `victory-shader` 316, `victory-loader` 46, `victory-formats` 49 library tests pass; launcher script 42 cases; Discord presence tests pass.

@@ -43,6 +43,19 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0"))
 }
 
+/// Whether copies at their place return the host copies they promote to
+/// `COMMON` (`VICTORY_PLACE_BARRIERS`, on by default; `0`: as before). From
+/// trustno1-coder/VIctory-NVIDIA #4589.
+pub(super) fn barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag_on(std::env::var("VICTORY_PLACE_BARRIERS").ok().as_deref()))
+}
+
+/// A switch that is on unless set to `0`.
+fn flag_on(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
@@ -322,11 +335,22 @@ impl HostList {
                     unsafe {
                         self.list
                             .CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
-                        self.list.ResourceBarrier(&[transition(
+                        let mut mid = vec![transition(
                             &between,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        )]);
+                        )];
+                        // From trustno1-coder/VIctory-NVIDIA #4589 (4bcfd16a):
+                        // the shared buffer was just read as a copy's source;
+                        // it is written next (`VICTORY_PLACE_BARRIERS`).
+                        if barriers() {
+                            mid.push(transition(
+                                &to.buffer,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            ));
+                        }
+                        self.list.ResourceBarrier(&mid);
                         wait_for_all(host, &self.list);
                         self.list
                             .CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
@@ -344,6 +368,28 @@ impl HostList {
                     .CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
             },
             (None, None) => return false,
+        }
+        // From trustno1-coder/VIctory-NVIDIA #4589 (4bcfd16a): the host copies
+        // `CopyBufferRegion` promoted go back to `COMMON`, so later copies out
+        // of them and shaders of the same submission do not find them left
+        // in `COPY_DEST` / `COPY_SOURCE` (D3D12 debug layer message 538).
+        if barriers() {
+            let mut back = vec![transition(
+                &to.buffer,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            )];
+            if let Some(from) = &own
+                && from.buffer.as_raw() != to.buffer.as_raw()
+            {
+                back.push(transition(
+                    &from.buffer,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            // SAFETY: an open list; live buffers.
+            unsafe { self.list.ResourceBarrier(&back) };
         }
         unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -392,11 +438,21 @@ impl HostList {
                 from.offset(src as u64),
                 len as u64,
             );
-            self.list.ResourceBarrier(&[transition(
+            let mut after = vec![transition(
                 &between,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            )];
+            // From trustno1-coder/VIctory-NVIDIA #4589 (4bcfd16a): the host
+            // copy read here goes back to `COMMON`.
+            if barriers() {
+                after.push(transition(
+                    &from.buffer,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            self.list.ResourceBarrier(&after);
             wait_for_all(host, &self.list);
         }
         Some(between)
@@ -413,7 +469,15 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sources, meet};
+    use super::{Sources, flag_on, meet};
+
+    #[test]
+    fn place_barriers_are_on_unless_zero() {
+        assert!(flag_on(None));
+        assert!(flag_on(Some("1")));
+        assert!(!flag_on(Some("0")));
+        assert!(!flag_on(Some(" 0 ")));
+    }
 
     /// Copies at their place, copies on the CPU and fills in random order
     /// over a small memory: what a fill takes is what stands where it asks.

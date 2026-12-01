@@ -752,6 +752,103 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
+        // From trustno1-coder/VIctory-NVIDIA PR #4545 (Alilou92, c9923871,
+        // GPL-3.0-or-later), opt-in `VICTORY_DETILE_BANDS=1`: rows of blocks
+        // wider than 512 KiB are walked a band of block rows at a time, about
+        // 256 KiB of block columns a pass, so a block's cache lines are still
+        // there when its next row comes. Every run is copied once, to the
+        // same place: the bytes are the same, only the order changes.
+        let band_bytes = u64::from(m.pitch) * u64::from(self.block[1]) * n as u64;
+        if !linear && band_bytes > (512 << 10) && detile_bands() {
+            let Some(size) = chunk_size else {
+                return self.walk_rows::<DETILE>(
+                    src,
+                    dst,
+                    m,
+                    first,
+                    depth,
+                    row_pitch,
+                    depth_pitch,
+                    &runs,
+                );
+            };
+            let [bw, bh, _] = self.block;
+            let chunks = matches!(size, 4 | 8 | 16 | 32)
+                .then(|| {
+                    body.iter()
+                        .map(|&(offset, ..)| u32::try_from(offset / size).ok())
+                        .collect::<Option<Vec<u32>>>()
+                })
+                .flatten();
+            let columns = ((256u64 << 10) >> self.alignment.trailing_zeros()).max(1) as usize;
+            let group = (columns * bw as usize * n / size).max(1);
+            for z in 0..depth {
+                let (s, inner) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                let linear_slice = z as usize * depth_pitch;
+                for y0 in (0..m.height).step_by(bh.max(1) as usize) {
+                    let rows = y0..(y0 + bh.max(1)).min(m.height);
+                    for (g, part) in body.chunks(group).enumerate() {
+                        let first_run = g * group;
+                        for y in rows.clone() {
+                            let linear_row = linear_slice + y as usize * row_pitch;
+                            let tiled_row = (base + self.row(m, y, inner)) as usize;
+                            match &chunks {
+                                Some(index) if tiled_row.is_multiple_of(size) => {
+                                    let index = &index[first_run..][..part.len()];
+                                    let at = linear_row + first_run * size;
+                                    match size {
+                                        4 => {
+                                            copy_chunks::<4, DETILE>(src, dst, index, tiled_row, at)
+                                        }
+                                        8 => {
+                                            copy_chunks::<8, DETILE>(src, dst, index, tiled_row, at)
+                                        }
+                                        16 => copy_chunks::<16, DETILE>(
+                                            src, dst, index, tiled_row, at,
+                                        ),
+                                        _ => copy_chunks::<32, DETILE>(
+                                            src, dst, index, tiled_row, at,
+                                        ),
+                                    }
+                                }
+                                _ => copy_runs::<0, DETILE>(src, dst, part, tiled_row, linear_row),
+                            }
+                        }
+                    }
+                    for y in rows {
+                        let linear_row = linear_slice + y as usize * row_pitch;
+                        let tiled_row = (base + self.row(m, y, inner)) as usize;
+                        copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        self.walk_rows::<DETILE>(src, dst, m, first, depth, row_pitch, depth_pitch, &runs)
+    }
+
+    /// [`Layout::walk`]'s copies one row at a time (the order before PR #4545).
+    #[allow(clippy::too_many_arguments)]
+    fn walk_rows<const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        depth: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), Error> {
+        let n = self.desc.element_bytes as usize;
+        let bytes = m.width as usize * n;
+        let linear = self.desc.swizzle == Swizzle::LINEAR;
+        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
+        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
+            body.iter()
+                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
+        });
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -795,6 +892,48 @@ fn copy_run<const DETILE: bool>(
         (linear, tiled)
     };
     dst[to..][..len].copy_from_slice(&src[from..][..len]);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests choose the walk's order without the environment.
+    static BANDS_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_DETILE_BANDS=1` ([`Layout::walk`], VIctory-NVIDIA PR #4545).
+fn detile_bands() -> bool {
+    #[cfg(test)]
+    if let Some(on) = BANDS_FORCED.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DETILE_BANDS").is_some_and(|v| v == "1"))
+}
+
+/// Equal runs of `N` bytes, contiguous in linear memory from `linear`, by
+/// their chunk number in the row (VIctory-NVIDIA PR #4545): 4 bytes read a
+/// copy instead of a 24-byte run.
+fn copy_chunks<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    index: &[u32],
+    tiled_row: usize,
+    linear: usize,
+) {
+    let row = tiled_row / N;
+    if DETILE {
+        let tiled = &src.as_chunks::<N>().0[row..];
+        let out = dst[linear..][..index.len() * N].as_chunks_mut::<N>().0;
+        for (out, &i) in out.iter_mut().zip(index) {
+            *out = tiled[i as usize];
+        }
+    } else {
+        let tiled = &mut dst.as_chunks_mut::<N>().0[row..];
+        let input = src[linear..][..index.len() * N].as_chunks::<N>().0;
+        for (input, &i) in input.iter().zip(index) {
+            tiled[i as usize] = *input;
+        }
+    }
 }
 
 /// A row of equal runs is contiguous in linear memory. Treat it as a
@@ -1162,6 +1301,38 @@ mod tests {
                     }
                 }
                 assert_eq!(retiled, expected_tiled, "{swizzle:?} {n}");
+            }
+        }
+    }
+
+    /// `VICTORY_DETILE_BANDS` (PR #4545): a wide texture detiled and tiled a
+    /// band at a time gives the same bytes as row by row.
+    #[test]
+    fn banded_walks_match_row_walks() {
+        for (swizzle, n, w, h) in [
+            (Swizzle::SW_64KB_D, 4, 4096, 300),
+            (Swizzle::SW_64KB_S, 16, 2048, 70),
+            (Swizzle::SW_4KB_D, 8, 8192, 40),
+            (Swizzle::SW_64KB_D, 2, 9000, 33),
+        ] {
+            let l = Layout::new(&desc(w, h, 2, n, swizzle)).unwrap();
+            let tiled: Vec<_> = (0..l.size)
+                .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8)
+                .collect();
+            for (mip, m) in l.mips.iter().enumerate() {
+                let mip = mip as u32;
+                let pitch = m.width as usize * n as usize + 5;
+                let len = (m.height as usize - 1) * pitch + m.width as usize * n as usize;
+                let run = |bands: bool| {
+                    super::BANDS_FORCED.set(Some(bands));
+                    let mut linear = vec![0xcc; len];
+                    l.detile(&tiled, mip, 0, &mut linear, pitch, len).unwrap();
+                    let mut back = vec![0xbb; tiled.len()];
+                    l.tile(&mut back, mip, 0, &linear, pitch, len).unwrap();
+                    super::BANDS_FORCED.set(None);
+                    (linear, back)
+                };
+                assert!(run(true) == run(false), "{swizzle:?} {n} {w}x{h} mip {mip}");
             }
         }
     }

@@ -73,6 +73,8 @@ use crate::dxbc::{u32_at, u64_at};
 
 const XDAT_OFFSET: usize = 0x18;
 const MAX_XDAT_ENTRIES: usize = 64;
+/// An uncompressed FSSM blob (foxhound PR #104, e4f57dd; `VICTORY_FSSM_PLAIN=1`).
+const KIND_NATIVE_UNCOMPRESSED: u32 = 0x0c;
 const KIND_NATIVE: u32 = 0x0d;
 const XBCH_VERSION: u32 = 3;
 const XBCH_HEADER: usize = 0x18;
@@ -437,13 +439,22 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     let mut out = Vec::new();
     for i in 0..count {
         let at = XDAT_OFFSET + 12 + 12 * i;
-        if u32_at(part, at)? != KIND_NATIVE {
+        let kind = u32_at(part, at)?;
+        // From readmet3xt-lab/foxhound PR #104 (e4f57dd): XDAT kind 0x0c holds
+        // an uncompressed FSSM blob (3 shaders upstream, which then translate
+        // and validate). Opt-in: `VICTORY_FSSM_PLAIN=1`.
+        let plain = kind == KIND_NATIVE_UNCOMPRESSED && crate::emit::fssm_plain();
+        if kind != KIND_NATIVE && !plain {
             continue;
         }
         let offset = u32_at(part, at + 4)?.into();
         let size = u32_at(part, at + 8)?.into();
         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
-        out.extend(programs(&unpack(blob)?)?);
+        if plain {
+            out.extend(programs(blob)?);
+        } else {
+            out.extend(programs(&unpack(blob)?)?);
+        }
     }
     Ok(out)
 }
@@ -932,6 +943,32 @@ mod tests {
     }
 
     /// `DXIL` part data: program header, XDAT index, then the blobs.
+    #[test]
+    fn reads_uncompressed_fssm_from_xdat() {
+        let plain = fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &PS_CODE)]);
+        let compressed = xbch(&plain);
+        crate::emit::fssm_plain_for_test(true);
+        let raw = native_programs(&part(&[
+            (0x12, &[0; 16]),
+            (KIND_NATIVE_UNCOMPRESSED, &plain),
+        ]))
+        .unwrap();
+        let packed = native_programs(&part(&[(KIND_NATIVE, &compressed)])).unwrap();
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw, packed);
+        let data = part(&[(KIND_NATIVE_UNCOMPRESSED, &plain[..plain.len() - 1])]);
+        assert!(matches!(
+            native_programs(&data),
+            Err(Malformed("FSSM payload size disagrees"))
+        ));
+        crate::emit::fssm_plain_for_test(false);
+        assert!(
+            native_programs(&part(&[(KIND_NATIVE_UNCOMPRESSED, &plain)]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     fn part(blobs: &[(u32, &[u8])]) -> Vec<u8> {
         let mut out = vec![0u8; XDAT_OFFSET];
         out.extend_from_slice(b"XDAT");
@@ -1193,6 +1230,41 @@ mod tests {
             .map(|p| p.stage)
             .collect();
         assert_eq!(stages, [HwStage::Es, HwStage::Vs]);
+    }
+
+    /// Containers of geometry or tessellation programs only are named
+    /// with their stages (`emit::undrawable_stages`); one with a vertex
+    /// program beside them, or with no native program, is not.
+    #[test]
+    fn geometry_only_containers_are_not_drawable() {
+        use crate::dxbc::{FourCC, build};
+        use crate::emit::undrawable_stages;
+        let container = |blobs: &[&[u8]]| {
+            let entries: Vec<(u32, &[u8])> = blobs.iter().map(|b| (KIND_NATIVE, *b)).collect();
+            build(&[(FourCC::DXIL, part(&entries).as_slice())])
+        };
+        let es_gs = xbch(&fssm(&[(HwStage::Es, &VS_CODE), (HwStage::Gs, &VS_CODE)]));
+        assert_eq!(
+            undrawable_stages(&container(&[&es_gs])),
+            Some(vec![HwStage::Es, HwStage::Gs])
+        );
+        let hs = xbch(&fssm(&[(HwStage::Ls, &VS_CODE), (HwStage::Hs, &VS_CODE)]));
+        assert_eq!(
+            undrawable_stages(&container(&[&hs])),
+            Some(vec![HwStage::Ls, HwStage::Hs])
+        );
+        // A vertex program compiled for use with and without a geometry
+        // stage: drawable.
+        let es = xbch(&fssm(&[(HwStage::Es, &VS_CODE)]));
+        let vs = xbch(&fssm(&[(HwStage::Vs, &VS_CODE)]));
+        assert_eq!(undrawable_stages(&container(&[&es, &vs])), None);
+        // No native program at all, or no container: not this case.
+        let stub = part(&[(0x0a, b"xbop")]);
+        assert_eq!(
+            undrawable_stages(&build(&[(FourCC::DXIL, stub.as_slice())])),
+            None
+        );
+        assert_eq!(undrawable_stages(b"not a container"), None);
     }
 
     #[test]

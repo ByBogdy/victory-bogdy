@@ -2282,6 +2282,29 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     wide(jobs);
 }
 
+/// [`wide_each`] on at most `threads` threads, this one included (the
+/// refresh policy's cap for 6-core machines, `crate::refresh_policy`).
+fn wide_each_capped(n: usize, threads: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let work = Arc::new(work);
+    let threads = threads.min(wide_threads() + 1).min(n).max(1);
+    let jobs = (0..threads)
+        .map(|_| {
+            let (next, work) = (next.clone(), work.clone());
+            Box::new(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    work(i);
+                }
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
@@ -5740,6 +5763,35 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        // From Marvisak/VIctory PR #3916 (opt-in, `VICTORY_REFRESH_ADAPTIVE=1`,
+        // `crate::refresh_policy`): a refresh of several runs below `LONG`
+        // is spread over a few threads where that measured cheaper.
+        if bytes < LONG
+            && crate::watch::light()
+            && crate::refresh_policy::on()
+            && crate::refresh_policy::eligible(bytes, runs.len())
+        {
+            let count = runs.len();
+            let way = crate::refresh_policy::choose(bytes, count);
+            let began = std::time::Instant::now();
+            if way == crate::refresh_policy::Way::Parallel {
+                let this = std::ptr::from_ref(self) as usize;
+                wide_each_capped(count, crate::refresh_policy::threads(), move |i| {
+                    // SAFETY: `wide_each_capped` returns when every run is
+                    // done, before the borrow of `self` ends. The runs lie
+                    // apart, as the parts below.
+                    let this = unsafe { &*(this as *const Shadow) };
+                    let (from, to, known) = runs[i];
+                    this.take(from, to, known);
+                });
+            } else {
+                for (from, to, known) in runs {
+                    self.take(from, to, known);
+                }
+            }
+            crate::refresh_policy::measured(way, bytes, count, began.elapsed().as_nanos() as u64);
+            return bytes;
+        }
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);

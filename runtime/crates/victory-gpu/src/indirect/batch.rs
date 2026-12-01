@@ -100,8 +100,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0;
             }
             asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
+            // From eikkapine/victory-amd 803a301: the counts after the
+            // first mean nothing (`super::one_dim`).
+            bool one = ONE_DIM && record[0] > 0;
+            record[1] = one ? 1u : min(record[1], 1u);
+            record[2] = one ? 1u : min(record[2], 1u);
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;
@@ -272,6 +275,7 @@ impl Table {
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
@@ -279,6 +283,21 @@ pub(super) fn record(
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
+) {
+    record_with(c, l, (dst, before), budget, sources, jobs, true);
+}
+
+/// [`record`]; `wait`: false leaves out the wait for every earlier shader
+/// write (the title's barrier group just made one: `VICTORY_CLAMP_FENCED`,
+/// from eikkapine/victory-amd 803a301); the scratch buffer's move stays.
+pub(super) fn record_with(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+    wait: bool,
 ) {
     let after = transition(
         dst,
@@ -288,10 +307,11 @@ pub(super) fn record(
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
+        let first = [
             uav_barrier(),
             transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        ];
+        l.ResourceBarrier(&first[usize::from(!wait)..]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {

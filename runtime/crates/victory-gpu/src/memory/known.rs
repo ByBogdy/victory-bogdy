@@ -201,41 +201,148 @@ pub(super) fn on() -> bool {
 /// each builder dispatch also covers the first dispatch after the builder's.
 /// `VICTORY_BVH_ORDER=1` (a full barrier there, aliasing as well) takes its
 /// place when set.
-pub(super) fn builder_barrier() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_BVH_BARRIER").is_none_or(|v| v != "0");
+///
+/// `VICTORY_BVH_BARRIER=batch` ([`Barrier::Batch`], opt-in): the same barrier,
+/// owed instead of recorded at once. It goes in just before the next thing
+/// the list records (any title call that records, an indirect execution, the
+/// list's close), so every command after the dispatch still finds the
+/// builder's writes done and seen, exactly as with one barrier after each
+/// dispatch. Where the title's own barrier comes next (a barrier on a buffer
+/// or the enhanced barriers, both a UAV barrier on everything here), ours is
+/// that one: no second barrier, and where the title's names only a texture
+/// or transitions, ours joins the same `ResourceBarrier` call. The builder's
+/// stages cannot be told apart safely by the views they name (they also
+/// take title addresses in root constants, and hundreds of dispatches a
+/// frame name the same views), so no two dispatches share one barrier
+/// without the title's barrier between them.
+pub(super) fn builder_barrier() -> Barrier {
+    static MODE: OnceLock<Barrier> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_barrier(std::env::var("VICTORY_BVH_BARRIER").ok().as_deref());
         if builder_asked() {
             tracing::info!(
-                on,
-                "ray tracing: a UAV barrier after each dispatch of the structure builder (VICTORY_BVH_BARRIER; \
-                 from FiveNine/victory-proton ae1624b6)"
+                ?mode,
+                "ray tracing: a UAV barrier after each dispatch of the structure builder (VICTORY_BVH_BARRIER: 0 off, \
+                 unset or 1 each, batch owed and merged into the title's barriers; from FiveNine/victory-proton ae1624b6)"
             );
         }
-        on
+        mode
     })
+}
+
+/// What `VICTORY_BVH_BARRIER` says ([`builder_barrier`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Barrier {
+    Off,
+    /// Recorded after each dispatch (the default).
+    Each,
+    /// Owed after each dispatch, recorded before the next command or merged
+    /// into the title's barrier.
+    Batch,
+}
+
+fn parse_barrier(v: Option<&str>) -> Barrier {
+    match v.map(str::trim) {
+        Some("0") => Barrier::Off,
+        Some(b) if b.eq_ignore_ascii_case("batch") => Barrier::Batch,
+        _ => Barrier::Each,
+    }
+}
+
+/// `VICTORY_BVH_BARRIER=batch` counts, since the last line: barriers owed,
+/// recorded on their own, joined to a title barrier's call, covered by the
+/// title's own UAV barrier.
+static OWED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// `VICTORY_BVH_BARRIER=batch`: the barrier owed behind the builder is
+/// recorded on its own (something else is recorded next).
+pub(crate) fn bvh_owed_recorded(list: &HostList) {
+    OWED[1].fetch_add(1, Relaxed);
+    // SAFETY: an open list (the owed mark is cleared at its reset); a
+    // barrier that names no resource.
+    unsafe { list.list.ResourceBarrier(&[uav_barrier()]) };
+}
+
+/// `VICTORY_BVH_BARRIER=batch`: the title records barriers next, `owed`
+/// whether a barrier was owed behind the builder (taken off the list,
+/// `HostList::take_bvh_owed`), `covers` whether the title's hold a UAV
+/// barrier on everything. Whether a UAV barrier on everything is to be added
+/// to the title's call.
+pub(crate) fn bvh_owed_merged(owed: bool, covers: bool) -> bool {
+    match (owed, covers) {
+        (false, _) => false,
+        (true, true) => {
+            OWED[3].fetch_add(1, Relaxed);
+            false
+        }
+        (true, false) => {
+            OWED[2].fetch_add(1, Relaxed);
+            true
+        }
+    }
+}
+
+/// Every five seconds or so (with `VICTORY_BVH_BARRIER=batch`), how the
+/// barriers owed behind the builder went.
+fn owed_line() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static FRAME: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    let last = LAST.load(Relaxed);
+    if now < last + (EVERY * 1000.0) as u64
+        || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+    {
+        return;
+    }
+    let frame = crate::frame::current();
+    let frames = frame.saturating_sub(FRAME.swap(frame, Relaxed)).max(1) as f64;
+    let [owed, alone, joined, covered] = [0, 1, 2, 3].map(|i| OWED[i].swap(0, Relaxed));
+    tracing::info!(
+        "bvh barrier batch (VICTORY_BVH_BARRIER=batch) since the last line: {owed} builder dispatches ({:.0} a frame); \
+         their barrier recorded on its own {alone}, joined to the title's barrier call {joined}, covered by the title's \
+         own UAV barrier {covered} ({:.0} barriers a frame saved)",
+        owed as f64 / frames,
+        covered as f64 / frames
+    );
 }
 
 /// A dispatch of the structure builder was just recorded in `list`:
 /// `VICTORY_BVH_ORDER=1`, everything recorded so far is done, and seen,
 /// before what follows (a line every five seconds says how many); else, with
 /// [`builder_barrier`], a UAV barrier: the builder's writes are seen by what
-/// follows.
+/// follows (with `batch`, owed: [`Barrier::Batch`]).
 pub(crate) fn order_after(list: &HostList) {
     if !order() {
-        if builder_barrier() {
-            let barrier = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            };
-            // SAFETY: an open list (a dispatch was just recorded in it); a
-            // barrier that names no resource.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        match builder_barrier() {
+            Barrier::Off => {}
+            Barrier::Each => {
+                // SAFETY: an open list (a dispatch was just recorded in it);
+                // a barrier that names no resource.
+                unsafe { list.list.ResourceBarrier(&[uav_barrier()]) };
+            }
+            Barrier::Batch => {
+                // (One owed at a time: a dispatch's title call recorded the
+                // one before it.)
+                list.owe_bvh();
+                OWED[0].fetch_add(1, Relaxed);
+                owed_line();
+            }
         }
         return;
     }
@@ -1197,6 +1304,26 @@ mod tests {
         k.forget_packed(0x6_0000_0000, PAGE + 1);
         assert_eq!(k.kind_of(0x6_0000_0000 / PAGE, 40), None);
         assert_eq!(k.kind_of(0x6_0000_0000 / PAGE + 1, 40), None);
+    }
+
+    #[test]
+    fn the_builder_barrier_switch_is_read() {
+        assert_eq!(parse_barrier(None), Barrier::Each);
+        assert_eq!(parse_barrier(Some("1")), Barrier::Each);
+        assert_eq!(parse_barrier(Some(" 0 ")), Barrier::Off);
+        assert_eq!(parse_barrier(Some("batch")), Barrier::Batch);
+        assert_eq!(parse_barrier(Some("Batch ")), Barrier::Batch);
+        assert_eq!(parse_barrier(Some("yes")), Barrier::Each);
+    }
+
+    /// An owed barrier is added to the title's call unless the title's holds
+    /// a UAV barrier on everything; none is added when nothing is owed.
+    #[test]
+    fn an_owed_barrier_joins_or_is_covered() {
+        assert!(!bvh_owed_merged(false, false));
+        assert!(!bvh_owed_merged(false, true));
+        assert!(bvh_owed_merged(true, false));
+        assert!(!bvh_owed_merged(true, true));
     }
 
     #[test]

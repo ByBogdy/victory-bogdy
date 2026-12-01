@@ -25,6 +25,7 @@ if($Verb -eq 'preload') {
         EarlyDepth=[Environment]::GetEnvironmentVariable('VICTORY_EARLY_DEPTH','Process')
         RtNative=[Environment]::GetEnvironmentVariable('VICTORY_RT_NATIVE','Process')
         BvhHeld=[Environment]::GetEnvironmentVariable('VICTORY_BVH_HELD_MB','Process')
+        B16=(@('VICTORY_BVH_SKIP','VICTORY_ASK_FIRST','VICTORY_BATCH_TRUST','VICTORY_BATCH_EXACT','VICTORY_GUARD_REST','VICTORY_LOOP_GUARD') | ForEach-Object { [string][Environment]::GetEnvironmentVariable($_,'Process') }) -join ','
         Sentinel=[Environment]::GetEnvironmentVariable('VICTORY_TEST_SENTINEL','Process')
         Arguments=@($args)
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'prepared.json')
@@ -57,6 +58,7 @@ if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'flood.marker')) {
     CardAwake=[Environment]::GetEnvironmentVariable('VICTORY_CARD_AWAKE','Process')
     PlacedOrder=[Environment]::GetEnvironmentVariable('VICTORY_PLACED_ORDER','Process')
     ThinThreads=[Environment]::GetEnvironmentVariable('VICTORY_THIN_THREADS','Process')
+    B16=(@('VICTORY_BVH_SKIP','VICTORY_ASK_FIRST','VICTORY_BATCH_TRUST','VICTORY_BATCH_EXACT','VICTORY_GUARD_REST','VICTORY_LOOP_GUARD') | ForEach-Object { [string][Environment]::GetEnvironmentVariable($_,'Process') }) -join ','
     Arguments=@($args)
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'observed.json')
 exit 0
@@ -237,14 +239,21 @@ exit 0
         $again=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
         Assert ($again.Panel -eq '1' -and $again.GameDir -eq $first.GameDir -and @(Get-ChildItem -LiteralPath $spaced -Filter '*.launch.json').Count -eq 2) 'The restarted launcher lost its folders or the saved settings.'
     } finally { $env:VICTORY_GAME_DIR=$null }
-    # Texture filtering: -Anisotropy 16 reaches the runtime; the menu's saved choice decides over it.
-    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'aniso') -SkipPreparation -SettingsFile $noSettings -Anisotropy 16
+    # Texture filtering: 16x by default (beta16B), -Anisotropy title reaches the runtime; the menu's saved choice decides over it.
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'aniso') -SkipPreparation -SettingsFile $noSettings
     $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
-    Assert ($observed.Aniso -eq '16') '-Anisotropy 16 did not reach the runtime.'
-    [IO.File]::WriteAllLines($menuFile,@('VICTORY_ANISOTROPY='))
+    Assert ($observed.Aniso -eq '16') 'The default 16x filtering did not reach the runtime.'
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'aniso-title') -SkipPreparation -SettingsFile $noSettings -Anisotropy title
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ($observed.Aniso -eq 'title') '-Anisotropy title did not reach the runtime.'
+    [IO.File]::WriteAllLines($menuFile,@('VICTORY_ANISOTROPY=title'))
     & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'aniso-menu') -SkipPreparation -SettingsFile $menuFile -Anisotropy 16
     $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
-    Assert (!$observed.Aniso -and !$env:VICTORY_ANISOTROPY) 'The menu''s saved game-default filtering was not applied, or it leaked.'
+    Assert ($observed.Aniso -eq 'title' -and !$env:VICTORY_ANISOTROPY) 'The menu''s saved game-default filtering was not applied, or it leaked.'
+    [IO.File]::WriteAllLines($menuFile,@('VICTORY_ANISOTROPY='))
+    & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'aniso-menu-old') -SkipPreparation -SettingsFile $menuFile -Anisotropy title
+    $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+    Assert ($observed.Aniso -eq '16') 'An older empty menu save did not mean the 16x default.'
     # Comparison sets: only the named switches reach the runtime, and a caller's own never does.
     $env:VICTORY_PLACED_ORDER='1'
     try {
@@ -291,11 +300,30 @@ exit 0
         & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-rtlite') -SettingsFile $noSettings -Experiment rt-lite | Out-Null
         $prep=Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json
         Assert ($prep.RtNative -eq '1' -and $prep.BvhHeld -eq '1536' -and !$prep.SeamLoads -and !$prep.EarlyDepth) '-Experiment rt-lite was not prepared with its own switches alone.'
+        # Beta.16 defaults: ray tracing sets keep the structure builder's calls (no VICTORY_BVH_SKIP), the rest apply.
+        $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert ($prep.B16 -eq ',1,1,1,500,0' -and $observed.B16 -eq ',1,1,1,500,0') 'A ray tracing set got VICTORY_BVH_SKIP, or lost the other beta.16 defaults.'
         Remove-Item -LiteralPath $prepared
         & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-none') -SettingsFile $noSettings | Out-Null
         $prep=Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json
         Assert ($prep.Verb -eq 'preload' -and !$prep.SeamLoads -and !$prep.RtNative -and !$prep.EarlyDepth) 'A start without -Experiment prepared with a switch (or the caller''s own).'
+        $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert ($observed.B16 -eq '1,1,1,1,500,0') 'A start without -Experiment did not run with the beta.16 defaults.'
+        Assert ($prep.B16 -eq $observed.B16) 'The preparation did not use the run''s VICTORY_LOOP_GUARD (shader cache key) and other defaults.'
+        $meta=Get-ChildItem -LiteralPath (Join-Path $scratch 'prep-none') -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
+        Assert ($meta.LauncherOverrides.VICTORY_LOOP_GUARD -eq '0' -and $meta.LauncherOverrides.VICTORY_GUARD_REST -eq '500') 'The beta.16 defaults are not recorded in the launch metadata.'
         Remove-Item -LiteralPath $prepared
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-normal') -SettingsFile $noSettings -Experiment b16-normal | Out-Null
+        $prep=Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json
+        $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert ($prep.B16 -eq '0,0,0,0,3000,1' -and $observed.B16 -eq '0,0,0,0,3000,1') '-Experiment b16-normal did not restore the earlier defaults in preparation and run.'
+        Remove-Item -LiteralPath $prepared
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-best') -SkipPreparation -SettingsFile $noSettings -Experiment b16-best | Out-Null
+        $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert ($observed.B16 -eq '1,1,1,1,500,0') '-Experiment b16-best is not the same as the defaults.'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-loop') -SkipPreparation -SettingsFile $noSettings -Experiment loopguard-off | Out-Null
+        $observed=Get-Content -LiteralPath (Join-Path $scratch 'observed.json') -Raw | ConvertFrom-Json
+        Assert ($observed.B16 -eq '1,1,1,1,500,0') 'A set naming one default switch lost the others.'
         & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-skip') -SkipPreparation -SettingsFile $noSettings -Experiment rt | Out-Null
         Assert (!(Test-Path -LiteralPath $prepared)) '-SkipPreparation still prepared.'
     } finally { $env:VICTORY_SEAM_LOADS=$null }
@@ -305,7 +333,16 @@ exit 0
         try { & $prepareScript -Executable $runtime -GameDirectory $scratch -RuntimeSwitches $bad -Diagnostic | Out-Null } catch { $rejected=$_.Exception.Message -like '*not accepted*' }
         Assert $rejected 'PREPARE_AMD accepted a runtime switch outside the VICTORY_ one-line set.'
     }
-    Write-Output 'LAUNCHER_TESTS: 42 cases passed; synthetic runtime only, no title or DLL execution.'
+    # PREPARE_AMD.ps1 started alone (no run switches) prepares with the beta.16 defaults; a named switch wins.
+    & $prepareScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-alone') | Out-Null
+    $prep=Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json
+    Assert ($prep.B16 -eq '1,1,1,1,500,0') 'PREPARE_AMD alone did not prepare with the beta.16 defaults.'
+    Remove-Item -LiteralPath $prepared
+    & $prepareScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-alone-rt') -RuntimeSwitches ([ordered]@{VICTORY_RT_NATIVE='1';VICTORY_LOOP_GUARD='1'}) | Out-Null
+    $prep=Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json
+    Assert ($prep.B16 -eq ',1,1,1,500,1' -and $prep.RtNative -eq '1') 'PREPARE_AMD overrode a named switch or skipped VICTORY_BVH_SKIP wrongly.'
+    Remove-Item -LiteralPath $prepared
+    Write-Output 'LAUNCHER_TESTS: 51 cases passed; synthetic runtime only, no title or DLL execution.'
 } finally {
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
     $resolved=[IO.Path]::GetFullPath($scratch)

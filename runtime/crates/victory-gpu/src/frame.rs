@@ -164,6 +164,42 @@ fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
 
+/// `VICTORY_FRAME_PACE=free`: a wait ends one interval after the last wait
+/// for its kind ended (or at once if that has passed), not on the next tick
+/// of a fixed grid. Off by default (the grid, as before).
+///
+/// From monte-alt/vesper issue #5 (RX 9060 XT 16 GB, Adrenalin 26.11.2, the
+/// card and driver of ours): with frames near 1/30 s and the waits on a
+/// fixed 1/30 s grid, frames landed 33/66 ms by turns; the fix there was a
+/// cap that does not quantize: sleep the rest of the interval since the last
+/// frame. Here a frame a little quicker than the interval waits only for the
+/// rest of it, and a slower one goes at once, as with the grid's late-wait
+/// shortcut.
+fn free_pace() -> bool {
+    static FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FREE.get_or_init(|| {
+        let free = std::env::var("VICTORY_FRAME_PACE")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("free"));
+        if free {
+            tracing::info!(
+                "frame waits end one interval after the last, not on a fixed grid (VICTORY_FRAME_PACE=free)"
+            );
+        }
+        free
+    })
+}
+
+/// Per event kind: when the last wait for it ended ([`free_pace`]).
+static LAST_AT: Mutex<[Option<Instant>; 3]> = Mutex::new([None; 3]);
+
+/// [`free_pace`]: how long a wait begun `now` sleeps, its kind's last wait
+/// having ended at `last`.
+fn free_wait(last: Option<Instant>, now: Instant, interval: Duration) -> Duration {
+    last.map_or(Duration::ZERO, |at| {
+        (at + interval).saturating_duration_since(now)
+    })
+}
+
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
@@ -178,6 +214,12 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         // No wait: every wait ends at once, on a tick of its own.
         let tick = last(kind).load(Ordering::Relaxed) + 1;
         return (tick, Duration::ZERO);
+    }
+    if free_pace() {
+        let i = (kind as usize).min(LAST.len() - 1);
+        let at = LAST_AT.lock().unwrap_or_else(|e| e.into_inner())[i];
+        let tick = last(kind).load(Ordering::Relaxed) + 1;
+        return (tick, free_wait(at, Instant::now(), c.interval));
     }
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
@@ -228,6 +270,10 @@ pub(crate) extern "system" fn wait(
             std::thread::sleep(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if free_pace() {
+            let i = (kind as usize).min(LAST.len() - 1);
+            LAST_AT.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(Instant::now());
+        }
         S_OK
     };
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -366,6 +412,22 @@ mod tests {
         assert_eq!(parse_ms("1001"), None);
         assert_eq!(parse_ms("NaN"), None);
         assert_eq!(parse_ms("fast"), None);
+    }
+
+    /// `VICTORY_FRAME_PACE=free`: the rest of the interval since the last
+    /// wait, nothing for a late frame, nothing for the first.
+    #[test]
+    fn a_free_wait_sleeps_the_rest_of_the_interval() {
+        let t0 = Instant::now();
+        let interval = Duration::from_micros(33_333);
+        assert_eq!(free_wait(None, t0, interval), Duration::ZERO);
+        let quick = t0 + Duration::from_millis(30);
+        assert_eq!(
+            free_wait(Some(t0), quick, interval),
+            Duration::from_micros(3_333)
+        );
+        let late = t0 + Duration::from_millis(40);
+        assert_eq!(free_wait(Some(t0), late, interval), Duration::ZERO);
     }
 
     #[test]

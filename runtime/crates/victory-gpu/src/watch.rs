@@ -798,6 +798,172 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     j.ahead = ahead;
 }
 
+/// `VICTORY_ASK_FIRST=1` (off by default; with [`once`]): a submission's one
+/// asking is begun as soon as the submission has the lock, on a thread kept
+/// for it ([`ask_first`]), beside the planning of the steps done on the card
+/// and the look at the flights in the air; the submission waits for it where
+/// it asked before, and asks for more there if it has to ([`ask_more`]).
+///
+/// From readmet3xt-lab/foxhound 1af17ab (port of VIctory-NVIDIA edbf86e8,
+/// GPL-3.0-or-later). Why: the asking is the kernel resetting the pages
+/// found written, 4 to 5 ms a frame on the thread a frame waits for, and it
+/// reads nothing the steps before it make. What changes: the asking is made a
+/// few hundred microseconds earlier; memory the title's other threads write
+/// in that time is seen by the next submission's asking, as what they write
+/// while the refreshes run is today. After a wait for flights (what they
+/// landed is title memory written) the asking is made again, whole.
+pub(crate) fn first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// A submission's one asking, begun by [`ask_first`]: whether it is made.
+pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
+
+impl AskedFirst {
+    /// Until that asking is made (or has given up: [`ask_more`] finds out).
+    pub(crate) fn wait(self) {
+        let done = &*self.0;
+        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*made {
+            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// From readmet3xt-lab/foxhound PR #93 (78ae384, GPL-3.0-or-later): the
+/// priority of the thread kept for [`ask_first`] (`VICTORY_ASK_PRIORITY=<n>`,
+/// -2 to 2; 2, the highest, by default; `ab`: 2 and the helper priority by
+/// turns every 20 seconds, said in the log). Upstream (RTX 4070, 5600X) the
+/// thread was woken ~150 us after its job was sent, 2.5-3.0 ms a frame; at the
+/// highest priority 0.3 ms queued and the frame median ~1.3 ms less.
+fn ask_thread_priority() {
+    use std::cell::Cell;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    if std::thread::current().name() != Some("victory-ask") {
+        return;
+    }
+    static MODE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    // Some(n): that; None: by turns.
+    let mode = *MODE
+        .get_or_init(|| parse_ask_priority(std::env::var("VICTORY_ASK_PRIORITY").ok().as_deref()));
+    if mode.is_none() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("the asking thread at the highest priority by turns, 20 seconds each (VICTORY_ASK_PRIORITY=ab)"));
+    }
+    thread_local! {
+        static SET: Cell<Option<i32>> = const { Cell::new(None) };
+    }
+    let want = match mode {
+        Some(p) => p,
+        None => {
+            let unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let on = (unix_ms / 20_000).is_multiple_of(2);
+            if SET.get().is_none_or(|p| (p == 2) != on) {
+                tracing::info!(
+                    "ask-priority switch {unix_ms} {}",
+                    if on { "on" } else { "off" }
+                );
+            }
+            if on { 2 } else { helper_priority() }
+        }
+    };
+    if SET.get() != Some(want) {
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), want) };
+        SET.set(Some(want));
+    }
+}
+
+/// `VICTORY_ASK_PRIORITY` (foxhound PR #93): `None` for `ab`, else -2..=2 (2
+/// when unset or not a number).
+fn parse_ask_priority(v: Option<&str>) -> Option<i32> {
+    match v.map(str::trim) {
+        Some("ab") => None,
+        Some(v) => Some(v.parse::<i32>().map_or(2, |p| p.clamp(-2, 2))),
+        None => Some(2),
+    }
+}
+
+/// The priority the asking thread is made at: `VICTORY_HELPER_PRIORITY`, else
+/// above normal (the submitting thread waits for it).
+fn helper_priority() -> i32 {
+    std::env::var("VICTORY_HELPER_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(1, |p| p.clamp(-2, 2))
+}
+
+/// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
+/// here and now if there is no such thread.
+pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+    type Job = Box<dyn FnOnce() + Send>;
+    static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> =
+        std::sync::OnceLock::new();
+    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let told = done.clone();
+    let job: Job = Box::new(move || {
+        ask_thread_priority();
+        // (However it ends, the submission that waits goes on: where no
+        // asking stands it makes its own.)
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
+        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        told.1.notify_all();
+    });
+    let thread = THREAD.get_or_init(|| {
+        let (send, jobs) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("victory-ask".into())
+            .spawn(move || {
+                crate::cores::keep_helper_on_fast_cores("victory-ask");
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                // SAFETY: this thread's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), helper_priority()) };
+                jobs.into_iter().for_each(|job| job())
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    match thread {
+        Some(send) => {
+            if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+                (job.0)();
+            }
+        }
+        None => job(),
+    }
+    AskedFirst(done)
+}
+
+/// After [`ask_first`] was waited for: asks about what of `ranges` the
+/// asking that stands does not hold, and it stands on; all of them, as
+/// [`ask_once`] does, if none stands. Whether anything was asked.
+pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
+    if !once() {
+        return false;
+    }
+    let held = {
+        let j = journal();
+        j.kept.then(|| j.ahead.clone())
+    };
+    let Some(held) = held else {
+        ask_once(ranges);
+        return true;
+    };
+    // (Outside the journal's lock: `published` has locks of its own.)
+    let all_held = ranges.iter().all(|&(start, end)| {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        start >= end || published(start, end) || held.iter().any(|&(a, b)| a <= first && last <= b)
+    });
+    if all_held {
+        return false;
+    }
+    ask_rest(ranges, false);
+    true
+}
+
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
@@ -2179,7 +2345,14 @@ fn open_one_view() -> bool {
 
 /// How long a block the title has just opened by a write is left open by
 /// those that take it (`VICTORY_GUARD_REST=<microseconds>`, 3,000 unless
-/// given; `0`: not at all, as before).
+/// given; `0`: not at all, as before; `VICTORY_GUARD_REST_AB=<a>:<b>`: a
+/// and b microseconds by turns every 20 seconds, said in the log).
+///
+/// From readmet3xt-lab/foxhound PR #138 (5bd685e, GPL-3.0-or-later): upstream
+/// lowered the default to 500 (frame median -1.0 ms in 31 of 41 neighbouring
+/// 20 s windows, copies 62.9 -> 53.0 MB/frame; RTX 4070, 5600X). Not measured
+/// on RDNA, so ours keeps 3,000: try `VICTORY_GUARD_REST=500` or
+/// `VICTORY_GUARD_REST_AB=3000:500`.
 ///
 /// 220 of a frame's 586 faults came within 3 ms after a refresh had taken the
 /// block and made it read-only, while the title was still writing it, and
@@ -2195,6 +2368,30 @@ fn rest() -> std::time::Duration {
     }
     #[cfg(not(test))]
     {
+        // From foxhound PR #138: `VICTORY_GUARD_REST_AB=<a>:<b>` alternates every 20 s (on: b).
+        static TURNS: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+        if let Some((a, b)) = *TURNS.get_or_init(|| {
+            let turns = parse_rest_ab(&std::env::var("VICTORY_GUARD_REST_AB").ok()?)?;
+            tracing::info!(
+                a = turns.0,
+                b = turns.1,
+                "the rest of blocks just written by turns (VICTORY_GUARD_REST_AB)"
+            );
+            Some(turns)
+        }) {
+            static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            let unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let on = (unix_ms / 20_000).is_multiple_of(2);
+            if STATE.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "guard-rest switch {unix_ms} {}",
+                    if on { "on" } else { "off" }
+                );
+            }
+            return std::time::Duration::from_micros(if on { b } else { a });
+        }
         static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         if !crate::toggled!("VICTORY_GUARD_REST") {
             return std::time::Duration::ZERO;
@@ -2208,6 +2405,26 @@ fn rest() -> std::time::Duration {
         });
         std::time::Duration::from_micros(us)
     }
+}
+
+/// `<a>:<b>` microseconds for `VICTORY_GUARD_REST_AB` (foxhound PR #138).
+fn parse_rest_ab(v: &str) -> Option<(u64, u64)> {
+    let mut it = v.trim().split(':').map(|x| x.trim().parse::<u64>().ok());
+    let (a, b) = (it.next()??, it.next()??);
+    if it.next().is_some() {
+        return None;
+    }
+    Some((a, b))
+}
+
+#[cfg(test)]
+#[test]
+fn rest_ab_parses_two_microsecond_values() {
+    assert_eq!(parse_rest_ab("3000:500"), Some((3000, 500)));
+    assert_eq!(parse_rest_ab(" 0 : 500 "), Some((0, 500)));
+    assert_eq!(parse_rest_ab("500"), None);
+    assert_eq!(parse_rest_ab("a:1"), None);
+    assert_eq!(parse_rest_ab("1:2:3"), None);
 }
 
 #[cfg(test)]
@@ -3668,7 +3885,10 @@ static MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// uses a page of it just then, which the title never gave up, faulted
 /// ("reserved, never committed", or read-only for the moment between our
 /// forgetting a guarded block and its unmapping). It waits here instead.
-/// Memory that is not there with no change under way is not waited for.
+/// Memory that is not there with no change under way is not waited for,
+/// unless page mappings made aside are on their way
+/// (`VICTORY_PAGE_MAP_ASIDE`, from Biskwit/VIctory-reloaded ba4528a6):
+/// after them.
 fn came_back(at: usize, write: bool) -> bool {
     let there = || {
         if !write {
@@ -3678,7 +3898,7 @@ fn came_back(at: usize, write: bool) -> bool {
         open(&mut guards(), at, at + 1) != 0 || writable(at)
     };
     let before = changes();
-    if there() || again_after_change(before, there) {
+    if there() || again_after_change(before, there) || (crate::queue::maps_settled() && there()) {
         MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
     }
@@ -4441,6 +4661,63 @@ mod tests {
     /// now and then; beta13 H4).
     fn serial() -> super::TestSerial {
         super::test_serial()
+    }
+
+    /// From foxhound 1af17ab: an asking begun on the thread kept for it is
+    /// made when it has been waited for, and a range it did not hold is asked
+    /// for afterwards.
+    #[test]
+    fn an_asking_begun_first_is_made_and_more_is_asked_for() {
+        let _serial = serial();
+        let fresh = || {
+            // SAFETY: a fresh write-watched allocation, freed at the end.
+            let p = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    4 * PAGE,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            } as usize;
+            assert_ne!(p, 0);
+            p
+        };
+        let (p, q) = (fresh(), fresh());
+        // SAFETY: committed pages of ours.
+        unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
+        ask_first(vec![(p, p + 4 * PAGE)]).wait();
+        assert!(
+            journal().written.contains_key(&(p / PAGE + 1)),
+            "the first asking did not note the page written"
+        );
+        // SAFETY: committed pages of ours.
+        unsafe { ((q + 2 * PAGE) as *mut u8).write_volatile(1) };
+        assert!(
+            ask_more(&[(p, p + 4 * PAGE), (q, q + 4 * PAGE)]),
+            "a range nobody held was not asked about"
+        );
+        assert!(
+            journal().written.contains_key(&(q / PAGE + 2)),
+            "the asking for more did not note the page written"
+        );
+        ask_once_end();
+        // An empty asking is waited for like any other.
+        ask_first(Vec::new()).wait();
+        ask_once_end();
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            VirtualFree(q as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn ask_priority_parses_numbers_ab_and_unset() {
+        assert_eq!(parse_ask_priority(None), Some(2));
+        assert_eq!(parse_ask_priority(Some("ab")), None);
+        assert_eq!(parse_ask_priority(Some(" -1 ")), Some(-1));
+        assert_eq!(parse_ask_priority(Some("9")), Some(2));
+        assert_eq!(parse_ask_priority(Some("x")), Some(2));
     }
 
     #[test]

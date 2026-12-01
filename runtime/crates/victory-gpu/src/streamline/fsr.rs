@@ -516,6 +516,10 @@ static FFX: OnceLock<Ffx> = OnceLock::new();
 static SWAP_CHAIN: AtomicBool = AtomicBool::new(false);
 /// Frame generation ran on the last present.
 static ON: AtomicBool = AtomicBool::new(false);
+/// The last present wanted generated frames: asked on, the line of
+/// submissions up and not held off by `VICTORY_FG_MIN_FPS`
+/// ([`generation_wanted`]).
+static WANTED: AtomicBool = AtomicBool::new(false);
 // Since the last frame-rate line: presents with frame generation on, off,
 // and prepare dispatches that failed.
 static PRESENTS_ON: AtomicU64 = AtomicU64::new(0);
@@ -705,10 +709,126 @@ fn load(dir: &Path) -> Result<Ffx, String> {
     })
 }
 
+// Ours, after AMD GPUOpen's FSR frame generation guidance (best from 60 fps
+// before interpolation, sub-30 should be avoided): `VICTORY_FG_MIN_FPS=<n>`.
+/// `VICTORY_FG_MIN_FPS=<n>`: frame generation makes no frames while the real
+/// frame rate is under `n` (off below `n - 2`, on again from `n + 2`, measured
+/// over about a second). At a low base rate a fast object moves so far
+/// between two real frames that the generated one shows it twice. Off when
+/// unset or `0` (opt-in: the shown frame rate drops while it holds).
+fn min_fps() -> Option<f64> {
+    static MIN: OnceLock<Option<f64>> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        let min = min_fps_from(std::env::var("VICTORY_FG_MIN_FPS").ok().as_deref());
+        if let Some(min) = min {
+            tracing::info!(
+                min,
+                hysteresis = MIN_FPS_HYSTERESIS,
+                "FSR 3 frame generation makes no frames while the real frame rate is low (VICTORY_FG_MIN_FPS)"
+            );
+        }
+        min
+    })
+}
+
+/// `VICTORY_FG_MIN_FPS`'s threshold: a positive number, else none.
+fn min_fps_from(value: Option<&str>) -> Option<f64> {
+    value
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite() && *n > 0.0)
+}
+
+/// Frames a second either side of `VICTORY_FG_MIN_FPS` before it switches.
+const MIN_FPS_HYSTERESIS: f64 = 2.0;
+/// How long the real frame rate is measured over before each decision.
+const MIN_FPS_WINDOW_MS: f64 = 1000.0;
+
+/// [`min_fps`]'s state: whether frame generation may run, and the real
+/// presents counted in the current window.
+#[derive(Debug)]
+struct MinFpsGate {
+    min: f64,
+    open: bool,
+    window_start: Option<f64>,
+    frames: u32,
+}
+
+impl MinFpsGate {
+    fn new(min: f64) -> Self {
+        Self {
+            min,
+            open: true,
+            window_start: None,
+            frames: 0,
+        }
+    }
+
+    /// A real present at `now_ms`: the measured frame rate when the gate
+    /// switched with it.
+    fn frame(&mut self, now_ms: f64) -> Option<f64> {
+        let Some(start) = self.window_start else {
+            self.window_start = Some(now_ms);
+            self.frames = 0;
+            return None;
+        };
+        self.frames += 1;
+        let elapsed = now_ms - start;
+        if elapsed < MIN_FPS_WINDOW_MS {
+            return None;
+        }
+        let fps = f64::from(self.frames) * 1000.0 / elapsed;
+        self.window_start = Some(now_ms);
+        self.frames = 0;
+        let open = if self.open {
+            fps >= self.min - MIN_FPS_HYSTERESIS
+        } else {
+            fps >= self.min + MIN_FPS_HYSTERESIS
+        };
+        (open != self.open).then(|| {
+            self.open = open;
+            fps
+        })
+    }
+}
+
+/// Whether [`min_fps`] lets frame generation run at this real present, and
+/// whether it just opened again (its history then starts again).
+fn min_fps_allows() -> (bool, bool) {
+    let Some(min) = min_fps() else {
+        return (true, false);
+    };
+    static GATE: Mutex<Option<MinFpsGate>> = Mutex::new(None);
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let now_ms = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+        * 1000.0;
+    let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let gate = gate.get_or_insert_with(|| MinFpsGate::new(min));
+    let switched = gate.frame(now_ms);
+    if let Some(fps) = switched {
+        tracing::info!(
+            on = gate.open,
+            real_fps = format_args!("{fps:.1}"),
+            min,
+            "FSR 3 frame generation: switched by the real frame rate (VICTORY_FG_MIN_FPS)"
+        );
+    }
+    (gate.open, switched.is_some() && gate.open)
+}
+
 /// Whether the title's upscalings are to be noted for us: the DLLs are in and
 /// DLSS Frame Generation does not have the presents.
 pub(crate) fn noting() -> bool {
     FFX.get().is_some() && !super::FG_READY.load(Acquire)
+}
+
+/// Whether the last present wanted generated frames (on, not held off by
+/// `VICTORY_FG_MIN_FPS`): only then are its inputs worth copying at the
+/// upscaling (`VICTORY_FG_SNAPSHOT`).
+pub(crate) fn generation_wanted() -> bool {
+    WANTED.load(Relaxed)
 }
 
 /// Whether the presents go through FidelityFX's swap chain (frame generation
@@ -1300,6 +1420,8 @@ fn pacing(ffx: &Ffx, context: &mut Context) {
 /// size at the next present with an upscaling.
 pub(crate) fn resizing() {
     let Some(ffx) = FFX.get() else { return };
+    // (Made again at the next upscaling, for its size.)
+    super::release_fg_snapshots();
     let mut live = live();
     if let Some(live) = live.as_mut()
         && retire(ffx, live)
@@ -1448,7 +1570,9 @@ pub(crate) fn before_present(
             "FSR 3 frame generation: the line of submissions did not start; frame generation stays off"
         );
     }
-    let wanted = super::framegen_wanted() != 0 && line;
+    let (fps_allows, fps_reopened) = min_fps_allows();
+    let wanted = super::framegen_wanted() != 0 && line && fps_allows;
+    WANTED.store(wanted, Relaxed);
     let fresh = if wanted { super::fresh_inputs() } else { None };
     // The context, made at the first upscaling (its sizes are the title's)
     // and again when they change.
@@ -1521,6 +1645,7 @@ pub(crate) fn before_present(
             },
             frame_time_delta: inputs.frame_ms,
             reset: camera.reset
+                || fps_reopened
                 || {
                     let blur = screen_blur_recent();
                     if blur && BLUR_RESETS.fetch_add(1, Relaxed) == 0 {
@@ -1572,6 +1697,14 @@ pub(crate) fn before_present(
         }
     }
     let on = prepared && wanted;
+    // From PL-VIP/sureVI f4f2412e (`VICTORY_FG_BARS=1`): without the black
+    // bars of a cutscene, which the generated frames otherwise moved the
+    // picture into (`super::bars`).
+    let (top, rows) = if on {
+        super::bars::area(device, list, base, size)
+    } else {
+        (0, size[1])
+    };
     let mut configure = ConfigureFrameGeneration {
         header: Header::new(CONFIGURE_FRAMEGENERATION),
         swap_chain: swap_chain.as_raw(),
@@ -1589,9 +1722,9 @@ pub(crate) fn before_present(
         only_present_generated: false,
         generation_rect: Rect {
             left: 0,
-            top: 0,
+            top: top as i32,
             width: size[0] as i32,
-            height: size[1] as i32,
+            height: rows as i32,
         },
         frame_id,
     };
@@ -1825,6 +1958,14 @@ pub(crate) fn line_counts() -> Option<(u64, u64, u64, u64)> {
         tracing::info!(calls, accepted, requested_outputs = requested, resets, failed,
             cpu_recording_ms = micros as f64 / 1000.0,
             "AMD FSR generation callback work; outputs requested by accepted dispatches, not measured displayed frames");
+        let [bars, whole] = super::bars::SEEN.each_ref().map(|n| n.swap(0, Relaxed));
+        if bars + whole > 0 {
+            tracing::info!(
+                bars,
+                whole,
+                "FSR 3 frame generation's area (VICTORY_FG_BARS), presents since the last line: without black bars, the whole picture"
+            );
+        }
         (
             PRESENTS_ON.swap(0, Relaxed),
             PRESENTS_OFF.swap(0, Relaxed),
@@ -1832,6 +1973,49 @@ pub(crate) fn line_counts() -> Option<(u64, u64, u64, u64)> {
             HUDLESS_GIVEN.swap(0, Relaxed),
         )
     })
+}
+
+#[cfg(test)]
+mod min_fps_tests {
+    use super::*;
+
+    /// `fps` real presents a second for `seconds`, from `start_ms`: the
+    /// switches the gate made.
+    fn run(gate: &mut MinFpsGate, start_ms: f64, fps: f64, seconds: f64) -> Vec<bool> {
+        let frames = (fps * seconds) as u32;
+        let mut switches = Vec::new();
+        for n in 0..frames {
+            if gate.frame(start_ms + f64::from(n) * 1000.0 / fps).is_some() {
+                switches.push(gate.open);
+            }
+        }
+        switches
+    }
+
+    #[test]
+    fn min_fps_is_off_unless_a_positive_number() {
+        assert_eq!(min_fps_from(None), None);
+        assert_eq!(min_fps_from(Some("0")), None);
+        assert_eq!(min_fps_from(Some("-3")), None);
+        assert_eq!(min_fps_from(Some("abc")), None);
+        assert_eq!(min_fps_from(Some(" 28 ")), Some(28.0));
+    }
+
+    #[test]
+    fn gate_closes_below_and_opens_above_with_hysteresis() {
+        let mut gate = MinFpsGate::new(28.0);
+        assert!(run(&mut gate, 0.0, 40.0, 3.0).is_empty());
+        assert!(gate.open);
+        // Within the band: no switch.
+        assert!(run(&mut gate, 3000.0, 27.0, 3.0).is_empty());
+        assert_eq!(run(&mut gate, 6000.0, 20.0, 3.0), [false]);
+        assert!(!gate.open);
+        // Back within the band: stays closed.
+        assert!(run(&mut gate, 9000.0, 29.0, 3.0).is_empty());
+        assert!(!gate.open);
+        assert_eq!(run(&mut gate, 12000.0, 35.0, 3.0), [true]);
+        assert!(gate.open);
+    }
 }
 
 #[cfg(test)]

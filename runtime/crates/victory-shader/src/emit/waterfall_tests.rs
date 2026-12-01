@@ -94,6 +94,26 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     shader
 }
 
+/// The table of strides the runtime binds for `views` (heap indices 0..):
+/// the bytes of a buffer's element, and the integer bit of a uint texture.
+fn view_kinds(views: &[View]) -> Vec<u32> {
+    views
+        .iter()
+        .map(|v| match *v {
+            View::RawUav(_) => 1,
+            View::HalfUav(_) => 8,
+            View::UintTextureUav(..) => super::VIEW_INTEGER,
+            View::Buffer { stride, .. } => match stride {
+                Stride::Raw => 1,
+                Stride::Typed => 16,
+                Stride::Structured(s) => s,
+                Stride::Format(_, bytes) => bytes,
+            },
+            _ => 0,
+        })
+        .collect()
+}
+
 /// Runs `shader` with `views` at heap indices 0.. (the UAV last) on the
 /// hardware GPU and on WARP (each skipped without a device) and returns,
 /// per one that ran, the UAV's 32 dwords.
@@ -132,12 +152,30 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
             assert_eq!(u.root, RootType::Table, "{u:?}");
             ud[u.index as usize] = 0;
         }
+        // Our tables of strides (and format kinds), as the runtime binds
+        // them after the user data in root parameter order.
+        let mut roots = vec![(0, Root::Constants(ud))];
+        let mut root_views: Vec<(u8, bool)> =
+            shader.root_cbvs.iter().map(|&s| (s, false)).collect();
+        root_views.extend(shader.root_srvs.iter().map(|&s| (s, true)));
+        root_views.sort_unstable();
+        for (n, (slot, srv)) in root_views.into_iter().enumerate() {
+            if srv && (slot == super::SLOT_STRIDES || slot == super::SLOT_TABLE_STRIDES) {
+                roots.push((
+                    1 + n as u32,
+                    Root::View {
+                        srv,
+                        data: view_kinds(views),
+                    },
+                ));
+            }
+        }
         let words = host
             .dispatch(
                 &root,
                 &pso,
                 &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
+                    roots,
                     views,
                     samplers: &samplers,
                     groups: [1, 1, 1],

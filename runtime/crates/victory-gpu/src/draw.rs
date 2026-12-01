@@ -158,6 +158,12 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The buffer ranges (title address, bytes) the command being prepared
+    /// declared its shaders write; `None`: not known (more than
+    /// [`EXACT_MOST`], or a store by address). From eikkapine/victory-amd
+    /// 803a301 (`VICTORY_BATCH_EXACT` / `VICTORY_BATCH_TRUST`).
+    static PENDING_WRITES: std::cell::RefCell<Option<Vec<(u64, u64)>>> =
+        const { std::cell::RefCell::new(Some(Vec::new())) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -485,6 +491,110 @@ struct Batch {
     /// Dispatches since, which may have written arguments
     /// (`VICTORY_INDIRECT_BATCH=2`).
     wrote: bool,
+    /// Ranges commands since declared they write (`VICTORY_BATCH_EXACT`):
+    /// an execution whose record lies in one opens a new batch.
+    written: Vec<(u64, u64)>,
+}
+
+/// Reads an opt-in switch: `1` is on, anything else off.
+fn opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// `VICTORY_BATCH_EXACT=1` (off by default): an indirect batch ([`batches`])
+/// is not ended by a command whose shaders store to buffers when that
+/// command declared what it writes ([`note_write`]) and the ranges are few
+/// ([`EXACT_MOST`]); an execution whose record lies in one of them opens a
+/// new batch instead. Ended as before when the writes are not known.
+/// From eikkapine/victory-amd 803a301 (on by default there; not measured on
+/// Windows/RDNA4 here).
+fn batch_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_in(std::env::var("VICTORY_BATCH_EXACT").ok().as_deref()))
+}
+
+/// `VICTORY_BATCH_TRUST=1` (off by default): a command whose shaders
+/// declared no buffer writes ends no indirect batch. eikkapine measured
+/// (RX 9070 XT, Linux): ~890 batches a frame were ended by compute passes
+/// binding only texture views; 24.9 -> 25.8 fps, p10 20.8 -> 24.0. Here a
+/// store by address, a builder's program or a view picked by index makes
+/// the writes unknown, which ends the batch as before.
+/// From eikkapine/victory-amd 803a301.
+fn batch_trust() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_in(std::env::var("VICTORY_BATCH_TRUST").ok().as_deref()))
+}
+
+/// `VICTORY_CLAMP_FENCED=1` (off by default): a batch's clamp opened with
+/// nothing that may write buffers recorded since the title's last barrier
+/// group leaves out its own wait for every earlier shader write (the
+/// title's was just made). From eikkapine/victory-amd 803a301.
+fn clamp_fenced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_in(std::env::var("VICTORY_CLAMP_FENCED").ok().as_deref()))
+}
+
+/// Written ranges a batch remembers before it is ended anyway.
+const EXACT_MOST: usize = 64;
+
+/// The command being prepared declared that its shaders write `len` bytes at
+/// title address `at`.
+fn note_write(at: u64, len: u64) {
+    PENDING_WRITES.with_borrow_mut(|w| {
+        if let Some(v) = w {
+            if v.len() < EXACT_MOST {
+                v.push((at, len));
+            } else {
+                *w = None;
+            }
+        }
+    });
+}
+
+/// The command being prepared writes what is not declared (a store by
+/// address): its writes are not known.
+fn note_unknown_writes() {
+    PENDING_WRITES.with_borrow_mut(|w| *w = None);
+}
+
+/// What the command recorded last declared it writes (`None`: unknown), and
+/// a fresh start for the next.
+fn take_writes() -> Option<Vec<(u64, u64)>> {
+    PENDING_WRITES.with_borrow_mut(|w| w.replace(Vec::new()))
+}
+
+/// What becomes of the open batch after a command that may store to
+/// buffers declared `writes` (pure, for the tests).
+#[derive(Debug, PartialEq, Eq)]
+enum AfterWrites {
+    /// The batch stays as it is (`VICTORY_BATCH_TRUST`).
+    Keep,
+    /// The ranges are remembered (`VICTORY_BATCH_EXACT`).
+    Remember,
+    /// The batch ends.
+    End,
+}
+
+fn after_writes(
+    writes: Option<&[(u64, u64)]>,
+    remembered: usize,
+    trust: bool,
+    exact: bool,
+) -> AfterWrites {
+    match writes {
+        Some([]) if trust => AfterWrites::Keep,
+        Some(w) if exact && !w.is_empty() && remembered + w.len() <= EXACT_MOST => {
+            AfterWrites::Remember
+        }
+        _ => AfterWrites::End,
+    }
+}
+
+/// Whether the 64 bytes of a record at `arguments` lie in a written range.
+fn record_written(written: &[(u64, u64)], arguments: u64) -> bool {
+    written
+        .iter()
+        .any(|&(at, len)| at < arguments.saturating_add(64) && arguments < at.saturating_add(len))
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
@@ -548,6 +658,10 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Nothing that may write buffers was recorded since the title's last
+    /// barrier group (a wait for every earlier shader write): a batch's clamp
+    /// opened now needs no full wait of its own (`VICTORY_CLAMP_FENCED`).
+    fenced: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -2072,6 +2186,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // (`VICTORY_BATCH_EXACT` / `VICTORY_BATCH_TRUST`: this command's
+        // declared writes start empty.)
+        take_writes();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -2176,6 +2293,9 @@ impl State {
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
+                // A view picked by index is declared nowhere
+                // (`VICTORY_BATCH_TRUST`/`_EXACT`).
+                note_unknown_writes();
             }
             let made = self.tables(list, &t.tables, compute);
             STORES.set(true);
@@ -2202,6 +2322,9 @@ impl State {
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This)
                     || writes && t.stores_by_address
                 {
+                    // Stores by address are declared nowhere
+                    // (`VICTORY_BATCH_TRUST`/`_EXACT`).
+                    note_unknown_writes();
                     crate::memory::Use::Builds { back: writes }
                 } else {
                     crate::memory::Use::Reads
@@ -2288,6 +2411,43 @@ impl State {
                             },
                             None => {
                                 once!("a shader picks buffers from a view heap that is not set")
+                            }
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_VIEW_ADDRESSES {
+                        // Ours: the title address of the view at each heap
+                        // slot, after the strides (VIctory-NVIDIA #1809). No
+                        // buffer is read through them, so no heap sweep.
+                        crate::descriptor::host::view_addresses_asked();
+                        if let Some(heap) = self
+                            .heaps
+                            .iter()
+                            .filter(|&&h| h != 0)
+                            .map(|&h| crate::descriptor::heap(h as This))
+                            .find(|h| !h.samplers())
+                            && let Some(host) = heap.host()
+                        {
+                            host.fill_view_addresses(|index| heap.handle(index));
+                        }
+                        let gpu = self
+                            .heap_strides(list)
+                            .map(|gpu| gpu + crate::descriptor::host::VIEW_ADDRESSES_OFFSET);
+                        match gpu {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => {
+                                once!(
+                                    "a shader reads heap view addresses without a view heap set: dropped"
+                                );
+                                return false;
                             }
                         }
                         continue;
@@ -2440,6 +2600,7 @@ impl State {
             s.refresh(list, a, len);
             if writes {
                 s.shader_writes(list, a, len, pipeline);
+                note_write(a, len);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -4239,6 +4400,10 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_dropped(
+                self.pipeline as This,
+                Some(crate::drops::Why::BuilderOff),
+            );
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why(
@@ -4254,6 +4419,7 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_dropped(self.pipeline as This, None);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4267,6 +4433,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_dropped(self.pipeline as This, Some(crate::drops::Why::NotBound));
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4317,7 +4484,7 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+            && crate::ambient::on(role)
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
@@ -4329,8 +4496,11 @@ impl State {
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{
-            AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views,
+            AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, REFLECTIONS, Role, Views,
         };
+        // `VICTORY_RT_REFLECT_BOUND` (El1xr 889a5f8f): with the structure builder
+        // running only its bounds come here; they read no depth.
+        let rt_bound = crate::pipeline::builder_runs();
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4362,6 +4532,10 @@ impl State {
         let alpha_too = *ALPHA_TOO.get_or_init(|| {
             !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0")
         });
+        // With rays only the alpha layer's sky is bounded (El1xr `bound_for`).
+        if role == Role::Miss && rt_bound && layer != crate::ambient::MISS_ALPHA {
+            return false;
+        }
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE
                 || (alpha_too && layer == crate::ambient::MISS_ALPHA))
@@ -4407,6 +4581,7 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            Role::Reflect => REFLECTIONS[0],
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -4468,6 +4643,13 @@ impl State {
             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
                 scan(ResourceType::Uav, &|d| {
                     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
+                })
+            }),
+            // The opaque resolve's image at the first place, the alpha one's
+            // at the second: the first that holds a 2D R32_UINT.
+            Role::Reflect => REFLECTIONS.into_iter().find_map(|at| {
+                entry(ResourceType::Uav, at).filter(|(d, _)| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 42
                 })
             }),
             _ => entry(ResourceType::Uav, at),
@@ -4571,7 +4753,12 @@ impl State {
                 }
                 plain
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Reflect => image,
+        };
+        // The sky bound reads no depth: the image stands in where none is found.
+        let depth = match role {
+            Role::Miss if rt_bound => depth.or(image),
+            _ => depth,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -4613,7 +4800,11 @@ impl State {
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::Reflect) {
+            42
+        } else {
+            26
+        };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
         // (32-bit) of the whole.
@@ -4633,6 +4824,7 @@ impl State {
                 ) && seen.Width >= of.Width
                     && seen.Height >= of.Height
                     && seen.Width <= of.Width * 4
+                    || rt_bound
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
@@ -5018,6 +5210,7 @@ impl State {
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_dropped(self.pipeline as This, None);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5697,6 +5890,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_dropped(self.pipeline as This, None);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5908,6 +6102,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_dropped(self.pipeline as This, None);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5918,6 +6113,24 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.fenced = false;
+        // From eikkapine/victory-amd 803a301 (`VICTORY_BATCH_TRUST`,
+        // `VICTORY_BATCH_EXACT`, both opt-in here).
+        let writes = take_writes();
+        let (trust, exact) = (batch_trust(), batch_exact());
+        if trust || exact {
+            let remembered = self.batch.as_ref().map_or(0, |b| b.written.len());
+            match after_writes(writes.as_deref(), remembered, trust, exact) {
+                AfterWrites::Keep => return,
+                AfterWrites::Remember if batches() != 2 => {
+                    if let Some(batch) = &mut self.batch {
+                        batch.written.extend(writes.unwrap_or_default());
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -5928,14 +6141,30 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            if (batch_trust() || batch_exact()) && batches() == 1 && p.is_some() {
+                self.buffers_written();
+            } else {
+                take_writes();
+                self.fenced = false;
+                self.batch = None;
+            }
+        } else {
+            take_writes();
         }
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
         self.window = None;
+        self.fenced = false;
         self.batch = None;
+    }
+
+    /// The title waited for every earlier shader write (a barrier group):
+    /// `VICTORY_CLAMP_FENCED`. From eikkapine/victory-amd 803a301.
+    pub(crate) fn fence(&mut self) {
+        self.synced();
+        self.fenced = true;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -5963,22 +6192,46 @@ impl State {
         // Another host list, or this one after its reset ([`windows`]).
         if list.first_use(BATCH_USE) {
             self.batch = None;
+            self.fenced = false;
         }
         // A draw after dispatches waits for them.
         if kind != DISPATCH {
             self.synced();
         }
         let (id, offset) = (args.id(), args.offset(arguments));
+        // (`VICTORY_BATCH_EXACT`: a record a command since wrote opens a new
+        // batch; from eikkapine/victory-amd 803a301.)
+        if self
+            .batch
+            .as_ref()
+            .is_some_and(|b| record_written(&b.written, arguments))
+        {
+            self.batch = None;
+        }
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
             return Some((b.scratch.clone(), at, SLOT, false));
         }
         self.batch = None;
+        // (`VICTORY_CLAMP_FENCED`: no wait of the clamp's own right after
+        // the title's barrier group, unless an execution held back is
+        // recorded first or a clamp ran since.)
+        let held = list
+            .indirect_run()
+            .as_ref()
+            .is_some_and(|(_, held)| held.is_some());
+        let wait = !(clamp_fenced() && self.fenced && !held);
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
-        let (mut table, scratch) =
-            crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let (mut table, scratch) = crate::indirect::open_batch_with(
+            list,
+            (id, &args.buffer),
+            &argument_copies(args),
+            wait,
+        )?;
+        // The next clamp waits for this one's budget writes.
+        self.fenced = false;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -5986,6 +6239,7 @@ impl State {
             table,
             scratch: scratch.clone(),
             wrote: false,
+            written: Vec::new(),
         });
         Some((scratch, at, SLOT, true))
     }
@@ -6321,7 +6575,7 @@ impl State {
             && !joined
             && let Some(role @ crate::ambient::Role::Miss) =
                 p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+            && crate::ambient::on(role)
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {
@@ -6592,6 +6846,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
                 shadow.shader_writes(list, address, len, 0);
+                note_write(address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -7117,5 +7372,53 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// `VICTORY_BATCH_TRUST` / `VICTORY_BATCH_EXACT` / `VICTORY_CLAMP_FENCED`
+/// (from eikkapine/victory-amd 803a301).
+#[cfg(test)]
+mod batch_trust_tests {
+    use super::{AfterWrites, EXACT_MOST, after_writes, opt_in, record_written};
+
+    #[test]
+    fn switches_are_opt_in() {
+        assert!(!opt_in(None));
+        assert!(!opt_in(Some("0")));
+        assert!(!opt_in(Some("2")));
+        assert!(opt_in(Some(" 1 ")));
+    }
+
+    #[test]
+    fn no_declared_writes_keeps_the_batch_only_with_trust() {
+        assert_eq!(after_writes(Some(&[]), 0, true, false), AfterWrites::Keep);
+        assert_eq!(after_writes(Some(&[]), 0, false, true), AfterWrites::End);
+        assert_eq!(after_writes(Some(&[]), 0, false, false), AfterWrites::End);
+        // Unknown writes always end it.
+        assert_eq!(after_writes(None, 0, true, true), AfterWrites::End);
+    }
+
+    #[test]
+    fn declared_writes_are_remembered_only_with_exact_and_room() {
+        let w = [(0x1000, 0x40)];
+        assert_eq!(after_writes(Some(&w), 0, true, false), AfterWrites::End);
+        assert_eq!(
+            after_writes(Some(&w), 0, false, true),
+            AfterWrites::Remember
+        );
+        assert_eq!(
+            after_writes(Some(&w), EXACT_MOST, false, true),
+            AfterWrites::End
+        );
+    }
+
+    #[test]
+    fn a_record_in_a_written_range_is_found() {
+        let written = [(0x1000, 0x40)];
+        assert!(record_written(&written, 0x1000));
+        assert!(record_written(&written, 0x0FD0));
+        assert!(!record_written(&written, 0x0FC0));
+        assert!(!record_written(&written, 0x1040));
+        assert!(!record_written(&[], 0x1000));
     }
 }
