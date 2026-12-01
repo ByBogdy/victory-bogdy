@@ -171,3 +171,26 @@ input[type=range] { accent-color: var(--pink); width: 100%; }
 .toast.err { border-color: var(--bad); }
 .toast.ok { border-color: var(--ok); }
 ::-webkit-scrollbar { width: 10px; } ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .12); border-radius: 6px; }
+
+/* 0.1.5: profiles, preparation progress, PC analysis, performance, free space, FPS dialog */
+.profile-panel { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; max-width: 980px; margin-top: 14px; padding: 14px 18px; }
+.profile-panel .field { margin: 0; min-width: 240px; }
+.prep { max-width: 980px; margin-top: 14px; display: grid; gap: 10px; }
+.prep-text { font-size: 13px; }
+.facts { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0; font-size: 13px; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; }
+.rec { display: grid; gap: 10px; font-size: 13px; }
+.rec .item b { display: block; }
+.rec .item p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+.rec .item.warn b { color: var(--orange); }
+.rec .item.ok b { color: var(--ok); }
+.rec label.pickrow { display: flex; gap: 10px; align-items: center; color: var(--text); font-size: 13px; }
+.table-wrap { overflow-x: auto; }
+.cmp { width: 100%; border-collapse: collapse; font-size: 13px; }
+.cmp th, .cmp td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--panel-line); white-space: nowrap; }
+.cmp th { color: var(--muted); font-weight: 600; font-size: 12px; }
+#perf-last { margin-bottom: 16px; }
+.report { white-space: pre-wrap; font: 12px/1.5 "Cascadia Mono", Consolas, monospace; margin-top: 16px; }
+dialog.panel { color: var(--text); max-width: 520px; width: 90%; }
+dialog::backdrop { background: rgba(0, 0, 0, .55); }

@@ -1,5 +1,13 @@
 # Changelog
 
+## Launcher 0.1.5 — 2026-12-01
+
+- **Analyse my PC** (*My PC* tab): reads the CPU (model, cores, threads), graphics card (name, dedicated VRAM and driver version through DXGI), RAM, display mode, Resizable BAR / Smart Access Memory (D3D12 GPU upload heaps), hardware-accelerated GPU scheduling, Windows Game Mode and free space, and recommends picture, AMD FSR quality, frame generation, ray tracing and texture room from rules based on the test PC's measurements, each with a plain-language reason; *Apply* writes the same settings as the F1 menu (ray tracing is left as chosen).
+- **System check** with how-to-fix texts: driver older than 2025, ReBAR off, HAGS off, Game Mode off, less than 30 GB free, missing BCPack tables.
+- **Auto-prepare:** the first start of a version in a mode (normal, RT LITE or a test set) runs the runtime's own preparation (`victory-amd preload` with `PREPARE_AMD.ps1`'s files, folders and the mode's switches) with a progress bar and time left; a launcher marker per executable SHA-256 and mode skips it afterwards, and that start does not prepare again.
+- **FPS summary** when the game closes, from the runtime's own log: median real FPS of light (cutscene-like) and world windows by draws per frame, frames over 100 ms and log errors, kept per version; **Performance** tab compares installed betas and plays one of them (one-click rollback, also on *Play*).
+- **Performance report** without user name, paths or machine identifiers: *View*, *Copy* and *Open GitHub issue* (the performance template prefilled; the player submits it). Nothing is sent automatically.
+- **Profiles** *Quality*, *Performance*, *Pretty RT* and the player's own; **Free space** lists versions not selected, unfinished downloads and logs older than 30 days and deletes the ticked ones after confirmation (never shader caches).
 ## Launcher 0.1.4 — 2026-11-30
 
 - Finds the player's own BCPack tables: when none are set, it looks in the game folder, Downloads, Desktop and Documents (and OneDrive copies), two folders deep, checks a file by its exact size and frequency models, and copies a valid one to its usual place. *Find* button next to *Choose…*; a chosen file that is not a table file is reported; clear ES/EN message when none is found. The tables stay outside the project: nothing is downloaded or uploaded.

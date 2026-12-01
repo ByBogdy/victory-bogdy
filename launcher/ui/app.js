@@ -67,6 +67,91 @@ const STRINGS = {
     latest: 'LATEST', newVersion: 'A newer version is available: ', installNew: 'Install', 'settings.exp': 'Test mode (advanced)', 'exp.none': 'None (recommended)', 'settings.expnote': 'Turns on a set of options of the chosen version to compare performance. Leave it on None to play normally.',
   },
 };
+// Launcher 0.1.5: profiles, auto-preparation, PC analysis, FPS summary and comparison, report, free space.
+Object.assign(STRINGS.es, {
+  'nav.pc': 'Mi PC', 'nav.perf': 'Rendimiento', close: 'Cerrar', yes: 'Sí', no: 'No', unknown: 'No se sabe',
+  'profile.label': 'Perfil', 'profile.apply': 'Aplicar', 'profile.save': 'Guardar actual…', 'profile.delete': 'Borrar',
+  'prof.quality': 'Calidad', 'prof.performance': 'Rendimiento', 'prof.rt-pretty': 'RT bonito', 'profile.ask': 'Nombre del perfil (guarda imagen, FSR, generación, filtrado, texturas y ray tracing):',
+  'profile.applied': 'Perfil aplicado', 'profile.builtin': 'Los perfiles del launcher no se borran.', rollback: '↩ Jugar la anterior: ',
+  'prep.start': 'Preparando shaders y pipelines de este modo (solo la primera vez)…', 'prep.shaders': 'Preparando shaders: ', 'prep.pipelines': 'Preparando pipelines: ',
+  'prep.of': ' de ', 'prep.eta': ' · quedan ~', 'prep.done': 'Preparado. Arrancando…', 'prep.fail': 'La preparación falló: ',
+  'pc.title': 'Analizar mi PC', 'pc.analyse': 'Analizar', 'pc.note': 'Se lee con las herramientas de Windows (DXGI, D3D12, registro). Nada sale de tu PC.',
+  'pc.hw': 'Tu equipo', 'pc.rec': 'Recomendado para tu PC', 'pc.check': 'Comprobación del sistema', 'pc.none': 'Pulsa «Analizar».', 'pc.apply': 'Aplicar',
+  'pc.analysing': 'Analizando…', 'pc.applied': 'Recomendación aplicada (el ray tracing queda como lo tenías).',
+  'f.cpu': 'Procesador', 'f.gpu': 'Gráfica', 'f.driver': 'Driver', 'f.ram': 'RAM', 'f.screen': 'Pantalla', 'f.rebar': 'Resizable BAR / SAM',
+  'f.hags': 'Programación de GPU acelerada por hardware', 'f.gamemode': 'Modo Juego', 'f.disk': 'Espacio libre (versiones y cachés)', 'f.win': 'Windows',
+  'item.picture': 'Imagen', 'item.fsr': 'Calidad AMD FSR', 'item.framegen': 'Generación de fotogramas', 'item.rt': 'Ray tracing', 'item.room': 'Espacio para texturas',
+  'rt.off': 'Apagado', 'why.picture.s': 'Series S + FSR es lo que mejor va medido en el PC de pruebas (6 núcleos): el procesador manda, y la escena de Series S le pide menos.',
+  'why.picture.x': 'Tienes {cores} núcleos y {vram} GB de VRAM, más que el PC de pruebas: puedes probar la escena de Series X (1080p + FSR a 1440p). Si va peor, vuelve a Series S + FSR.',
+  'why.fsr.quality': 'Con {vram} GB de VRAM «Calidad» se ve mejor y apenas cuesta: el límite es el procesador.', 'why.fsr.balanced': 'Con {vram} GB de VRAM, «Equilibrado» deja más memoria para las texturas.',
+  'why.fg.on': 'La generación x2 dobla los fotogramas que ves; medido en el PC de pruebas, es lo recomendado.', 'why.fg.cpu': 'Con {cores} núcleos el procesador es el límite: la generación x2 ayuda mucho a que se vea fluido.',
+  'why.fg.vram': 'Con {vram} GB de VRAM la generación de fotogramas quitaría memoria a las texturas: mejor apagada.',
+  'why.rt.optional': 'Opcional: con {vram} GB puedes activarlo en Ajustes para mejor luz y reflejos, cuesta unos 5 FPS.', 'why.rt.tight': 'Con {vram} GB va justo: pruébalo solo si te sobra rendimiento.',
+  'why.rt.no': 'Con menos de 8 GB de VRAM el ray tracing no cabe junto a las texturas: déjalo apagado.',
+  'why.room.full': '80 % de la VRAM para texturas, lo medido con 16 GB.', 'why.room.low': 'Con {vram} GB se deja más VRAM libre para el resto (menos tirones y cierres).',
+  'note.cpu.limit': 'Tu procesador tiene {cores} núcleos: el juego estará limitado por la CPU (menos FPS reales). Cierra otros programas mientras juegas.',
+  'note.ram.low': 'Tienes {ram} GB de RAM: con menos de 16 GB puede haber tirones y cierres. Cierra el navegador y otros programas.',
+  'note.vram.unknown': 'No se pudo leer tu VRAM: la recomendación es prudente.',
+  'chk2.driver': 'Driver de la gráfica', 'chk2.rebar': 'Resizable BAR / SAM', 'chk2.hags': 'Programación de GPU acelerada por hardware', 'chk2.gamemode': 'Modo Juego de Windows',
+  'chk2.disk': 'Espacio en disco (30 GB o más)', 'chk2.tables': 'Tablas BCPack',
+  'fix.driver': 'Tu driver es anterior a 2025. Instala el último: AMD Software: Adrenalin Edition (amd.com/support) o el de NVIDIA.',
+  'fix.rebar': 'Parece desactivado (o Windows no lo informa). Actívalo en la BIOS: «Above 4G Decoding» y «Re-Size BAR Support» (en AMD: Smart Access Memory).',
+  'fix.hags': 'Actívalo en Configuración → Sistema → Pantalla → Gráficos → Cambiar configuración de gráficos predeterminada, y reinicia.',
+  'fix.gamemode': 'Actívalo en Configuración → Juegos → Modo de juego.', 'fix.disk': 'Libera espacio (abajo en Ajustes → Liberar espacio, o en Windows): las versiones y la caché de shaders necesitan sitio.',
+  'fix.tables': 'Falta tu archivo bcpack-tables.bin: en Ajustes pulsa «Buscar» o «Elegir…». No viene con el proyecto.',
+  'perf.title': 'Rendimiento', 'perf.view': 'Ver informe', 'perf.copy': 'Copiar', 'perf.issue': 'Abrir issue en GitHub', 'perf.compare': 'Comparar betas instaladas',
+  'perf.note': 'Medido con el registro del propio juego al cerrarlo: FPS reales (mediana de ventanas de 5 s). «Escenas ligeras» = pocas llamadas de dibujo por fotograma (cinemáticas y planos cerrados). El informe no lleva tu nombre, rutas ni identificadores, y nada se envía solo.',
+  'perf.none': 'Aún no hay partidas medidas: juega desde el launcher y, al cerrar el juego, aparece aquí.', 'perf.last': 'Última partida', copied: 'Copiado',
+  'perf.issueNote': 'Se abre GitHub con el informe ya escrito: revísalo y envíalo tú si quieres.',
+  'col.version': 'Versión', 'col.mode': 'Modo', 'col.sessions': 'Partidas', 'col.light': 'Escenas ligeras', 'col.world': 'Mundo', 'col.all': 'Todo', 'col.long': '>100 ms', 'col.errors': 'Errores',
+  'fps.title': 'Resumen de la partida', 'fps.light': 'FPS reales en escenas ligeras (cinemáticas)', 'fps.world': 'FPS reales en el mundo', 'fps.all': 'FPS reales (todo lo jugado)',
+  'fps.long': 'Fotogramas de más de 100 ms', 'fps.errors': 'Errores en el registro', 'fps.minutes': 'Minutos medidos', 'fps.nodata': 'No se encontraron medidas en el registro (¿partida muy corta?).',
+  'clean.title': 'Liberar espacio', 'clean.note': 'Solo lo que puso el launcher: versiones no elegidas, descargas a medias y registros de más de 30 días. Nunca las cachés de shaders.',
+  'clean.scan': 'Buscar', 'clean.delete': 'Borrar lo marcado', 'clean.ask': '¿Borrar lo marcado? No se puede deshacer.', 'clean.freed': 'Liberado: ', 'clean.empty': 'Nada que liberar.',
+  'kind.version': 'Versión no elegida', 'kind.partial': 'Descarga a medias', 'kind.logs': 'registros de más de 30 días',
+});
+Object.assign(STRINGS.en, {
+  'nav.pc': 'My PC', 'nav.perf': 'Performance', close: 'Close', yes: 'Yes', no: 'No', unknown: 'Unknown',
+  'profile.label': 'Profile', 'profile.apply': 'Apply', 'profile.save': 'Save current…', 'profile.delete': 'Delete',
+  'prof.quality': 'Quality', 'prof.performance': 'Performance', 'prof.rt-pretty': 'Pretty RT', 'profile.ask': 'Profile name (keeps picture, FSR, frame generation, filtering, textures and ray tracing):',
+  'profile.applied': 'Profile applied', 'profile.builtin': "The launcher's own profiles cannot be deleted.", rollback: '↩ Play the previous one: ',
+  'prep.start': "Preparing this mode's shaders and pipelines (first time only)…", 'prep.shaders': 'Preparing shaders: ', 'prep.pipelines': 'Preparing pipelines: ',
+  'prep.of': ' of ', 'prep.eta': ' · about ', 'prep.done': 'Prepared. Starting…', 'prep.fail': 'The preparation failed: ',
+  'pc.title': 'Analyse my PC', 'pc.analyse': 'Analyse', 'pc.note': "Read with Windows' own tools (DXGI, D3D12, registry). Nothing leaves your PC.",
+  'pc.hw': 'Your PC', 'pc.rec': 'Recommended for your PC', 'pc.check': 'System check', 'pc.none': 'Press Analyse.', 'pc.apply': 'Apply',
+  'pc.analysing': 'Analysing…', 'pc.applied': 'Recommendation applied (ray tracing stays as you had it).',
+  'f.cpu': 'Processor', 'f.gpu': 'Graphics card', 'f.driver': 'Driver', 'f.ram': 'RAM', 'f.screen': 'Display', 'f.rebar': 'Resizable BAR / SAM',
+  'f.hags': 'Hardware-accelerated GPU scheduling', 'f.gamemode': 'Game Mode', 'f.disk': 'Free space (versions and caches)', 'f.win': 'Windows',
+  'item.picture': 'Picture', 'item.fsr': 'AMD FSR quality', 'item.framegen': 'Frame generation', 'item.rt': 'Ray tracing', 'item.room': 'Room for textures',
+  'rt.off': 'Off', 'why.picture.s': 'Series S + FSR measured best on the test PC (6 cores): the processor is the limit, and the Series S scene asks less of it.',
+  'why.picture.x': 'You have {cores} cores and {vram} GB of VRAM, more than the test PC: you can try the Series X scene (1080p + FSR to 1440p). If it runs worse, go back to Series S + FSR.',
+  'why.fsr.quality': 'With {vram} GB of VRAM, Quality looks better and costs little: the processor is the limit.', 'why.fsr.balanced': 'With {vram} GB of VRAM, Balanced leaves more memory for textures.',
+  'why.fg.on': 'Frame generation x2 doubles the frames you see; measured on the test PC, it is the recommended choice.', 'why.fg.cpu': 'With {cores} cores the processor is the limit: frame generation x2 helps a lot to make it look smooth.',
+  'why.fg.vram': 'With {vram} GB of VRAM frame generation would take memory from textures: better off.',
+  'why.rt.optional': 'Optional: with {vram} GB you can turn it on in Settings for better light and reflections, for about 5 FPS.', 'why.rt.tight': 'With {vram} GB it is tight: try it only if you have performance to spare.',
+  'why.rt.no': 'With less than 8 GB of VRAM ray tracing does not fit next to the textures: leave it off.',
+  'why.room.full': '80 % of VRAM for textures, as measured with 16 GB.', 'why.room.low': 'With {vram} GB more VRAM is left free for the rest (fewer stutters and crashes).',
+  'note.cpu.limit': 'Your processor has {cores} cores: the game will be CPU-limited (fewer real FPS). Close other programs while playing.',
+  'note.ram.low': 'You have {ram} GB of RAM: below 16 GB there can be stutters and crashes. Close the browser and other programs.',
+  'note.vram.unknown': 'Your VRAM could not be read: the recommendation is cautious.',
+  'chk2.driver': 'Graphics driver', 'chk2.rebar': 'Resizable BAR / SAM', 'chk2.hags': 'Hardware-accelerated GPU scheduling', 'chk2.gamemode': 'Windows Game Mode',
+  'chk2.disk': 'Disk space (30 GB or more)', 'chk2.tables': 'BCPack tables',
+  'fix.driver': 'Your driver is from before 2025. Install the latest: AMD Software: Adrenalin Edition (amd.com/support) or NVIDIA\'s.',
+  'fix.rebar': 'It looks off (or Windows does not report it). Turn it on in the BIOS: "Above 4G Decoding" and "Re-Size BAR Support" (AMD: Smart Access Memory).',
+  'fix.hags': 'Turn it on in Settings → System → Display → Graphics → Change default graphics settings, then restart.',
+  'fix.gamemode': 'Turn it on in Settings → Gaming → Game Mode.', 'fix.disk': 'Free some space (Settings → Free space below, or in Windows): versions and the shader cache need room.',
+  'fix.tables': 'Your bcpack-tables.bin is missing: in Settings press Find or Choose…. It does not come with the project.',
+  'perf.title': 'Performance', 'perf.view': 'View report', 'perf.copy': 'Copy', 'perf.issue': 'Open GitHub issue', 'perf.compare': 'Compare installed betas',
+  'perf.note': "Measured from the game's own log when it closes: real FPS (median of 5-second windows). Light scenes = few draws per frame (cutscenes and close shots). The report has no name, paths or identifiers, and nothing is sent by itself.",
+  'perf.none': 'No measured sessions yet: play from the launcher and, when the game closes, it shows here.', 'perf.last': 'Last session', copied: 'Copied',
+  'perf.issueNote': 'GitHub opens with the report already written: check it and submit it yourself if you want.',
+  'col.version': 'Version', 'col.mode': 'Mode', 'col.sessions': 'Sessions', 'col.light': 'Light scenes', 'col.world': 'World', 'col.all': 'All', 'col.long': '>100 ms', 'col.errors': 'Errors',
+  'fps.title': 'Session summary', 'fps.light': 'Real FPS in light scenes (cutscenes)', 'fps.world': 'Real FPS in the world', 'fps.all': 'Real FPS (all played)',
+  'fps.long': 'Frames over 100 ms', 'fps.errors': 'Errors in the log', 'fps.minutes': 'Minutes measured', 'fps.nodata': 'No measurements were found in the log (a very short session?).',
+  'clean.title': 'Free space', 'clean.note': 'Only what the launcher put there: versions not chosen, unfinished downloads and logs older than 30 days. Never the shader caches.',
+  'clean.scan': 'Find', 'clean.delete': 'Delete the ticked ones', 'clean.ask': 'Delete the ticked items? This cannot be undone.', 'clean.freed': 'Freed: ', 'clean.empty': 'Nothing to free.',
+  'kind.version': 'Version not chosen', 'kind.partial': 'Unfinished download', 'kind.logs': 'logs older than 30 days',
+});
 let lang = (() => { try { return localStorage.getItem('lang') || 'es'; } catch { return 'es'; } })();
 const t = (k) => STRINGS[lang][k] ?? STRINGS.es[k] ?? k;
 
@@ -79,7 +164,7 @@ function applyLang() {
   document.documentElement.lang = lang;
   $$('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
   $$('.lang button').forEach((b) => b.classList.toggle('active', b.dataset.lang === lang));
-  renderChecks(); renderReleases();
+  renderChecks(); renderReleases(); renderProfiles(); renderAnalysis(); renderPerf();
 }
 
 function toast(msg, kind = '') {
@@ -93,6 +178,8 @@ function show(view) {
   $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
   if (view === 'versions' && !releases.length) loadReleases();
   if (view === 'news') loadNews();
+  if (view === 'pc' && !analysis) analyse();
+  if (view === 'perf') loadPerf();
 }
 
 function renderChecks() {
@@ -114,7 +201,8 @@ function renderChecks() {
   if (!tags.length) { const o = new Option(t('noVersion'), ''); sel.append(o); }
   for (const tag of tags) sel.append(new Option(tag, tag));
   if (tags.includes(keep)) sel.value = keep;
-  $('#btn-play').disabled = !(state.game_ok && state.pwsh_ok && tags.length);
+  $('#btn-play').disabled = preparing || !(state.game_ok && state.pwsh_ok && tags.length);
+  renderRollback();
 }
 
 function renderSettings() {
@@ -300,13 +388,231 @@ function wire() {
       renderSettings(); toast(t('saved'), 'ok');
     } catch (e) { toast(String(e), 'err'); }
   };
-  $('#btn-play').onclick = async () => {
-    const tag = $('#play-version').value; if (!tag) return;
-    const btn = $('#btn-play'); btn.disabled = true;
-    try { await saveSettings(); const preparing = await invoke('play', { tag }); toast(preparing ? t('rtPreparing') : t('started'), 'ok'); }
+  $('#btn-play').onclick = () => startGame($('#play-version').value);
+  $('#profile-apply').onclick = async () => {
+    try { state = await invoke('apply_profile', { id: $('#profile').value }); renderSettings(); renderChecks(); toast(t('profile.applied'), 'ok'); }
     catch (e) { toast(String(e), 'err'); }
-    finally { setTimeout(() => { btn.disabled = false; }, 4000); }
   };
+  $('#profile-save').onclick = async () => {
+    const name = (prompt(t('profile.ask')) || '').trim(); if (!name) return;
+    try { state = await invoke('save_profile', { name }); renderProfiles(name); toast(t('saved'), 'ok'); } catch (e) { toast(String(e), 'err'); }
+  };
+  $('#profile-delete').onclick = async () => {
+    const id = $('#profile').value;
+    if (BUILTIN_PROFILES.includes(id)) { toast(t('profile.builtin'), 'err'); return; }
+    try { state = await invoke('delete_profile', { name: id }); renderProfiles(); } catch (e) { toast(String(e), 'err'); }
+  };
+  $('#btn-analyse').onclick = analyse;
+  $('#btn-apply-rec').onclick = applyRecommendation;
+  $('#btn-report-view').onclick = async () => { const pre = $('#perf-report'); pre.textContent = await invoke('perf_report'); pre.hidden = false; };
+  $('#btn-report-copy').onclick = copyReport;
+  $('#btn-report-issue').onclick = async () => { try { await invoke('open_issue'); toast(t('perf.issueNote'), 'ok'); } catch (e) { toast(String(e), 'err'); } };
+  $('#clean-scan').onclick = scanClean;
+  $('#clean-delete').onclick = deleteClean;
+  $('#fps-close').onclick = () => $('#fps-dialog').close();
+}
+
+// ---- 0.1.5 ----
+const BUILTIN_PROFILES = ['quality', 'performance', 'rt-pretty'];
+let preparing = false;
+let analysis = null;
+let perfRows = [];
+let lastSession = null;
+const fill = (text, vars) => text.replace(/\{(\w+)\}/g, (m, k) => (vars[k] ?? m));
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+const fps = (v) => (v == null ? '–' : v.toFixed(1));
+
+function renderProfiles(keep) {
+  const sel = $('#profile'); if (!sel || !state) return;
+  const was = keep || sel.value;
+  sel.replaceChildren(...BUILTIN_PROFILES.map((id) => new Option(t(`prof.${id}`), id)),
+    ...Object.keys(state.config.profiles || {}).map((n) => new Option(n, n)));
+  if ([...sel.options].some((o) => o.value === was)) sel.value = was;
+}
+
+// One click back to the installed version before the chosen one.
+function renderRollback() {
+  const b = $('#btn-rollback'); if (!b || !state) return;
+  const tags = state.installed; const at = tags.indexOf($('#play-version').value);
+  const prev = at > 0 ? tags[at - 1] : null;
+  b.hidden = !prev || preparing;
+  if (prev) { b.textContent = t('rollback') + prev; b.onclick = async () => { await saveConfig({ selected: prev }); $('#play-version').value = prev; loadExperiments(); startGame(prev); }; }
+}
+
+function showPrep(text, pct) {
+  $('#prep').hidden = false; $('#prep-text').textContent = text;
+  $('#prep-bar').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+}
+
+function etaText(s) {
+  if (s == null) return '';
+  return t('prep.eta') + (s >= 90 ? `${Math.round(s / 60)} min` : `${s} s`);
+}
+
+T.event.listen('prepare-progress', ({ payload: p }) => {
+  if (p.stage === 'start') showPrep(t('prep.start'), 2);
+  else if (p.stage === 'shaders') showPrep(`${t('prep.shaders')}${p.done}`, 10);
+  else if (p.stage === 'pipelines') showPrep(`${t('prep.pipelines')}${p.done}${t('prep.of')}${p.total}${etaText(p.eta_s)}`, 10 + (90 * p.done) / Math.max(1, p.total));
+  else if (p.stage === 'done') showPrep(t('prep.done'), 100);
+});
+
+// Prepares the version for this mode the first time (with progress), then starts it.
+async function startGame(tag) {
+  if (!tag || preparing) return;
+  const btn = $('#btn-play'); btn.disabled = true;
+  try {
+    await saveSettings();
+    let prepared = false;
+    const status = await invoke('prepare_status', { tag });
+    if (!status.prepared) {
+      preparing = true; renderRollback(); showPrep(t('prep.start'), 2);
+      try { await invoke('prepare_version', { tag }); prepared = true; }
+      catch (e) { toast(t('prep.fail') + e, 'err'); return; }
+      finally { preparing = false; setTimeout(() => { $('#prep').hidden = true; }, 2500); }
+    }
+    const rtPrep = await invoke('play', { tag, prepared });
+    toast(rtPrep ? t('rtPreparing') : t('started'), 'ok');
+  } catch (e) { toast(String(e), 'err'); }
+  finally { renderRollback(); setTimeout(() => { btn.disabled = false; renderChecks(); }, 4000); }
+}
+
+T.event.listen('game-closed', ({ payload }) => {
+  lastSession = payload;
+  const body = $('#fps-body'); body.replaceChildren();
+  const s = payload.summary;
+  if (!s.windows) body.append(el('div', 'muted', t('fps.nodata')));
+  else {
+    const dl = el('dl', 'facts');
+    for (const [k, v] of [['fps.light', fps(s.light_fps)], ['fps.world', fps(s.world_fps)], ['fps.all', fps(s.all_fps)],
+      ['fps.long', s.long_frames], ['fps.errors', s.errors], ['fps.minutes', s.minutes]]) dl.append(el('dt', '', t(k)), el('dd', '', String(v)));
+    body.append(el('div', '', `${payload.tag} · ${payload.mode}`), dl);
+  }
+  try { $('#fps-dialog').showModal(); } catch { /* already open */ }
+  loadPerf();
+});
+
+async function analyse() {
+  $('#pc-rec').replaceChildren(el('div', 'muted', t('pc.analysing')));
+  try { analysis = await invoke('analyse_pc'); renderAnalysis(); }
+  catch (e) { toast(String(e), 'err'); }
+}
+
+function pcVars() {
+  const p = analysis.pc;
+  return { vram: Math.round(p.vram_mb / 1024), cores: p.cores, ram: Math.round(p.ram_mb / 1024) };
+}
+
+function pickValue(item, v) {
+  const pics = { 'series-s-fsr': 'pic.fsr', '1080p-fsr': 'pic.1080fsr' };
+  if (item === 'picture') return t(pics[v] || v);
+  if (item === 'fsr') return t(`q.${v}`);
+  if (item === 'framegen') return v === '2' ? '2X' : t('off');
+  if (item === 'rt') return t('rt.off');
+  return `${v} %`;
+}
+
+function renderAnalysis() {
+  if (!analysis) return;
+  const p = analysis.pc; const vars = pcVars();
+  const yn = (b) => (b == null ? t('unknown') : b ? t('yes') : t('no'));
+  const facts = $('#pc-facts'); facts.replaceChildren();
+  for (const [k, v] of [['f.cpu', `${p.cpu || t('unknown')} (${p.cores}/${p.threads})`], ['f.gpu', `${p.gpu || t('unknown')} · ${vars.vram} GB VRAM`],
+    ['f.driver', p.driver || t('unknown')], ['f.ram', `${vars.ram} GB`], ['f.screen', p.width ? `${p.width}×${p.height} @ ${p.refresh} Hz` : t('unknown')],
+    ['f.rebar', yn(p.rebar)], ['f.hags', yn(p.hags)], ['f.gamemode', yn(p.game_mode)], ['f.disk', p.free_disk_gb == null ? t('unknown') : `${p.free_disk_gb} GB`],
+    ['f.win', p.windows_build || t('unknown')]]) facts.append(el('dt', '', t(k)), el('dd', '', v));
+  const rec = $('#pc-rec'); rec.replaceChildren();
+  for (const pick of analysis.recommendation.picks) {
+    const d = el('div', 'item'); d.append(el('b', '', `${t(`item.${pick.item}`)}: ${pickValue(pick.item, pick.value)}`), el('p', '', fill(t(pick.why), vars)));
+    rec.append(d);
+  }
+  for (const n of analysis.recommendation.notes) { const d = el('div', 'item warn'); d.append(el('b', '', '⚠'), el('p', '', fill(t(n), vars))); rec.append(d); }
+  $('#btn-apply-rec').disabled = false;
+  const checks = $('#pc-checks'); checks.replaceChildren();
+  for (const c of analysis.checks) {
+    const d = el('div', `item ${c.ok ? 'ok' : 'warn'}`);
+    d.append(el('b', '', `${c.ok ? (c.known ? '✓' : '?') : '⚠'} ${t(`chk2.${c.code}`)}`));
+    if (!c.ok) d.append(el('p', '', t(c.fix))); else if (!c.known) d.append(el('p', '', t('unknown')));
+    checks.append(d);
+  }
+}
+
+async function applyRecommendation() {
+  if (!analysis) return;
+  const r = analysis.recommendation;
+  try {
+    state = await invoke('save_settings', { settings: { ...collectSettings(), VICTORY_MENU_PICTURE: r.picture, VICTORY_MENU_FSR_QUALITY: r.fsr_quality, VICTORY_MENU_FRAMEGEN: r.framegen } });
+    await saveConfig({ texture_room: r.texture_room });
+    renderSettings(); toast(t('pc.applied'), 'ok');
+  } catch (e) { toast(String(e), 'err'); }
+}
+
+async function loadPerf() {
+  try {
+    perfRows = await invoke('compare_versions');
+    const h = await invoke('history'); lastSession = h.length ? h[h.length - 1] : lastSession;
+  } catch { perfRows = []; }
+  renderPerf();
+}
+
+function renderPerf() {
+  const last = $('#perf-last'); if (!last) return; last.replaceChildren(el('h3', '', t('perf.last')));
+  if (lastSession && lastSession.summary.windows) {
+    const s = lastSession.summary; const dl = el('dl', 'facts');
+    for (const [k, v] of [['col.version', `${lastSession.tag} · ${lastSession.mode}`], ['fps.light', fps(s.light_fps)], ['fps.world', fps(s.world_fps)],
+      ['fps.all', fps(s.all_fps)], ['fps.long', s.long_frames], ['fps.errors', s.errors], ['fps.minutes', s.minutes]]) dl.append(el('dt', '', t(k)), el('dd', '', String(v)));
+    last.append(dl);
+  } else last.append(el('div', 'muted', t('perf.none')));
+  const table = $('#perf-table'); table.replaceChildren();
+  if (!perfRows.length) return;
+  const head = el('tr');
+  for (const k of ['col.version', 'col.mode', 'col.sessions', 'col.light', 'col.world', 'col.all', 'col.long', 'col.errors', '']) head.append(el('th', '', k ? t(k) : ''));
+  table.append(head);
+  for (const r of perfRows) {
+    const tr = el('tr');
+    for (const v of [r.tag, r.mode, r.sessions, fps(r.light_fps), fps(r.world_fps), fps(r.all_fps), r.long_frames, r.errors]) tr.append(el('td', '', String(v)));
+    const td = el('td');
+    if (state?.installed.includes(r.tag)) {
+      const b = el('button', 'ghost', t('play.button'));
+      b.onclick = async () => { await saveConfig({ selected: r.tag }); show('play'); loadExperiments(); startGame(r.tag); };
+      td.append(b);
+    }
+    tr.append(td); table.append(tr);
+  }
+}
+
+async function copyReport() {
+  const text = await invoke('perf_report');
+  try { await navigator.clipboard.writeText(text); }
+  catch {
+    const area = el('textarea'); area.value = text; document.body.append(area); area.select();
+    document.execCommand('copy'); area.remove();
+  }
+  toast(t('copied'), 'ok');
+}
+
+const mb = (b) => (b >= 1073741824 ? `${(b / 1073741824).toFixed(1)} GB` : `${(b / 1048576).toFixed(0)} MB`);
+
+async function scanClean() {
+  const list = $('#clean-list'); list.replaceChildren();
+  let items = [];
+  try { items = await invoke('cleanup_scan'); } catch (e) { toast(String(e), 'err'); }
+  if (!items.length) list.append(el('div', 'muted', t('clean.empty')));
+  for (const it of items) {
+    const row = el('label', 'pickrow'); const box = el('input'); box.type = 'checkbox'; box.value = it.id;
+    // Unfinished downloads and old logs ticked; versions only when the player ticks them.
+    box.checked = it.kind !== 'version';
+    const name = it.kind === 'logs' ? `${it.label} ${t('kind.logs')}` : `${t(`kind.${it.kind}`)}: ${it.label}`;
+    row.append(box, document.createTextNode(`${name} · ${mb(it.bytes)}`)); list.append(row);
+  }
+  $('#clean-delete').disabled = !items.length;
+}
+
+async function deleteClean() {
+  const ids = $$('#clean-list input:checked').map((b) => b.value);
+  if (!ids.length || !confirm(t('clean.ask'))) return;
+  try { const freed = await invoke('cleanup_delete', { ids }); toast(t('clean.freed') + mb(freed), 'ok'); state = await invoke('get_state'); renderChecks(); }
+  catch (e) { toast(String(e), 'err'); }
+  scanClean();
 }
 
 // Puts the player's own BCPack tables in place if they are anywhere usual; `loud`: say so even when all is fine.

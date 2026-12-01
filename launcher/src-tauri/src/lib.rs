@@ -11,6 +11,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter};
 
+mod advice;
+mod pcinfo;
+mod perf;
+mod prepare;
+
 const REPO: &str = "ByBogdy/victory-bogdy";
 const DISCORD: &str = "https://discord.gg/Q2qbVBvW9c";
 const GITHUB: &str = "https://github.com/ByBogdy/victory-bogdy";
@@ -82,6 +87,45 @@ pub struct Config {
     /// Ray tracing starts prepared so far, by version (kept by the launcher,
     /// not by the settings page).
     rt_prepared: BTreeMap<String, u32>,
+    /// The player's own saved profiles, by name (kept by the launcher, not by the settings page).
+    profiles: BTreeMap<String, Profile>,
+}
+
+/// A saved set of choices: the picture keys of the F1 menu, texture room and ray tracing.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Profile {
+    settings: BTreeMap<String, String>,
+    texture_room: u32,
+    ray_tracing: bool,
+}
+
+/// The F1 menu keys a profile holds (the picture and texture choices, not the game switches).
+const PROFILE_KEYS: &[&str] = &["VICTORY_MENU_PICTURE", "VICTORY_MENU_FSR_QUALITY", "VICTORY_MENU_FRAMEGEN", "VICTORY_ANISOTROPY"];
+const PROFILES_MAX: usize = 20;
+
+/// The launcher's own profiles: "Calidad", "Rendimiento" and "RT bonito".
+fn builtin_profiles() -> Vec<(&'static str, Profile)> {
+    let p = |picture: &str, fsr: &str, aniso: &str, room: u32, rt: bool| Profile {
+        settings: BTreeMap::from([
+            ("VICTORY_MENU_PICTURE".to_string(), picture.to_string()),
+            ("VICTORY_MENU_FSR_QUALITY".to_string(), fsr.to_string()),
+            ("VICTORY_MENU_FRAMEGEN".to_string(), "2".to_string()),
+            ("VICTORY_ANISOTROPY".to_string(), aniso.to_string()),
+        ]),
+        texture_room: room,
+        ray_tracing: rt,
+    };
+    vec![
+        ("quality", p("1080p-fsr", "quality", "16", 85, false)),
+        ("performance", p("series-s-fsr", "balanced", "", 80, false)),
+        ("rt-pretty", p("series-s-fsr", "quality", "16", 80, true)),
+    ]
+}
+
+fn valid_profile_name(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty() && n == name && n.chars().count() <= 32 && !n.chars().any(char::is_control) && !builtin_profiles().iter().any(|(id, _)| *id == n)
 }
 
 /// The comparison set the ray tracing option starts.
@@ -407,13 +451,24 @@ fn save_config(config: Config) -> Result<State, String> {
     c.texture_room = c.texture_room.clamp(50, 97);
     c.texture_reserve_mb = c.texture_reserve_mb.min(8192);
     // The launcher's own count, never the page's copy.
-    c.rt_prepared = read_config().rt_prepared;
-    write_atomic(&config_file()?, serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?.as_bytes())?;
+    let saved = read_config();
+    c.rt_prepared = saved.rt_prepared;
+    c.profiles = saved.profiles;
+    write_config(&c)?;
     Ok(get_state())
+}
+
+fn write_config(c: &Config) -> Result<(), String> {
+    write_atomic(&config_file()?, serde_json::to_string_pretty(c).map_err(|e| e.to_string())?.as_bytes())
 }
 
 #[tauri::command]
 fn save_settings(settings: BTreeMap<String, String>) -> Result<State, String> {
+    write_settings(&settings)?;
+    Ok(get_state())
+}
+
+fn write_settings(settings: &BTreeMap<String, String>) -> Result<(), String> {
     let mut text = String::from("# Saved by the F1 menu or the VIctory Bogdy launcher; applied at every start (an empty value: unset).\n");
     for (key, allowed) in MENU_ALLOWED {
         if let Some(v) = settings.get(*key) {
@@ -423,7 +478,57 @@ fn save_settings(settings: BTreeMap<String, String>) -> Result<State, String> {
             text.push_str(&format!("{key}={v}\n"));
         }
     }
-    write_atomic(&settings_file()?, text.as_bytes())?;
+    write_atomic(&settings_file()?, text.as_bytes())
+}
+
+/// The current settings with a profile's keys put over them.
+fn merged_with(current: &BTreeMap<String, String>, profile: &Profile) -> BTreeMap<String, String> {
+    let mut out = current.clone();
+    for k in PROFILE_KEYS {
+        if let Some(v) = profile.settings.get(*k) {
+            out.insert((*k).to_string(), v.clone());
+        }
+    }
+    out
+}
+
+#[tauri::command]
+fn apply_profile(id: String) -> Result<State, String> {
+    let mut c = read_config();
+    let profile = builtin_profiles()
+        .into_iter()
+        .find(|(b, _)| *b == id)
+        .map(|(_, p)| p)
+        .or_else(|| c.profiles.get(&id).cloned())
+        .ok_or("unknown profile")?;
+    write_settings(&merged_with(&read_settings(), &profile))?;
+    c.texture_room = profile.texture_room.clamp(50, 97);
+    c.ray_tracing = profile.ray_tracing;
+    write_config(&c)?;
+    Ok(get_state())
+}
+
+#[tauri::command]
+fn save_profile(name: String) -> Result<State, String> {
+    if !valid_profile_name(&name) {
+        return Err("invalid profile name".into());
+    }
+    let mut c = read_config();
+    if !c.profiles.contains_key(&name) && c.profiles.len() >= PROFILES_MAX {
+        return Err("too many profiles".into());
+    }
+    let current = read_settings();
+    let settings = PROFILE_KEYS.iter().filter_map(|k| current.get(*k).map(|v| ((*k).to_string(), v.clone()))).collect();
+    c.profiles.insert(name, Profile { settings, texture_room: c.texture_room, ray_tracing: c.ray_tracing });
+    write_config(&c)?;
+    Ok(get_state())
+}
+
+#[tauri::command]
+fn delete_profile(name: String) -> Result<State, String> {
+    let mut c = read_config();
+    c.profiles.remove(&name);
+    write_config(&c)?;
     Ok(get_state())
 }
 
@@ -648,9 +753,313 @@ fn uninstall_release(tag: String) -> Result<State, String> {
     Ok(get_state())
 }
 
-/// Starts the version; `true` when it is a ray tracing start that prepares first.
+/// A start right after the launcher's own preparation does not prepare again
+/// (a ray tracing start's second preparation comes at the next start, after a run recorded its pipelines).
+fn prepared_by_launcher((mut args, rt_prepare): (Vec<String>, bool), prepared: bool) -> (Vec<String>, bool) {
+    if !prepared {
+        return (args, rt_prepare);
+    }
+    if !args.iter().any(|a| a == "-SkipPreparation") {
+        args.insert(0, "-SkipPreparation".to_string());
+    }
+    (args, false)
+}
+
+/// The mode a start runs in, as the preparation markers and the history name it:
+/// the comparison set it starts with, or "normal".
+fn start_mode(config: &Config, script_text: &str) -> String {
+    let sets = experiments_of(script_text);
+    if config.ray_tracing && sets.iter().any(|s| s == RT_SET) {
+        RT_SET.to_string()
+    } else if !config.experiment.is_empty() && sets.contains(&config.experiment) {
+        config.experiment.clone()
+    } else {
+        "normal".to_string()
+    }
+}
+
+fn runtime_logs_dir() -> Result<PathBuf, String> {
+    Ok(local_app_data()?.join("VIctoryBogdy").join("amd-preload-v1").join("logs"))
+}
+
+fn history_file() -> Result<PathBuf, String> {
+    Ok(launcher_dir()?.join("history.json"))
+}
+
+fn read_history() -> Vec<perf::Session> {
+    history_file().ok().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The newest runtime log written since `since` (its tracing file or the stdout file next to it,
+/// whichever holds more frame-time windows), summarized.
+fn newest_summary(since: std::time::SystemTime) -> Option<perf::Summary> {
+    let logs = runtime_logs_dir().ok()?;
+    let newest = std::fs::read_dir(&logs)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with("-runtime.log"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .filter(|(m, _)| *m >= since)
+        .max_by_key(|(m, _)| *m)?
+        .1;
+    let mut stdout = newest.clone().into_os_string();
+    stdout.push(".stdout.log");
+    [newest, PathBuf::from(stdout)]
+        .iter()
+        .filter_map(|p| std::fs::read(p).ok())
+        .map(|b| perf::summarize(&String::from_utf8_lossy(&b)))
+        .max_by_key(|s| s.windows)
+}
+
+/// Summarizes the start that just ended and keeps it in the history (when it played at all).
+fn finish_session(tag: &str, mode: &str, picture: &str, started: std::time::SystemTime) -> perf::Session {
+    // The log's modification time can be a little before the process's own start time is noted.
+    let since = started.checked_sub(std::time::Duration::from_secs(5)).unwrap_or(started);
+    let session = perf::Session { tag: tag.into(), mode: mode.into(), picture: picture.into(), when: now_secs(), summary: newest_summary(since).unwrap_or_default() };
+    if session.summary.windows > 0 {
+        let mut h = read_history();
+        h.push(session.clone());
+        let skip = h.len().saturating_sub(perf::HISTORY_MAX);
+        let h: Vec<_> = h.into_iter().skip(skip).collect();
+        if let Ok(p) = history_file() {
+            let _ = serde_json::to_string_pretty(&h).map(|t| write_atomic(&p, t.as_bytes()));
+        }
+    }
+    session
+}
+
 #[tauri::command]
-fn play(tag: String) -> Result<bool, String> {
+fn history() -> Vec<perf::Session> {
+    read_history()
+}
+
+#[tauri::command]
+fn compare_versions() -> Vec<perf::CompareRow> {
+    perf::compare(&read_history())
+}
+
+#[derive(Serialize)]
+pub struct Analysis {
+    pc: advice::PcInfo,
+    recommendation: advice::Recommendation,
+    checks: Vec<advice::Check>,
+}
+
+fn pc_file() -> Result<PathBuf, String> {
+    Ok(launcher_dir()?.join("pc.json"))
+}
+
+/// Reads the PC (DXGI, D3D12, registry...), recommends and checks. Local only.
+#[tauri::command]
+async fn analyse_pc() -> Result<Analysis, String> {
+    let pc = tauri::async_runtime::spawn_blocking(pcinfo::read).await.map_err(|e| e.to_string())?;
+    let c = read_config();
+    let tables_ok = tables_path(&c).is_some_and(|p| tables_file_valid(&p));
+    if let Ok(p) = pc_file() {
+        let _ = serde_json::to_string_pretty(&pc).map(|t| write_atomic(&p, t.as_bytes()));
+    }
+    Ok(Analysis { recommendation: advice::recommend(&pc), checks: advice::system_check(&pc, tables_ok), pc })
+}
+
+/// Values that would identify the player, hidden from any report.
+fn private_values() -> Vec<String> {
+    let mut out: Vec<String> = ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "USERNAME", "COMPUTERNAME", "USERDOMAIN", "LOGONSERVER", "ONEDRIVE"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .collect();
+    let c = read_config();
+    out.extend([c.game_dir, c.tables_path].into_iter().filter(|s| !s.is_empty()));
+    out
+}
+
+fn build_report() -> String {
+    let c = read_config();
+    let history = read_history();
+    let pc: Option<advice::PcInfo> = pc_file().ok().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok());
+    let settings = read_settings();
+    perf::report(
+        &perf::ReportInput { launcher: LAUNCHER_VERSION, session: history.last(), pc: pc.as_ref(), settings: &settings, texture_room: c.texture_room },
+        &private_values(),
+    )
+}
+
+/// The sanitized performance report (shown and copied by the page; never sent).
+#[tauri::command]
+fn perf_report() -> String {
+    build_report()
+}
+
+/// The repository's new-issue page with the performance template and the report prefilled;
+/// the player reads it and submits it, or not.
+fn issue_url(report: &str) -> Result<String, String> {
+    let title = report.lines().nth(1).map(|l| l.trim_start_matches("- ").to_string()).unwrap_or_default();
+    let url = reqwest::Url::parse_with_params(
+        &format!("{GITHUB}/issues/new"),
+        &[("template", "performance_report.md"), ("labels", "performance"), ("title", &format!("[perf] {title}")), ("body", report)],
+    )
+    .map_err(|e| e.to_string())?;
+    if url.as_str().len() > 8000 {
+        return Err("the report is too long for a link".into());
+    }
+    Ok(url.into())
+}
+
+#[tauri::command]
+fn open_issue(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = issue_url(&build_report())?;
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+pub struct PrepareStatus {
+    mode: String,
+    prepared: bool,
+}
+
+fn start_script(tag: &str) -> Result<(PathBuf, String), String> {
+    if !valid_tag(tag) {
+        return Err("invalid version".into());
+    }
+    let dir = versions_dir()?.join(tag);
+    let text = std::fs::read_to_string(dir.join("scripts").join("PLAY_AMD.ps1")).map_err(|_| "this version is not installed")?;
+    Ok((dir, text))
+}
+
+/// Whether the version was prepared by the launcher for the mode it would start in now.
+#[tauri::command]
+fn prepare_status(tag: String) -> Result<PrepareStatus, String> {
+    let (dir, script) = start_script(&tag)?;
+    let mode = start_mode(&read_config(), &script);
+    Ok(PrepareStatus { prepared: prepare::is_prepared(&dir, &mode), mode })
+}
+
+/// Prepares the version for the mode it would start in now ("prepare-progress" events).
+#[tauri::command]
+async fn prepare_version(app: AppHandle, tag: String) -> Result<(), String> {
+    let (dir, script) = start_script(&tag)?;
+    let c = read_config();
+    if !game_ok(&c.game_dir) {
+        return Err("choose the folder that holds game_scarlett_master.exe first".into());
+    }
+    let mode = start_mode(&c, &script);
+    let switches = if mode == "normal" { Vec::new() } else { prepare::switches_of(&script, &mode).ok_or("this version's script does not name that set")? };
+    let game = PathBuf::from(c.game_dir);
+    tauri::async_runtime::spawn_blocking(move || prepare::run(&tag, &dir, &game, &mode, &switches, &|p| drop(app.emit("prepare-progress", p))))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Something the launcher itself put on the disk that can go.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct CleanItem {
+    id: String,
+    /// "version", "partial", "logs".
+    kind: &'static str,
+    label: String,
+    bytes: u64,
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+    entries
+        .flatten()
+        .filter_map(|e| Some((e.file_type().ok()?, e)))
+        .map(|(t, e)| if t.is_dir() && !t.is_symlink() { dir_size(&e.path()) } else { e.metadata().map_or(0, |m| m.len()) })
+        .sum()
+}
+
+pub const OLD_LOG_DAYS: u64 = 30;
+
+/// Runtime and preparation logs older than 30 days (files only, never folders or caches).
+fn old_logs(logs: &Path, now: std::time::SystemTime) -> Vec<(PathBuf, u64)> {
+    let limit = std::time::Duration::from_secs(OLD_LOG_DAYS * 86_400);
+    std::fs::read_dir(logs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            n.ends_with(".log") || n.ends_with(".json") || n.ends_with(".txt")
+        })
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            let age = now.duration_since(m.modified().ok()?).ok()?;
+            (age > limit).then(|| (e.path(), m.len()))
+        })
+        .collect()
+}
+
+/// Downloads that never finished: `<tag>.zip.part` and `<tag>.staging`.
+fn partial_name(name: &str) -> bool {
+    name.strip_suffix(".zip.part").or_else(|| name.strip_suffix(".staging")).is_some_and(valid_tag)
+}
+
+fn clean_items(selected: &str) -> Vec<CleanItem> {
+    let mut out = Vec::new();
+    if let Ok(root) = versions_dir() {
+        for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if valid_tag(&name) && name != selected && e.path().is_dir() {
+                out.push(CleanItem { id: format!("version:{name}"), kind: "version", bytes: dir_size(&e.path()), label: name });
+            } else if partial_name(&name) {
+                let bytes = if e.path().is_dir() { dir_size(&e.path()) } else { e.metadata().map_or(0, |m| m.len()) };
+                out.push(CleanItem { id: format!("partial:{name}"), kind: "partial", bytes, label: name });
+            }
+        }
+    }
+    if let Ok(logs) = runtime_logs_dir() {
+        let old = old_logs(&logs, std::time::SystemTime::now());
+        if !old.is_empty() {
+            out.push(CleanItem { id: "logs:old".into(), kind: "logs", label: old.len().to_string(), bytes: old.iter().map(|(_, b)| b).sum() });
+        }
+    }
+    out.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| version_key(&a.label).cmp(&version_key(&b.label))));
+    out
+}
+
+/// What the launcher could free: versions not selected, unfinished downloads, logs older than 30 days.
+/// Shader caches are never listed.
+#[tauri::command]
+fn cleanup_scan() -> Vec<CleanItem> {
+    clean_items(&read_config().selected)
+}
+
+/// Deletes the chosen items (each checked again); the bytes freed.
+#[tauri::command]
+fn cleanup_delete(ids: Vec<String>) -> Result<u64, String> {
+    let selected = read_config().selected;
+    let allowed = clean_items(&selected);
+    let mut freed = 0;
+    for id in ids.iter().take(200) {
+        let Some(item) = allowed.iter().find(|i| &i.id == id) else { continue };
+        match item.kind {
+            "version" | "partial" => {
+                let p = versions_dir()?.join(&item.label);
+                let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                r.map_err(|e| e.to_string())?;
+            }
+            "logs" => {
+                for (p, _) in old_logs(&runtime_logs_dir()?, std::time::SystemTime::now()) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            _ => continue,
+        }
+        freed += item.bytes;
+    }
+    Ok(freed)
+}
+
+/// Starts the version; `true` when it is a ray tracing start that prepares first.
+/// `prepared`: the launcher has just prepared it, so this start does not prepare again.
+#[tauri::command]
+fn play(app: AppHandle, tag: String, prepared: Option<bool>) -> Result<bool, String> {
     use std::os::windows::process::CommandExt;
     if !valid_tag(&tag) {
         return Err("invalid version".into());
@@ -694,7 +1103,7 @@ fn play(tag: String) -> Result<bool, String> {
         "-NoConsole".into(),
     ];
     args.extend(picture_args(&picture, &script_text));
-    let (mode, rt_prepare) = mode_args(&config, &tag, &script_text);
+    let (mode, rt_prepare) = prepared_by_launcher(mode_args(&config, &tag, &script_text), prepared.unwrap_or(false));
     args.extend(mode);
     let mut cmd = std::process::Command::new(shell);
     cmd.args(&args).current_dir(&dir).env("NoDefaultCurrentDirectoryInExePath", "1");
@@ -703,7 +1112,16 @@ fn play(tag: String) -> Result<bool, String> {
     }
     // A console of its own, as the release's .cmd launchers have: what the start says stays readable.
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-    cmd.creation_flags(CREATE_NEW_CONSOLE).spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.creation_flags(CREATE_NEW_CONSOLE).spawn().map_err(|e| e.to_string())?;
+    // When the start ends (the game closed), its FPS summary from the runtime's own log.
+    let session_mode = start_mode(&config, &script_text);
+    let started = std::time::SystemTime::now();
+    let (app2, tag2) = (app.clone(), tag.clone());
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let session = finish_session(&tag2, &session_mode, &picture, started);
+        let _ = app2.emit("game-closed", session);
+    });
     if rt_prepare && !marker_counts {
         let mut c = read_config();
         *c.rt_prepared.entry(tag).or_insert(0) += 1;
@@ -830,7 +1248,19 @@ pub fn run() {
             experiments,
             latest_news,
             launcher_update,
-            detect_tables
+            detect_tables,
+            apply_profile,
+            save_profile,
+            delete_profile,
+            analyse_pc,
+            history,
+            compare_versions,
+            perf_report,
+            open_issue,
+            prepare_status,
+            prepare_version,
+            cleanup_scan,
+            cleanup_delete
         ])
         .run(tauri::generate_context!())
         .expect("error while running the launcher");
@@ -968,6 +1398,83 @@ mod tests {
                 assert!(script.contains(&format!("'{v}'")), "{key}={v} not accepted by PLAY_AMD.ps1");
             }
         }
+    }
+
+    #[test]
+    fn a_start_after_the_launchers_preparation_does_not_prepare_again() {
+        let rt = (vec!["-Experiment".to_string(), RT_SET.into()], true);
+        assert_eq!(prepared_by_launcher(rt.clone(), false), rt);
+        assert_eq!(prepared_by_launcher(rt, true), (vec!["-SkipPreparation".to_string(), "-Experiment".into(), RT_SET.into()], false));
+        let skip = (vec!["-SkipPreparation".to_string()], false);
+        assert_eq!(prepared_by_launcher(skip.clone(), true), skip);
+    }
+
+    #[test]
+    fn the_start_mode_names_its_set() {
+        let script = include_str!("../../../scripts/PLAY_AMD.ps1");
+        let mut c = Config::default();
+        assert_eq!(start_mode(&c, script), "normal");
+        c.experiment = "cap-20".into();
+        assert_eq!(start_mode(&c, script), "cap-20");
+        c.ray_tracing = true;
+        assert_eq!(start_mode(&c, script), RT_SET);
+        c.experiment = "no-such".into();
+        c.ray_tracing = false;
+        assert_eq!(start_mode(&c, script), "normal");
+    }
+
+    #[test]
+    fn profiles_hold_values_the_settings_accept() {
+        let ids: Vec<&str> = builtin_profiles().iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, ["quality", "performance", "rt-pretty"]);
+        for (_, p) in builtin_profiles() {
+            for (k, v) in &p.settings {
+                assert!(PROFILE_KEYS.contains(&k.as_str()));
+                assert!(MENU_ALLOWED.iter().any(|(key, vs)| key == k && vs.contains(&v.as_str())), "{k}={v}");
+            }
+            assert!((50..=97).contains(&p.texture_room));
+        }
+        assert!(builtin_profiles()[2].1.ray_tracing);
+        let current = BTreeMap::from([("VICTORY_FPS_LINE".to_string(), "1".to_string()), ("VICTORY_MENU_PICTURE".to_string(), "series-x".to_string())]);
+        let merged = merged_with(&current, &builtin_profiles()[1].1);
+        assert_eq!(merged.get("VICTORY_FPS_LINE").map(String::as_str), Some("1"));
+        assert_eq!(merged.get("VICTORY_MENU_PICTURE").map(String::as_str), Some("series-s-fsr"));
+        assert!(valid_profile_name("Mi perfil"));
+        for bad in ["", " x", "quality", "a\nb", &"x".repeat(33)] {
+            assert!(!valid_profile_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_unfinished_downloads_are_partial() {
+        assert!(partial_name("v0.2.0-beta.9.zip.part"));
+        assert!(partial_name("v0.2.0-beta.9.staging"));
+        assert!(!partial_name("v0.2.0-beta.9"));
+        assert!(!partial_name("cache.staging"));
+        assert!(!partial_name("..\\x.zip.part"));
+    }
+
+    #[test]
+    fn old_logs_are_files_past_thirty_days() {
+        let dir = std::env::temp_dir().join(format!("victory-launcher-logs-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub.log")).unwrap();
+        std::fs::write(dir.join("a-runtime.log"), b"abc").unwrap();
+        std::fs::write(dir.join("shader.bin"), b"abc").unwrap();
+        let now = std::time::SystemTime::now();
+        assert!(old_logs(&dir, now).is_empty());
+        let later = now + std::time::Duration::from_secs((OLD_LOG_DAYS + 1) * 86_400);
+        let old = old_logs(&dir, later);
+        assert_eq!(old.len(), 1);
+        assert!(old[0].0.ends_with("a-runtime.log"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_issue_link_is_the_repositorys_with_the_template() {
+        let url = issue_url("## Version / Versión\n- v0.2.0-beta.15 (launcher 0.1.5)\n").unwrap();
+        assert!(url.starts_with("https://github.com/ByBogdy/victory-bogdy/issues/new?template=performance_report.md"), "{url}");
+        assert!(url.contains("title=%5Bperf%5D+v0.2.0-beta.15"), "{url}");
+        assert!(issue_url(&"x".repeat(9000)).is_err());
     }
 
     /// Only preparations the script noted as completed count (a start closed while preparing does not).
