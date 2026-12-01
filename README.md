@@ -10,20 +10,30 @@
 
 | | |
 | --- | --- |
-| **Latest: [v0.2.0-beta.14](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.14)** | [Complete ZIP (Windows x64, znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.14/victory-bogdy-v0.2.0-beta.14-windows-x64-znver2.zip) · source `c4dbea2` · EXE SHA-256 `95da4b80…a2e2` · ZIP SHA-256 `56f9a3d3…e8ee` |
-| Previous | [beta.13](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.13) · [beta.12](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.12) · [beta.11](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.11) · [beta.10](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.10) · [beta.9](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.9) · [beta.8.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1) · [beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) · [beta.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6) · [beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5) · [beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) · [all releases](https://github.com/ByBogdy/victory-bogdy/releases) |
+| **Latest: [v0.2.0-beta.15](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.15)** | [Complete ZIP (Windows x64, znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.15/victory-bogdy-v0.2.0-beta.15-windows-x64-znver2.zip) · source `9245be8` · EXE SHA-256 `d79f66ed…d60d` · ZIP SHA-256 `816649e3…8d89` |
+| Previous | [beta.14](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.14) · [beta.13](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.13) · [beta.12](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.12) · [beta.11](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.11) · [beta.10](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.10) · [beta.9](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.9) · [beta.8.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1) · [beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) · [beta.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6) · [beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5) · [beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) · [all releases](https://github.com/ByBogdy/victory-bogdy/releases) |
 
 **Download only from this repository's releases page.** There is no official installer that includes the game and no official third-party launcher. Look-alike GitHub organizations, videos and sites offering "complete" packages have circulated; treat them as unsafe.
 
 ## Launcher (recommended)
 
-The **[VIctory Bogdy Launcher 0.1.3](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.3)** (release tag `launcher-v…`; older launchers offer the update when opened) installs any release or beta from this page, checks each download's SHA-256 against GitHub's digest and the executable against its build manifest, keeps the F1 menu's settings, asks for your game folder and tables once and starts the game with one button. Its settings include the **1440p (1080p scene) + AMD FSR (+FG)** picture and an optional **Ray tracing (experimental)** switch. It ships no game files. [Guide](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md).
+The **[VIctory Bogdy Launcher 0.1.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.4)** (release tag `launcher-v…`; older launchers offer the update when opened) installs any release or beta from this page, checks each download's SHA-256 against GitHub's digest and the executable against its build manifest, keeps the F1 menu's settings, asks for your game folder and tables once and starts the game with one button. Its settings include the **1440p (1080p scene) + AMD FSR (+FG)** picture and an optional **Ray tracing (experimental)** switch. It ships no game files. [Guide](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md).
 
 ## Test PC
 
 Every measurement on this page comes from the maintainer's PC: **AMD Ryzen 5 3600X** (6 cores / 12 threads, Zen 2), **64 GB DDR4** (4×16 GB at 2666 MHz), **AMD Radeon RX 9060 XT 16 GB** (Adrenalin 26.11.2), SATA SSD, **2560×1440 240 Hz** OLED monitor, Windows 11, PowerShell 7. Other hardware is untested; faster CPUs (especially X3D parts) are reported to run this kind of runtime much faster.
 
-## What's new in beta.14
+## What's new in beta.15
+
+- **Smoother cutscenes:** the FSR swap chain now comes from the newest FidelityFX provider available; late presents fell from about a quarter to under a tenth in our cutscene test.
+- **Shorter waits for new pipelines:** a draw stops waiting once the driver starts compiling its pipeline (VIctory-NVIDIA #2580, #2414); compute dispatches still wait in full, so shadows are not black on an empty shader cache. Pipelines refused for want of memory are asked for again (#2616).
+- **Shader fixes from VIctory-NVIDIA** (loops, alignment, comparisons, wave order, mesh groups, carries) and lighter texture read-backs (foxhound #116, VIctory-NVIDIA #4027).
+- **Ray tracing (optional):** same launcher switch; extra opt-in sets `rt-lite-b15` and `rt-lite-b14rt` for comparison.
+- If it runs worse on your PC, `-Experiment fsr-3` (beta.14 presentation) or `-Experiment pipe-wait` (beta.14 waits) returns to beta.14's behaviour (please report it).
+
+**Observed (test PC, Series S + AMD FSR quality + frame generation x2, real FPS, release EXE):** cutscenes about 26 (25.2–27; beta.14: 24–26), 19–23 in the world, at most 1–2 frames over 100 ms per 5 s, 0 errors; with `rt-lite` cutscenes about 20–21, 15–17 in the world, no black first start (`rt-lite-b14rt` the same, about 20.2). Details: [release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.15) · [audit 019](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_019_BETA15_SOURCE.md).
+
+## Beta.14 (previous)
 
 - **More real FPS:** the thread that limits FPS on a 6-core CPU now hands each prepared submission to a thread of its own and starts the next one meanwhile (foxhound / VIctory-NVIDIA), with state preludes recorded on another thread, lighter memory guarding and posted texture-queue notes.
 - **Textures:** BCPack decoding up to about twice as fast with the same result, safe on Zen 2 (elaboratecl); texture flips pinned to what was uploaded; the terrain's page table made in time.
@@ -32,7 +42,7 @@ Every measurement on this page comes from the maintainer's PC: **AMD Ryzen 5 360
 
 **Observed (test PC, Series S + AMD FSR quality + frame generation x2, real FPS, release EXE):** 19.2 at 2,000–3,000 draws and 19.6 at 3,000–4,000 (beta.13: 17.3 / 17.4), median 18.8 (16.5), submitting thread 34.5 ms (36.9), cutscenes about 25–26, 0 errors; with `rt-lite` 19.0 / 15.9, cutscenes about 22. Details: [release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.14) · [audit 018](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_018_BETA14_SOURCE.md).
 
-## Beta.13 (previous)
+## Beta.13 (earlier)
 
 - **FPS line with frame generation:** shows the shown and the real FPS, e.g. `FPS 35.6 (REAL 17.8 - GENERACION X2)`. More than x2 is not possible with AMD's current SDK; nothing is faked.
 - **Fixes and stability:** the bugs of a review of beta.12 (barriers, ray tracing sizes, frame pacing after a failed Present, a handle leak, overflow checks), and live pipeline compiles survive AMD driver compiler crashes instead of closing the game.
@@ -40,15 +50,6 @@ Every measurement on this page comes from the maintainer's PC: **AMD Ryzen 5 360
 - Exact CPU cuts, many opt-in comparison sets, and launcher 0.1.3. Tip: use AMD FSR **quality**; balanced or performance can make vegetation and fine detail flicker.
 
 **Observed (test PC, Series S + AMD FSR quality + frame generation x2, real FPS, release EXE):** 17.4 at 3,000–4,000 draws (beta.12: 17.9), 16.6 at 4,000–5,000 (15.4), submitting thread 36.9 ms (36.4), 0 errors: about the same as beta.12 without ray tracing, better under heavy load and with ray tracing. Details: [release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.13) · [audit 017](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_017_BETA13_SOURCE.md).
-
-## Beta.12 (earlier)
-
-- **Sky and cutscenes:** pipelines of earlier runs are made when first used (the banded/blocky sky), RDNA 4 cards skip two meshlet culls that lost the device in the opening cutscene, lock-free plane reads in cutscenes, and heads' blend-shape map made in time (faces).
-- **CPU and frame generation:** exact cuts on the thread that limits FPS, and AMD FSR frame generation's presenter sleeps instead of spinning; no more cracks behind blurred menus with generation on.
-- **New picture:** 1440p (1080p scene) + AMD FSR, frame generation optional. **Ray tracing (experimental, off by default):** `-Experiment rt-lite` or the launcher's switch; it costs about 5 FPS and its first start prepares its shaders.
-- Shader and texture fixes (VIctory-NVIDIA, fixafail) and 26 new comparison sets.
-
-**Observed (test PC, Series S + AMD FSR + frame generation x2, real FPS):** cutscenes 24–26 (beta.11: 22–25), 17.9 at 3,000–4,000 draws (17.2), submitting thread 36.4 ms (40.2), 0 errors. Details: [release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.12) · [audit 016](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_016_BETA12_SOURCE.md).
 
 ## Beta.9 (previous)
 
@@ -106,11 +107,12 @@ Results from the maintainer's sessions on one PC. Scenes differ between versions
 | beta.11 | Texture correctness: no black close-ups, BC7/BCPack and sampling fixes | 18.5 at 3,000–4,000 draws, 16.6 at 4,000–5,000 (1080p→1440p) |
 | beta.12 | Sky, cutscenes, CPU, FSR frame generation; opt-in ray tracing | cutscenes 24–26; 17.9 at 3,000–4,000 draws (Series S + FSR + FG) |
 | beta.13 | Real + generated FPS, audit fixes, compiler guard; lighter ray tracing memory | 17.4 at 3,000–4,000, 16.6 at 4,000–5,000; rt-lite 15.8 (Series S + FSR + FG) |
-| **beta.14** | **Submissions sent by their own thread, faster BCPack decoding, texture fixes** | 19.2 / 19.6 at 2,000–4,000 draws, submitting 34.5 ms; rt-lite 19.0 / 15.9 (Series S + FSR + FG) |
+| beta.14 | Submissions sent by their own thread, faster BCPack decoding, texture fixes | 19.2 / 19.6 at 2,000–4,000 draws, submitting 34.5 ms; rt-lite 19.0 / 15.9 (Series S + FSR + FG) |
+| **beta.15** | **Steadier FSR presentation, shorter pipeline waits, shader fixes, lighter read-backs** | cutscenes about 26 (25.2–27), 19–23 in the world; rt-lite cutscenes 20–21, world 15–17 (Series S + FSR + FG) |
 
 ## Known limitations
 
-Not yet achieved: 30 real FPS, complete HD textures, flicker-free image in every scene, long sessions, verified save/reload. The limit on a 6-core CPU is one submitting thread (about 33–55 ms per frame preparing) while the GPU waits; beta.15 targets fluid cutscenes, shader and pipeline work, better textures and more real FPS. Public reports put other 6-core non-X3D CPUs in the same 8–20 FPS range. Ray tracing is experimental and off by default; it costs about 5 FPS, and its full set uses more card memory (textures can load late). Nothing here lowers quality to gain FPS: presets that cut LOD, shadows or resolution are rejected.
+Not yet achieved: 30 real FPS, complete HD textures, flicker-free image in every scene, long sessions, verified save/reload. The limit on a 6-core CPU is one submitting thread (about 30–55 ms per frame preparing) while the GPU waits. In the recommended mode the game renders at 1280×720 before FSR, so textures look soft, and some cutscene draws are still skipped while their pipelines are missing; beta.16 targets sharper textures (render 1280×720 → 1080p), ray tracing speed back, the dropped cutscene draws and more real FPS. Public reports put other 6-core non-X3D CPUs in the same 8–20 FPS range. Ray tracing is experimental and off by default; it costs about 5–6 FPS and is slower than in beta.14, and its full set uses more card memory (textures can load late). Nothing here lowers quality to gain FPS: presets that cut LOD, shadows or resolution are rejected.
 
 ## Discord Rich Presence
 
