@@ -147,3 +147,39 @@ fn scalar_pieces_across_a_page_lower_with_each_dword_from_its_own() {
         before.len()
     );
 }
+
+/// The DXIL of `accesses` with `VICTORY_MEMORY_PEEL` and
+/// `VICTORY_MEMORY_UINT4` as `peel` (`None`: unset) and the seam switch as
+/// `seams`. From eikkapine/victory-amd PR #39.
+fn peeled(accesses: &[u32], peel: Option<(u8, bool)>, seams: Option<Seams>) -> Vec<u8> {
+    super::MEMORY_PEEL_FOR_TESTS.with(|c| c.set(peel));
+    let out = dxil(accesses, seams);
+    super::MEMORY_PEEL_FOR_TESTS.with(|c| c.set(None));
+    out
+}
+
+#[test]
+fn memory_peel_switch_reads_one_or_two() {
+    assert_eq!(super::parse_memory_peel(None), 0);
+    assert_eq!(super::parse_memory_peel(Some("0")), 0);
+    assert_eq!(super::parse_memory_peel(Some(" 1 ")), 1);
+    assert_eq!(super::parse_memory_peel(Some("2")), 2);
+    assert_eq!(super::parse_memory_peel(Some("3")), 0);
+}
+
+#[test]
+fn memory_peel_loads_lower_and_validate_and_off_is_as_before() {
+    let before = dxil(VECTOR, None);
+    assert_eq!(peeled(VECTOR, Some((0, false)), None), before);
+    let one = peeled(VECTOR, Some((1, false)), None);
+    assert_ne!(one, before);
+    let two = peeled(VECTOR, Some((2, false)), None);
+    assert_ne!(two, before);
+    let uint4 = peeled(VECTOR, Some((2, true)), None);
+    assert_ne!(uint4, two);
+    // With the seam loads too.
+    let both = peeled(VECTOR, Some((2, true)), Some(Seams::On));
+    assert_ne!(both, uint4);
+    // A program with no vector load by address is untouched.
+    assert_eq!(peeled(SCALAR, Some((1, true)), None), dxil(SCALAR, None));
+}

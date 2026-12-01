@@ -34,6 +34,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod drops;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
@@ -74,6 +76,8 @@ mod port;
 mod primitive;
 pub mod query;
 pub mod queue;
+#[cfg(windows)]
+mod refresh_policy;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]
@@ -86,7 +90,6 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
-#[cfg(windows)]
 mod shadow;
 pub mod signature;
 #[cfg(windows)]
@@ -146,6 +149,14 @@ pub use memory::{
     build_input, inputs_on, size_answered, sizes_cpu, structure_copied, structure_copied_answered,
     structure_extent, structure_extent_from, structure_rehydrated, top_level_instances,
 };
+/// Whether the ray-tracing structure builder's programs may run at all
+/// (`VICTORY_BVH_BUILDER=1` or `VICTORY_RT_NATIVE=1`): without it every
+/// dispatch the builder records is dropped (`victory_hle`'s `bvh_builder`,
+/// `VICTORY_BVH_SKIP`).
+#[cfg(windows)]
+pub fn structure_builder_asked() -> bool {
+    memory::builder_asked()
+}
 #[cfg(windows)]
 pub use shadow::{
     title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined,

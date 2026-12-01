@@ -194,12 +194,28 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         .filter_map(|l| l.split(' ').next())
         .filter(|k| !k.is_empty())
         .collect();
+    // Beta16 team C: preparing a ray-tracing set (the structure builder asked
+    // for) also puts the pipelines only that set runs in the library: no plain
+    // run notes them as early, and the first ray-tracing start made ~1,200 of
+    // them during play (black for about a minute). `VICTORY_PREPARE_RT=0`: not.
+    let rays: HashSet<usize> =
+        if known::rays_asked() && std::env::var_os("VICTORY_PREPARE_RT").is_none_or(|v| v != "0") {
+            known::rays_only_pipelines(&dir).into_iter().collect()
+        } else {
+            HashSet::new()
+        };
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (early.contains(key) || slow.contains(key))
+            !bad.contains(key) && (early.contains(key) || slow.contains(key) || rays.contains(&n))
         })
         .collect();
+    if !rays.is_empty() {
+        println!(
+            "ray tracing: {} pipelines only a ray-tracing set runs go in the library too",
+            rays.len()
+        );
+    }
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     let threads = jobs
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3)
@@ -237,6 +253,32 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         began.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+/// `victory preload` ended well: noted for this build, driver and set
+/// (`known::mark_prepared`; beta16 team C, after trustno1-coder/VIctory-NVIDIA
+/// e1251c31, #4176).
+pub fn mark_prepared() -> Result<()> {
+    let dir = folder()?;
+    known::mark_prepared(&dir)
+        .with_context(|| format!("noting the preparation in {}", dir.display()))?;
+    println!("prepared for {}", known::prepared_name());
+    Ok(())
+}
+
+/// `victory prepared`: whether this build, driver and set were prepared
+/// (exit code 0), or a preparation is needed (3). For the launch scripts:
+/// prepare when it is needed, not by counting starts of a version.
+pub fn prepared() -> Result<()> {
+    let dir = folder()?;
+    let name = known::prepared_name();
+    if known::is_prepared(&dir) {
+        println!("prepared {name}");
+        Ok(())
+    } else {
+        println!("not prepared {name}");
+        std::process::exit(3)
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

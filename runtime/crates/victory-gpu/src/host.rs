@@ -822,28 +822,32 @@ fn submitting(phase: u64, lists: usize) {
     SUBMITTING[0].store(phase, Ordering::Relaxed);
 }
 
-/// What was going on when the host device went: whether a submission was
-/// on the card, the pipeline library's state and the calls running in it,
-/// and the trail.
+/// What was going on when the host device went: the submitting thread's
+/// phase, how many started submissions were not marked finished, the
+/// pipeline library's state and the calls running in it, and the trail.
 pub(crate) fn removal_context() -> String {
     use std::fmt::Write;
     let now = now_us();
     let ms = |at: u64| now.saturating_sub(at) as f64 / 1000.0;
+    // From trustno1-coder/VIctory-NVIDIA #4594 (36193175): the relay can have
+    // handed work to the card while the submitting thread is idle or
+    // preparing its next one, so its phase no longer claims the card was
+    // idle; the started submissions not marked finished say what was there.
     let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
-        0 => "between submissions (nothing of ours was running on the card)",
-        1 => "preparing a submission (nothing of ours was running on the card)",
-        2 => "waiting for the card to run a submission",
-        _ => "copying back what a submission wrote (nothing of ours was running on the card)",
+        0 => "between submissions",
+        1 => "preparing a submission",
+        2 => "waiting for a submission to finish",
+        _ => "copying back what a submission wrote",
     };
+    let (started, finished) = submissions();
+    let unfinished = started.saturating_sub(finished);
     let mut text = format!(
-        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {started} finished {finished} ({unfinished} not marked finished)",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::library_removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
-        STARTED.load(Ordering::Relaxed),
-        FINISHED.load(Ordering::Relaxed),
     );
     let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
@@ -1134,6 +1138,82 @@ fn vram_budget_cap() -> Option<u64> {
 /// The host if it has been made (never makes it).
 pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
+}
+
+/// The composer for two planes in `format`, made on a thread of ours so that
+/// the present thread never waits in the driver for it ([`composer_aside_on`]):
+/// `None` while it is being made (the base plane is shown alone meanwhile),
+/// then what was made, once. From readmet3xt-lab/foxhound c040952 (port of
+/// VIctory-NVIDIA 5dde8828, author 101Leafy, GPL-3.0-or-later).
+fn composer_aside(format: DXGI_FORMAT) -> Option<Result<crate::compose::Composer, String>> {
+    type Slot = Option<(i32, Option<Result<crate::compose::Composer, String>>)>;
+    static SLOT: Mutex<Slot> = Mutex::new(None);
+    let make = move || {
+        let made = host()
+            .ok_or_else(|| "no host".to_string())
+            .and_then(|host| {
+                crate::compose::Composer::new(host, format).map_err(|e| e.to_string())
+            });
+        let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((f, kept)) = slot.as_mut()
+            && *f == format.0
+            && kept.is_none()
+        {
+            *kept = Some(made);
+        }
+    };
+    let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.as_mut() {
+        Some((f, kept)) if *f == format.0 => {
+            let made = kept.take();
+            if made.is_some() {
+                *slot = None;
+            }
+            made
+        }
+        _ => {
+            *slot = Some((format.0, None));
+            drop(slot);
+            if std::thread::Builder::new()
+                .name("victory-composer".into())
+                .spawn(make)
+                .is_err()
+            {
+                // No thread: made here, as without the switch.
+                *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Some(
+                    host()
+                        .ok_or_else(|| "no host".to_string())
+                        .and_then(|host| {
+                            crate::compose::Composer::new(host, format).map_err(|e| e.to_string())
+                        }),
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Whether the two-plane composer (Series S planes) is made aside
+/// ([`composer_aside`]): opt-in, `VICTORY_COMPOSER_ASIDE=1`. Upstream
+/// (foxhound with frame generation, NVIDIA) the present call blocked ~67 ms a
+/// frame and the title stayed at 14 fps while pipelines were made on the
+/// present thread. Not measured on RDNA.
+fn composer_aside_on() -> bool {
+    crate::asked_for!("VICTORY_COMPOSER_ASIDE")
+}
+
+/// The two-plane composer for `format`: made aside ([`composer_aside_on`],
+/// `None` while it is being made) or here.
+fn composer_for(
+    host: &Host,
+    format: DXGI_FORMAT,
+) -> Option<Result<crate::compose::Composer, String>> {
+    if composer_aside_on() {
+        composer_aside(format)
+    } else {
+        Some(crate::compose::Composer::new(host, format).map_err(|e| e.to_string()))
+    }
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
@@ -1677,6 +1757,11 @@ pub(crate) struct HostList {
     >,
     /// Whether an execution is held back.
     holding: std::sync::atomic::AtomicBool,
+    /// `VICTORY_BVH_BARRIER=batch`: a dispatch of the structure builder was
+    /// recorded and the UAV barrier behind it is still owed
+    /// (`crate::memory::bvh_owe`): recorded before anything else the list
+    /// records, or merged into the title's own barrier if that comes first.
+    bvh_owed: std::sync::atomic::AtomicBool,
     /// The upscaling (`crate::streamline`) recorded in the list, noted for
     /// the present after its submission; 0 for none.
     upscale: std::sync::atomic::AtomicU64,
@@ -4069,6 +4154,22 @@ struct Sent {
 /// A published submission is sent or the host fails: the sender alone takes
 /// from [`SENDS`] and does every one; a failed send or signal, a lost card or
 /// a panic on it is [`fail`], as on the one thread before.
+/// Whether the descriptor slots a published submission's steps on the card
+/// fill ([`card_steps::Slots`]) are written by [`sender`] after the
+/// submission's heaps' records, not by the line's thread (opt-in with
+/// `VICTORY_OFF_LINE=1`, and only with [`split_send`]).
+///
+/// From readmet3xt-lab/foxhound 1af17ab (port of Biskwit/VIctory-reloaded
+/// 821867c via VIctory-NVIDIA 680586d2, GPL-3.0-or-later; only the slots
+/// half). There the line's thread spent 1.9 ms a frame on these slots while
+/// the sender idled; frames about 1.7 ms shorter (i9-12900K + RTX 4090). The
+/// title writes such a slot again only after the submission ran (its fence);
+/// a slot two submissions fill is written in their order (both by the
+/// sender, or the later one by the line's thread after [`wait_sent`]).
+pub(crate) fn off_line() -> bool {
+    crate::asked_for!("VICTORY_OFF_LINE") && split_send()
+}
+
 fn split_send() -> bool {
     // The copy queue is asked for last: only a run with the switch on makes
     // it here, before the first submission is published, and the answer
@@ -4087,8 +4188,58 @@ fn split_asked() -> bool {
     // On by default since beta14 play tests on a Ryzen 5 3600X + RX 9060 XT (with the rest of
     // split-all: submitting thread 36.9 -> 31.9 ms, 17.4 -> 19.5 real FPS at 3,000-4,000 draws, 0 errors);
     // VICTORY_SUBMIT_SPLIT=0: sent where prepared, as before.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_SPLIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SUBMIT_SPLIT").is_none_or(|v| v != "0")
+            && split_cores_enough(
+                &std::env::var("VICTORY_SPLIT_MIN_CORES").unwrap_or_default(),
+                crate::cores::physical_cores,
+            )
+    })
 }
+
+/// `VICTORY_SPLIT_MIN_CORES=<n>` (unset: no gate, as before): the split only
+/// on a processor with at least `n` physical cores. trustno1-coder/VIctory-
+/// NVIDIA issue #4591 (Ryzen 5 5600, 6 cores, CPU at 100 %): 11.4 % of frame
+/// lines under 6 fps with the split, 0 % without; the reporter's suggested
+/// fix is this gate (from 8 physical cores). On our Ryzen 5 3600X (6 cores)
+/// the split measured faster (beta14: submitting thread 36.9 -> 31.9 ms),
+/// so it stays ungated by default; `=8` turns it off here, for an A/B where
+/// slow frames show (`VICTORY_SLOW_FRAMES` lines).
+fn split_cores_enough(set: &str, cores: impl FnOnce() -> usize) -> bool {
+    let Some(least) = set.trim().parse::<usize>().ok().filter(|&n| n > 0) else {
+        return true;
+    };
+    let have = cores();
+    let enough = have == 0 || have >= least;
+    if !enough {
+        tracing::info!(
+            have,
+            least,
+            "submissions are sent where prepared: fewer physical cores than VICTORY_SPLIT_MIN_CORES"
+        );
+    }
+    enough
+}
+
+/// For the slow-frame line (`crate::queue`, `VICTORY_SLOW_FRAMES`): with
+/// [`split_send`], submissions published and not sent yet, and the
+/// microseconds the sender worked and other submissions waited for it since
+/// the last such line (`None`: nothing was ever published).
+pub(crate) fn split_backlog() -> Option<(u64, u64, u64)> {
+    if !EVER_PUBLISHED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    Some((
+        sends.1 - sends.2,
+        SLOW_SEND[0].swap(0, Ordering::Relaxed),
+        SLOW_SEND[1].swap(0, Ordering::Relaxed),
+    ))
+}
+
+/// [`SEND_STATS`] 1 and 3 again, taken by [`split_backlog`] alone.
+static SLOW_SEND: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// What [`Host::submit`] took for copies in the card's memory, for
 /// [`Host::card_record`].
@@ -4134,6 +4285,8 @@ struct Handoff {
     /// With `VICTORY_PRELUDE_AWAY`: the preludes being recorded on their
     /// thread and their places in `lists` (`None` there until placed).
     preludes: Vec<(usize, Recording)>,
+    /// The slots its steps on the card fill ([`off_line`]).
+    slots: Option<card_steps::Slots>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -4198,6 +4351,7 @@ fn wait_sent() {
         sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
     }
     SEND_STATS[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    SLOW_SEND[1].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// The thread that sends published submissions ([`split_send`]), in order.
@@ -4241,8 +4395,21 @@ fn sender() {
 mod split_send_tests {
     use super::*;
 
-    /// Unset (the default), nothing is published and a submission that is
-    /// sent where it is prepared does not wait or take [`SENDS`].
+    /// #4591's gate: unset or not a number, no gate; else the count of
+    /// physical cores decides (0, unknown, lets the split be).
+    #[test]
+    fn should_gate_the_split_on_physical_cores_only_when_asked() {
+        assert!(split_cores_enough("", || unreachable!()));
+        assert!(split_cores_enough("x", || unreachable!()));
+        assert!(split_cores_enough("0", || unreachable!()));
+        assert!(!split_cores_enough("8", || 6));
+        assert!(split_cores_enough(" 8 ", || 8));
+        assert!(split_cores_enough("8", || 0));
+    }
+
+    /// Unset (the split is on by default, but without a host, as in tests,
+    /// it stays off): nothing is published and a submission that is sent
+    /// where it is prepared does not wait or take [`SENDS`].
     #[test]
     fn should_send_where_prepared_when_the_split_is_not_asked_for() {
         if std::env::var_os("VICTORY_SUBMIT_SPLIT").is_some() {
@@ -5572,6 +5739,7 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 mod font;
+mod gpu_times;
 pub(crate) mod indirects;
 mod menu;
 mod pace;
@@ -6062,6 +6230,7 @@ impl Host {
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
+                bvh_owed: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -7711,6 +7880,12 @@ impl Host {
         // (`VICTORY_PRELUDE_AWAY`: the preludes recorded meanwhile, in their
         // places, as a submission sent where it is prepared does.)
         place_preludes(&mut h.lists, std::mem::take(&mut h.preludes));
+        // The slots its steps on the card fill, after the records
+        // (`VICTORY_OFF_LINE`, foxhound 1af17ab).
+        if let Some(slots) = h.slots.take() {
+            stage.next("sending: the slots steps on the card fill");
+            slots.write();
+        }
         split.part(15);
         stage.next("sending: the lists");
         // When it runs on the card, for the timeline.
@@ -7722,6 +7897,8 @@ impl Host {
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
+        // (`VICTORY_GPU_TIMES=1`: the card's time on it, for the frame line.)
+        gpu_times::wrap(self, &mut h.lists, &mut h.firsts);
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         #[cfg(feature = "diagnostics")]
@@ -7762,6 +7939,7 @@ impl Host {
         split.part(5);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
         SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        SLOW_SEND[0].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -8026,12 +8204,36 @@ impl Host {
             .then(crate::descriptor::begin_sync_heaps);
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let mut batch = Batch::reused();
+        // From readmet3xt-lab/foxhound 1af17ab (`VICTORY_ASK_FIRST`, port of
+        // VIctory-NVIDIA edbf86e8): the submission's one asking begun now, on
+        // a thread of its own, beside the planning and the look at flights
+        // below; it is waited for where it was made before.
+        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
+            batch.copy_spans(runs);
+            let ranges: Vec<(usize, usize)> = batch
+                .spans
+                .iter()
+                .filter(|s| s.0.asked_ahead())
+                .map(|s| (s.1, s.2))
+                .collect();
+            SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
+            let first = crate::watch::ask_first(ranges);
+            ahead.part(0);
+            first
+        });
+        // Whether flights were settled for the sweep meanwhile.
+        let mut settled_for_sweep = false;
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let mut own = if late {
+            self.card_steps(runs, publish && off_line())
+        } else {
+            None
+        };
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
@@ -8112,6 +8314,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
+            settled_for_sweep = true;
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -8136,7 +8339,6 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        let mut batch = Batch::reused();
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
@@ -8156,7 +8358,23 @@ impl Host {
             );
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&batch.ranges);
+            match asked_first {
+                // Begun beside the first steps (foxhound 1af17ab): waited for
+                // here. Made again, whole, if flights were waited for or
+                // settled since (what they landed is title memory written);
+                // else only what it does not hold is asked.
+                Some(first) => {
+                    first.wait();
+                    ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
+                    if waited_for_flights || settled_for_sweep {
+                        ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
+                        crate::watch::ask_once(&batch.ranges);
+                    } else if crate::watch::ask_more(&batch.ranges) {
+                        ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                None => crate::watch::ask_once(&batch.ranges),
+            }
             // From readmet3xt-lab/foxhound dd8c48ab (VICTORY_GUARD_BATCH):
             // the view memory its lists refresh, guarded in one go; the
             // refreshes then find it published.
@@ -8354,6 +8572,7 @@ impl Host {
                 heaps: heaps_synced,
                 // (Placed by the sender, after the heaps' records, as below.)
                 preludes,
+                slots: own.as_mut().and_then(card_steps::Taken::slots),
             };
             let sent = Sent {
                 number: this_submission,
@@ -8391,6 +8610,8 @@ impl Host {
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
+        // (`VICTORY_GPU_TIMES=1`: the card's time on it, for the frame line.)
+        gpu_times::wrap(self, &mut lists, &mut firsts);
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
@@ -9045,6 +9266,9 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
+        // (`VICTORY_BVH_BARRIER=batch`: a barrier still owed goes in before
+        // the list ends; the next list may read what the builder wrote.)
+        self.flush_bvh();
         self.twins_to_depth();
         self.textures_back();
         let scratch = self
@@ -9187,6 +9411,7 @@ impl HostList {
         let left_open = self.still_left_open();
         self.changed_something();
         self.holding.store(false, Ordering::Relaxed);
+        self.bvh_owed.store(false, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -9270,6 +9495,36 @@ impl HostList {
     pub(crate) fn title_call(&self) {
         self.title_calls.fetch_add(1, Ordering::Relaxed);
         self.flush_indirect();
+        self.flush_bvh();
+    }
+
+    /// As [`HostList::title_call`], for the title's barriers: a UAV barrier
+    /// owed behind the structure builder is not recorded first but left to
+    /// the caller ([`HostList::take_bvh_owed`]), which merges it into the
+    /// title's own barrier (`VICTORY_BVH_BARRIER=batch`).
+    pub(crate) fn title_barrier_call(&self) {
+        self.title_calls.fetch_add(1, Ordering::Relaxed);
+        self.flush_indirect();
+    }
+
+    /// `VICTORY_BVH_BARRIER=batch`: the UAV barrier behind the builder's
+    /// last dispatch is owed (`crate::memory::order_after`).
+    pub(crate) fn owe_bvh(&self) {
+        self.bvh_owed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a UAV barrier was owed behind the builder; it is no longer
+    /// (the caller records one, or the title's covers it).
+    pub(crate) fn take_bvh_owed(&self) -> bool {
+        self.bvh_owed.load(Ordering::Relaxed) && self.bvh_owed.swap(false, Ordering::Relaxed)
+    }
+
+    /// Records the UAV barrier owed behind the builder, if one is: before
+    /// anything else is recorded into the list.
+    pub(crate) fn flush_bvh(&self) {
+        if self.take_bvh_owed() {
+            crate::memory::bvh_owed_recorded(self);
+        }
     }
 
     /// The title calls recorded into the list so far.
@@ -10808,6 +11063,13 @@ fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
 static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
+/// Since the last frame line, with `VICTORY_ASK_FIRST` (`crate::watch::first`,
+/// foxhound 1af17ab): submissions whose asking was begun beside their first
+/// steps; those that made it again after flights were waited for or settled;
+/// and those that asked for more where it was made before.
+static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Counts into [`SPLIT`], or [`SEND_SPLIT`].
 struct Split(
     std::cell::Cell<std::time::Instant>,
@@ -10849,6 +11111,13 @@ fn submit_split_line(frames: f64) {
     let f: [f64; 4] =
         std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    let [begun, made_again, more] =
+        [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if begun > 0.0 {
+        tracing::info!(
+            "the submissions' asking begun beside their first steps, per frame (VICTORY_ASK_FIRST=1): {begun:.1},              {made_again:.1} made again after flights were waited for, {more:.1} asked for more where it was made before"
+        );
+    }
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15]
         .iter()
         .map(|&i| ms[i])
@@ -12722,8 +12991,11 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
+        // Why the draws of the frame line's "dropped" were (`VICTORY_DROP_REASONS`).
+        crate::drops::line(frames);
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
+        gpu_times::line(frames, ms);
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
@@ -12918,6 +13190,36 @@ impl Meter {
                             crate::resource::SMALL_COUNTS_WHOLE.load(Ordering::Relaxed)
                         );
                     }
+                }
+                // The levels the placed textures show against what their
+                // views ask (`VICTORY_MIP_LINE=0`: not said): for the
+                // "textures worse than the scene" reports, what is the
+                // title's own streaming and what is ours.
+                if crate::resource::level_census_on() {
+                    let started = std::time::Instant::now();
+                    let c = crate::resource::level_census();
+                    tracing::info!(
+                        "texture levels: {} placed textures, {} with a host copy; below the level their views ask (ours): {} \
+                         ({} made small for want of room, {} waiting for a copy of more levels); without a copy: {} waiting \
+                         for the card's memory, {} let go as idle; below their top level by the title's own views (its \
+                         streaming): {} ({:.2} levels each on average); {} busy at the look; since the start {} copies \
+                         replaced by one of more levels, {} copy sides moved to a held copy's own level, {} copies left \
+                         out for a level not held (VICTORY_HELD_COPY_LEVELS); looked in {:.2} ms",
+                        c.placed,
+                        c.copies,
+                        c.below_wanted(),
+                        c.small,
+                        c.growing,
+                        c.waiting_memory,
+                        c.let_go,
+                        c.title_below_top,
+                        c.title_levels_left as f64 / c.title_below_top.max(1) as f64,
+                        c.busy,
+                        crate::resource::HELD[2].load(Ordering::Relaxed),
+                        crate::list::HELD_MAPPED.load(Ordering::Relaxed),
+                        crate::list::HELD_LEFT_OUT.load(Ordering::Relaxed),
+                        started.elapsed().as_secs_f64() * 1e3,
+                    );
                 }
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| {
@@ -13308,7 +13610,13 @@ impl Host {
         let state_u32 = state;
         let p = presenter.as_mut()?;
         if planes.is_some() && p.composer.is_none() {
-            match crate::compose::Composer::new(self, format) {
+            let Some(made) = composer_for(self, format) else {
+                // Being made aside (`VICTORY_COMPOSER_ASIDE=1`): the base
+                // plane alone meanwhile.
+                drop(presenter);
+                return self.present_planes(texture, state_u32, None, frame);
+            };
+            match made {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
@@ -13349,7 +13657,13 @@ impl Host {
             }
         }
         if planes.is_some() && p.composer.is_none() {
-            match crate::compose::Composer::new(self, format) {
+            let Some(made) = composer_for(self, format) else {
+                // Being made aside (`VICTORY_COMPOSER_ASIDE=1`): the base
+                // plane alone meanwhile.
+                drop(presenter);
+                return self.present_planes(texture, state_u32, None, frame);
+            };
+            match made {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
@@ -13581,6 +13895,9 @@ impl Host {
             // A Present that failed queued no frame and gives no count back:
             // the next wait is skipped instead (`pace::owed_wait`).
             let mut latency_taken = false;
+            // (`VICTORY_GPU_TIMES=1`: the waits before the present and the
+            // present call itself, for the frame line.)
+            let waits_began = gpu_times::on().then(std::time::Instant::now);
             if let Some(object) = p.latency_object {
                 if pace::owed_wait(&mut p.latency_owed) {
                     let _waiting = crate::timeline::span("the swap chain's frame latency wait");
@@ -13590,6 +13907,9 @@ impl Host {
             if pace::cap_interval().is_some() {
                 let _waiting = crate::timeline::span("the frame cap");
                 pace::before_present();
+            }
+            if let Some(began) = waits_began {
+                gpu_times::present_waited(began.elapsed());
             }
             let mut showing = crate::timeline::span("the host's Present");
             // Frame generation: the frame's markers, constants and tags.
@@ -13602,6 +13922,7 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
+            let present_began = gpu_times::on().then(std::time::Instant::now);
             let shown = p.swap_chain.Present(
                 0,
                 if p.presents_tearing {
@@ -13620,6 +13941,9 @@ impl Host {
             } else if shown.is_err() && !p.present_refused {
                 p.present_refused = true;
                 tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+            }
+            if let Some(began) = present_began {
+                gpu_times::present_called(began.elapsed());
             }
             pace::present_done(&mut p.latency_owed, latency_taken, queued);
             crate::streamline::present_returned(called);
@@ -14567,6 +14891,8 @@ mod trail {
         }
         let text = super::removal_context();
         assert!(text.contains("the submitting thread was"));
+        assert!(text.contains("not marked finished"));
+        assert!(!text.contains("nothing of ours was running on the card"));
         assert!(text.contains("pipeline library: no call running"));
         assert!(text.contains(&format!("thing {} done", super::TRAIL_MOST + 4)));
         assert!(

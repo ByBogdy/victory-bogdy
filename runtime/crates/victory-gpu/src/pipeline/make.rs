@@ -477,6 +477,11 @@ impl Pending {
     }
 
     fn build(&self) -> Option<HostPipeline> {
+        if hang_skipped(&self.key) {
+            tracing::warn!(key = self.key, shaders = ?self.shaders, "a pipeline not made: its compile ran past the time-box before (compile-hang.txt, VICTORY_COMPILE_HANG_SKIP=1)");
+            return None;
+        }
+        let _timed = Timed::begin(self);
         let _building = Building::begin(self);
         OUT_OF_MEMORY.set(false);
         let began = Instant::now();
@@ -594,6 +599,153 @@ fn bad_keys_of(listed: &str) -> std::collections::HashSet<String> {
 
 fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
+}
+
+/// `VICTORY_COMPILE_TIMEBOX=<seconds>` (60 unless set; 0: off): a pipeline
+/// compile still running after that long is named in the log and in
+/// `compile-hang.txt` beside the pipeline library (its key, then its
+/// shaders). The compile itself cannot be stopped: the driver's compiler
+/// has no way to be interrupted, and the thread stays inside it. With
+/// `VICTORY_COMPILE_HANG_SKIP=1` (off) the pipelines listed there are not
+/// made in later runs (draws and dispatches with them are dropped, as with
+/// one that does not translate). A known one can also be left out at once
+/// with `VICTORY_LEAVE_OUT=<shader hash>`.
+///
+/// From eikkapine/victory-amd issue #49 (RX 9070 XT, RDNA 4): compute
+/// `f16876929fa64f9f` kept the AMD compiler busy for 138 s to 17 min, the
+/// same shader in three builds, and the device was then removed
+/// (0x887A0006); `VICTORY_COMPILER_GUARD` only catches crashes, not hangs.
+fn timebox() -> Option<Duration> {
+    static BOX: OnceLock<Option<Duration>> = OnceLock::new();
+    *BOX.get_or_init(|| timebox_of(std::env::var("VICTORY_COMPILE_TIMEBOX").ok().as_deref()))
+}
+
+fn timebox_of(value: Option<&str>) -> Option<Duration> {
+    match value.map(str::trim) {
+        None | Some("") => Some(Duration::from_secs(60)),
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|&s| s > 0)
+            .map(Duration::from_secs),
+    }
+}
+
+/// Compiles under way for [`timebox`]: an id, when it began, the pipeline's
+/// key and shaders, and whether it has been named already.
+static TIMED: Mutex<Vec<(u64, Instant, String, String, bool)>> = Mutex::new(Vec::new());
+
+/// A compile noted in [`TIMED`] while it lasts.
+struct Timed(u64);
+
+impl Timed {
+    fn begin(p: &Pending) -> Timed {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let Some(limit) = timebox() else {
+            return Timed(0);
+        };
+        static WATCH: std::sync::Once = std::sync::Once::new();
+        WATCH.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("victory-compile-timebox".into())
+                .spawn(move || watch_timebox(limit));
+        });
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        TIMED.lock().unwrap_or_else(|e| e.into_inner()).push((
+            id,
+            Instant::now(),
+            p.key.clone(),
+            format!("{:?}", p.shaders),
+            false,
+        ));
+        Timed(id)
+    }
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        if self.0 == 0 {
+            return;
+        }
+        let mut timed = TIMED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = timed.iter().position(|t| t.0 == self.0) {
+            let (_, began, key, _, named) = timed.swap_remove(i);
+            if named {
+                tracing::warn!(
+                    key,
+                    seconds = began.elapsed().as_secs(),
+                    "a pipeline compile that ran past the time-box ended"
+                );
+            }
+        }
+    }
+}
+
+/// Every few seconds: names the compiles running past `limit`.
+fn watch_timebox(limit: Duration) {
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let over: Vec<(String, String, u64)> = {
+            let mut timed = TIMED.lock().unwrap_or_else(|e| e.into_inner());
+            timed
+                .iter_mut()
+                .filter(|t| !t.4 && t.1.elapsed() >= limit)
+                .map(|t| {
+                    t.4 = true;
+                    (t.2.clone(), t.3.clone(), t.1.elapsed().as_secs())
+                })
+                .collect()
+        };
+        for (key, shaders, seconds) in over {
+            tracing::error!(
+                key,
+                shaders,
+                seconds,
+                "a pipeline compile runs past the time-box (VICTORY_COMPILE_TIMEBOX): the driver's compiler may hang on it; noted in compile-hang.txt (VICTORY_COMPILE_HANG_SKIP=1 leaves it out in later runs)"
+            );
+            let known = hang_keys(|keys| !keys.insert(key.clone()));
+            if !known && let Some(dir) = super::library::folder() {
+                use std::io::Write;
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("compile-hang.txt"));
+                if let Ok(mut f) = file {
+                    let _ = writeln!(f, "{key} compiled for over {seconds} s: {shaders}");
+                }
+            }
+        }
+    }
+}
+
+/// The keys in `compile-hang.txt` (as `warm-bad.txt`: a key a line, then
+/// anything; `#` begins a comment), and those named in this run.
+static HANG_KEYS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn hang_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+    let mut keys = HANG_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = keys.get_or_insert_with(|| {
+        let listed = super::library::folder()
+            .and_then(|d| std::fs::read_to_string(d.join("compile-hang.txt")).ok())
+            .unwrap_or_default();
+        bad_keys_of(&listed)
+    });
+    f(keys)
+}
+
+/// Whether `key` is not made for having run past the time-box in an earlier
+/// run (`VICTORY_COMPILE_HANG_SKIP=1`; keys named in this run are left to
+/// their compile, which is already under way).
+fn hang_skipped(key: &str) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static LISTED: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_COMPILE_HANG_SKIP").is_some_and(|v| v == "1"))
+    {
+        return false;
+    }
+    LISTED
+        .get_or_init(|| hang_keys(|keys| keys.clone()))
+        .contains(key)
 }
 
 /// Whether the driver's compiler crashing on a live compile is caught
@@ -858,6 +1010,47 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
             })
         }
     }
+}
+
+/// Why `p` has no host pipeline, in every build and without waiting or
+/// queueing anything (`crate::drops`); `None` if it has one.
+pub(crate) fn why_missing(p: &Pending) -> Option<crate::drops::Why> {
+    use crate::drops::Why;
+    if p.left_out.is_some() {
+        return Some(Why::LeftOut);
+    }
+    match p.made.get() {
+        Some(Some(_)) => None,
+        None if p.retry_waits() || p.oom_tries.load(Ordering::Relaxed) > 0 => {
+            Some(Why::OutOfMemory)
+        }
+        None if p.at_compiler.load(Ordering::SeqCst) => Some(Why::Compiling),
+        None => Some(Why::Queued),
+        Some(None) => Some(
+            if p.shaders
+                .iter()
+                .any(|s| matches!(s.translated.get(), Some(None)))
+            {
+                Why::Untranslated
+            } else {
+                Why::Refused
+            },
+        ),
+    }
+}
+
+/// The stages and hashes of the shaders `p` is made of, and of those that
+/// do not translate (`!` after the hash), for [`crate::drops`].
+pub(crate) fn shader_names(p: &Pending) -> String {
+    let names: Vec<String> = p
+        .shaders
+        .iter()
+        .map(|s| {
+            let failed = matches!(s.translated.get(), Some(None));
+            format!("{} {}{}", s.stage, s.hash, if failed { "!" } else { "" })
+        })
+        .collect();
+    names.join(" + ")
 }
 
 /// The hashes of the shaders `p` is made of.
@@ -1751,6 +1944,16 @@ mod tests {
         assert!(!rdna4_cull_skip(None, None));
         assert!(rdna4_cull_skip(Some("1"), rx7800xt));
         assert!(rdna4_cull_skip(Some("1"), None));
+    }
+
+    /// `VICTORY_COMPILE_TIMEBOX`: 60 s unless set, 0 or nonsense is off.
+    #[test]
+    fn the_compile_timebox_is_a_minute_unless_set() {
+        assert_eq!(timebox_of(None), Some(Duration::from_secs(60)));
+        assert_eq!(timebox_of(Some(" ")), Some(Duration::from_secs(60)));
+        assert_eq!(timebox_of(Some("30")), Some(Duration::from_secs(30)));
+        assert_eq!(timebox_of(Some("0")), None);
+        assert_eq!(timebox_of(Some("soon")), None);
     }
 
     /// The early list is used only when asked for (cool_fox f7b7da39).

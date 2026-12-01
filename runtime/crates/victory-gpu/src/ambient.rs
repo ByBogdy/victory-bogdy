@@ -68,6 +68,9 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// The reflections' temporal resolves (`CS_TemporalResolve2_Opaque`,
+    /// `CS_TemporalResolve1_Alpha`): only for `VICTORY_RT_REFLECT_BOUND`.
+    Reflect,
 }
 
 /// The program's part in this, by its name in the container.
@@ -81,6 +84,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if is_miss(container) {
         Some(Role::Miss)
+    } else if REFLECT_IN.iter().any(|name| has(name)) {
+        Some(Role::Reflect)
     } else {
         None
     }
@@ -104,6 +109,13 @@ fn is_miss(container: &[u8]) -> bool {
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
+/// The reflections' temporal resolves [`Role::Reflect`] follows (TaynanGT/
+/// Vice-Tay fc9ef8a's names, as El1xr `ambient_reflect` has them; the
+/// water's is left alone), and where they write their image (R9G9B9E5 in
+/// R32_UINT): the opaque one's at the first place, the alpha one's at the
+/// second.
+const REFLECT_IN: [&[u8]; 2] = [b"CS_TemporalResolve2_Opaque", b"CS_TemporalResolve1_Alpha"];
+pub(crate) const REFLECTIONS: [(u8, u32); 2] = [(1, 128), (1, 136)];
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where the miss program writes the reflected light (R11G11B10, half the
@@ -141,10 +153,141 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
-/// Whether a stand-in is on (for the diffuse light or for reflections):
-/// set, and the title's rays find nothing.
-pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+/// Whether the stand-in following `role` is on: set, and the title's rays
+/// find nothing. With the structure builder running (`rt`, `rt-lite`) only
+/// the reflection bounds of `VICTORY_RT_REFLECT_BOUND` ([`rt_bound`]) and
+/// the diffuse cap of `VICTORY_AMBIENT_RT` ([`rt_cap`]).
+pub(crate) fn on(role: Role) -> bool {
+    let builder = crate::pipeline::builder_runs();
+    if builder && rt_bound().is_some() && rt_bound_keeps(role) {
+        return true;
+    }
+    role != Role::Reflect
+        && on_with(
+            set() != Set::Off,
+            specular().is_some(),
+            builder,
+            rt_cap().is_some(),
+        )
+}
+/// From El1xr 889a5f8f + bbc1ca4f (`VICTORY_RT_REFLECT_BOUND`, rtfrost #477:
+/// "white frost on indoor floors and pictures is gone", fps within spread),
+/// re-made on this stand-in, which has none of El1xr's reflection bounds:
+/// with ray tracing on, the bounds El1xr keeps stay on here.
+///
+/// `VICTORY_RT_REFLECT_BOUND=1` (off by default; only while the structure
+/// builder runs, `rt` / `rt-lite`):
+/// - the light the visible surfaces send out is kept as without rays
+///   ([`Role::Radiance`]: it only reads), with its slow geometric mean
+///   (wasonidas, trustno1-coder/VIctory-NVIDIA#63);
+/// - each texel the reflections' temporal resolves write ([`Role::Reflect`],
+///   El1xr `VICTORY_AMBIENT_REFLECT`, Vice-Tay fc9ef8a) is held to no more
+///   than `VICTORY_RT_REFLECT_HOLD` (2, El1xr's preset) times that mean,
+///   hue kept (shortcut: one level for the whole picture, as CCS03's knee
+///   has it; El1xr takes the estimate around each texel, which needs the
+///   diffuse stand-in's points);
+/// - right after `CS_RayMiss` of the alpha layer (glass, decals, the eyes'
+///   wet layer) its rays' image keeps the title's sky up to
+///   `VICTORY_RT_REFLECT_SKY` (1, El1xr's `VICTORY_AMBIENT_SKY_BOUND` preset;
+///   tippythetaidum #393) times that mean (El1xr `bound_sky`).
+///
+/// Caps only: no light is added, so nothing is lit twice. Changes the
+/// picture with RT on; nothing with RT off.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct RtBound {
+    pub(crate) hold: f32,
+    pub(crate) sky: f32,
+}
+
+fn parse_rt_bound(set: &str, hold: &str, sky: &str) -> Option<RtBound> {
+    if set.trim() != "1" {
+        return None;
+    }
+    let multiple = |t: &str, or: f32| {
+        t.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(or)
+    };
+    Some(RtBound {
+        hold: multiple(hold, 2.0),
+        sky: multiple(sky, 1.0),
+    })
+}
+
+pub(crate) fn rt_bound() -> Option<RtBound> {
+    static SET: OnceLock<Option<RtBound>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let var = |name| std::env::var(name).unwrap_or_default();
+        parse_rt_bound(
+            &var("VICTORY_RT_REFLECT_BOUND"),
+            &var("VICTORY_RT_REFLECT_HOLD"),
+            &var("VICTORY_RT_REFLECT_SKY"),
+        )
+    })
+}
+
+/// The roles [`rt_bound`] keeps while the rays walk the structures.
+fn rt_bound_keeps(role: Role) -> bool {
+    matches!(role, Role::Radiance | Role::Reflect | Role::Miss)
+}
+
+/// Which pass [`after`] records for `role`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Route {
+    /// The reflection bounds of `VICTORY_RT_REFLECT_BOUND` ([`after_rt`]).
+    Bound(RtBound),
+    /// The diffuse stand-in (without the builder, or its cap
+    /// `VICTORY_AMBIENT_RT` with it).
+    Diffuse,
+    Nothing,
+}
+
+/// [`after`]'s choice of its parts (pure, for the tests): with the builder,
+/// the roles the bounds keep go to them, the other diffuse roles to the
+/// stand-in only with `VICTORY_AMBIENT_RT` (its cap).
+fn route(builder: bool, bound: Option<RtBound>, rt_cap: bool, role: Role) -> Route {
+    if !builder {
+        return Route::Diffuse;
+    }
+    if let Some(bound) = bound
+        && rt_bound_keeps(role)
+    {
+        return Route::Bound(bound);
+    }
+    if rt_cap && !matches!(role, Role::Reflect | Role::Miss) {
+        Route::Diffuse
+    } else {
+        Route::Nothing
+    }
+}
+
+/// [`on`] of its parts (pure, for the tests).
+fn on_with(diffuse: bool, specular: bool, builder: bool, rt_cap: bool) -> bool {
+    if builder {
+        diffuse && rt_cap
+    } else {
+        diffuse || specular
+    }
+}
+
+/// `VICTORY_AMBIENT_RT=<multiple>` (off by default; with `VICTORY_AMBIENT`
+/// set and `VICTORY_BVH_BUILDER=1`): the diffuse stand-in stays on beside the
+/// title's rays and caps blown-out ray-traced indirect-light blotches at
+/// `<multiple>` times its estimate (4 without the switch, when it is on
+/// without the builder), filling the gaps rays leave. Not measured; a look
+/// fix candidate for RT LITE. From eikkapine/victory-amd 803a301.
+fn rt_cap() -> Option<f32> {
+    static CAP: OnceLock<Option<f32>> = OnceLock::new();
+    *CAP.get_or_init(|| parse_rt_cap(std::env::var("VICTORY_AMBIENT_RT").ok().as_deref()))
+}
+
+/// `VICTORY_AMBIENT_RT` read: a finite multiple above 0, else off.
+fn parse_rt_cap(value: Option<&str>) -> Option<f32> {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -240,6 +383,8 @@ Texture2D<float> depth : register(t0);
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
+// After the shares: the slow geometric mean of the cells' light (`SKY`).
+#define GEOMEAN (SHARES + 25 * CELLS)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -508,11 +653,88 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
 }
 #endif
+
+#ifdef SKY
+RWTexture2D<float3> reflected : register(u0);
+// (wasonidas, trustno1-coder/VIctory-NVIDIA#63; El1xr) The slow geometric mean
+// of the luminance of the cells that send out anything: a window with the
+// sunset in it is a third of a cell's picture and 200 times the room, and
+// the plain mean is the window's; this one is the room's.
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void geo_mean() {
+    float logs = 0, lit = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float l = dot(cells[i].rgb, LUMA);
+        if (l > 1e-5) { logs += log(l); lit += 1.0; }
+    }
+    float4 was = cells[GEOMEAN];
+    float g = lit > 0.0 ? exp(logs / lit) : 0.0;
+    cells[GEOMEAN] = float4(was.a > 0.0 ? lerp(was.r, g, follow) : g, 0.0, 0.0, 1.0);
+}
+// (#63, tippythetaidum #393, El1xr) The texels of a reflections' image keep
+// the title's sky light, but no more than `level` times the light around:
+// the geometric mean. What is taken away goes towards the colour around, so
+// that what is left of a blue sky indoors is not a blue sheen.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void bound_sky(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 was = reflected[at.xy];
+    if (any(isnan(was)) || any(isinf(was))) { reflected[at.xy] = 0.0; return; }
+    was = max(was, 0.0);
+    float has = dot(was, LUMA);
+    if (has <= 0.0) return;
+    float3 room = max(cells[CELLS].rgb, 0.0);
+    float4 geo = cells[GEOMEAN];
+    float around = geo.a > 0.0 ? geo.r : dot(room, LUMA);
+    float cap = level * around;
+    if (cap <= 0.0 || has <= cap) return;
+    float kept = cap / has;
+    float3 toned = room * (cap / max(dot(room, LUMA), 1e-6));
+    reflected[at.xy] = lerp(toned, was * kept, kept);
+}
+#endif
+
+#ifdef HOLD
+RWTexture2D<uint> held : register(u0);
+float3 unpack_held(uint v) {
+    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+}
+uint pack_held(float3 c) {
+    c = clamp(c, 0.0, 65408.0);
+    float top = max(c.r, max(c.g, c.b));
+    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
+    float scale = exp2(float(24 - e));
+    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
+    uint3 m = min(uint3(c * scale + 0.5), 511u);
+    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+// (Vice-Tay fc9ef8a, El1xr `hold`) The reflections no brighter than `level`
+// times the light around (here the picture's geometric mean), hue kept.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    held.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float4 geo = cells[GEOMEAN];
+    float around = geo.a > 0.0 ? geo.r : dot(max(cells[CELLS].rgb, 0.0), LUMA);
+    float top = level * around;
+    float3 c = unpack_held(held[at.xy]);
+    if (any(isnan(c)) || any(isinf(c))) { held[at.xy] = 0u; return; }
+    float has = dot(c, LUMA);
+    if (top <= 0.0 || has <= top) return;
+    held[at.xy] = pack_held(c * (top / has));
+}
+#endif
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -524,6 +746,10 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    /// `VICTORY_RT_REFLECT_BOUND`'s geometric mean, sky bound and hold.
+    geo_mean: ID3D12PipelineState,
+    bound_sky: ID3D12PipelineState,
+    hold: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -562,6 +788,9 @@ fn make(
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let geo_mean = pipeline("SKY", s!("geo_mean"))?;
+    let bound_sky = pipeline("SKY", s!("bound_sky"))?;
+    let hold = pipeline("HOLD", s!("hold"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -572,6 +801,9 @@ fn make(
         raise,
         air,
         reflect,
+        geo_mean,
+        bound_sky,
+        hold,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -716,9 +948,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
+    let builder = crate::pipeline::builder_runs();
+    match route(builder, rt_bound(), rt_cap().is_some(), role) {
+        Route::Bound(bound) => return after_rt(list, pass, role, views, bound),
+        Route::Nothing => return false,
+        Route::Diffuse => {}
+    }
+    if role == Role::Reflect {
+        return false;
+    }
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
     let (level, constant) = match (role, set(), specular()) {
+        // (Rays find things with the builder: no stand-in for misses.)
+        (Role::Miss, _, _) if builder => return false,
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
@@ -755,7 +998,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    // (`VICTORY_AMBIENT_RT`: the cap on what the rays left, with the
+    // builder; from eikkapine/victory-amd 803a301.)
+    let most = if builder {
+        rt_cap().unwrap_or(4.0)
+    } else {
+        4.0
+    };
+    words[9] = most.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
@@ -799,6 +1049,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     1,
                 );
             }
+            // (Returned above: never recorded without rays.)
+            Role::Reflect => {}
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
@@ -816,9 +1068,137 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     true
 }
 
+/// [`after`] with ray tracing on (`VICTORY_RT_REFLECT_BOUND`): the light
+/// kept, then the bounds. `role` is one [`rt_bound_keeps`].
+fn after_rt(list: &HostList, pass: &Pass, role: Role, views: &Views, bound: RtBound) -> bool {
+    use std::sync::atomic::Ordering;
+    let (pso, level) = match role {
+        Role::Radiance => (&pass.keep, 0.0),
+        _ if !KEPT.load(Ordering::Relaxed) => return false,
+        Role::Reflect => (&pass.hold, bound.hold),
+        Role::Miss => (&pass.bound_sky, bound.sky),
+        _ => return false,
+    };
+    static SAID: Mutex<u32> = Mutex::new(0);
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if *said < 3 {
+            *said += 1;
+            tracing::info!(?role, size = ?views.size, level, "reflections bounded with ray tracing on (VICTORY_RT_REFLECT_BOUND)");
+        }
+    }
+    list.keep(&pass.cells);
+    list.keep(&pass.points);
+    let mut words = [0u32; 12];
+    words[0] = level.to_bits();
+    words[6] = views.depth_size[0];
+    words[7] = views.depth_size[1];
+    words[8] = 0.04f32.to_bits();
+    let l = &list.list;
+    // SAFETY: an open list with the heap of the views set; the title's
+    // program has just written the image through this view, so its texture
+    // is in the state the view needs; no pass here reads the depth table;
+    // buffers the list keeps.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, views.depth);
+        l.SetComputeRootDescriptorTable(2, views.image);
+        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        let run = |pso: &ID3D12PipelineState, x, y| {
+            l.SetPipelineState(pso);
+            l.Dispatch(x, y, 1);
+            uav_barrier(l);
+        };
+        if role == Role::Radiance {
+            run(pso, 8, 9);
+            run(&pass.mean, 1, 1);
+            run(&pass.geo_mean, 1, 1);
+            KEPT.store(true, Ordering::Relaxed);
+        } else {
+            run(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8));
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_bound_settings() {
+        assert_eq!(parse_rt_bound("", "", ""), None);
+        assert_eq!(parse_rt_bound("0", "3", "3"), None);
+        assert_eq!(
+            parse_rt_bound("1", "", ""),
+            Some(RtBound {
+                hold: 2.0,
+                sky: 1.0
+            })
+        );
+        assert_eq!(
+            parse_rt_bound(" 1 ", "4", "x"),
+            Some(RtBound {
+                hold: 4.0,
+                sky: 1.0
+            })
+        );
+        assert_eq!(
+            parse_rt_bound("1", "-1", "0.5"),
+            Some(RtBound {
+                hold: 2.0,
+                sky: 0.5
+            })
+        );
+        for role in [Role::Radiance, Role::Reflect, Role::Miss] {
+            assert!(rt_bound_keeps(role), "{role:?}");
+        }
+        for role in [Role::Resolve, Role::Air] {
+            assert!(!rt_bound_keeps(role), "{role:?}");
+        }
+    }
+
+    #[test]
+    fn rt_cap_keeps_only_the_diffuse_stand_in_with_the_builder() {
+        assert_eq!(parse_rt_cap(None), None);
+        assert_eq!(parse_rt_cap(Some("0")), None);
+        assert_eq!(parse_rt_cap(Some("x")), None);
+        assert_eq!(parse_rt_cap(Some(" 2.5 ")), Some(2.5));
+        // Without the builder: as before.
+        assert!(on_with(true, false, false, false));
+        assert!(on_with(false, true, false, false));
+        assert!(!on_with(false, false, false, true));
+        // With it: only the diffuse one, only with the cap.
+        assert!(!on_with(true, true, true, false));
+        assert!(on_with(true, false, true, true));
+        assert!(!on_with(false, true, true, true));
+    }
+
+    #[test]
+    fn after_routes_the_cap_beside_the_bounds() {
+        let bound = Some(RtBound {
+            hold: 2.0,
+            sky: 1.0,
+        });
+        // Without the builder: the stand-in, whatever the switches.
+        assert_eq!(route(false, bound, true, Role::Reflect), Route::Diffuse);
+        // With it, the bounds keep their roles; the cap takes the diffuse ones.
+        assert_eq!(
+            route(true, bound, true, Role::Radiance),
+            Route::Bound(bound.unwrap())
+        );
+        assert_eq!(route(true, bound, true, Role::Resolve), Route::Diffuse);
+        assert_eq!(route(true, bound, true, Role::Air), Route::Diffuse);
+        assert_eq!(route(true, None, true, Role::Radiance), Route::Diffuse);
+        assert_eq!(route(true, None, true, Role::Miss), Route::Nothing);
+        assert_eq!(route(true, None, true, Role::Reflect), Route::Nothing);
+        // Neither: nothing with the builder.
+        assert_eq!(route(true, None, false, Role::Resolve), Route::Nothing);
+        assert_eq!(route(true, bound, false, Role::Resolve), Route::Nothing);
+    }
 
     #[test]
     fn settings() {
@@ -880,6 +1260,14 @@ mod tests {
             Some(Role::Air)
         );
         assert_eq!(role(b"CS_TemporalResolve"), None);
+        assert_eq!(
+            role(b"..CS_TemporalResolve2_Opaque_0a1b2c3d.."),
+            Some(Role::Reflect)
+        );
+        assert_eq!(
+            role(b"..CS_TemporalResolve1_Alpha_0a1b2c3d.."),
+            Some(Role::Reflect)
+        );
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);

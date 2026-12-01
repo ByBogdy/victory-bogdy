@@ -200,6 +200,7 @@ macro_rules! once {
     }};
 }
 
+mod bars;
 pub(crate) mod fsr;
 mod pc_fsr;
 
@@ -1360,6 +1361,194 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
     Ok(())
 }
 
+// From trustno1-coder/VIctory-NVIDIA PR #3690 (2abba8ef, streamline.rs):
+// depth and motion vectors for FSR 3 frame generation copied at the upscaling.
+/// Whether depth and motion vectors for frame generation are copied right
+/// where the title's upscaling reads them, and the present gives FidelityFX
+/// those copies (on by default; `VICTORY_FG_SNAPSHOT=0`: the title's own
+/// textures at the present, as before). The title draws its minimap after the
+/// upscaling into the same depth and motion targets (it opens by itself in
+/// any vehicle), so frame generation got the minimap's depth and motion for
+/// the whole screen: a fast object (a speedboat) showed twice in the
+/// generated frames. Cost: two render-size copies a frame (about 7 MB at
+/// 1280x720).
+fn snapshot_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = snapshot_switch(std::env::var("VICTORY_FG_SNAPSHOT").ok().as_deref());
+        tracing::info!(
+            on,
+            "FSR 3 frame generation reads depth and motion copied at the upscaling (VICTORY_FG_SNAPSHOT=0: the title's own textures at the present)"
+        );
+        on
+    })
+}
+
+/// `VICTORY_FG_SNAPSHOT`: on unless `0`.
+fn snapshot_switch(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// How many upscalings' copies are kept round: the present that prepares
+/// frame generation from one runs before the ring comes back to it.
+const SNAPSHOT_RING: usize = 3;
+/// The copies [`snapshot`] makes: depth and motion, [`SNAPSHOT_RING`] round.
+static SNAPSHOTS: Mutex<[[Option<ID3D12Resource>; 2]; SNAPSHOT_RING]> =
+    Mutex::new([const { [None, None] }; SNAPSHOT_RING]);
+/// The state the copies are in between uses: read by shaders.
+const SNAPSHOT_READ: u32 = (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0) as u32;
+
+/// The ring slot of upscaling `id`.
+fn snapshot_slot(id: u64) -> usize {
+    (id % SNAPSHOT_RING as u64) as usize
+}
+
+/// Whether a copy made like `old` can take a texture like `new`.
+fn snapshot_fits(old: &D3D12_RESOURCE_DESC, new: &D3D12_RESOURCE_DESC) -> bool {
+    (
+        old.Dimension,
+        old.Width,
+        old.Height,
+        old.DepthOrArraySize,
+        old.MipLevels,
+        old.Format,
+        old.SampleDesc.Count,
+        old.SampleDesc.Quality,
+        old.Flags,
+    ) == (
+        new.Dimension,
+        new.Width,
+        new.Height,
+        new.DepthOrArraySize,
+        new.MipLevels,
+        new.Format,
+        new.SampleDesc.Count,
+        new.SampleDesc.Quality,
+        new.Flags,
+    )
+}
+
+/// The copies go (the swap chain's buffers are made again and everything
+/// sent has run; lists and notes still holding one keep it alive).
+pub(crate) fn release_fg_snapshots() {
+    let mut kept = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.iter().flatten().any(Option::is_some) {
+        *kept = [const { [None, None] }; SNAPSHOT_RING];
+        tracing::info!("FSR 3 frame generation: the copies of its inputs go (VICTORY_FG_SNAPSHOT)");
+    }
+}
+
+/// Depth and motion of upscaling `id` copied on `host` into the ring (the
+/// copies are in [`SNAPSHOT_READ`] after), or `None` to read the title's
+/// textures as before.
+fn snapshot(
+    host: &crate::host::HostList,
+    up: &Upscale,
+    id: u64,
+) -> Option<(ID3D12Resource, ID3D12Resource)> {
+    let device = &crate::host::host()?.device;
+    let mut kept = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut kept[snapshot_slot(id)];
+    let mut out: [Option<ID3D12Resource>; 2] = [None, None];
+    let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+    for (n, i) in [DEPTH, MOTION].into_iter().enumerate() {
+        let resource = up.resources[i].0;
+        crate::external::prepare_input(host, resource)?;
+        let (source, state) = crate::external::host_texture(host, resource, copy_source)?;
+        if state != copy_source {
+            once!(
+                warn,
+                i,
+                "FSR 3 frame generation: an input cannot be copied (VICTORY_FG_SNAPSHOT); it reads the title's texture"
+            );
+            return None;
+        }
+        // SAFETY: a live texture.
+        let desc = unsafe { source.GetDesc() };
+        let fits = slot[n].as_ref().is_some_and(|t| {
+            // SAFETY: a live texture.
+            snapshot_fits(&unsafe { t.GetDesc() }, &desc)
+        });
+        let before = if fits {
+            D3D12_RESOURCE_STATES(SNAPSHOT_READ as i32)
+        } else {
+            // New, or the render size changed: the old copy goes (lists and
+            // notes still holding it keep it alive).
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let want = D3D12_RESOURCE_DESC {
+                Alignment: 0,
+                ..desc
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a texture like the source.
+            let created = unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &want,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut made,
+                )
+            };
+            if let Err(e) = created {
+                once!(
+                    warn,
+                    error = %e,
+                    "FSR 3 frame generation: no copy of its inputs could be made (VICTORY_FG_SNAPSHOT); it reads the title's textures"
+                );
+                return None;
+            }
+            let made = made?;
+            crate::host::name(&made, || format!("frame generation input copy {i}"));
+            if slot[n].is_some() {
+                tracing::info!(
+                    width = desc.Width,
+                    height = desc.Height,
+                    "FSR 3 frame generation: its input copies are made again for another size"
+                );
+            }
+            slot[n] = Some(made);
+            D3D12_RESOURCE_STATE_COPY_DEST
+        };
+        let copy = slot[n].clone()?;
+        let read = D3D12_RESOURCE_STATES(SNAPSHOT_READ as i32);
+        // SAFETY: both live, the source in COPY_SOURCE in this list, the copy
+        // alike in shape and moved to COPY_DEST first.
+        unsafe {
+            if before != D3D12_RESOURCE_STATE_COPY_DEST {
+                host.list.ResourceBarrier(&[crate::host::transition(
+                    &copy,
+                    before,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
+            host.list.CopyResource(&copy, &source);
+            host.list.ResourceBarrier(&[crate::host::transition(
+                &copy,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                read,
+            )]);
+        }
+        host.keep(&copy);
+        host.keep(&source);
+        out[n] = Some(copy);
+    }
+    once!(
+        info,
+        id,
+        "FSR 3 frame generation: depth and motion copied at the upscaling (VICTORY_FG_SNAPSHOT)"
+    );
+    let [Some(depth), Some(motion)] = out else {
+        return None;
+    };
+    Some((depth, motion))
+}
+
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
 fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
@@ -1369,12 +1558,30 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
     ) else {
         return;
     };
+    // Frame generation reads copies taken here, in the title's order, not the
+    // title's textures as they are at the present ([`snapshot_wanted`]).
+    // Only for frames FSR 3 frame generation makes frames from (it is on and
+    // `VICTORY_FG_MIN_FPS` does not hold it off at the last present): the
+    // copies cost two render-size copies and a depth decompress on RDNA.
+    let generating = !fsr::noting() || fsr::generation_wanted();
+    let ours = if generating && snapshot_wanted() {
+        snapshot(host, up, id)
+    } else {
+        None
+    };
+    let (depth, motion) = match ours {
+        Some((d, m)) => (
+            Source::Fixed(d, SNAPSHOT_READ),
+            Source::Fixed(m, SNAPSHOT_READ),
+        ),
+        None => (Source::Host(depth), Source::Host(motion)),
+    };
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
     pending.push(Noted {
         id,
-        depth: Source::Host(depth),
-        motion: Source::Host(motion),
+        depth,
+        motion,
         camera: up.camera,
         frame_ms: up.frame_ms,
     });
@@ -2831,5 +3038,64 @@ pub(crate) fn line(frames: f64) {
                 "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_switch_is_on_unless_zero() {
+        assert!(snapshot_switch(None));
+        assert!(snapshot_switch(Some("1")));
+        assert!(snapshot_switch(Some("")));
+        assert!(!snapshot_switch(Some("0")));
+        assert!(!snapshot_switch(Some(" 0 ")));
+    }
+
+    #[test]
+    fn snapshot_ring_cycles_over_three_slots() {
+        let slots: Vec<usize> = (1..=7).map(snapshot_slot).collect();
+        assert_eq!(slots, [1, 2, 0, 1, 2, 0, 1]);
+    }
+
+    #[test]
+    fn snapshot_copy_is_remade_when_the_render_size_changes() {
+        let a = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1280,
+            Height: 720,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        assert!(snapshot_fits(&a, &a));
+        assert!(snapshot_fits(
+            &a,
+            &D3D12_RESOURCE_DESC {
+                Alignment: 65536,
+                ..a
+            }
+        ));
+        assert!(!snapshot_fits(
+            &a,
+            &D3D12_RESOURCE_DESC { Width: 1706, ..a }
+        ));
+        assert!(!snapshot_fits(
+            &a,
+            &D3D12_RESOURCE_DESC { Height: 960, ..a }
+        ));
+        assert!(!snapshot_fits(
+            &a,
+            &D3D12_RESOURCE_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT,
+                ..a
+            }
+        ));
     }
 }

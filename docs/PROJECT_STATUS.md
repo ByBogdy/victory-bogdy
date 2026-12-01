@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.16 AMD — 2026-12-01
+
+Sharper textures (FSR mip bias, sharpening, 16x anisotropy), frame generation without double images of fast objects, shader and copy fixes from the forks, and the tester's best-of CPU/submission set as the default. Short sessions on the test PC: cutscenes 27.5 real FPS (peaks 29; beta.15 ~26), 19.7 in the world in one session; test build values (`b16-normal`) median 24.1 (beta.15 22.8), 17 frames > 100 ms (26); 0 errors. First cutscene laggy, bar flicker (`fg-bars`), first rt-lite start may compile live; 30 real FPS not reached. See [audit 020](reports/AUDIT_020_BETA16_SOURCE.md).
+
 ## Beta.15 AMD — 2026-12-01
 
 Steadier FSR presentation (late presents from ~25 % to under 10 %), draw waits that end when the driver compile begins, six shader fixes and a capped read-back pool. Short sessions on the test PC: cutscenes ~26–26.5 real FPS (beta.14 24–26), 20–20.8 at 2,000–2,999 draws, submitting thread ~30.5 ms, 0 errors. rt-lite slower than beta.14 (beta.16 work). See [audit 019](reports/AUDIT_019_BETA15_SOURCE.md).

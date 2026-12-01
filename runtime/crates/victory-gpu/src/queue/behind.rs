@@ -1023,6 +1023,18 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
     });
 }
 
+/// Queue `this` stands until `wait` is met (page mappings a thread of ours
+/// makes, `super::maps_aside`): nothing if it has nothing in the line and the
+/// wait is met already. From Biskwit/VIctory-reloaded ba4528a6.
+pub(super) fn value_wait(this: This, wait: crate::list::ValueWait) {
+    LANE.push_behind(
+        this as usize,
+        !wait.met(),
+        Job::Value(this as usize, wait),
+        || {},
+    );
+}
+
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {

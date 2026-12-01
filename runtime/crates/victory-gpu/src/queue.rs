@@ -307,6 +307,119 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
+/// `VICTORY_SLOW_FRAMES` (on; `0`: off; diagnostics only, nothing changes):
+/// a frame under 6 fps (more than 167 ms from present to present) is counted,
+/// and the first 8 and then one every 10 s are logged with what the
+/// submission sender did meanwhile (`VICTORY_SUBMIT_SPLIT`): submissions
+/// published and not sent, its work and the waits for it. For
+/// trustno1-coder/VIctory-NVIDIA issue #4591 (SUBMIT_SPLIT on a 6-core Ryzen
+/// 5600 at 100 % CPU: 11.4 % of frame lines under 6 fps), to tell such
+/// stalls from others on this PC (A/B: `VICTORY_SPLIT_MIN_CORES=8`).
+#[cfg(windows)]
+mod slow_frames {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// A frame longer than this is under 6 fps.
+    const SLOW: Duration = Duration::from_micros(166_667);
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SLOW_FRAMES").is_none_or(|v| v != "0"))
+    }
+
+    /// Last present, slow frames and frames since the last line, frames
+    /// logged, when the last line was.
+    struct Seen {
+        last: Option<Instant>,
+        slow: u64,
+        frames: u64,
+        logged: u64,
+        said: Option<Instant>,
+    }
+
+    static SEEN: Mutex<Seen> = Mutex::new(Seen {
+        last: None,
+        slow: 0,
+        frames: 0,
+        logged: 0,
+        said: None,
+    });
+
+    /// Whether a frame of `took` is slow.
+    pub(super) fn slow(took: Duration) -> bool {
+        took > SLOW
+    }
+
+    pub(super) fn note(frame: u64) {
+        if !on() {
+            return;
+        }
+        let now = Instant::now();
+        let mut s = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(last) = s.last.replace(now) else {
+            return;
+        };
+        s.frames += 1;
+        let took = now - last;
+        if !slow(took) {
+            return;
+        }
+        s.slow += 1;
+        if s.logged >= 8 && s.said.is_some_and(|at| now - at < Duration::from_secs(10)) {
+            return;
+        }
+        s.logged += 1;
+        let (slow_frames, frames) = (s.slow, s.frames);
+        s.said = Some(now);
+        s.slow = 0;
+        s.frames = 0;
+        drop(s);
+        let sender = crate::host::split_backlog();
+        tracing::info!(
+            frame,
+            ms = format_args!("{:.1}", took.as_secs_f64() * 1e3),
+            slow_frames,
+            frames,
+            behind = sender.map(|s| s.0),
+            sender_worked_ms = sender.map(|s| s.1 as f64 / 1e3),
+            waited_for_sender_ms = sender.map(|s| s.2 as f64 / 1e3),
+            "a frame under 6 fps (VICTORY_SLOW_FRAMES; slow frames and frames since the last such line; the submission sender's backlog and time since then, None without VICTORY_SUBMIT_SPLIT)"
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn under_six_fps_is_slow() {
+            use std::time::Duration;
+            assert!(!super::slow(Duration::from_millis(100)));
+            assert!(!super::slow(Duration::from_micros(166_667)));
+            assert!(super::slow(Duration::from_millis(170)));
+        }
+    }
+}
+
+/// Without the line (`VICTORY_PAGE_MAP_ASIDE=1` on the default path, with
+/// `VICTORY_SUBMIT_SPLIT`): queue `this` holds a wait for a batch of page
+/// mappings on its way, so every later submission and signal of it goes
+/// behind the batch ([`hold`], [`submit_split`], [`submit_cut`] all go behind
+/// what the queue holds). Nothing if the batch is mapped already. Released by
+/// [`release_held`] as fences, submissions and blocking fence waits look
+/// (at most 10 ms apart while the title waits); a present waits for the
+/// batches first. Ours, after Biskwit/VIctory-reloaded ba4528a6's line wait.
+#[cfg(windows)]
+fn held_value_wait(this: This, wait: crate::list::ValueWait) {
+    if wait.met() {
+        return;
+    }
+    lock(&queue(this).held).push(Held::Value(wait));
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        waiting.push(this as usize);
+    }
+}
+
 /// Runs what waiting queues hold as far as their fences have been reached
 /// (`all`: all of it), each queue's in the order it was given. Called
 /// where a fence may have moved: after a signal and after a submission (a
@@ -318,6 +431,11 @@ pub(crate) fn release_held(all: bool) {
         // What queues stand at is looked at by the thread that runs them.
         behind::wake();
         return;
+    }
+    // Forced at a present: page mappings on their way aside first, so nothing
+    // held behind one runs before its pages are there.
+    if all && maps_aside::asked() {
+        maps_aside::settled(maps_aside::Wait::AtOnce);
     }
     // One caller at a time, so a queue's submissions keep their order.
     static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1001,6 +1119,8 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    slow_frames::note(frame);
     // `VICTORY_AHEAD_ADMIT` (trustno1-coder/VIctory-NVIDIA #2697): a sample
     // of the share waited for the card; nothing unless it is on.
     #[cfg(windows)]
@@ -1245,9 +1365,10 @@ const PAGE: u64 = 64 << 10;
 /// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
 /// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
+/// submission has run. With `VICTORY_PAGE_MAP_ASIDE=1`, by a thread of ours
+/// instead ([`maps_aside`]).
 extern "system" fn copy_page_mappings(
-    _: This,
+    this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
@@ -1265,15 +1386,46 @@ extern "system" fn copy_page_mappings(
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
+    #[cfg(windows)]
+    let aside = !this.is_null()
+        && maps_aside::asked()
+        && {
+            // The line stands a queue behind a batch on its way; without it
+            // (the default path, VICTORY_SUBMIT_SPLIT included) the queue's
+            // held waits do ([`held_value_wait`]), when queues wait at all.
+            let line = behind::on();
+            let held = !line && waits();
+            if !line && !held {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        "VICTORY_PAGE_MAP_ASIDE=1 needs queues that wait (not VICTORY_QUEUE_WAIT=0): page mappings are made at once"
+                    )
+                });
+            }
+            (line || held) && maps_aside::on()
+        };
+    #[cfg(not(windows))]
+    let aside = {
+        let _ = this;
+        false
+    };
+    // Mapped here: after those still on their way aside.
+    #[cfg(windows)]
+    if !aside {
+        maps_aside::settled(maps_aside::Wait::AtOnce);
+    }
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
+    let gather = many.is_some() || aside;
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
-    let mut map = |to: u64, from: u64, len: u64| match many {
-        Some(_) => {
+    let mut add = |to: u64, from: u64, len: u64| {
+        if gather {
             gathered.push((to, from, len));
             true
+        } else {
+            map(to, from, len)
         }
-        None => map(to, from, len),
     };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
@@ -1287,17 +1439,45 @@ extern "system" fn copy_page_mappings(
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
             ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
+                0 if inside(r.count) => add(at, source, len),
+                1 if inside(1) => (0..u64::from(r.count)).all(|k| add(at + k * PAGE, source, PAGE)),
+                2 => add(at, 0, len),
                 3 => true,
                 _ => false,
             };
             at += len;
         }
     }
-    if let Some(many) = many {
-        ok &= many(&gathered);
+    // Aside, unless a page it maps over is in the pool it maps from: the
+    // pages come from the pool when the thread maps them, not when asked.
+    #[cfg(windows)]
+    if aside {
+        if maps_aside::clear_of(&gathered, pool, u64::from(pool_pages) * PAGE) {
+            if !ok {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        pool = format_args!("{pool:#x}"),
+                        "a page mapping asked for pages outside its pool"
+                    )
+                });
+            }
+            let done = maps_aside::send(gathered, maps_aside::unmap_now());
+            let wait = crate::list::ValueWait::at_least(maps_aside::done_at(), done);
+            if behind::on() {
+                behind::value_wait(this, wait);
+            } else {
+                held_value_wait(this, wait);
+            }
+            return S_OK;
+        }
+        maps_aside::settled(maps_aside::Wait::AtOnce);
+    }
+    match many {
+        Some(many) => ok &= many(&gathered),
+        // Gathered for going aside, and mapped here after all.
+        None if gather => ok &= gathered.iter().all(|&(to, from, len)| map(to, from, len)),
+        None => {}
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1306,6 +1486,540 @@ extern "system" fn copy_page_mappings(
         });
     }
     S_OK
+}
+
+/// `VICTORY_PAGE_MAP_ASIDE=1` (off; diagnostics builds can switch it with
+/// `VICTORY_AB`; with the line, [`behind::on`], or on the default path with
+/// queues that wait, `super::held_value_wait`): the title's
+/// `CopyPageMappingsBatchX` returns at once and a thread of ours maps the
+/// pages, batch after batch in the order asked. The queue's line stands
+/// behind the batch until it is done (a wait for [`DONE`] put behind what the
+/// queue has in the line): a signal the title makes after it, and every later
+/// submission of that queue, comes after the pages are there, as the
+/// console's queue does a page mapping in turn with its work.
+///
+/// From Biskwit/VIctory-reloaded ba4528a6, e4a238db, 81847822, 412ee35d (on
+/// by default there since 8b99a1f5): page mappings made aside.
+///
+/// Until a batch is done its pages show what they showed before:
+/// - the title's own mapping calls (`XMemMapPhysicalPages`, its scatter,
+///   its `VirtualFree`) wait for the batches asked for before them that map
+///   over or from their pages ([`settled_over`]; `VICTORY_PAGE_WAIT_ALL=1`:
+///   for all of them), and `XMemFreePhysicalPages` for all of them
+///   ([`settled`]): a batch maps the pool pages it was asked for, and the
+///   title's later mapping of those pages comes after it;
+/// - a batch that would map over its own pool is not sent aside;
+/// - a fault on title memory that is not there waits for the batches on
+///   their way, as long as they move on;
+/// - with `VICTORY_PAGE_UNMAP_NOW=1` the pages a batch changes are unmapped
+///   at once and only mapped aside, so that a title thread that touches one
+///   meanwhile faults and waits instead of meeting the page it showed
+///   before.
+///
+/// Why (upstream, i9-12900K + RTX 4090): while the camera turns, the title
+/// asks for about 1,100 page unmaps and 1,100 maps a second, each 2-4 ms
+/// queued for the address space's lock; its main thread waited 3-40 ms for
+/// them inside this call in slow frames. Alternated launches moving: 21.9
+/// -> 25.1 fps, p95 85.8 -> 52.3 ms, frames over 100 ms 51 -> 14. Not
+/// measured on this PC yet.
+#[cfg(windows)]
+mod maps_aside {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// A batch: its number and its ranges (`to`, `from`, bytes).
+    type Batch = (u64, Vec<(u64, u64, u64)>);
+
+    /// Batches to map, by number.
+    static BATCHES: Mutex<VecDeque<Batch>> = Mutex::new(VecDeque::new());
+    static MORE: Condvar = Condvar::new();
+    /// The last batch asked for, and the last one mapped.
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    /// What each batch on its way maps over and from, by number: sorted,
+    /// joined `[start, end)` ranges ([`settled_over`]).
+    static TOUCHED: Mutex<VecDeque<(u64, Vec<(u64, u64)>)>> = Mutex::new(VecDeque::new());
+    /// Held by the thread while it maps a batch (tests hold it to keep a
+    /// batch on its way).
+    pub(super) static HOLD: Mutex<()> = Mutex::new(());
+
+    /// What waited for batches on their way ([`settled`]).
+    #[derive(Clone, Copy)]
+    pub(crate) enum Wait {
+        /// A fault on title memory that was not there.
+        Fault,
+        /// A mapping call of the title's own.
+        TitleMap,
+        /// A page-mapping copy made at once.
+        AtOnce,
+    }
+
+    /// Since the last line: per [`Wait`] the waits and their microseconds;
+    /// then batches, ranges, the most batches on their way, waits given up
+    /// (the batches did not move on for [`STILL`]), and title mapping calls
+    /// looked at.
+    static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+    const BATCHES_SENT: usize = 6;
+    const RANGES: usize = 7;
+    const DEEPEST: usize = 8;
+    const GAVE_UP: usize = 9;
+    const LOOKED: usize = 10;
+
+    /// A wait says so (and new mappings go at once, [`fall_back`]) when no
+    /// batch was done for this long; it goes on waiting while the thread
+    /// lives, as held work on unmapped pages faults the GPU.
+    const STILL: Duration = Duration::from_secs(2);
+
+    /// A batch failed (also at once, range by range) or a wait found the
+    /// batches still for [`STILL`]: mappings are made at once by their
+    /// callers from then on ([`on`] is false).
+    static FELL_BACK: AtomicBool = AtomicBool::new(false);
+    /// The thread ([`started`]).
+    static THREAD: OnceLock<std::thread::JoinHandle<()>> = OnceLock::new();
+
+    fn fall_back(why: &str) {
+        if !FELL_BACK.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                why,
+                "page mappings are made at once from now on (VICTORY_PAGE_MAP_ASIDE)"
+            );
+        }
+    }
+
+    thread_local! {
+        static MAPPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Whether the switch asks for it (the thread not started yet).
+    pub(super) fn asked() -> bool {
+        #[cfg(feature = "diagnostics")]
+        if let Some(on) = crate::ab::pick("VICTORY_PAGE_MAP_ASIDE") {
+            return on;
+        }
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_PAGE_MAP_ASIDE").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// Asked for, and the thread runs.
+    pub(super) fn on() -> bool {
+        asked() && started() && !FELL_BACK.load(Ordering::Relaxed)
+    }
+
+    /// `VICTORY_PAGE_WAIT_ALL=1` (off): a mapping call of the title's own
+    /// waits for every batch on its way, not only for those over or from its
+    /// pages ([`settled_over`]).
+    fn wait_all() -> bool {
+        #[cfg(feature = "diagnostics")]
+        if let Some(on) = crate::ab::pick("VICTORY_PAGE_WAIT_ALL") {
+            return on;
+        }
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_PAGE_WAIT_ALL").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// `VICTORY_PAGE_UNMAP_NOW=1` (off): a batch's pages are unmapped when it
+    /// is sent.
+    pub(super) fn unmap_now() -> bool {
+        #[cfg(feature = "diagnostics")]
+        if let Some(on) = crate::ab::pick("VICTORY_PAGE_UNMAP_NOW") {
+            return on;
+        }
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_PAGE_UNMAP_NOW").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// Starts the thread, once: whether there is one.
+    fn started() -> bool {
+        static STARTED: OnceLock<bool> = OnceLock::new();
+        *STARTED.get_or_init(|| {
+            let ok = match std::thread::Builder::new()
+                .name("victory-page-maps".into())
+                .spawn(work)
+            {
+                Ok(thread) => THREAD.set(thread).is_ok(),
+                Err(_) => false,
+            };
+            tracing::info!(
+                ok,
+                "page mappings are made by a thread of ours (VICTORY_PAGE_MAP_ASIDE=1)"
+            );
+            ok
+        })
+    }
+
+    /// Runs `ranges` with the runtime's mapper: whether it did them all.
+    fn run(ranges: &[(u64, u64, u64)]) -> bool {
+        if ranges.is_empty() {
+            return true;
+        }
+        match (
+            crate::resource::many_page_mapper(),
+            crate::resource::page_mapper(),
+        ) {
+            (Some(many), _) => many(ranges),
+            (None, Some(map)) => ranges.iter().all(|&(to, from, len)| map(to, from, len)),
+            (None, None) => false,
+        }
+    }
+
+    fn work() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+        MAPPER.set(true);
+        let mut said = Instant::now();
+        loop {
+            let (number, ranges) = {
+                let mut batches = BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    match batches.pop_front() {
+                        Some(batch) => break batch,
+                        None => batches = MORE.wait(batches).unwrap_or_else(|e| e.into_inner()),
+                    }
+                }
+            };
+            map_batch(&ranges);
+            DONE.fetch_max(number, Ordering::Release);
+            super::behind::wake();
+            // What it touched is no batch on its way's any more (also when no
+            // mapping call of the title's looks for a while).
+            {
+                let mut touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+                while touched.front().is_some_and(|(n, _)| *n <= number) {
+                    touched.pop_front();
+                }
+            }
+            if said.elapsed() >= Duration::from_secs(5) {
+                line(said.elapsed());
+                said = Instant::now();
+            }
+        }
+    }
+
+    /// Maps a batch under [`HOLD`]. A batch the runtime's mapper refuses is
+    /// mapped again at once, range by range, as without the thread (never
+    /// left half done for the held work behind it); if that fails too, the
+    /// thread is given up ([`fall_back`]) and the batch counts as done as a
+    /// failed mapping at once does.
+    fn map_batch(ranges: &[(u64, u64, u64)]) {
+        let _held = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+        if run(ranges) {
+            return;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                "a page mapping failed aside; mapped again at once (VICTORY_PAGE_MAP_ASIDE)"
+            )
+        });
+        let again = crate::resource::page_mapper()
+            .is_some_and(|map| ranges.iter().all(|&(to, from, len)| map(to, from, len)));
+        if !again {
+            fall_back("a page mapping failed aside and again at once");
+        }
+    }
+
+    /// The thread is gone: the batches on their way are mapped here, in
+    /// order, so nothing held behind them runs on pages not there.
+    fn take_over() {
+        loop {
+            let Some((number, ranges)) = BATCHES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+            else {
+                return;
+            };
+            map_batch(&ranges);
+            DONE.fetch_max(number, Ordering::Release);
+        }
+    }
+
+    /// What was done and waited for since the last line.
+    fn line(over: Duration) {
+        let s: [u64; 11] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
+        let ms = |i: usize| s[i] as f64 / 1e3;
+        tracing::info!(
+            "page mappings made aside in the last {:.1} s (VICTORY_PAGE_MAP_ASIDE=1, VICTORY_PAGE_UNMAP_NOW={}): {} batches, {} \
+             ranges, at most {} on their way; waited for them: {} faults {:.1} ms, {} title mapping calls {:.1} ms (of {} \
+             looked at), {} copies made at once {:.1} ms; {} waits given up",
+            over.as_secs_f64(),
+            u8::from(unmap_now()),
+            s[BATCHES_SENT],
+            s[RANGES],
+            s[DEEPEST],
+            s[0],
+            ms(1),
+            s[2],
+            ms(3),
+            s[LOOKED],
+            s[4],
+            ms(5),
+            s[GAVE_UP]
+        );
+    }
+
+    /// Whether no page `ranges` map over (`to`, bytes) lies in the pool
+    /// `[pool, pool + bytes)` they map from.
+    pub(super) fn clear_of(ranges: &[(u64, u64, u64)], pool: u64, bytes: u64) -> bool {
+        ranges
+            .iter()
+            .all(|&(to, _, len)| to.saturating_add(len) <= pool || to >= pool.saturating_add(bytes))
+    }
+
+    /// Hands `ranges` (`to`, `from`, bytes; `from` 0 unmaps) to the thread:
+    /// the number [`DONE`] reaches once they are mapped. With `unmap`
+    /// ([`unmap_now`]), their pages are unmapped first, here.
+    pub(super) fn send(ranges: Vec<(u64, u64, u64)>, unmap: bool) -> u64 {
+        started();
+        let ranges = if unmap {
+            let gone: Vec<(u64, u64, u64)> =
+                ranges.iter().map(|&(to, _, len)| (to, 0, len)).collect();
+            // After the batches before: one of them may map these pages.
+            settled(Wait::AtOnce);
+            // (Under the thread's lock: it may take a batch another thread
+            // sent meanwhile.)
+            let unmapped = {
+                let _held = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+                run(&gone)
+            };
+            if !unmapped {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!("a page unmapping failed (VICTORY_PAGE_UNMAP_NOW)")
+                });
+            }
+            ranges.into_iter().filter(|r| r.1 != 0).collect()
+        } else {
+            ranges
+        };
+        STATS[RANGES].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+        STATS[BATCHES_SENT].fetch_add(1, Ordering::Relaxed);
+        let touched = touched(&ranges);
+        let mut batches = BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        let number = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+        TOUCHED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((number, touched));
+        batches.push_back((number, ranges));
+        STATS[DEEPEST].fetch_max(batches.len() as u64, Ordering::Relaxed);
+        MORE.notify_one();
+        number
+    }
+
+    /// The pages `ranges` map over and from: sorted, joined `[start, end)`.
+    fn touched(ranges: &[(u64, u64, u64)]) -> Vec<(u64, u64)> {
+        let mut all: Vec<(u64, u64)> = ranges
+            .iter()
+            .flat_map(|&(to, from, len)| {
+                [
+                    Some((to, to + len)),
+                    (from != 0).then_some((from, from + len)),
+                ]
+            })
+            .flatten()
+            .collect();
+        all.sort_unstable();
+        let mut joined: Vec<(u64, u64)> = Vec::with_capacity(all.len());
+        for (start, end) in all {
+            match joined.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => joined.push((start, end)),
+            }
+        }
+        joined
+    }
+
+    /// A mapping call of the title's own over `spans` (`[start, end)`):
+    /// waits until the last batch on its way that maps over or from any of
+    /// them is mapped, and for none other (a title that waits for the
+    /// copy's fence before it uses those pages again never meets one).
+    /// Whether it waited.
+    pub(crate) fn settled_over(spans: &[(u64, u64)]) -> bool {
+        if DONE.load(Ordering::Acquire) >= ASKED.load(Ordering::Acquire) || MAPPER.get() {
+            return false;
+        }
+        STATS[LOOKED].fetch_add(1, Ordering::Relaxed);
+        if wait_all() {
+            return settled(Wait::TitleMap);
+        }
+        let last = {
+            let mut touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+            let done = DONE.load(Ordering::Acquire);
+            while touched.front().is_some_and(|(number, _)| *number <= done) {
+                touched.pop_front();
+            }
+            touched
+                .iter()
+                .rev()
+                .find(|(_, pages)| {
+                    spans
+                        .iter()
+                        .any(|&(start, end)| overlaps(pages, start, end))
+                })
+                .map(|(number, _)| *number)
+        };
+        last.is_some_and(|last| until(last, Wait::TitleMap))
+    }
+
+    /// Whether sorted, joined `pages` hold any of `[start, end)`.
+    fn overlaps(pages: &[(u64, u64)], start: u64, end: u64) -> bool {
+        let i = pages.partition_point(|&(_, e)| e <= start);
+        pages.get(i).is_some_and(|&(s, _)| s < end)
+    }
+
+    /// Where [`DONE`] is, for the line's wait.
+    pub(super) fn done_at() -> u64 {
+        DONE.as_ptr() as u64
+    }
+
+    /// Waits until the batches asked for so far are mapped (not on the
+    /// thread itself; given up once none was done for [`STILL`]): whether
+    /// any was on its way. Allocates nothing and takes no lock: called from
+    /// the fault handler.
+    pub(crate) fn settled(why: Wait) -> bool {
+        until(ASKED.load(Ordering::Acquire), why)
+    }
+
+    /// Waits as [`settled`] does until batch `asked` is mapped: whether it
+    /// was on its way.
+    fn until(asked: u64, why: Wait) -> bool {
+        let mut done = DONE.load(Ordering::Acquire);
+        if done >= asked || MAPPER.get() {
+            return false;
+        }
+        let began = Instant::now();
+        let mut moved = began;
+        let mut spins = 0u32;
+        let mut still = false;
+        while done < asked {
+            if moved.elapsed() >= STILL {
+                if !still {
+                    still = true;
+                    STATS[GAVE_UP].fetch_add(1, Ordering::Relaxed);
+                    fall_back("the batches did not move on for 2 s");
+                }
+                // Held work must not run on pages not mapped yet: map them
+                // here if the thread is gone, else wait on.
+                if THREAD.get().is_none_or(|t| t.is_finished()) {
+                    take_over();
+                }
+            }
+            spins += 1;
+            if spins < 1000 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let now = DONE.load(Ordering::Acquire);
+            if now != done {
+                (done, moved) = (now, Instant::now());
+            }
+        }
+        let i = why as usize * 2;
+        STATS[i].fetch_add(1, Ordering::Relaxed);
+        STATS[i + 1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Batches handed aside get numbers in turn, and the line's wait for
+        /// the last of them is met once `settled` has returned.
+        #[test]
+        fn the_line_waits_for_the_batches_handed_aside() {
+            assert!(started());
+            let numbers: Vec<u64> = (0..3).map(|_| send(Vec::new(), false)).collect();
+            assert!(numbers.windows(2).all(|w| w[1] == w[0] + 1));
+            let wait = crate::list::ValueWait::at_least(done_at(), numbers[2]);
+            settled(Wait::AtOnce);
+            assert!(DONE.load(Ordering::Acquire) >= numbers[2]);
+            assert!(wait.met());
+            assert!(!crate::list::ValueWait::at_least(done_at(), u64::MAX).met());
+        }
+
+        /// What a batch maps over and from, joined; and what meets it.
+        #[test]
+        fn a_batch_touches_the_pages_it_maps_over_and_from() {
+            const P: u64 = 64 << 10;
+            let pages = touched(&[(10 * P, P, 2 * P), (12 * P, 3 * P, P), (20 * P, 0, P)]);
+            assert_eq!(pages, [(P, 4 * P), (10 * P, 13 * P), (20 * P, 21 * P)]);
+            assert!(overlaps(&pages, 3 * P, 4 * P));
+            assert!(overlaps(&pages, 12 * P + 1, 12 * P + 2));
+            assert!(overlaps(&pages, 0, 30 * P));
+            assert!(!overlaps(&pages, 4 * P, 10 * P));
+            assert!(!overlaps(&pages, 13 * P, 20 * P));
+            assert!(!overlaps(&pages, 21 * P, 22 * P));
+        }
+
+        /// A batch that maps over its own pool does not go aside.
+        #[test]
+        fn a_batch_over_its_own_pool_is_not_sent_aside() {
+            const P: u64 = 64 << 10;
+            let pool = 0x10_0000_0000;
+            assert!(clear_of(
+                &[(pool - P, pool, P), (pool + 4 * P, pool + P, 2 * P)],
+                pool,
+                4 * P
+            ));
+            assert!(!clear_of(&[(pool + 3 * P, pool, P)], pool, 4 * P));
+            assert!(!clear_of(&[(pool - P, pool, 2 * P)], pool, 4 * P));
+        }
+    }
+}
+
+/// [`maps_aside::settled`] for a fault on title memory that was not there
+/// (`crate::watch`).
+#[cfg(windows)]
+pub(crate) fn maps_settled() -> bool {
+    maps_aside::settled(maps_aside::Wait::Fault)
+}
+
+/// [`maps_aside::settled`] for a mapping call of the title's own whose pages
+/// are not known: after every batch asked for before it
+/// (`VICTORY_PAGE_MAP_ASIDE`; nothing to wait for without it).
+#[cfg(windows)]
+pub fn pages_aside_settled() {
+    maps_aside::settled(maps_aside::Wait::TitleMap);
+}
+
+/// [`maps_aside::settled_over`] for a mapping call of the title's own over
+/// `spans` (`[start, end)`): after the batches asked for before it that map
+/// over or from those pages, so that a batch maps the pages its pool showed
+/// when it was asked for.
+#[cfg(windows)]
+pub fn pages_aside_settled_over(spans: &[(u64, u64)]) {
+    maps_aside::settled_over(spans);
+}
+
+/// The ranges (`to`, `from`, bytes) a page-mapping copy asks for, made aside
+/// as with `VICTORY_PAGE_MAP_ASIDE=1` (tests of the runtime's side; `unmap`:
+/// as with `VICTORY_PAGE_UNMAP_NOW=1`): the batch's number.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn map_pages_aside(ranges: Vec<(u64, u64, u64)>, unmap: bool) -> u64 {
+    maps_aside::send(ranges, unmap)
+}
+
+/// Keeps the batches handed aside on their way while held (tests).
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn hold_pages_aside() -> std::sync::MutexGuard<'static, ()> {
+    maps_aside::HOLD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether batch `number` handed aside is mapped (tests).
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn pages_aside_done(number: u64) -> bool {
+    crate::list::ValueWait::at_least(maps_aside::done_at(), number).met()
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {

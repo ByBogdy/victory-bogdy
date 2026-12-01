@@ -22,6 +22,16 @@ foreach($key in $RuntimeSwitches.Keys){
     $value=[string]$RuntimeSwitches[$key]
     if([string]$key -cnotmatch '^VICTORY_[A-Z0-9_]{1,60}$' -or [string]$key -in $reserved -or $value -notmatch '^[A-Za-z0-9._+-]{0,64}$'){throw "Runtime switch not accepted: $key"}
 }
+# Beta.16 defaults, as PLAY_AMD.ps1 (Get-DefaultSwitches) starts the run: unless the run's switches name them.
+# VICTORY_LOOP_GUARD is in the shader cache key, so a preparation started alone matches a default run.
+$switches=[ordered]@{}
+foreach($pair in ([ordered]@{VICTORY_BVH_SKIP='1';VICTORY_ASK_FIRST='1';VICTORY_BATCH_TRUST='1';VICTORY_BATCH_EXACT='1';VICTORY_GUARD_REST='500';VICTORY_LOOP_GUARD='0'}).GetEnumerator()){
+    if($RuntimeSwitches.Contains($pair.Key)){continue}
+    if($pair.Key -eq 'VICTORY_BVH_SKIP' -and ($RuntimeSwitches.Contains('VICTORY_BVH_BUILDER') -or $RuntimeSwitches.Contains('VICTORY_RT_NATIVE'))){continue}
+    $switches[$pair.Key]=$pair.Value
+}
+foreach($key in $RuntimeSwitches.Keys){$switches[[string]$key]=[string]$RuntimeSwitches[$key]}
+$RuntimeSwitches=$switches
 if(!$Executable){$Executable=Join-Path (Split-Path $PSScriptRoot -Parent) 'victory-amd.exe'}
 if(!(Test-Path -LiteralPath $Executable -PathType Leaf)){throw 'Compiled runtime executable is missing.'}
 if(!$GameDirectory){$GameDirectory=$env:VICTORY_GAME_DIR}

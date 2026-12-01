@@ -107,6 +107,22 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_STRIDE_XYZ",
             // VIctory-NVIDIA #2487 (`emit::scc_carry`).
             "VICTORY_SCC_CARRY",
+            // VIctory-NVIDIA #1809 (`emit::heap_view_addresses`).
+            "VICTORY_HEAP_VIEW_ADDRESSES",
+            // VIctory-NVIDIA #4003 (`emit::packed_store`).
+            "VICTORY_PACKED_STORE",
+            // foxhound #213 / VIctory-NVIDIA #2387 (`emit::mac_acc_mods`).
+            "VICTORY_MAC_ACC_MODS",
+            // VIctory-NVIDIA #4595 (`emit::lds_neg_cas`).
+            "VICTORY_LDS_NEG_CAS",
+            // Marvisak/VIctory #3917 (`emit::lane_mask`).
+            "VICTORY_LANE_MASK",
+            // Marvisak/VIctory #3918 (`emit::stencil_gather`).
+            "VICTORY_STENCIL_GATHER",
+            // foxhound #70 / VIctory-NVIDIA #888 (`emit::loop_guard`).
+            "VICTORY_LOOP_GUARD",
+            // foxhound #104 (`emit::fssm_plain`).
+            "VICTORY_FSSM_PLAIN",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -114,6 +130,22 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
+        }
+        // Switches the translator read that were not keyed before
+        // (`VICTORY_LDS_FIRST_INIT`, `VICTORY_LOOPS_WAVE`,
+        // `VICTORY_RDNA_FLOAT`): only while set, so that the translations
+        // cached without them keep their key.
+        for name in [
+            "VICTORY_LDS_FIRST_INIT",
+            "VICTORY_LOOPS_WAVE",
+            "VICTORY_RDNA_FLOAT",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
         }
         // So is whether accesses by title address across a 64 KiB page are
         // counted or take each dword from its own (`VICTORY_SEAM_LOADS`):
@@ -142,6 +174,20 @@ fn build() -> [u8; 32] {
                 "VICTORY_BVH_COHERENT_GLC=1: the structure builder's memory views are coherent only where it asks"
             );
             bytes.extend_from_slice(b"VICTORY_BVH_COHERENT_GLC=1");
+            bytes.push(0);
+        }
+        // From eikkapine/victory-amd PR #39: `VICTORY_MEMORY_PEEL` (1 or 2)
+        // and `VICTORY_MEMORY_UINT4=1` change loads by address. Only when
+        // on, so translations cached without them keep their key.
+        match victory_shader::emit::memory_peel() {
+            0 => {}
+            level => {
+                bytes.extend_from_slice(format!("VICTORY_MEMORY_PEEL={level}").as_bytes());
+                bytes.push(0);
+            }
+        }
+        if victory_shader::emit::memory_uint4() {
+            bytes.extend_from_slice(b"VICTORY_MEMORY_UINT4=1");
             bytes.push(0);
         }
         // (Programs with loop limits of their own are keyed apart:
@@ -244,6 +290,62 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    shader_variant(container, None)
+}
+
+/// From trustno1-coder/VIctory-NVIDIA 8fdfef0e (`VICTORY_MESH_LINK=1`): which
+/// linked variant of a container [`linked_shader`] translates.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum MeshLink<'a> {
+    /// A pixel program with its unread inputs removed.
+    Pixel,
+    /// A mesh program keeping only the outputs this linked pixel program
+    /// (`None`: none, a depth-only draw) reads.
+    Mesh(Option<&'a [u8]>),
+}
+
+/// A linked variant ([`MeshLink`]), cached under its own key: the build's
+/// with the variant and the pixel program's code, so it never meets the
+/// plain translation.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<HostShader, String> {
+    shader_variant(container, Some(link))
+}
+
+/// The cache key of a translation: the build's, with the program's own loop
+/// limit and the link variant when there are any.
+fn variant_key(build: [u8; 32], limit: Option<u32>, link: Option<&MeshLink<'_>>) -> [u8; 32] {
+    let mut key = match limit {
+        Some(limit) => {
+            let mut named = blake3::Hasher::new();
+            named.update(&build);
+            named.update(b"VICTORY_SHADER_LOOP_LIMIT_OF=");
+            named.update(&limit.to_le_bytes());
+            *named.finalize().as_bytes()
+        }
+        None => build,
+    };
+    if let Some(link) = link {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&key);
+        match link {
+            MeshLink::Pixel => {
+                hasher.update(b"linked pixel");
+            }
+            MeshLink::Mesh(pixel) => {
+                hasher.update(b"linked mesh");
+                if let Some(pixel) = pixel {
+                    hasher.update(pixel);
+                }
+            }
+        }
+        key = *hasher.finalize().as_bytes();
+    }
+    key
+}
+
+fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostShader, String> {
+    use victory_shader::emit;
     // A program with a loop limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`)
     // is translated with it and has its own key: the build's with the
     // limit; every other program keeps the one it had.
@@ -254,19 +356,14 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         // pipeline this thread builds waits as for a compile.
         #[cfg(windows)]
         crate::pipeline::translation_begins();
-        victory_shader::emit::with_program_loop_limit(limit, || victory_shader::emit::translate(c))
-            .map_err(|e| e.to_string())
+        emit::with_program_loop_limit(limit, || match &link {
+            None => emit::translate(c),
+            Some(MeshLink::Pixel) => emit::link_pixel(c),
+            Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
+        })
+        .map_err(|e| e.to_string())
     };
-    let key = match limit {
-        Some(limit) => {
-            let mut named = blake3::Hasher::new();
-            named.update(&build());
-            named.update(b"VICTORY_SHADER_LOOP_LIMIT_OF=");
-            named.update(&limit.to_le_bytes());
-            *named.finalize().as_bytes()
-        }
-        None => build(),
-    };
+    let key = variant_key(build(), limit, link.as_ref());
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
@@ -506,6 +603,26 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 8fdfef0e: linked variants never share the plain translation's key,
+    /// and a mesh linked to another pixel program gets another key.
+    #[test]
+    fn mesh_link_variants_have_their_own_keys() {
+        let build = [7u8; 32];
+        let plain = variant_key(build, None, None);
+        assert_eq!(plain, build);
+        let pixel = variant_key(build, None, Some(&MeshLink::Pixel));
+        let alone = variant_key(build, None, Some(&MeshLink::Mesh(None)));
+        let a = variant_key(build, None, Some(&MeshLink::Mesh(Some(b"a"))));
+        let b = variant_key(build, None, Some(&MeshLink::Mesh(Some(b"b"))));
+        let limited = variant_key(build, Some(64), Some(&MeshLink::Pixel));
+        let keys = [plain, pixel, alone, a, b, limited];
+        for (i, x) in keys.iter().enumerate() {
+            for y in &keys[i + 1..] {
+                assert_ne!(x, y);
+            }
+        }
+    }
 
     fn shader() -> HostShader {
         HostShader {

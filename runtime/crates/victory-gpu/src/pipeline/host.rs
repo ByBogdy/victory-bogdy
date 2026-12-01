@@ -532,6 +532,7 @@ impl HostPipeline {
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+                            || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_MEMORY
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV)
@@ -713,21 +714,57 @@ impl HostPipeline {
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
+            // From trustno1-coder/VIctory-NVIDIA 8fdfef0e (`VICTORY_MESH_LINK=1`,
+            // off): a mesh program whose outputs pass 32 KiB keeps only those
+            // its pixel program reads (both linked, each cached under its own
+            // key); the library name follows the linked code.
+            let linked_ms;
+            let linked_ps;
+            let mut ms = code(0);
+            let mut ps = code(1);
+            if let Some((mesh_shader, _)) = stages.first()
+                && mesh_shader
+                    .translated()
+                    .is_some_and(|t| t.mesh_requires_link)
+            {
+                use crate::shader_cache::{MeshLink, linked_shader};
+                linked_ps = match stages
+                    .get(1)
+                    .map(|(pixel, _)| linked_shader(&pixel.container, MeshLink::Pixel))
+                    .transpose()
+                {
+                    Ok(shader) => shader,
+                    Err(error) => {
+                        tracing::warn!(%error, ?shaders, "pixel signature link failed");
+                        return None;
+                    }
+                };
+                let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
+                linked_ms = match linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
+                {
+                    Ok(shader) => shader,
+                    Err(error) => {
+                        tracing::warn!(%error, ?shaders, "mesh signature link failed");
+                        return None;
+                    }
+                };
+                let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                };
+                ms = bytecode(&linked_ms.dxil);
+                if let Some(shader) = &linked_ps {
+                    ps = bytecode(&shader.dxil);
+                }
+                tracing::info!(?shaders, "mesh outputs linked to the pixel program");
+            }
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&ms), &code_bytes(&ps)],
                 &state,
             );
-            let pso = match mesh_pipeline(
-                &host.device,
-                &root,
-                code(0),
-                code(1),
-                g,
-                depth_bounds,
-                &name,
-            ) {
+            let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");

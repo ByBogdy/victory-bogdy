@@ -226,7 +226,19 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(BUILDER_DLL) || !on() {
+        if !dll.eq_ignore_ascii_case(BUILDER_DLL) {
+            return found;
+        }
+        if !on() {
+            if let (Resolution::Found { .. }, ImportSymbol::Name { name, .. }) = (&found, symbol)
+                && let Some(stub) =
+                    skipped(name, bvh_skip(), victory_gpu::structure_builder_asked())
+            {
+                return Resolution::Found {
+                    address: stub,
+                    provenance: Provenance::Hle,
+                };
+            }
             return found;
         }
         // Only what the title's DLL itself provides is wrapped: a stub for a
@@ -256,6 +268,87 @@ impl ImportResolver for Interpose<'_> {
             _ => found,
         }
     }
+}
+
+/// `VICTORY_BVH_SKIP=1`: with the structure builder off (neither
+/// `VICTORY_BVH_BUILDER=1` nor `VICTORY_RT_NATIVE=1`), the title's three
+/// recording calls of the builder (build, copy and unpack, batched) return at
+/// once. Off by default.
+///
+/// From eikkapine/victory-amd issue #58 (`VICTORY_BVH_SKIP`, after
+/// crossducking/RAZDA4A-XEN 61678c5, RX 9060 XT): with the builder off,
+/// every dispatch these calls record is dropped anyway
+/// (`victory_gpu::draw`, "a stage of the ray-tracing structure builder,
+/// which is off"; NVIDIA #3831's measured comment: 361 of 362 dropped
+/// dispatches a frame), but each was recorded, its pipeline looked up and
+/// translated first, some 2,500 a frame on the title's list threads.
+/// Skipped, those threads do none of it and the list never gets the
+/// builder's root signatures, pipelines and barriers either. The size
+/// query (`prebuild`) still runs: the title allocates by it.
+fn bvh_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BVH_SKIP").is_some_and(|v| v == "1");
+        if on {
+            if victory_gpu::structure_builder_asked() {
+                tracing::info!(
+                    "VICTORY_BVH_SKIP=1 does nothing with the structure builder on (VICTORY_BVH_BUILDER or VICTORY_RT_NATIVE)"
+                );
+            } else {
+                tracing::info!(
+                    "ray tracing off: the title's build, copy and unpack calls of its structure builder return at once (VICTORY_BVH_SKIP=1)"
+                );
+            }
+        }
+        on
+    })
+}
+
+/// The stub `name` is bound to with [`bvh_skip`] (`skip`) while the builder
+/// is off (`builder` false): the three recording calls only.
+fn skipped(name: &str, skip: bool, builder: bool) -> Option<usize> {
+    if !skip || builder {
+        return None;
+    }
+    match NAMES.iter().position(|n| *n == name)? {
+        BUILD => Some(build_skipped as *const () as usize),
+        COPY => Some(copy_skipped as *const () as usize),
+        REHYDRATE => Some(rehydrate_skipped as *const () as usize),
+        _ => None,
+    }
+}
+
+/// Calls returned at once ([`bvh_skip`]), since the start.
+static SKIPPED_CALLS: AtomicU64 = AtomicU64::new(0);
+
+fn skipped_call(kind: usize) {
+    if SKIPPED_CALLS.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            kind = KINDS[kind],
+            "ray tracing off: the title's first call of its structure builder returned at once (VICTORY_BVH_SKIP=1)"
+        );
+    }
+}
+
+extern "system" fn build_skipped(_: *mut c_void, _: *mut c_void, _: u32, _: *const c_void) {
+    skipped_call(BUILD);
+}
+
+extern "system" fn copy_skipped(_: *mut c_void, _: *mut c_void, _: u64, _: u64, _: i32) {
+    skipped_call(COPY);
+}
+
+/// S_OK, as the title's DLL answers a batch it records (whose dispatches
+/// would have been dropped).
+extern "system" fn rehydrate_skipped(
+    _: *mut c_void,
+    _: *mut c_void,
+    _: u32,
+    _: *const BuildDesc,
+    _: *const u64,
+) -> i32 {
+    skipped_call(REHYDRATE);
+    0
 }
 
 /// Keeps `original` as the title's `name` and gives ours, if we have one.
@@ -1023,6 +1116,31 @@ mod tests {
         assert!(interpose(NAMES[COPY], 0x5678).is_some());
         assert_eq!(original(COPY), Some(0x5678 as *const ()));
         ORIGINALS[COPY].store(0, Relaxed);
+    }
+
+    /// `VICTORY_BVH_SKIP`: only the three recording calls are stubbed, only
+    /// with the switch, and never while the builder runs.
+    #[test]
+    fn skip_stubs_only_the_recording_calls_with_the_builder_off() {
+        for (i, n) in NAMES.iter().enumerate() {
+            let stubbed = skipped(n, true, false);
+            assert_eq!(
+                stubbed.is_some(),
+                [BUILD, COPY, REHYDRATE].contains(&i),
+                "{n}"
+            );
+            assert_eq!(skipped(n, false, false), None);
+            assert_eq!(skipped(n, true, true), None);
+        }
+        assert_eq!(skipped("?Other@@", true, false), None);
+        let unpacked = rehydrate_skipped(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            3,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        assert_eq!(unpacked, 0);
     }
 
     /// A description of unknown length is read to the end of its page and no

@@ -12,6 +12,13 @@
 
 - Finds the player's own BCPack tables: when none are set, it looks in the game folder, Downloads, Desktop and Documents (and OneDrive copies), two folders deep, checks a file by its exact size and frequency models, and copies a valid one to its usual place. *Find* button next to *Choose…*; a chosen file that is not a table file is reported; clear ES/EN message when none is found. The tables stay outside the project: nothing is downloaded or uploaded.
 
+## Beta.16 AMD — 2026-12-01
+
+- Textures, on: FSR mip bias −0.5 while upscaled, FSR sharpening 0.4, anisotropy 16 (set `tex-off`; launcher / F1 menu 16x or title).
+- Frame generation, on: depth and motion copied at the upscaling, only while FSR 3 makes frames (VIctory-NVIDIA PR #3690; set `fg-nosnap`): no double image of fast objects.
+- Defaults from the tester's best-of set, applied by `PLAY_AMD.ps1` and `PREPARE_AMD.ps1`: `BVH_SKIP` (not with RT sets), `ASK_FIRST`, `BATCH_TRUST`, `BATCH_EXACT`, `GUARD_REST=500`, `LOOP_GUARD=0` (eikkapine #58 / `803a301`, foxhound `1af17ab` / #138); set `b16-normal` restores the test build's values.
+- Shader and copy fixes, on: packed stores (#4003), accumulator modifiers (foxhound #213), lane masks (Marvisak #3917), heap addresses as data (#1809), indirect mesh records (eikkapine), copy levels and boxes (#3062), placed-copy barriers (#4589). About twenty more ports opt-in (`fg-bars`, `fg-min28`, `map-aside`, `pace-free`, …). Audit 020: 8 findings fixed.
+
 ## Beta.15 AMD — 2026-12-01
 
 - Presentation, on: FSR swap chain from the newest FidelityFX provider available (`VICTORY_FSR_PROVIDER` unset = auto; set `fsr-3` restores beta.14); providers and present cadence logged (VIctory-NVIDIA #3913, #3999).

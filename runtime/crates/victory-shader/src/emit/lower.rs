@@ -20,6 +20,9 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
+/// Buffer addresses picked from the resource heap (VIctory-NVIDIA #1809).
+#[path = "heap_address.rs"]
+mod heap_address;
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
@@ -3105,6 +3108,9 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        // From trustno1-coder/VIctory-NVIDIA 8fdfef0e: only inside
+        // `mesh_link::link_*` (`VICTORY_MESH_LINK=1`); otherwise nothing.
+        super::mesh_link::apply(&mut self.s);
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -3786,12 +3792,20 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{
-            MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY,
-            USER_MEMORY_BASE,
-        };
+        // (Split in three, from eikkapine/victory-amd PR #39 28cd67e: the
+        // same code as one function before.)
+        let page = self.memory_page(lo, hi);
+        let (slot, start, there) = self.memory_entry(page, lo, guard, store);
+        self.page_there = Some(there);
+        self.memory_view(slot, start, lo)
+    }
+
+    /// The number of the 64 KiB page of the address `lo`, `hi`: its entry in
+    /// the directory.
+    fn memory_page(&mut self, lo: V, hi: V) -> V {
+        use super::shader::MEMORY_PAGES;
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k16, k8) = (k(self, 16), k(self, 0xFF));
         let low = self.s.m.bin(c, Bin::LShr, lo, k16);
@@ -3805,6 +3819,23 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
         self.s.m.tag(page, Tag::Clamp);
+        page
+    }
+
+    /// The look in the directory for `page` ([`Lower::memory_page`] of the
+    /// address whose low dword is `lo`): the heap slot of the view of the
+    /// copy that holds it (the null view's without a copy, and with `store`
+    /// for a page that is not to be written), the page's first byte in that
+    /// view, and whether there is a copy. Leaves the number of a page
+    /// without one for the host, for lanes that run (`guard`). Goes on in
+    /// another block.
+    fn memory_entry(&mut self, page: V, lo: V, guard: Option<V>, store: bool) -> (V, V, V) {
+        use super::shader::{
+            MEMORY_FAULTS, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE,
+        };
+        let c = self.cur;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
@@ -3873,7 +3904,7 @@ impl<'a> Lower<'a> {
         }
         self.end_guarded(noting, &[]);
         let c = self.cur;
-        self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
+        let there = self.s.m.cmp(c, pred::NE, copy, zero);
         let copy = if store {
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
             self.s.m.select(c, closed, zero, copy)
@@ -3882,6 +3913,15 @@ impl<'a> Lower<'a> {
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
+        (slot, start, there)
+    }
+
+    /// The raw view at heap slot `slot` and the byte in it of the address
+    /// whose low dword is `lo`, for a page that begins at byte `start` there
+    /// ([`Lower::memory_entry`]).
+    fn memory_view(&mut self, slot: V, start: V, lo: V) -> (V, V) {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent. From
         // trustno1-coder/VIctory-NVIDIA #3063 (`VICTORY_BVH_COHERENT_GLC=1`):
@@ -3902,6 +3942,180 @@ impl<'a> Lower<'a> {
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
         (h, byte)
+    }
+
+    /// `n` dwords at `byte` of the raw view `h`, read by one call.
+    fn memory_words(&mut self, h: V, byte: V, n: u8) -> Vec<V> {
+        let c = self.cur;
+        let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(c, r, u32::from(k));
+                self.as_int(x)
+            })
+            .collect()
+    }
+
+    /// [`Lower::memory_peel_words`]' read of four dwords at byte `byte` of the
+    /// copy whose raw view `raw` is at the (uniform) heap slot `slot`, with
+    /// `VICTORY_MEMORY_UINT4=1`: a lane whose byte lies on 16 reads element
+    /// `byte / 16` of the copy's structured view of 16-byte elements
+    /// ([`super::MEMORY_STRUCTURED`] slots on), which the host reads as one
+    /// vector; any other lane reads the raw view. Goes on in another block.
+    /// From eikkapine/victory-amd PR #39 (99c430d).
+    fn memory_uint4_words(&mut self, slot: V, raw: V, byte: V) -> Vec<V> {
+        let i32t = self.s.t.i32;
+        let head = self.cur;
+        let (k15, zero) = (self.s.m.i32(15), self.s.m.i32(0));
+        let low = self.s.m.bin(head, Bin::And, byte, k15);
+        let aligned = self.s.m.cmp(head, pred::EQ, low, zero);
+        let (whole, part, join) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s.m.terminate(head, Term::CondBr(aligned, whole, part));
+        // On 16: one element of the structured view.
+        self.cur = whole;
+        let run = self.s.m.i32(super::MEMORY_STRUCTURED);
+        let at = self.s.m.bin(whole, Bin::Add, slot, run);
+        let h = self
+            .s
+            .heap_handle(whole, at, false, false, (12 | 0x1000, 16));
+        let k4 = self.s.m.i32(4);
+        let index = self.s.m.bin(whole, Bin::LShr, byte, k4);
+        let (mask, align) = (self.s.m.i8(0xF), self.s.m.i32(16));
+        let r = self.s.op(
+            whole,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, index, zero, mask, align],
+        );
+        let whole_words: Vec<V> = (0..4)
+            .map(|k| {
+                let x = self.s.m.extract(whole, r, k);
+                self.as_int(x)
+            })
+            .collect();
+        let whole_end = self.cur;
+        self.s.m.terminate(whole_end, Term::Br(join));
+        // Anywhere else: the raw view, as without the switch.
+        self.cur = part;
+        let part_words = self.memory_words(raw, byte, 4);
+        let part_end = self.cur;
+        self.s.m.terminate(part_end, Term::Br(join));
+        self.cur = join;
+        whole_words
+            .iter()
+            .zip(&part_words)
+            .map(|(&w, &p)| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(w, whole_end), (p, part_end)]);
+                phi
+            })
+            .collect()
+    }
+
+    /// Whether this program's loads by address of `n` dwords take their view
+    /// by a loop over the wave's distinct copies ([`Lower::memory_peel_words`]):
+    /// `VICTORY_MEMORY_PEEL=1` (loads of two dwords or more) or `=2` (all),
+    /// in programs that walk the title's structures (not the structure
+    /// builder's). From eikkapine/victory-amd PR #39 (28cd67e).
+    fn memory_peels(&self, n: u8) -> bool {
+        let level = super::memory_peel();
+        (level >= 2 || (level == 1 && n > 1)) && !crate::spill::is_spilled(self.x.native)
+    }
+
+    /// `n` dwords at byte `byte` of the raw view at heap slot `slot` (which
+    /// differs between lanes), read with one view per distinct slot in the
+    /// wave: each turn takes the wave's smallest slot not yet read (a
+    /// wave-wide minimum, so the view's index is uniform and needs no
+    /// per-load waterfall), and the lanes holding it read. The wave
+    /// operations sit where every lane runs (the loop's head and latch).
+    /// Lanes whose result is not kept (`guard` false) start done. Goes on in
+    /// another block. From eikkapine/victory-amd PR #39 (28cd67e).
+    fn memory_peel_words(&mut self, slot: V, byte: V, n: u8, guard: Option<V>) -> Vec<V> {
+        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
+        let pre = self.cur;
+        let (head, body, latch, exit) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s.m.terminate(pre, Term::Br(head));
+        // Head: the smallest slot of the lanes not done.
+        let done = self.s.m.phi(head, i1t);
+        let olds: Vec<V> = (0..n).map(|_| self.s.m.phi(head, i32t)).collect();
+        let none = self.s.m.i32(u32::MAX);
+        let candidate = self.s.m.select(head, done, none, slot);
+        let (min, unsigned) = (self.s.m.i8(2), self.s.m.i8(1));
+        let turn = self.s.op(
+            head,
+            "waveActiveOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            119,
+            &[candidate, min, unsigned],
+        );
+        let yes = self.s.m.bool(true);
+        let waiting = self.s.m.bin(head, Bin::Xor, done, yes);
+        let same = self.s.m.cmp(head, pred::EQ, slot, turn);
+        let mine = self.s.m.bin(head, Bin::And, waiting, same);
+        let done_after = self.s.m.bin(head, Bin::Or, done, mine);
+        self.s.m.terminate(head, Term::CondBr(mine, body, latch));
+        // Body: this turn's lanes read through the one view.
+        let h = self
+            .s
+            .heap_handle(body, turn, false, false, (11 | 0x1000, 0));
+        self.cur = body;
+        let read = if n == 4 && super::memory_uint4() {
+            self.memory_uint4_words(turn, h, byte)
+        } else {
+            self.memory_words(h, byte, n)
+        };
+        let body_end = self.cur;
+        self.s.m.terminate(body_end, Term::Br(latch));
+        // Latch: go round while any lane is left.
+        let news: Vec<V> = read
+            .iter()
+            .zip(&olds)
+            .map(|(&r, &o)| {
+                let phi = self.s.m.phi(latch, i32t);
+                self.s.m.set_phi(phi, vec![(r, body_end), (o, head)]);
+                phi
+            })
+            .collect();
+        let left = self.s.m.bin(latch, Bin::Xor, done_after, yes);
+        let more = self
+            .s
+            .op(latch, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[left]);
+        self.s.m.terminate(latch, Term::CondBr(more, head, exit));
+        let start = match guard {
+            Some(g) => self.s.m.bin(pre, Bin::Xor, g, yes),
+            None => self.s.m.bool(false),
+        };
+        self.s
+            .m
+            .set_phi(done, vec![(start, pre), (done_after, latch)]);
+        let iu = self.s.m.undef(i32t);
+        for (&o, &v) in olds.iter().zip(&news) {
+            self.s.m.set_phi(o, vec![(iu, pre), (v, latch)]);
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        self.cur = exit;
+        news
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -4160,6 +4374,28 @@ impl<'a> Lower<'a> {
                 return Err("a global load result");
             };
             self.fault_kind = super::FaultKind::Load;
+            // From eikkapine/victory-amd PR #39 (`VICTORY_MEMORY_PEEL`): one
+            // uniform view per distinct copy in the wave, not a waterfall.
+            if self.memory_peels(n) {
+                let page = self.memory_page(lo, hi);
+                let (slot, start, there) = self.memory_entry(page, lo, guard, false);
+                self.page_there = Some(there);
+                let k64k = self.s.m.i32(0xFFFF);
+                let within = self.s.m.bin(self.cur, Bin::And, lo, k64k);
+                let byte = self.s.m.bin(self.cur, Bin::Add, start, within);
+                let mut xs = self.memory_peel_words(slot, byte, n, guard);
+                // (`VICTORY_SEAM_LOADS`: across a page, each dword from its own.)
+                if n > 1 && super::seam_loads() != super::Seams::Off {
+                    let (crosses, _) = self.seam(lo, n);
+                    xs = self.seam_load(crosses, guard, xs, |l, k| {
+                        l.memory_dword(lo, hi, k, guard, super::FaultKind::Load)
+                    });
+                }
+                for (k, x) in (0..n).zip(xs) {
+                    self.write(inst, Reg::V(reg + k), x, guard);
+                }
+                return Ok(());
+            }
             let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -5997,6 +6233,19 @@ impl<'a> Lower<'a> {
     fn wave(&self) -> u32 {
         if self.x.native.wave64 { 64 } else { 32 }
     }
+    /// A `v_readlane` / `v_writelane` lane select as the console takes it:
+    /// its low bits within the console wave (`VICTORY_LANE_MASK`, on by
+    /// default; `0`: as given). From Marvisak/VIctory #3917.
+    fn console_lane_select(&mut self, lane: V) -> V {
+        if !super::lane_mask() {
+            return lane;
+        }
+        if let Some(k) = self.s.m.int_value(lane) {
+            return self.s.m.i32(k as u32 & (self.wave() - 1));
+        }
+        let mask = self.s.m.i32(self.wave() - 1);
+        self.s.m.bin(self.cur, Bin::And, lane, mask)
+    }
 
     fn lane_index(&mut self) -> V {
         if self.s.mesh.is_some() {
@@ -6207,6 +6456,53 @@ impl<'a> Lower<'a> {
             117,
             &[x, lane],
         )
+    }
+
+    /// The value an image store at `inst` writes to all four channels from
+    /// VGPRs `reg..reg + 4`, if it is one word assembled from bit fields
+    /// (through plain `v_mov_b32` copies). From trustno1-coder/VIctory-NVIDIA
+    /// #4003 (033c372c), on our def-block map.
+    fn packed_word(&self, inst: &Inst, reg: u8) -> Option<Value> {
+        let writer = |v: Value| {
+            let block = *self.def_block.get(&v)?;
+            self.x.p.blocks[block]
+                .insts
+                .iter()
+                .find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        // Through copies to the value first computed.
+        let source = |mut v: Value| {
+            for _ in 0..8 {
+                let Some(w) = writer(v) else { return v };
+                let Fields::Valu(f) = &w.fields else { return v };
+                match (w.name(), f.src.first()) {
+                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => {
+                        match w.read(Reg::V(reg)) {
+                            Some(from) => v = from,
+                            None => return v,
+                        }
+                    }
+                    _ => return v,
+                }
+            }
+            v
+        };
+        let first = source(inst.read(Reg::V(reg))?);
+        for k in 1..4u8 {
+            if source(inst.read(Reg::V(reg + k))?) != first {
+                return None;
+            }
+        }
+        const ASSEMBLY: [&str; 7] = [
+            "v_or_b32",
+            "v_or3_b32",
+            "v_lshl_or_b32",
+            "v_and_or_b32",
+            "v_bfi_b32",
+            "v_perm_b32",
+            "v_alignbit_b32",
+        ];
+        ASSEMBLY.contains(&writer(first)?.name()).then_some(first)
     }
 
     /// The float value of a register value.
@@ -8025,9 +8321,17 @@ impl<'a> Lower<'a> {
                 // A buffer view the code only takes the address of, to walk
                 // the memory behind it (a ray-tracing structure): the address
                 // from the host, the other dwords have no value.
-                if count <= 4
-                    && let Some((lo, hi)) = self.view_address(site)
-                {
+                // From trustno1-coder/VIctory-NVIDIA #1809: also one picked
+                // from the resource heap by a computed index
+                // (`VICTORY_HEAP_VIEW_ADDRESSES=0`: refused, as before).
+                let address_words = if self.reads_heap_address(inst, site, code, count) {
+                    Some(self.heap_view_address(site)?)
+                } else if count <= 4 {
+                    self.view_address(site)
+                } else {
+                    None
+                };
+                if let Some((lo, hi)) = address_words {
                     for k in 0..count {
                         let reg = Reg::S(code + k as u8);
                         match k {
@@ -9962,13 +10266,26 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
-                let acc = match self.floats.get(&acc) {
+                let mut acc = match self.floats.get(&acc) {
                     Some(&x) => x,
                     None => {
                         let x = self.i32_of(acc)?;
                         self.as_float(x)
                     }
                 };
+                // From readmet3xt-lab/foxhound #213 (after VIctory-NVIDIA
+                // #2387, SmokinDoinkV1): in the VOP3 form the accumulator is
+                // source 2 and takes its abs and neg bits
+                // (`VICTORY_MAC_ACC_MODS=0`: ignored, as before).
+                if super::mac_acc_mods() {
+                    if v.abs >> 2 & 1 != 0 {
+                        acc = self.unary(6, acc);
+                    }
+                    if v.neg >> 2 & 1 != 0 {
+                        let z = self.s.m.f32(0x8000_0000);
+                        acc = self.s.m.bin(c, Bin::Sub, z, acc);
+                    }
+                }
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
@@ -10378,6 +10695,9 @@ impl<'a> Lower<'a> {
                 } else {
                     self.cross_lane(false)?;
                 }
+                // From Marvisak/VIctory #3917: the console takes the lane
+                // select's low 5 (wave32) or 6 (wave64) bits.
+                let lane = self.console_lane_select(lane);
                 if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
                     if self.local && self.local_any {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
@@ -10439,6 +10759,8 @@ impl<'a> Lower<'a> {
                 if self.local && !self.local_any {
                     return Err("a lane write in a half-wave");
                 }
+                // From Marvisak/VIctory #3917 (as for `v_readlane_b32`).
+                let lane = self.console_lane_select(lane);
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
@@ -11039,8 +11361,21 @@ impl<'a> Lower<'a> {
                 } else {
                     x
                 };
-                let m = self.s.m.i32(0xFFFF);
-                let x = self.s.m.bin(c, Bin::And, x, m);
+                // From readmet3xt-lab/foxhound #213: VOP3's source 2 abs and
+                // neg bits apply to the accumulator, on its bits, where they
+                // only touch the sign (`VICTORY_MAC_ACC_MODS=0`: ignored).
+                let mods = super::mac_acc_mods();
+                let keep = if mods && v.abs >> 2 & 1 != 0 {
+                    0x7FFF
+                } else {
+                    0xFFFF
+                };
+                let m = self.s.m.i32(keep);
+                let mut x = self.s.m.bin(c, Bin::And, x, m);
+                if mods && v.neg >> 2 & 1 != 0 {
+                    let sign = self.s.m.i32(0x8000);
+                    x = self.s.m.bin(c, Bin::Xor, x, sign);
+                }
                 self.s
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
             } else {
@@ -12644,6 +12979,51 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            // From trustno1-coder/VIctory-NVIDIA #4003 (033c372c): one word
+            // put together from bit fields and written to all four channels
+            // is a packed texel for a 32-bit integer view (the TAA resolve's
+            // R9G9B9E5 into R32_UINT): the console writes its bits. Through
+            // the float store, words whose bits read as a NaN could come out
+            // changed (black splotches on clothes in cutscenes)
+            // (`VICTORY_PACKED_STORE=0`: the float store, as before).
+            // Only where the table of strides says the bound view's format
+            // is an integer one: a float view (R32_FLOAT, R11G11B10) keeps
+            // the float store below, so no integer store reaches a float
+            // format; without the table, the float store alone, as before.
+            let mut float_guard = guard;
+            if !*d16
+                && super::packed_store()
+                && let Some(word) = self.packed_word(inst, reg)
+                && let Some(kind_word) = self.slot_word(src, true)?
+            {
+                let x = self.i32_of(word)?;
+                let c = self.cur;
+                let (zero, bit) = (self.s.m.i32(0), self.s.m.i32(super::shader::VIEW_INTEGER));
+                let bits = self.s.m.bin(c, Bin::And, kind_word, bit);
+                let int = self.s.m.cmp(c, pred::NE, bits, zero);
+                let float = self.s.m.cmp(c, pred::EQ, bits, zero);
+                let [int, float] = [int, float].map(|k| match guard {
+                    Some(g) => self.s.m.bin(c, Bin::And, g, k),
+                    None => k,
+                });
+                float_guard = Some(float);
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x405))?;
+                let at = self.begin_guarded(Some(int));
+                let mut args = vec![h];
+                args.extend(cs.iter().copied());
+                args.extend([x; 4]);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s.op(
+                    self.cur,
+                    "textureStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    67,
+                    &args,
+                );
+                self.end_guarded(at, &[]);
+            }
             // d16 of an integer format: each half zero- or sign-extended, as the
             // buffer stores do; of a float format the f16 widened (integers went
             // through the f16 conversion: fixafail/VIctory-FixaFail-Fidelity docs/audit/register.md A2.9b).
@@ -12681,7 +13061,7 @@ impl<'a> Lower<'a> {
                 });
             }
             let h = self.handle(site, src, false, props)?;
-            let at = self.begin_guarded(guard);
+            let at = self.begin_guarded(float_guard);
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
@@ -13403,7 +13783,75 @@ impl<'a> Lower<'a> {
                     } else {
                         args.extend(&os[..2]);
                         args.push(self.s.m.i32(dmask.trailing_zeros()));
-                        call_sample(self, "textureGather.f32", 73, &args, &mut gathered)
+                        // From Marvisak/VIctory #3918: a green gather of a
+                        // stencil view (its kind says integer) returns the
+                        // stencil's bits, as the console's does, not a float
+                        // (`VICTORY_STENCIL_GATHER=1`; off by default).
+                        let stencil = if super::stencil_gather()
+                            && name == "image_gather4_lz"
+                            && *dmask == 2
+                            && !*d16
+                            && !uav
+                            && matches!(kind, 2 | 7)
+                            && sampler_choice.is_none()
+                            && self.cur == c
+                        {
+                            self.integer_view(src)?
+                        } else {
+                            None
+                        };
+                        match stencil {
+                            Some((integer, _)) => {
+                                let ih = self.handle(site, src, false, (declared, 0x405))?;
+                                let (ui, fp, join) = (
+                                    self.s.m.new_block(),
+                                    self.s.m.new_block(),
+                                    self.s.m.new_block(),
+                                );
+                                self.s.m.terminate(c, Term::CondBr(integer, ui, fp));
+                                let int_ret = self
+                                    .s
+                                    .m
+                                    .named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+                                let float = self.s.op(
+                                    fp,
+                                    "textureGather.f32",
+                                    Attr::ReadOnly,
+                                    self.s.t.res_ret,
+                                    73,
+                                    &args,
+                                );
+                                let mut int_args = args.clone();
+                                int_args[0] = ih;
+                                let uint = self.s.op(
+                                    ui,
+                                    "textureGather.i32",
+                                    Attr::ReadOnly,
+                                    int_ret,
+                                    73,
+                                    &int_args,
+                                );
+                                self.s.m.terminate(ui, Term::Br(join));
+                                self.s.m.terminate(fp, Term::Br(join));
+                                self.cur = join;
+                                let f32t = self.s.t.f32;
+                                let mut g = [fu; 4];
+                                for (ch, slot) in g.iter_mut().enumerate() {
+                                    let u = self.s.m.extract(ui, uint, ch as u32);
+                                    // (as a float's bits: written back as they are)
+                                    let u = self.s.m.cast(ui, Cast::Bitcast, u, f32t);
+                                    let f = self.s.m.extract(fp, float, ch as u32);
+                                    let v = self.s.m.phi(join, f32t);
+                                    self.s.m.set_phi(v, vec![(u, ui), (f, fp)]);
+                                    *slot = v;
+                                }
+                                gathered = Some(g);
+                                float
+                            }
+                            None => {
+                                call_sample(self, "textureGather.f32", 73, &args, &mut gathered)
+                            }
+                        }
                     }
                 }
             }
@@ -15100,6 +15548,77 @@ mod tests {
             user_data,
             slot,
         }
+    }
+
+    /// From trustno1-coder/VIctory-NVIDIA #1809 (`heap_address.rs`): a buffer
+    /// descriptor picked from the resource heap by a computed index whose
+    /// address alone is read takes it from the host's table of view
+    /// addresses; one whose stride or record count is read too stays
+    /// refused, as does any with `VICTORY_HEAP_VIEW_ADDRESSES=0`.
+    #[test]
+    fn heap_buffer_addresses_read_as_data_come_from_the_host_table() {
+        use super::super::{HEAP_VIEW_ADDRESSES_FOR_TESTS, SLOT_VIEW_ADDRESSES};
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0 (the resource heap)
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x8F02_8501, // s_lshl_b32 s2, s1, 5: a heap entry by a root constant
+            0xF408_0202,
+            0x0400_0000, // s_load_dwordx4 s[8:11], s[4:5], s2
+            0x870C_FF08,
+            0xFFFF_FF00, // s_and_b32 s12, s8, 0xffffff00: the low address
+            0x870D_FF09,
+            0x0000_FFFF, // s_and_b32 s13, s9, 0xffff: the high address bits
+            0x7E02_020C, // v_mov_b32 v1, s12
+            0x7E04_020D, // v_mov_b32 v2, s13
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            0xD834_0004,
+            0x0000_0200, // ds_write_b32 v0, v2 offset:4
+            S_ENDPGM,
+        ];
+        let lower = |code: &[u32]| {
+            lower_with(
+                code,
+                vec![
+                    root(RootType::ResourceHeap, 0, 0),
+                    root(RootType::Constants, 1, 1),
+                ],
+                vec![],
+            )
+        };
+        let from_table = |r: &Result<Lowered, crate::ShaderError>| {
+            r.as_ref()
+                .is_ok_and(|l| l.root_srvs.contains(&SLOT_VIEW_ADDRESSES))
+        };
+        let with = |on: bool, code: &[u32]| {
+            HEAP_VIEW_ADDRESSES_FOR_TESTS.with(|c| c.set(Some(on)));
+            let r = lower(code);
+            HEAP_VIEW_ADDRESSES_FOR_TESTS.with(|c| c.set(None));
+            r
+        };
+        let made = with(true, &words);
+        assert!(from_table(&made), "{:?}", made.err());
+        // The stride (dword 1 from bit 16): no address alone.
+        let mut stride = words;
+        stride[8] = 0xFFFF_0000;
+        assert!(!from_table(&with(true, &stride)));
+        // The record count (dword 2) read too.
+        let mut records = words;
+        records[9] = 0x7E02_020A; // v_mov_b32 v1, s10
+        assert!(!from_table(&with(true, &records)));
+        // A fixed entry (no computed index): not this path.
+        let mut fixed = words;
+        fixed[3] = 0xF408_0202;
+        fixed[4] = 0xFA00_0040; // s_load_dwordx4 s[8:11], s[4:5], 0x40
+        assert!(!from_table(&with(true, &fixed)));
+        // Off: refused, as before.
+        let off = with(false, &words);
+        assert!(!from_table(&off));
+        assert!(
+            matches!(&off, Err(crate::ShaderError::Unsupported { what, .. }) if what.contains("read only as data")),
+            "{:?}",
+            off.as_ref().err()
+        );
     }
 
     // From trustno1-coder/VIctory-NVIDIA #3844 (ff6f5e64): its three tests, on

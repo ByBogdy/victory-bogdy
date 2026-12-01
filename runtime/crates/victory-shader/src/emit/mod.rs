@@ -128,10 +128,10 @@ pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
-    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE,
-    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS,
-    USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views, set_raw_views,
-    set_view_heap_limit, view_heap_limit,
+    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES,
+    USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views,
+    set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -284,6 +284,59 @@ pub fn group_sync() -> u8 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`memory_peel`] and [`memory_uint4`] for the tests of one thread.
+    pub(crate) static MEMORY_PEEL_FOR_TESTS: std::cell::Cell<Option<(u8, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_MEMORY_PEEL` read: `1` or `2`, anything else off (0).
+fn parse_memory_peel(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
+/// `VICTORY_MEMORY_PEEL=1` or `=2` (off by default): a load by address in a
+/// program that walks the title's structures (not the structure builder's)
+/// takes its view in a loop over the wave's distinct copies, one uniform view
+/// each, instead of one non-uniform view per load (which the AMD back end
+/// makes a waterfall loop per dword). The same bytes are read either way.
+/// `1`: loads of two dwords or more; `2`: single dwords too. Part of the
+/// translation: the shader cache keys on it (only when on).
+/// From eikkapine/victory-amd PR #39 (28cd67e, MJ26gaming).
+pub fn memory_peel() -> u8 {
+    #[cfg(test)]
+    if let Some((peel, _)) = MEMORY_PEEL_FOR_TESTS.with(std::cell::Cell::get) {
+        return peel;
+    }
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_memory_peel(std::env::var("VICTORY_MEMORY_PEEL").ok().as_deref()))
+}
+
+/// `VICTORY_MEMORY_UINT4=1` (off by default, with [`memory_peel`]): a
+/// peeled load of four dwords whose byte lies on 16 reads one element of a
+/// structured view of 16-byte elements of the same copy
+/// ([`MEMORY_STRUCTURED`] slots on from its raw view) instead of the raw
+/// view, which the host's translation reads one dword at a time. Part of the
+/// translation: the shader cache keys on it; the host makes the views.
+/// From eikkapine/victory-amd PR #39 (99c430d, MJ26gaming).
+pub fn memory_uint4() -> bool {
+    #[cfg(test)]
+    if let Some((_, uint4)) = MEMORY_PEEL_FOR_TESTS.with(std::cell::Cell::get) {
+        return uint4;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MEMORY_UINT4").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// With [`memory_uint4`]: how many view-heap slots past a memory copy's raw
+/// view its structured view of 16-byte elements lies (the host's run of copy
+/// views is twice this long).
+pub const MEMORY_STRUCTURED: u32 = 1 << 12;
+
 /// Whether buffer atomics of the ray-tracing structure builder stand between
 /// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.
@@ -327,6 +380,41 @@ fn parse_switch(value: Option<&str>, default: bool) -> bool {
         Some("1") => true,
         _ => default,
     }
+}
+
+/// `VICTORY_FSSM_PLAIN` (off; `1`: on): XDAT entries of kind 0x0c, an
+/// uncompressed FSSM blob, are read as native programs (`native.rs`). From
+/// readmet3xt-lab/foxhound PR #104 (e4f57dd): 3 shaders that were rejected
+/// translate and validate there (offline only, never run in game).
+pub fn fssm_plain() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FSSM_PLAIN_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_FSSM_PLAIN", false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FSSM_PLAIN_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`fssm_plain`] for this test thread.
+#[cfg(test)]
+pub(crate) fn fssm_plain_for_test(on: bool) {
+    FSSM_PLAIN_IN_TEST.set(Some(on));
+}
+
+/// `VICTORY_LOOP_GUARD` (on; `0`: as before): an empty-EXEC skip around a
+/// region is kept whenever a reachable path in it can cycle without a proven
+/// exit, `v_cmp*` (not only `v_cmpx*`) with no lane clears its mask, and
+/// `s_cbranch_vccz/vccnz` are decided on it. Without it a scalar loop could
+/// read an inactive lane's old value and spin until the watchdog (TDR). From
+/// readmet3xt-lab/foxhound PR #70 (5acda37, port of VIctory-NVIDIA #888).
+pub fn loop_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_LOOP_GUARD", true)
 }
 
 /// `VICTORY_CVT_RPI_EXACT` (on; `0`: as before): `v_cvt_rpi_i32_f32` floors
@@ -447,6 +535,28 @@ pub fn uav_order_wave64() -> bool {
     translator_switch(&ON, "VICTORY_UAV_ORDER", true)
 }
 
+/// `VICTORY_HEAP_VIEW_ADDRESSES` (on; `0`: as before): a buffer descriptor a
+/// program picks from the resource heap by a computed index and reads only
+/// for its address takes the address from the host's table of view
+/// addresses by heap slot ([`SLOT_VIEW_ADDRESSES`]); such programs were
+/// refused with "a descriptor read only as data" (trustno1-coder/VIctory-NVIDIA
+/// PR #1809). Programs that translated before are unchanged. The host keeps
+/// that table only while it is on.
+pub fn heap_view_addresses() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HEAP_VIEW_ADDRESSES_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_HEAP_VIEW_ADDRESSES", true)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`heap_view_addresses`] for the tests of one thread.
+    pub(crate) static HEAP_VIEW_ADDRESSES_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_CLASS_BITWISE` (on; `0`: as before): `v_cmp_class_f32`'s abs and
 /// neg modifiers clear and flip the source's sign bit, as the hardware does,
 /// instead of a float abs/negate a host may flush a denormal in
@@ -454,6 +564,27 @@ pub fn uav_order_wave64() -> bool {
 pub fn class_bitwise() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     translator_switch(&ON, "VICTORY_CLASS_BITWISE", true)
+}
+
+/// `VICTORY_PACKED_STORE` (on; `0`: as before): an `image_store` whose four
+/// channels are one word assembled from bit fields (a packed texel, as the
+/// TAA resolve packs R9G9B9E5 into R32_UINT) is stored as an integer, bit for
+/// bit, not through a float store that may canonicalise NaN bit patterns
+/// (black splotches on clothes in cutscenes). From
+/// trustno1-coder/VIctory-NVIDIA PR #4003 (033c372c).
+pub fn packed_store() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_PACKED_STORE", true)
+}
+
+/// `VICTORY_MAC_ACC_MODS` (on; `0`: as before): the VOP3 forms of
+/// `v_fmac_f32`, `v_mac_f32`, `v_mac_legacy_f32`, `v_fmac_f16` and
+/// `v_mac_f16` apply source 2's abs and neg bits to the accumulator, as the
+/// hardware does. Programs that do not set them translate as before. From
+/// readmet3xt-lab/foxhound PR #213 and trustno1-coder/VIctory-NVIDIA #2387.
+pub fn mac_acc_mods() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_MAC_ACC_MODS", true)
 }
 
 /// `VICTORY_VMEM_ALIGN4` (on; `0`: as before): dword-or-wider
@@ -693,6 +824,36 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
+/// Whether `v_readlane` / `v_writelane` lane selects take their low 5
+/// (wave32) or 6 (wave64) bits, as the console does (`VICTORY_LANE_MASK`,
+/// on by default; `0`: as given). From Marvisak/VIctory #3917. Part of the
+/// translation: the shader cache keys on it.
+pub fn lane_mask() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_MASK").is_none_or(|v| v != "0"))
+}
+
+/// Whether a green gather of a 2D or 2D-array stencil view returns the
+/// stencil's bits (`VICTORY_STENCIL_GATHER=1`; off by default): the host
+/// marks such views unsigned in the view-kind table, and the gather reads
+/// them as integers where the table says so. From Marvisak/VIctory #3918.
+/// Part of the translation: the shader cache keys on it.
+pub fn stencil_gather() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STENCIL_GATHER").is_some_and(|v| v == "1"))
+}
+
+/// Whether an atomic add of a negated value on group memory is written as a
+/// compare-exchange loop (`VICTORY_LDS_NEG_CAS=1`; off by default). From
+/// trustno1-coder/VIctory-NVIDIA #4595: NVIDIA's RTX 50 compiler refuses
+/// `weatherParticle:CS_BeginUpdate` (`7f61193d2c0e5f22`) without it; AMD
+/// takes the add as it is. Part of the translation: the shader cache keys on
+/// it (`victory-gpu`'s does).
+pub fn lds_neg_cas() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_NEG_CAS").is_some_and(|v| v == "1"))
+}
+
 /// On a host whose shaders run on the console's own kind of hardware (AMD
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction
@@ -929,6 +1090,47 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         other => other,
     }
 }
+
+/// The console stages of a container whose native programs are all of
+/// stages the host draws no pipeline with: local, hull, export or geometry
+/// (tessellation and the merged ES+GS geometry programs); `None` for any
+/// other container (one with a vertex, pixel, compute or mesh program, one
+/// with no native program at all, or one that does not parse).
+///
+/// Such a container is refused by [`translate`] ("a container without a
+/// vertex, pixel, compute or mesh program"), and a pipeline with a hull,
+/// domain or geometry stage gets no host pipeline anyway
+/// (`victory-gpu` `HostPipeline::new`). The title creates none: 14 pipeline
+/// books of about 83,600 pipelines each hold only vertex+pixel, mesh+pixel,
+/// mesh, compute and vertex-only pipelines, and 195 of the 196 refusals of
+/// trustno1-coder/VIctory-NVIDIA's preload were merged ES+GS containers
+/// (issue #3831). Preparation reports them as not drawable, skipped
+/// (`VICTORY_PREPARE_UNDRAWABLE=0`: as failures, as before).
+pub fn undrawable_stages(container: &[u8]) -> Option<Vec<HwStage>> {
+    let c = Container::parse(container).ok()?;
+    let dxil = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+    let mut stages: Vec<HwStage> = crate::native_programs(dxil.data)
+        .ok()?
+        .into_iter()
+        .map(|p| p.stage)
+        .collect();
+    stages.sort_unstable();
+    stages.dedup();
+    let undrawable =
+        |s: &HwStage| matches!(s, HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs);
+    (!stages.is_empty() && stages.iter().all(undrawable)).then_some(stages)
+}
+
+/// `VICTORY_PREPARE_UNDRAWABLE` (on; `0`: as before): preparation counts the
+/// containers [`undrawable_stages`] names apart, as skipped, not among those
+/// that do not translate. Reporting only: no translation changes.
+pub fn prepare_undrawable() -> bool {
+    std::env::var_os("VICTORY_PREPARE_UNDRAWABLE").is_none_or(|v| v != "0")
+}
+
+// From trustno1-coder/VIctory-NVIDIA 8fdfef0e (`VICTORY_MESH_LINK=1`, off).
+mod mesh_link;
+pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;

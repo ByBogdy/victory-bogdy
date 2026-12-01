@@ -137,6 +137,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// From trustno1-coder/VIctory-NVIDIA 8fdfef0e (`VICTORY_MESH_LINK=1`):
+    /// a mesh program whose outputs pass 32 KiB, linked to its pixel
+    /// program's inputs when its pipeline is made.
+    pub(crate) mesh_requires_link: bool,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -177,7 +181,19 @@ impl Shader {
                         std::sync::atomic::Ordering::Relaxed,
                     );
                 }
+                // A container of geometry or tessellation programs only
+                // (`victory_shader::emit::undrawable_stages`): no pipeline
+                // with such a stage gets a host pipeline in any case.
+                let undrawable = done.is_err()
+                    && victory_shader::emit::prepare_undrawable()
+                    && victory_shader::emit::undrawable_stages(&self.container).is_some();
                 match &done {
+                    Err(_) if undrawable => tracing::info!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        stages = ?victory_shader::emit::undrawable_stages(&self.container),
+                        "shader of geometry or tessellation stages only: not drawable here, skipped"
+                    ),
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -239,7 +255,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let mesh_requires_link = host.stage == HwStage::Ms
+        && victory_shader::emit::mesh_link_enabled()
+        && victory_shader::emit::mesh_requires_link(&host.dxil).unwrap_or(false);
     Ok(Translated {
+        mesh_requires_link,
         host,
         threads,
         used,
@@ -295,12 +315,15 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use victory_shader::{Container, FourCC};
     let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    let Ok(c) = Container::parse(&shader.container) else {
+    shader.stage == "compute" && builder_container(&shader.container)
+}
+
+/// Whether a compute container is one of the structure builder's programs.
+#[cfg(windows)]
+fn builder_container(container: &[u8]) -> bool {
+    use victory_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -496,6 +519,27 @@ pub(crate) fn making() -> u64 {
 #[cfg(windows)]
 pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
+}
+
+/// Counts a draw, mesh dispatch or dispatch of `this` that was not run on the
+/// host, by why (`crate::drops`, every build): its pipeline is missing for
+/// one of [`make::why_missing`]'s reasons, or (`why` given, or none
+/// missing) it was there and the draw could not be bound. Never waits.
+#[cfg(windows)]
+pub(crate) fn note_dropped(this: This, why: Option<crate::drops::Why>) {
+    use crate::drops::Why;
+    if !crate::drops::on() {
+        return;
+    }
+    if this.is_null() {
+        crate::drops::note(Why::NoPipeline, 0, String::new);
+        return;
+    }
+    let p = pipeline(this);
+    let why = why
+        .or_else(|| make::why_missing(&p.host))
+        .unwrap_or(Why::NotBound);
+    crate::drops::note(why, this as usize, || make::shader_names(&p.host));
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason

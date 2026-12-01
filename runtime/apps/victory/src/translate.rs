@@ -141,10 +141,14 @@ impl Tally {
 }
 
 /// Emitted shaders by label, shared between threads.
-type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader)>>>;
+// With the container's bytes (trustno1-coder/VIctory-NVIDIA 8fdfef0e: the
+// mesh link translates them again).
+type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader, Vec<u8>)>>>;
 
 /// The optional checks after emission, one set per thread.
-struct Checks {
+struct Checks<'a> {
+    /// `VICTORY_PAIRS`: only shaders these name are kept.
+    pairs: &'a [(String, String)],
     /// Shaders named in `VICTORY_PAIRS` (`vs+ps,...`, label substrings),
     /// kept to build those pipelines after the walk.
     keep: Option<Kept>,
@@ -321,6 +325,7 @@ pub fn run(
                             ..Tally::default()
                         };
                         let mut checks = Checks {
+                            pairs: &pairs,
                             keep: (!pairs.is_empty()).then(|| kept.clone()),
                             validator: validate
                                 .then(|| Validator::load(dll.as_deref()).ok())
@@ -390,10 +395,28 @@ pub fn run(
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
-        let find = |name: &str| kept.iter().find(|(l, _)| l.contains(name));
+        let find = |name: &str| kept.iter().find(|(l, _, _)| l.contains(name));
         for (v, p) in &pairs {
             let made = match (find(v), find(p)) {
-                (Some((_, vs)), Some((_, ps))) => if vs.stage == HwStage::Ms {
+                // From trustno1-coder/VIctory-NVIDIA 8fdfef0e (`VICTORY_MESH_LINK=1`):
+                // an oversized mesh program is linked to this pixel program.
+                (Some((_, vs, source)), Some((_, ps, pixel_source))) => if vs.stage == HwStage::Ms
+                    && emit::mesh_link_enabled()
+                    && emit::mesh_requires_link(&vs.dxil).unwrap_or(false)
+                {
+                    emit::link_pixel(pixel_source)
+                        .map_err(|e| e.to_string())
+                        .and_then(|mut ps| {
+                            let mut ms = emit::link_mesh(source, Some(&ps.dxil))
+                                .map_err(|e| e.to_string())?;
+                            if validate {
+                                let mut validator = Validator::load(dll.as_deref())?;
+                                validator.validate(&mut ps.dxil)?;
+                                validator.validate(&mut ms.dxil)?;
+                            }
+                            host.mesh_pipeline(&ms, &ps)
+                        })
+                } else if vs.stage == HwStage::Ms {
                     host.mesh_pipeline(vs, ps)
                 } else {
                     host.pipeline(vs, ps)
@@ -429,6 +452,12 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    // Containers of stages no pipeline of the title draws with (merged
+    // ES+GS geometry, hull/local), by their stages
+    // (`victory_shader::emit::undrawable_stages`; `VICTORY_PREPARE_UNDRAWABLE=0`:
+    // counted among those that do not translate, as before).
+    let skip_undrawable = victory_shader::emit::prepare_undrawable();
+    let undrawable = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -449,6 +478,16 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                             let Some(bytes) = job.bytes() else { continue };
                             let hash = blake3::hash(&bytes);
                             if !lock(&seen).insert(hash) {
+                                continue;
+                            }
+                            if skip_undrawable
+                                && let Some(stages) =
+                                    victory_shader::emit::undrawable_stages(&bytes)
+                            {
+                                lock(&undrawable)
+                                    .entry(format!("{stages:?}"))
+                                    .or_insert_with(|| (0, hash.to_hex()[..16].to_owned()))
+                                    .0 += 1;
                                 continue;
                             }
                             match victory_hle::modules::d3d12x::precompile(&bytes) {
@@ -484,6 +523,16 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     );
     for (why, (n, hash)) in failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
+    }
+    let undrawable = undrawable.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !undrawable.is_empty() {
+        println!(
+            "{} not drawable, skipped: only geometry or tessellation programs, which no pipeline of the title uses (VICTORY_PREPARE_UNDRAWABLE=0: tried)",
+            undrawable.values().map(|u| u.0).sum::<usize>()
+        );
+        for (stages, (n, hash)) in undrawable {
+            println!("  {n:>5}  stages {stages}  (e.g. {hash})");
+        }
     }
     Ok(())
 }
@@ -574,7 +623,7 @@ fn translate(
     let before: Option<BTreeMap<String, usize>> = dump
         .as_ref()
         .map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
+    translate_programs(&container, &bytes, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -596,6 +645,7 @@ fn translate(
 
 fn translate_programs(
     container: &Container,
+    bytes: &[u8],
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
     t: &mut Tally,
@@ -668,7 +718,7 @@ fn translate_programs(
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;
-                            check(shader, t, checks, label);
+                            check(shader, bytes, t, checks, label);
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t
                             .fail(format!("emit: {what}"), || {
@@ -746,12 +796,36 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
 /// Validates an emitted shader if asked to.
 fn check(
     mut shader: emit::HostShader,
+    source: &[u8],
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    let oversized = shader.stage == HwStage::Ms
+        && emit::mesh_link_enabled()
+        && emit::mesh_requires_link(&shader.dxil).unwrap_or(false);
     if let Some(keep) = &checks.keep {
-        lock(keep).push((label(), shader.clone()));
+        let name = label();
+        if checks
+            .pairs
+            .iter()
+            .any(|(vs, ps)| name.contains(vs.as_str()) || name.contains(ps.as_str()))
+        {
+            lock(keep).push((name, shader.clone(), source.to_vec()));
+        }
+    }
+    // From trustno1-coder/VIctory-NVIDIA 8fdfef0e: the standalone check pairs
+    // an oversized mesh with a pixel program reading no varyings;
+    // `VICTORY_PAIRS` checks the material-specific link.
+    if oversized && (checks.validator.is_some() || checks.host.is_some()) {
+        match emit::link_mesh(source, None) {
+            Ok(linked) => shader = linked,
+            Err(e) => return t.fail(format!("mesh link: {e}"), label),
+        }
+        if t.list {
+            t.lines
+                .push(format!("{}  linked (no pixel inputs)", label()));
+        }
     }
     // With `--list`: a hash of the module and of what the host binds for it,
     // to show which shaders a change to the translator touches.

@@ -14,6 +14,27 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+/// Where the title addresses by heap slot begin in a view heap's
+/// [`victory_shader::emit::SLOT_STRIDES`] buffer: after the strides. Bound
+/// as [`victory_shader::emit::SLOT_VIEW_ADDRESSES`] (from
+/// trustno1-coder/VIctory-NVIDIA #1809; `VICTORY_HEAP_VIEW_ADDRESSES=0`: not
+/// kept).
+pub(crate) const VIEW_ADDRESSES_OFFSET: u64 = victory_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+
+/// A shader that reads the view addresses has been bound
+/// ([`HostHeap::copied_view_address`]).
+static VIEW_ADDRESSES_ASKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A draw or dispatch binds [`victory_shader::emit::SLOT_VIEW_ADDRESSES`].
+pub(crate) fn view_addresses_asked() {
+    if !VIEW_ADDRESSES_ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            "a shader picks buffer addresses from the view heap by an index: the heaps' address tables follow copied records from now on (VICTORY_HEAP_VIEW_ADDRESSES=0: such shaders do not translate)"
+        );
+    }
+}
+
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
 /// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
@@ -39,6 +60,12 @@ impl Slots {
         if let Some(bits) = self.0.get(slot as usize / 64) {
             bits.fetch_or(1 << (slot % 64), std::sync::atomic::Ordering::AcqRel);
         }
+    }
+
+    fn contains(&self, slot: u32) -> bool {
+        self.0.get(slot as usize / 64).is_some_and(|bits| {
+            bits.load(std::sync::atomic::Ordering::Acquire) & (1 << (slot % 64)) != 0
+        })
     }
 
     /// Whether it was there.
@@ -208,8 +235,20 @@ pub(crate) struct HostHeap {
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
+    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping. With
+    /// `VICTORY_HEAP_VIEW_ADDRESSES` on, followed (at [`VIEW_ADDRESSES_OFFSET`])
+    /// by the title address of the view at each title slot
+    /// (`victory_shader::emit::SLOT_VIEW_ADDRESSES`).
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// Whether `strides` holds the view addresses.
+    addresses: bool,
+    /// Title slots whose address entry is not 0 (so a slot cleared later,
+    /// whose host slot was never made, still has it cleared).
+    addressed: Slots,
+    /// The address table was filled from every title slot once a shader
+    /// that reads it was bound ([`HostHeap::fill_view_addresses`]): before,
+    /// the mirror leaves the table alone.
+    addresses_filled: std::sync::atomic::AtomicBool,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -2536,7 +2575,7 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     let Some((stride, raw, format)) = view_elements(view) else {
         // A texture view: no stride, but its integer kind, which 16-bit (d16)
         // image reads need to keep their bits (fixafail/VIctory-FixaFail-Fidelity docs/audit/register.md A2.9b).
-        return (None, texture_view_format(view).map_or(0, integer_kind));
+        return (None, texture_view_kind(view));
     };
     let bytes = if stride > 0 {
         stride
@@ -2563,6 +2602,29 @@ fn integer_kind(format: u32) -> u32 {
     }
 }
 
+/// The integer kind of a texture view: its format's, and with
+/// `VICTORY_STENCIL_GATHER=1` (Marvisak/VIctory #3918) a 2D or 2D-array
+/// shader view of a stencil plane (`X32_TYPELESS_G8X24_UINT`,
+/// `X24_TYPELESS_G8_UINT`, or the console's 16-bit one) is unsigned too, so
+/// that a green gather of it returns the stencil's bits.
+fn texture_view_kind(view: &View) -> u32 {
+    if victory_shader::emit::stencil_gather() && stencil_view(view) {
+        return victory_shader::emit::VIEW_INTEGER;
+    }
+    texture_view_format(view).map_or(0, integer_kind)
+}
+
+/// Whether `view` is a 2D or 2D-array shader view of a stencil plane.
+fn stencil_view(view: &View) -> bool {
+    let format = match view {
+        View::Shader(_, Some(words)) if matches!(words[1], 4 | 5) => words[0],
+        View::Placed(false, resource, words) if resource[0] == 3 && matches!(words[1], 4 | 5) => {
+            words[0]
+        }
+        _ => return false,
+    };
+    matches!(crate::resource::pc_format(format), 22 | 47)
+}
 /// The format of a texture view with a description (not a buffer view).
 fn texture_view_format(view: &View) -> Option<u32> {
     const BUFFER: u32 = 1;
@@ -3008,13 +3070,26 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
+        // From trustno1-coder/VIctory-NVIDIA #1809: the title address of
+        // each slot's view after the strides: a count, one per slot, a zero
+        // entry for indices past them (`VICTORY_HEAP_VIEW_ADDRESSES=0`: none).
+        let addresses = !sampler && victory_shader::emit::heap_view_addresses();
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                let mut bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                if addresses {
+                    bytes = VIEW_ADDRESSES_OFFSET + (u64::from(count) + 2) * 8;
+                }
                 let (buffer, data) = host.upload_buffer(bytes)?;
-                // SAFETY: the buffer's whole mapping; a live buffer.
+                // SAFETY: the buffer's whole mapping; a live buffer; the
+                // count is an aligned u64 in it.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
+                    if addresses {
+                        data.add(VIEW_ADDRESSES_OFFSET as usize)
+                            .cast::<u64>()
+                            .write(u64::from(count));
+                    }
                     buffer.GetGPUVirtualAddress()
                 };
                 crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
@@ -3055,6 +3130,9 @@ impl HostHeap {
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            addresses: addresses && strides.is_some(),
+            addressed: Slots::new(if addresses { count as usize } else { 0 }),
+            addresses_filled: std::sync::atomic::AtomicBool::new(false),
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -4793,6 +4871,80 @@ impl HostHeap {
         }
     }
 
+    /// Writes the title address of the view at title slot `index` (0: none)
+    /// into the table of view addresses ([`VIEW_ADDRESSES_OFFSET`]). Under the
+    /// slot's lock. From trustno1-coder/VIctory-NVIDIA #1809.
+    fn write_view_address(&self, index: u32, address: u64) {
+        if !self.addresses || index >= self.count {
+            return;
+        }
+        let Some((_, _, data)) = &self.strides else {
+            return;
+        };
+        if address != 0 {
+            self.addressed.put(index);
+        } else if !self.addressed.remove(index) {
+            // 0 already.
+            return;
+        }
+        // SAFETY: inside the mapping (count, `count` entries, the zero entry
+        // never written); an aligned u64 shaders read while we write it,
+        // either value one the slot had.
+        unsafe {
+            (*data as *mut u8)
+                .add(VIEW_ADDRESSES_OFFSET as usize)
+                .cast::<u64>()
+                .add(index as usize + 1)
+                .write_volatile(address);
+        }
+    }
+
+    /// The title record at `handle` of slot `index` was changed by a copy
+    /// the host slot is not made from yet (it waits for a draw or a pass):
+    /// its address entry follows the record now, as a shader that picks the
+    /// slot by an index reads it before anything makes the slot.
+    /// shortcut: only once a shader that reads the table has been bound
+    /// ([`view_addresses_asked`]): before, the records a copy changed in
+    /// slots that wait for a draw keep the address their slot had until
+    /// the slot is made (every slot the mirror makes is written whatever),
+    /// so runs without such shaders (no ray tracing) pay nothing here.
+    pub(crate) fn copied_view_address(&self, index: u32, handle: u64) {
+        if !self.addresses
+            || index >= self.count
+            || !VIEW_ADDRESSES_ASKED.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let _held = self.made.lock(index);
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let address = (tag == VIEW_TAG)
+            .then(|| view_at(i, generation))
+            .flatten()
+            .map_or(0, |v| slot_view_address(&v));
+        self.write_view_address(index, address);
+    }
+
+    /// A shader that reads the address table is bound with this heap: the
+    /// first time, writes the entry of every title slot (`handle`: the
+    /// title record of a slot), as the mirror left the table alone until a
+    /// shader asked ([`view_addresses_asked`] must come first, so a mirror
+    /// that runs meanwhile writes its own entry).
+    pub(crate) fn fill_view_addresses(&self, handle: impl Fn(u32) -> Option<u64>) {
+        if !self.addresses
+            || self
+                .addresses_filled
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        for index in 0..self.count {
+            if let Some(handle) = handle(index) {
+                self.copied_view_address(index, handle);
+            }
+        }
+    }
+
     /// Identity of this host heap instance (see [`release`]).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -5101,6 +5253,56 @@ impl HostHeap {
         self.keep(index, Some(buffer.clone()));
     }
 
+    /// Makes slot `index` (a dynamic one) a structured unordered access view
+    /// of `stride`-byte elements over the first `len` bytes of `buffer`
+    /// (`VICTORY_MEMORY_UINT4`); `buffer` `None`: a view of nothing (reads
+    /// give zeros, writes are dropped). From eikkapine/victory-amd PR #39
+    /// (99c430d).
+    pub(crate) fn structured_uav_at(
+        &self,
+        index: u32,
+        buffer: Option<&ID3D12Resource>,
+        stride: u32,
+        len: u64,
+    ) {
+        let Some(host) = host() else { return };
+        let elements = match buffer {
+            Some(b) => {
+                // SAFETY: a live resource.
+                let size = unsafe { b.GetDesc() }.Width;
+                (len.min(size) / u64::from(stride)).clamp(1, u64::from(u32::MAX)) as u32
+            }
+            None => 1,
+        };
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: elements,
+                    StructureByteStride: stride,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                },
+            },
+        };
+        // SAFETY: a slot of our heap and a live buffer of at least the
+        // view's bytes, or a null resource, which is allowed with a desc.
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                buffer,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                self.at(index),
+            )
+        };
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, 0);
+        self.keep(index, buffer.cloned());
+    }
+
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
@@ -5379,6 +5581,14 @@ impl HostHeap {
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        // The slot's title address, for shaders that pick it by an index
+        // (VIctory-NVIDIA #1809), whether or not its host slot is made now.
+        // shortcut: only once such a shader has been bound (the first bind
+        // fills the whole table, [`HostHeap::fill_view_addresses`]): runs
+        // without one (no ray tracing) pay no table write per mirror.
+        if self.addresses && VIEW_ADDRESSES_ASKED.load(std::sync::atomic::Ordering::Relaxed) {
+            self.write_view_address(index, view.as_ref().map_or(0, slot_view_address));
+        }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
@@ -5533,7 +5743,9 @@ impl HostHeap {
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
     /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {
-        self.made.get(index).unwrap_or(0) == 0
+        // (A slot with a title address is not "none": its entry is cleared
+        // by the mirror.)
+        self.made.get(index).unwrap_or(0) == 0 && !self.addressed.contains(index)
     }
 
     /// Slot `index` is made from record `key` and stays so (0: not). Under
@@ -5803,6 +6015,22 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
         }
         _ => buffer_range(view).map(|range| range.0),
     }
+}
+
+/// The title address a shader that picks heap slots by an index finds in
+/// the descriptor of `view` ([`HostHeap::write_view_address`]): where a
+/// constant buffer or a buffer view starts, the structure of a ray-tracing
+/// structure's view (a placed one too), 0 for anything else. From
+/// trustno1-coder/VIctory-NVIDIA #1809 (its `view_address`).
+pub(crate) fn slot_view_address(view: &View) -> u64 {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    let words = match view {
+        View::Constant(address, _) => return *address,
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => &desc[..],
+        View::Placed(false, _, desc) if desc[1] == STRUCTURE => &desc[..10],
+        _ => return buffer_range(view).map_or(0, |range| range.0),
+    };
+    u64::from(words[4]) | u64::from(words[5]) << 32
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -7797,6 +8025,42 @@ mod tests {
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
     }
 
+    /// Marvisak/VIctory #3918: 2D and 2D-array shader views of a stencil
+    /// plane are known; depth planes, other formats and other kinds are not.
+    #[test]
+    fn stencil_views_are_known() {
+        for dim in [4, 5] {
+            for (format, stencil) in [
+                (22, true),
+                (47, true),
+                (120, true),
+                (21, false),
+                (46, false),
+                (119, false),
+                (28, false),
+            ] {
+                let mut words = [0; 10];
+                words[0] = format;
+                words[1] = dim;
+                let mut placed = [0; 16];
+                placed[..10].copy_from_slice(&words);
+                let mut resource = [0; 14];
+                resource[0] = 3;
+                for v in [
+                    View::Shader(1, Some(words)),
+                    View::Placed(false, resource, placed),
+                ] {
+                    assert_eq!(stencil_view(&v), stencil, "{format} {dim}");
+                    assert_eq!(view_stride(&v), None);
+                }
+            }
+        }
+        let mut words = [0; 10];
+        words[0] = 47;
+        words[1] = 3; // 1D array
+        assert!(!stencil_view(&View::Shader(1, Some(words))));
+    }
+
     /// Texture views of integer formats carry the integer bits too (no
     /// stride): 16-bit (d16) image reads and writes keep their bits by them
     /// (fixafail/VIctory-FixaFail-Fidelity docs/audit/register.md A2.9b).
@@ -9029,6 +9293,70 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(heap.id(), last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn guest_view_addresses_follow_title_records() {
+        // From trustno1-coder/VIctory-NVIDIA #1809's test, on our heap.
+        if !victory_shader::emit::heap_view_addresses() {
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 2) else {
+            return; // no host GPU
+        };
+        let (_, _, data) = heap.strides.as_ref().expect("view heap tables");
+        let entry = |index: usize| {
+            assert!(index <= heap.count as usize + 1);
+            // SAFETY: count, title slots and the zero entry in the mapping.
+            unsafe {
+                ((*data as *const u8).add(VIEW_ADDRESSES_OFFSET as usize) as *const u64)
+                    .add(index)
+                    .read_volatile()
+            }
+        };
+        let record = |view| {
+            let [i, generation] = super::super::words_for(view);
+            [VIEW_TAG, i, generation]
+        };
+        let structure = |address: u64| {
+            let mut desc = [0; 10];
+            desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+            desc[4] = address as u32;
+            desc[5] = (address >> 32) as u32;
+            View::Shader(0, Some(desc))
+        };
+        assert_eq!(
+            slot_view_address(&structure(0x12_3456_7800)),
+            0x12_3456_7800
+        );
+        assert_eq!(
+            slot_view_address(&View::Constant(0x10_4321_0000, 256)),
+            0x10_4321_0000
+        );
+        assert_eq!([entry(0), entry(1), entry(2), entry(3)], [2, 0, 0, 0]);
+        let constant = record(View::Constant(0x10_4321_0000, 256));
+        let empty = [0u32; 3];
+        view_addresses_asked();
+        // The first bind fills the table from every title slot.
+        let records = [constant, empty];
+        heap.fill_view_addresses(|i| records.get(i as usize).map(|r| r.as_ptr() as u64));
+        assert_eq!([entry(1), entry(2)], [0x10_4321_0000, 0]);
+        heap.mirror(0, empty.as_ptr() as u64, false);
+        assert_eq!(entry(1), 0);
+        // A record a copy changed while its slot waits: the entry follows it.
+        heap.copied_view_address(1, constant.as_ptr() as u64);
+        assert_eq!(entry(2), 0x10_4321_0000);
+        assert!(
+            !heap.shows_none(1),
+            "an addressed slot is cleared by the mirror"
+        );
+        // Cleared by the title: the mirror clears the entry too.
+        heap.mirror(1, empty.as_ptr() as u64, false);
+        assert_eq!(entry(2), 0);
+        assert!(heap.shows_none(1));
+        // Past the slots: nothing written, the zero entry stays.
+        heap.copied_view_address(2, constant.as_ptr() as u64);
+        assert_eq!(entry(3), 0);
     }
 
     #[test]

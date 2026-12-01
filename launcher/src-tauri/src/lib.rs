@@ -33,7 +33,7 @@ const MENU_ALLOWED: &[(&str, &[&str])] = &[
     ("VICTORY_MOUSE_CAPTURE", &["", "1"]),
     ("VICTORY_IME_ENGLISH", &["", "1"]),
     ("VICTORY_DISCORD_PRESENCE", &["", "0"]),
-    ("VICTORY_ANISOTROPY", &["", "16"]),
+    ("VICTORY_ANISOTROPY", &["", "16", "title"]),
 ];
 
 fn local_app_data() -> Result<PathBuf, String> {

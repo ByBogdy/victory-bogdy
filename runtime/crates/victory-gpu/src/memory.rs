@@ -92,6 +92,10 @@ use crate::shadow::Shadow;
 
 /// Copies that can be numbered (the run of heap slots is one longer).
 const COPIES: u32 = (1 << 12) - 1;
+/// How far a copy's structured view lies past its raw view
+/// (`VICTORY_MEMORY_UINT4`): just past the raw run.
+const STRUCTURED: u32 = victory_shader::emit::MEMORY_STRUCTURED;
+const _: () = assert!(STRUCTURED == COPIES + 1);
 /// A directory page.
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
@@ -264,7 +268,9 @@ const SWEEP: usize = 128;
 // `bvh_dump`, `bvh_watch`, `bvh_gaps`, which need its frame ring capture)
 // are not ported, nor their hooks below.
 mod known;
-pub(crate) use known::{Inputs, LOAD_TRIANGLES, RELOAD_TRIANGLES, order_after};
+pub(crate) use known::{
+    Inputs, LOAD_TRIANGLES, RELOAD_TRIANGLES, bvh_owed_merged, bvh_owed_recorded, order_after,
+};
 mod calls;
 pub(crate) use calls::{absorb_answered, builder_asked, keep_answered};
 mod at_submit;
@@ -2083,14 +2089,21 @@ pub(crate) fn ready(
         m.at_submit_step(list, frame);
     }
     let key = std::ptr::from_ref(heap) as usize;
+    let uint4 = victory_shader::emit::memory_uint4();
     let (base, made) = match m.heaps.get(&key) {
         Some(&run) => run,
         None => {
             // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
+            // From eikkapine/victory-amd PR #39 (99c430d,
+            // `VICTORY_MEMORY_UINT4`): twice as long, the structured views of
+            // 16-byte elements following the raw ones.
+            let base = heap.dynamic(if uint4 { 2 * STRUCTURED } else { COPIES + 1 })?;
             // Every slot of the run: a number shows no view of another kind.
             for n in 0..=COPIES {
                 heap.null_raw_uav_at(base + n);
+                if uint4 {
+                    heap.structured_uav_at(base + STRUCTURED + n, None, 16, 0);
+                }
             }
             (base, 0)
         }
@@ -2098,6 +2111,14 @@ pub(crate) fn ready(
     for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
         let (_, len) = shadow.span();
         heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+        if uint4 {
+            heap.structured_uav_at(
+                base + STRUCTURED + 1 + n as u32,
+                Some(&shadow.buffer),
+                16,
+                len,
+            );
+        }
     }
     m.heaps.insert(key, (base, m.copies.len() as u32));
     // Every copy by every list that has come to by-address memory, whoever

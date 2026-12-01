@@ -224,6 +224,46 @@ fn hot_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_TEXTURE_COLD_START=1` (off by default): a new guarded texture
+/// starts cold, hashed on its turn only, not at every check for its first
+/// [`HOT_FRAMES`]; it still becomes hot when the hash finds a change the
+/// guard did not see. The world's load brings thousands of new textures,
+/// and hashing all of them every frame held the texture pass at 40.8 ms a
+/// frame for seconds after it (4.5 ms cold; 22.6 -> 27.8 fps in seconds 1-5,
+/// 29+ fps after 1 s instead of 6; RTX 5070 Ti + 5900X, Series X). From
+/// trustno1-coder/VIctory-NVIDIA PR #4509 (paales, 5b72568f, GPL-3.0),
+/// which removes the hot start; kept behind a switch here because the hot
+/// start was added for the boot screen's textures written through another
+/// view (upstream's captures showed no old pictures with it cold).
+fn cold_start() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COLD_START").is_some_and(|v| v == "1"))
+}
+
+/// The frame until which a guarded texture first checked at `frame` is hot:
+/// [`HOT_FRAMES`] on, or (`cold`) none (never 0, which means "not checked").
+fn start_hot_until(frame: u64, cold: bool) -> u64 {
+    if cold {
+        frame.max(1)
+    } else {
+        frame + HOT_FRAMES
+    }
+}
+
+#[cfg(test)]
+mod cold_start_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_texture_is_hot_unless_it_starts_cold() {
+        assert_eq!(start_hot_until(100, false), 100 + HOT_FRAMES);
+        // Cold: not hot at its own frame (hot means frame < hot_until).
+        let until = start_hot_until(100, true);
+        assert!(100 >= until && until != 0);
+        assert_eq!(start_hot_until(0, true), 1);
+    }
+}
+
 // SAFETY: the staging mapping is written only at submission, under
 // `last`'s lock; the title memory is only read.
 unsafe impl Send for Staging {}
@@ -1831,8 +1871,9 @@ impl Staging {
             let turn = turn_due(frame, start, last.turn_shift);
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
+            // (`VICTORY_TEXTURE_COLD_START=1`: it starts cold, [`cold_start`].)
             if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
+                last.hot_until = start_hot_until(frame, cold_start());
             }
             let hot = hot_textures() && frame < last.hot_until;
             if !exact && unwritten && !turn && !hot {

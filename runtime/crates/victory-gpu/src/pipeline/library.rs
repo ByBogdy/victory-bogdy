@@ -62,6 +62,15 @@ pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
+/// The process fills the library ahead of a run (`victory preload`): it does
+/// not say it is unprepared ([`super::known::say_if_unprepared`]).
+static PREPARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`PREPARING`].
+pub(super) fn preparing() {
+    PREPARING.store(true, Ordering::Relaxed);
+}
+
 /// The folder the library is kept in.
 pub(super) fn folder() -> Option<PathBuf> {
     DIR.get().cloned()
@@ -597,6 +606,13 @@ fn library() -> Option<&'static Library> {
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
+            // (Beta16 team C: a ray-tracing run on a cache not prepared for
+            // it says so, once.)
+            if let Some(dir) = DIR.get()
+                && !PREPARING.load(Ordering::Relaxed)
+            {
+                super::known::say_if_unprepared(dir);
+            }
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
             if library.is_none() {

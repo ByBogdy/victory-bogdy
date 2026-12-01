@@ -2382,10 +2382,7 @@ impl Tracer<'_> {
         let [Operand::Vector { reg, .. }, lane] = v.src[..] else {
             return None;
         };
-        let lane = lane_of(lane)?;
-        if lane >= if self.p.wave64 { 64 } else { 32 } {
-            return None;
-        }
+        let lane = selected_lane(lane_of(lane)?, self.p.wave64)?;
         self.spilled(inst.read(Reg::V(reg))?, lane, block, &mut Vec::new())
             .ok()
             .flatten()
@@ -2433,10 +2430,7 @@ impl Tracer<'_> {
         if inst.name() != "v_writelane_b32" || !plain_lane(w) {
             return Err(());
         }
-        let written = lane_of(*at).ok_or(())?;
-        if written >= if self.p.wave64 { 64 } else { 32 } {
-            return Err(());
-        }
+        let written = selected_lane(lane_of(*at).ok_or(())?, self.p.wave64).ok_or(())?;
         if written != lane {
             return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, block, seen);
         }
@@ -2450,6 +2444,19 @@ impl Tracer<'_> {
         }
         .map(Some)
         .ok_or(())
+    }
+}
+
+/// The lane a constant lane select names in a console wave: from
+/// Marvisak/VIctory #3917, its low 5 (wave32) or 6 (wave64) bits, as the
+/// console takes it (`VICTORY_LANE_MASK`, on by default); with
+/// `VICTORY_LANE_MASK=0` one past the wave is not known (`None`), as before.
+fn selected_lane(lane: u32, wave64: bool) -> Option<u32> {
+    let width = if wave64 { 64 } else { 32 };
+    if crate::emit::lane_mask() {
+        Some(lane & (width - 1))
+    } else {
+        (lane < width).then_some(lane)
     }
 }
 
@@ -2531,6 +2538,20 @@ pub(crate) mod tests {
     use crate::native::RootType::*;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// Marvisak/VIctory #3917: a constant lane select keeps the bits of the
+    /// console wave (with `VICTORY_LANE_MASK` unset, as tests run).
+    #[test]
+    fn constant_lane_selects_keep_the_low_bits_of_the_wave() {
+        if std::env::var_os("VICTORY_LANE_MASK").is_some() {
+            return;
+        }
+        assert_eq!(selected_lane(5, false), Some(5));
+        assert_eq!(selected_lane(32, false), Some(0));
+        assert_eq!(selected_lane(37, false), Some(5));
+        assert_eq!(selected_lane(32, true), Some(32));
+        assert_eq!(selected_lane(65, true), Some(1));
+    }
 
     fn track_words(words: &[u32], layout: &[RootParam], stage: HwStage) -> Resources {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
