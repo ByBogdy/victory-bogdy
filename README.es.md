@@ -1,29 +1,65 @@
 # VIctory Bogdy
 
-[![Validación](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml/badge.svg)](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml) · [English](README.md) · [Comunidad en Discord](https://discord.gg/Q2qbVBvW9c)
+[![Validación](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml/badge.svg)](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml) · [English](README.md) · [Inicio rápido](docs/QUICK_START.es.md) · [Discord](https://discord.gg/Q2qbVBvW9c)
 
-**Versión experimental para Windows x64, centrada en AMD, del runtime de consola de código abierto VIctory (GPL-3.0-or-later)**, con el trabajo de upstream acreditado, releases trazables y mediciones publicadas. No incluye archivos del juego: necesitas tu propia instalación autorizada.
+VIctory Bogdy adapta el entorno de ejecución de consola VIctory a Windows x64, con especial atención a los procesadores AMD Ryzen y las gráficas Radeon. El proyecto mide cómo afectan la compilación de shaders, la decodificación de texturas y la presentación de fotogramas a la imagen y al rendimiento de GTA 6. Necesitas tu propia instalación autorizada del juego y tus tablas de texturas BCPack.
 
-> Proyecto comunitario independiente, sin relación con Rockstar Games, Take-Two, Microsoft ni AMD. Todas las releases son prereleases experimentales.
+Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliación con Rockstar Games, Take-Two, Microsoft ni AMD.
 
-## Descarga
+## Qué descargar
 
-| | |
+| Descarga | Cuándo elegirla |
 | --- | --- |
-| **Última: [v0.2.0-beta.16](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.16)** | [ZIP completo (Windows x64, znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.16/victory-bogdy-v0.2.0-beta.16-windows-x64-znver2.zip) · código `4e1be9a` · SHA-256 del EXE `35185cf5…9417` · SHA-256 del ZIP `2062763e…bc49` |
-| Anteriores | [beta.15](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.15) · [beta.14](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.14) · [beta.13](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.13) · [beta.12](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.12) · [beta.11](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.11) · [beta.10](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.10) · [beta.9](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.9) · [beta.8.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1) · [beta.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.7) · [beta.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.6) · [beta.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.5) · [beta.4](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.4) · [todas](https://github.com/ByBogdy/victory-bogdy/releases) |
+| [VIctory Bogdy Launcher 0.1.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.5) | Recomendado para la primera instalación. Verifica las descargas, instala cada beta por separado y recuerda tus ajustes. |
+| [Beta 16 · ZIP · Windows x64 (znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.16/victory-bogdy-v0.2.0-beta.16-windows-x64-znver2.zip) | Para instalar a mano o reproducir una prueba. Incluye el ejecutable, los scripts de inicio y el manifiesto de compilación. |
 
-**Descarga solo desde la página de releases de este repositorio.** No existe ningún instalador oficial que incluya el juego ni ningún "launcher" oficial de terceros. Circulan organizaciones de GitHub con nombres parecidos, vídeos y webs que ofrecen paquetes "completos": considéralos inseguros.
+El lanzador y el entorno de ejecución se versionan por separado. La beta 16 se compiló a partir de [`4e1be9a`](https://github.com/ByBogdy/victory-bogdy/commit/4e1be9a). Las descargas oficiales se publican en este repositorio. [Notas de la beta](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.16) · [Todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases)
 
-## Launcher (recomendado)
+## Antes de empezar
 
-El **[VIctory Bogdy Launcher 0.1.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.5)** (release con etiqueta `launcher-v…`; los launchers anteriores avisan de la actualización al abrirse) instala cualquier release o beta de esta página, comprueba el SHA-256 de cada descarga con el que publica GitHub y el del ejecutable con su manifiesto, guarda los ajustes del menú F1, te pide una vez la carpeta del juego y las tablas, y arranca el juego con un botón. Sus ajustes incluyen la imagen **1440p (escena 1080p) + AMD FSR (+FG)** y la opción **Ray tracing (experimental)**. No incluye archivos del juego. [Guía](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md).
+- Windows 10 u 11 de 64 bits, PowerShell 7 y una GPU Direct3D 12 con Shader Model 6.6 o posterior. El lanzador gráfico también utiliza WebView2.
+- Conserva el juego completo en su propia carpeta. El lanzador te pedirá esa carpeta y el archivo autorizado de tablas BCPack.
+- Los modos AMD FSR utilizan las DLL oficiales del SDK FidelityFX v2.4.0. La descarga incluye un script para instalarlas y verificarlas.
 
-**Novedades de 0.1.5:** «Mi PC» lee tu procesador, gráfica (VRAM, driver), RAM, pantalla, Resizable BAR/SAM, programación de GPU por hardware, Modo Juego y espacio libre y te recomienda imagen, calidad FSR, generación de fotogramas, ray tracing y espacio para texturas explicando por qué («Aplicar»); comprobación del sistema con cómo arreglar cada aviso; la primera partida de cada modo prepara los shaders con barra de progreso; resumen de FPS al cerrar el juego, guardado por beta, y pestaña «Rendimiento» para comparar betas y volver a una con un clic; informe de rendimiento anónimo que puedes copiar o abrir como issue de GitHub ya rellenado (no se envía nada solo); perfiles y «Liberar espacio». SHA-256 de `VIctory-Bogdy-Launcher.exe`: `9b180955cdf7b982f16baf8655b6c33834adab138d4236a3f011f074d3937d66`.
+### Primer inicio con el lanzador
 
-## PC de pruebas
+1. Abre `VIctory-Bogdy-Launcher.exe`. En **Ajustes**, selecciona la carpeta que contiene `game_scarlett_master.exe` y el archivo de tablas BCPack.
+2. En **Versiones → Betas**, instala la beta 16. El lanzador contrasta el SHA-256 del ZIP con el publicado en GitHub y comprueba el ejecutable extraído con `build-info.json`.
+3. Abre **Mi PC** para revisar el modo de imagen, la calidad de FSR y los ajustes de texturas que recomienda para tu equipo. Pulsa **Aplicar** si quieres usarlos.
+4. En **Jugar**, selecciona la beta 16 y deja que termine la preparación inicial de shaders y pipelines. El lanzador registra la preparación de cada versión y modo.
+5. Durante la partida, pulsa **F1** para ajustar la imagen o la generación de fotogramas. Guarda la partida antes de elegir **Guardar y reiniciar**. Al salir, abre **Rendimiento** para comparar sesiones o volver a una beta anterior.
 
-Todas las mediciones de esta página salen del PC del mantenedor: **AMD Ryzen 5 3600X** (6 núcleos / 12 hilos, Zen 2), **64 GB DDR4** (4×16 GB a 2666 MHz), **AMD Radeon RX 9060 XT 16 GB** (Adrenalin 26.11.2), SSD SATA, monitor OLED **2560×1440 a 240 Hz**, Windows 11 y PowerShell 7. Otro hardware no está probado; con CPU más rápidas (sobre todo X3D) este tipo de runtime va bastante mejor según otros usuarios.
+### Instalación manual con el ZIP
+
+Extrae el ZIP completo en una carpeta nueva. Mantén juntos el ejecutable, `build-info.json`, los archivos `.cmd` y la carpeta `scripts`. Abre PowerShell 7 en esa carpeta y ejecuta estos comandos, sustituyendo la ruta de ejemplo por la de tus tablas.
+
+```powershell
+pwsh -NoProfile -File .\scripts\INSTALL_AMD_FSR.ps1
+$env:VICTORY_BCPACK_TABLES = 'D:\BCPack\bcpack-tables.bin'
+.\PLAY_AMD_FSR.cmd
+```
+
+Cuando se te pida, indica la carpeta del juego. La variable de entorno se aplica a esa sesión de terminal. Para una salida de 2560×1440 con la escena a 1920×1080, puedes iniciar `PLAY_AMD_1440P.cmd`. Si abres `victory-amd.exe` por sí solo, verás la ayuda de la línea de comandos.
+
+Para verificar a mano el ZIP de la beta 16, ejecuta este comando en la carpeta de descargas y compara el resultado con el SHA-256 publicado.
+
+```powershell
+Get-FileHash .\victory-bogdy-v0.2.0-beta.16-windows-x64-znver2.zip -Algorithm SHA256
+```
+
+`2062763e3a6fdcc5ecac23abfe98c99f511c8a00c1979ddfde7d6e761cf3bc49`
+
+## Rendimiento en el equipo de pruebas
+
+El mantenedor probó el ejecutable publicado de la beta 16 con un Ryzen 5 3600X, una Radeon RX 9060 XT de 16 GB (Adrenalin 26.11.2), 64 GB de DDR4 a 2666 MHz, un SSD SATA y una pantalla de 2560×1440 en Windows 11. Las mediciones corresponden al modo Series S con AMD FSR en Calidad y generación de fotogramas 2×. **Los FPS reales cuentan los fotogramas renderizados por el juego** y excluyen los generados.
+
+| Prueba | Resultado observado |
+| --- | --- |
+| Cinemáticas | Unos 27,5 FPS reales, con picos de 28–29 |
+| Juego en mundo abierto | Entre 19,7 y 21,6 FPS reales según la zona |
+| Sesión comparativa independiente con `b16-normal` | Mediana de 24,1 FPS reales, con 41,5 ms por fotograma de mediana y 70,9 ms en el percentil 95 |
+
+La escena y los ajustes influyen en cada sesión. Queda por verificar la estabilidad en partidas largas, el guardado y la carga de partidas, y alcanzar 30 FPS reales sostenidos.
 
 ## Novedades de beta.16
 
@@ -33,7 +69,48 @@ Todas las mediciones de esta página salen del PC del mantenedor: **AMD Ryzen 5 
 - **Arreglos de shaders y copias de los forks** (foxhound, VIctory-NVIDIA, Marvisak, eikkapine, ReVIctory), entre ellos el terreno negro por registros de mallas indirectos; la preparación de RT ya guarda los pipelines solo de RT.
 - Si en tu PC va peor, `-Experiment b16-normal` (valores de la build de prueba), `tex-off` (texturas de la beta.15) o `fg-nosnap` vuelven al modo anterior (cuéntanoslo). ¿Líneas que parpadean en las bandas de las escenas? Prueba `-Experiment fg-bars`.
 
-**Observado (PC de pruebas, Series S + AMD FSR calidad + generación x2, FPS reales, EXE de la release):** escenas unos 27,5 con picos de 28–29 (beta.15: unos 26), 19,7–21,6 en el mundo según la zona, 0 errores, 0 pérdidas del dispositivo; `b16-normal` mediana 24,1 (41,5 ms; beta.15 mismo modo 22,8), p95 70,9 ms, escenas unos 27. Detalles: [notas de la release](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.16) · [auditoría 020](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_020_BETA16_SOURCE.md).
+## Diagnóstico y comunicación de incidencias
+
+| Síntoma | Qué comprobar |
+| --- | --- |
+| El ejecutable muestra la ayuda y se cierra | Inicia el juego desde el lanzador o el archivo `.cmd` del ZIP completo. |
+| Faltan texturas o aparece un error de tablas externas | Comprueba que el archivo BCPack sea legible y que la ruta de Ajustes o `VICTORY_BCPACK_TABLES` apunte al archivo. |
+| El ejecutable no coincide con el manifiesto | Extrae la misma versión del ZIP en una carpeta vacía. Conserva juntos el ejecutable y su manifiesto. |
+| Pantalla negra al activar el trazado de rayos | El primer arranque puede tardar varios minutos en compilar shaders. El trazado de rayos es experimental y consume más VRAM. |
+| Aparecen líneas en las bandas negras de las cinemáticas | Prueba el ajuste experimental `fg-bars` y compara la misma secuencia. |
+
+Para comunicar una regresión, indica la beta, la zona o cinemática, el modo de imagen, la calidad de FSR y si usabas generación de fotogramas o trazado de rayos. Añade CPU, GPU, versión del controlador y el mensaje de error exacto, si lo hubo. En **Rendimiento** puedes revisar y copiar el informe antes de enviarlo. Omite las rutas personales y los archivos del juego. [Abrir una incidencia](https://github.com/ByBogdy/victory-bogdy/issues) · [Guía de inicio rápido](docs/QUICK_START.es.md)
+
+La primera cinemática puede dar tirones. En el equipo de pruebas, el hilo de CPU que prepara los envíos a la GPU sigue limitando el rendimiento y algunos fotogramas superan los 100 ms.
+
+## Discord Rich Presence
+
+Con Discord de escritorio abierto, la partida puede mostrar **JUGANDO EN PC - GTA 6 BY BOGDY** con el logo del proyecto. No necesitas cuenta, token ni configuración, y se respetan tus ajustes de privacidad de Discord. Desactívalo en el menú F1, con `-NoDiscordPresence` en la línea de `PLAY_AMD.ps1` o con `VICTORY_DISCORD_PRESENCE=0`. [Detalles](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/DISCORD_RICH_PRESENCE.md).
+
+## Compilar desde el código
+
+El desarrollo activo está en [`experiment/amd-preload`](https://github.com/ByBogdy/victory-bogdy/tree/experiment/amd-preload); `main` contiene este README y una copia antigua del runtime.
+
+```powershell
+git clone --branch experiment/amd-preload https://github.com/ByBogdy/victory-bogdy.git
+Set-Location -LiteralPath ./victory-bogdy
+pwsh -NoProfile -File ./scripts/BUILD_AMD.ps1 -CpuTarget znver2   # o -CpuTarget generic
+```
+
+Necesitas la toolchain fijada de Rust 1.98.1, Microsoft C++ Build Tools y el Windows SDK. [Guía de compilación](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/BUILD_GUIDE.md).
+
+## Documentación
+
+[Estado del proyecto](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROJECT_STATUS.md) · [Pruebas verificadas](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/TEST_RESULTS.md) · [Changelog](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/CHANGELOG.md) · [Auditorías](https://github.com/ByBogdy/victory-bogdy/tree/experiment/amd-preload/docs/reports) · [Procedencia](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROVENANCE.md)
+
+## Créditos, licencia y privacidad
+
+GPL-3.0-or-later. El runtime original y cada aportación reutilizada conservan su autoría y licencia de upstream: [procedencia](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROVENANCE.md) · [avisos de terceros](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/THIRD_PARTY_NOTICES.md). Las releases no contienen archivos del juego, DLL del SDK, tablas de códecs, cachés, partidas, logs privados, identificadores de máquina ni credenciales. El runtime no concede ni afirma ninguna licencia del juego.
+
+Comunidad: **https://discord.gg/Q2qbVBvW9c**
+
+<details>
+<summary>Historial de rendimiento y cambios de betas anteriores</summary>
 
 ## Beta.15 (anterior)
 
@@ -73,24 +150,6 @@ Todas las mediciones de esta página salen del PC del mantenedor: **AMD Ryzen 5 
 
 **Observado (una sesión, Zen 2 de 6 núcleos + RX 9060 XT, 1080p→1440p, 16x):** sin parpadeo en el bosque; guardar y reiniciar del F1 funciona; unos 16 FPS reales con 3.000–5.000 objetos por imagen y 11–13 en lo más cargado. El límite sigue siendo un hilo de la CPU. Detalles: [notas de la release](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1) · [auditoría 012](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_012_BETA8_SOURCE.md).
 
-## Requisitos
-
-- Windows 10/11 x64, una GPU D3D12 con Shader Model 6.6 o superior (desarrollado en AMD Radeon RDNA4) y PowerShell 7.
-- Tu propia instalación autorizada del juego, en su propia carpeta.
-- Las DLL oficiales del AMD FidelityFX SDK v2.4.0, instaladas y verificadas con `scripts/INSTALL_AMD_FSR.ps1`.
-- Tus tablas externas autorizadas de texturas BCPack, indicadas con `VICTORY_BCPACK_TABLES` (no se incluyen ni redistribuyen).
-
-## Inicio rápido
-
-1. Extrae el ZIP completo en una **carpeta nueva y vacía**; mantén juntos el EXE, `build-info.json`, los lanzadores `.cmd` y `scripts`.
-2. Ejecuta una vez `scripts/INSTALL_AMD_FSR.ps1` si falta el SDK de AMD.
-3. Define `VICTORY_BCPACK_TABLES` con la ruta de tu archivo de tablas.
-4. Abre `PLAY_AMD_1440P.cmd` (mejor imagen en pantalla 1440p) o `PLAY_AMD_FSR.cmd` (Series S + AMD FSR) e indica la **carpeta del juego** (no el EXE del juego). El primer arranque prepara shaders y pipelines para este ejecutable; déjalo terminar.
-5. Dentro del juego, **F1** abre el menú de ajustes AMD; F1 o Esc lo cierra.
-6. Abrir `victory-amd.exe` directamente solo muestra la ayuda y se cierra.
-
-Estructura de carpetas ilustrada y solución de problemas: **[guía de inicio rápido](docs/QUICK_START.es.md)**.
-
 ## Historial medido
 
 Resultados de sesiones del mantenedor en un solo PC. Las escenas cambian entre versiones, así que son observaciones, no benchmarks controlados; los FPS reales no cuentan fotogramas generados.
@@ -114,32 +173,4 @@ Resultados de sesiones del mantenedor en un solo PC. Las escenas cambian entre v
 | beta.15 | Presentación FSR más estable, esperas de pipelines más cortas, arreglos de shaders, lecturas más ligeras | escenas unos 26 (25,2–27), 19–23 en el mundo; rt-lite escenas 20–21, mundo 15–17 (Series S + FSR + FG) |
 | **beta.16** | **Texturas más nítidas, sin imágenes dobles en la generación, escenas más fluidas, arreglos de shaders de los forks** | escenas unos 27,5 (picos 29), 19,7–21,6 en el mundo; b16-normal mediana 24,1 (Series S + FSR + FG) |
 
-## Limitaciones conocidas
-
-Aún no conseguido: 30 FPS reales, texturas HD completas, imagen sin parpadeos en todas las escenas, sesiones largas y guardar/cargar verificado. En una CPU de 6 núcleos el límite es un único hilo de envío (unos 30–55 ms por fotograma preparando) mientras la GPU espera. La primera escena de cada sesión va a tirones; pueden parpadear líneas finas en las bandas negras de las escenas (arreglo opcional `fg-bars`); el primer arranque con ray tracing puede compilar en directo (pantalla negra hasta minutos) porque la preparación de RT aún no traduce los shaders de RT; siguen quedando fotogramas de más de 100 ms. La beta.17 va a por 30 FPS estables en las escenas, menos CPU y RAM para PCs de gama media, el arreglo de la preparación de RT, los tirones de la primera escena, el parpadeo de las bandas y un arreglo del teclado en el menú F1. Según informes públicos, otras CPU de 6 núcleos sin X3D están en el mismo rango de 8–20 FPS. El ray tracing es experimental y va apagado por defecto, y su modo completo usa más memoria de la tarjeta (las texturas pueden tardar en cargar). Nada de esto baja la calidad para ganar FPS: se rechazan los presets que recortan LOD, sombras o resolución.
-
-## Discord Rich Presence
-
-Con Discord de escritorio abierto, la partida puede mostrar **JUGANDO EN PC - GTA 6 BY BOGDY** con el logo del proyecto. No necesitas cuenta, token ni configuración, y se respetan tus ajustes de privacidad de Discord. Desactívalo en el menú F1, con `-NoDiscordPresence` en la línea de `PLAY_AMD.ps1` o con `VICTORY_DISCORD_PRESENCE=0`. [Detalles](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/DISCORD_RICH_PRESENCE.md).
-
-## Compilar desde el código
-
-El desarrollo activo está en [`experiment/amd-preload`](https://github.com/ByBogdy/victory-bogdy/tree/experiment/amd-preload); `main` contiene este README y una copia antigua del runtime.
-
-```powershell
-git clone --branch experiment/amd-preload https://github.com/ByBogdy/victory-bogdy.git
-Set-Location -LiteralPath ./victory-bogdy
-pwsh -NoProfile -File ./scripts/BUILD_AMD.ps1 -CpuTarget znver2   # o -CpuTarget generic
-```
-
-Necesitas la toolchain fijada de Rust 1.98.1, Microsoft C++ Build Tools y el Windows SDK. [Guía de compilación](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/BUILD_GUIDE.md).
-
-## Documentación
-
-[Estado del proyecto](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROJECT_STATUS.md) · [Pruebas verificadas](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/TEST_RESULTS.md) · [Changelog](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/CHANGELOG.md) · [Auditorías](https://github.com/ByBogdy/victory-bogdy/tree/experiment/amd-preload/docs/reports) · [Procedencia](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROVENANCE.md)
-
-## Créditos, licencia y privacidad
-
-GPL-3.0-or-later. El runtime original y cada aportación reutilizada conservan su autoría y licencia de upstream: [procedencia](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROVENANCE.md) · [avisos de terceros](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/THIRD_PARTY_NOTICES.md). Las releases no contienen archivos del juego, DLL del SDK, tablas de códecs, cachés, partidas, logs privados, identificadores de máquina ni credenciales. El runtime no concede ni afirma ninguna licencia del juego.
-
-Comunidad: **https://discord.gg/Q2qbVBvW9c**
+</details>
