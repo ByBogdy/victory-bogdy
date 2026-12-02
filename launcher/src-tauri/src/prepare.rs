@@ -10,6 +10,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The files `PREPARE_AMD.ps1` scans: its extensions, at most 2 GiB, no links.
 const EXTENSIONS: &[&str] = &["rpf", "exe", "dll", "sgd5", "dxbc", "cso", "bin"];
@@ -49,7 +50,11 @@ pub fn switches_of(script: &str, set: &str) -> Option<Vec<(String, String)>> {
     let head = format!("'{set}' {{ return [ordered]@{{");
     let line = script.lines().find(|l| l.trim_start().starts_with(&head))?;
     let body = &line.trim_start()[head.len()..];
-    let body = &body[..body.find('}')?];
+    pairs_of(&body[..body.find('}')?])
+}
+
+/// `KEY = 'value'; ...` of the script, as far as `PREPARE_AMD.ps1` accepts them.
+fn pairs_of(body: &str) -> Option<Vec<(String, String)>> {
     let reserved = ["VICTORY_HOME", "VICTORY_GAME_DIR", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"];
     let mut out = Vec::new();
     for pair in body.split(';') {
@@ -58,7 +63,7 @@ pub fn switches_of(script: &str, set: &str) -> Option<Vec<(String, String)>> {
         let key_ok = k.len() <= 68
             && k.strip_prefix("VICTORY_").is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
             && !reserved.contains(&k);
-        let value_ok = v.len() <= 64 && v.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c));
+        let value_ok = v.len() <= 64 && v.chars().all(|c| c.is_ascii_alphanumeric() || "._+,-".contains(c));
         if !key_ok || !value_ok {
             return None;
         }
@@ -67,18 +72,49 @@ pub fn switches_of(script: &str, set: &str) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
-/// A progress line of the preparation: `N of M in the library` (pipelines) or
-/// `N shaders in the cache` (shaders, no total).
+/// The switches a start in `mode` runs with and the preparation needs: the
+/// script's own defaults (`Get-DefaultSwitches`; `VICTORY_LOOP_GUARD` is in the
+/// shader cache key) under the set's. Without them the launcher prepared
+/// shaders the game then never asked for. `None`: the script does not name the set.
+pub fn run_switches(script: &str, mode: &str) -> Option<Vec<(String, String)>> {
+    let mut out = if mode == "normal" { Vec::new() } else { switches_of(script, mode)? };
+    let traced = out.iter().any(|(k, _)| k == "VICTORY_BVH_BUILDER" || k == "VICTORY_RT_NATIVE");
+    let head = "$defaults = [ordered]@{";
+    let defaults = script
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix(head))
+        .and_then(|b| pairs_of(&b[..b.find('}')?]))
+        .unwrap_or_default();
+    for (k, v) in defaults {
+        if !out.iter().any(|(o, _)| *o == k) && !(traced && k == "VICTORY_BVH_SKIP") {
+            out.push((k, v));
+        }
+    }
+    Some(out)
+}
+
+/// A progress line of the preparation: `N shaders in the cache` (no total),
+/// `N of M, 13 s` (pipelines compiled, the long part) or `N of M in the library`.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Step {
     Shaders(u64),
+    Compiling(u64, u64),
     Pipelines(u64, u64),
 }
 
 pub fn parse_step(line: &str) -> Option<Step> {
     let line = line.trim();
     let first: u64 = line.split(' ').next()?.parse().ok()?;
+    if line.starts_with(&format!("{first} pipelines known")) {
+        let total: u64 = line.split("; ").find_map(|p| p.split_once(" to make"))?.0.parse().ok()?;
+        return (total > 0).then_some(Step::Compiling(0, total));
+    }
     if let Some(rest) = line.strip_prefix(&format!("{first} of ")) {
+        if let Some((total, time)) = rest.split_once(", ") {
+            if let (Ok(total), true) = (total.parse::<u64>(), time.ends_with(" s")) {
+                return (total > 0).then_some(Step::Compiling(first.min(total), total));
+            }
+        }
         let total: u64 = rest.split(' ').next()?.parse().ok()?;
         if rest.contains("in the") && total > 0 {
             return Some(Step::Pipelines(first.min(total), total));
@@ -127,14 +163,14 @@ fn mark_prepared(version_dir: &Path, mode: &str) -> Result<(), String> {
 #[derive(Serialize, Clone)]
 pub struct Progress {
     pub tag: String,
-    /// "start", "shaders", "pipelines", "done".
+    /// "start", "shaders", "compiling", "pipelines", "done".
     pub stage: &'static str,
     pub done: u64,
     pub total: u64,
     pub eta_s: Option<u64>,
 }
 
-fn game_running() -> bool {
+pub fn game_running() -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from) else { return false };
@@ -145,10 +181,59 @@ fn game_running() -> bool {
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("victory-amd.exe"))
 }
 
+/// The player asked the running preparation to stop.
+static CANCEL: AtomicBool = AtomicBool::new(false);
+pub const CANCELLED: &str = "cancelled";
+
+pub fn cancel() {
+    CANCEL.store(true, Ordering::Relaxed);
+}
+
+/// Ends the preparation and the processes it compiles in.
+fn end_tree(child: &mut std::process::Child) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
+        let _ = std::process::Command::new(root.join("System32").join("taskkill.exe"))
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    let _ = child.kill();
+}
+
+/// Every line, whatever its encoding: a reader that stopped at a line that is
+/// not UTF-8 closed the pipe, and the preparation failed at its next line.
+fn send_lines(from: impl std::io::Read, tx: &std::sync::mpsc::Sender<String>) {
+    let mut from = BufReader::new(from);
+    let mut line = Vec::new();
+    while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let _ = tx.send(String::from_utf8_lossy(&line).trim_end().to_string());
+        line.clear();
+    }
+}
+
+/// What the preparation's exit code says, for the player.
+pub fn reason(code: Option<i32>) -> String {
+    let Some(code) = code else { return "the preparation ended without an exit code".into() };
+    let why = match code as u32 {
+        0xC000_0135 => "a DLL is missing: install Microsoft Visual C++ 2015-2022 x64 and try again",
+        0xC000_0139 => "a system DLL is too old: update Windows and the graphics driver",
+        0xC000_001D => "this processor does not have an instruction this version uses: choose a build for your processor",
+        0xC000_0005 => "the preparation crashed (often the graphics driver): update the driver and try again",
+        0xC000_0017 | 0xC000_012D => "Windows ran out of memory: close other programs or enlarge the page file",
+        0xC000_0409 => "the preparation stopped itself after an internal error",
+        1 | 101 => "the preparation reported an error: its log says which",
+        _ => "the preparation failed",
+    };
+    format!("{why} (code {code}, 0x{:08X}). What was finished is kept.", code as u32)
+}
+
 /// Runs the preparation; `emit` gets its progress. Blocking: call it off the UI thread.
 pub fn run(tag: &str, version_dir: &Path, game_dir: &Path, mode: &str, switches: &[(String, String)], emit: &dyn Fn(Progress)) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    CANCEL.store(false, Ordering::Relaxed);
     let exe = version_dir.join("victory-amd.exe");
     if !exe.is_file() {
         return Err("this version is not installed".into());
@@ -197,26 +282,41 @@ pub fn run(tag: &str, version_dir: &Path, game_dir: &Path, mode: &str, switches:
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
         let tx = tx.clone();
-        readers.push(std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).for_each(|l| drop(tx.send(l)))));
+        readers.push(std::thread::spawn(move || send_lines(out, &tx)));
     }
     if let Some(err) = child.stderr.take() {
         let tx = tx.clone();
-        readers.push(std::thread::spawn(move || BufReader::new(err).lines().map_while(Result::ok).for_each(|l| drop(tx.send(l)))));
+        readers.push(std::thread::spawn(move || send_lines(err, &tx)));
     }
     drop(tx);
+    let mut compiling_started: Option<std::time::Instant> = None;
     let mut pipelines_started: Option<std::time::Instant> = None;
     let mut last_emit = std::time::Instant::now();
-    for line in rx {
+    let mut cancelled = false;
+    loop {
+        if !cancelled && CANCEL.load(Ordering::Relaxed) {
+            cancelled = true;
+            end_tree(&mut child);
+        }
+        let line = match rx.recv_timeout(std::time::Duration::from_millis(300)) {
+            Ok(line) => line,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let _ = writeln!(log, "{line}");
         let Some(step) = parse_step(&line) else { continue };
         let progress = match step {
             Step::Shaders(n) => Progress { tag: tag.into(), stage: "shaders", done: n, total: 0, eta_s: None },
+            Step::Compiling(done, total) => {
+                let start = *compiling_started.get_or_insert_with(std::time::Instant::now);
+                Progress { tag: tag.into(), stage: "compiling", done, total, eta_s: eta(done, total, start.elapsed().as_secs_f64()) }
+            }
             Step::Pipelines(done, total) => {
                 let start = *pipelines_started.get_or_insert_with(std::time::Instant::now);
                 Progress { tag: tag.into(), stage: "pipelines", done, total, eta_s: eta(done, total, start.elapsed().as_secs_f64()) }
             }
         };
-        if last_emit.elapsed().as_millis() >= 200 || progress.done == progress.total {
+        if last_emit.elapsed().as_millis() >= 200 || progress.done == progress.total || progress.done == 0 {
             last_emit = std::time::Instant::now();
             emit(progress);
         }
@@ -225,8 +325,12 @@ pub fn run(tag: &str, version_dir: &Path, game_dir: &Path, mode: &str, switches:
         let _ = r.join();
     }
     let status = child.wait().map_err(|e| e.to_string())?;
+    let _ = writeln!(log, "Launcher: the preparation ended, exit code {:?}, cancelled {cancelled}", status.code());
+    if cancelled {
+        return Err(CANCELLED.into());
+    }
     if !status.success() {
-        return Err("the preparation failed; finished cache entries and its log were kept".into());
+        return Err(reason(status.code()));
     }
     mark_prepared(version_dir, mode)?;
     // As PLAY_AMD.ps1 does after a completed preparation with a set: the launcher counts ray tracing preparations from it.
@@ -249,6 +353,10 @@ mod tests {
         assert_eq!(parse_step("500 of 4794 in the library, 0 s"), Some(Step::Pipelines(500, 4794)));
         assert_eq!(parse_step("4794 of 4794 in the pipeline library in 3 s"), Some(Step::Pipelines(4794, 4794)));
         assert_eq!(parse_step("12000 shaders in the cache, 2 s"), Some(Step::Shaders(12000)));
+        // The long part, which the bar once stood still through (at 25000 shaders).
+        assert_eq!(parse_step("83773 pipelines known, 0 made before (8e389c32e8a889b1), 70 bad; 83703 to make, 2 processes"), Some(Step::Compiling(0, 83703)));
+        assert_eq!(parse_step("1000 of 83703, 13 s"), Some(Step::Compiling(1000, 83703)));
+        assert_eq!(parse_step("0 pipelines known, 0 made before (8e389c32e8a889b1), 0 bad; 0 to make, 2 processes"), None);
         assert_eq!(parse_step("2026-11-29T23:33:52Z  INFO victory_gpu::pipeline: shader translated"), None);
         assert_eq!(parse_step("structured   3 of 4 (1 vector instructions"), None);
     }
@@ -258,6 +366,37 @@ mod tests {
         assert_eq!(eta(500, 4794, 10.0), Some(86));
         assert_eq!(eta(0, 4794, 10.0), None);
         assert_eq!(eta(4794, 4794, 10.0), None);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_end_the_reading() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        send_lines(&b"one\r\n\xff\xfe\n1000 of 5000, 3 s\n"[..], &tx);
+        drop(tx);
+        let lines: Vec<String> = rx.iter().collect();
+        assert_eq!((lines.len(), lines[0].as_str(), lines[2].as_str()), (3, "one", "1000 of 5000, 3 s"));
+    }
+
+    #[test]
+    fn exit_codes_are_explained() {
+        assert!(reason(Some(-1073741515)).contains("Visual C++"));
+        assert!(reason(Some(-1073741795)).contains("processor"));
+        assert!(reason(Some(7)).contains("code 7"));
+    }
+
+    #[test]
+    fn a_normal_start_is_prepared_with_the_scripts_defaults() {
+        let script = include_str!("../../../scripts/PLAY_AMD.ps1");
+        let guard = ("VICTORY_LOOP_GUARD".to_string(), "0".to_string());
+        let normal = run_switches(script, "normal").unwrap();
+        assert!(normal.contains(&guard) && normal.iter().any(|(k, _)| k == "VICTORY_BVH_SKIP"), "{normal:?}");
+        let rt = run_switches(script, "rt-lite").unwrap();
+        assert!(rt.contains(&guard) && !rt.iter().any(|(k, _)| k == "VICTORY_BVH_SKIP"), "{rt:?}");
+        let old = run_switches(script, "b16-normal").unwrap();
+        assert_eq!(old.iter().filter(|(k, _)| k == "VICTORY_LOOP_GUARD").collect::<Vec<_>>(), [&("VICTORY_LOOP_GUARD".to_string(), "1".to_string())]);
+        assert!(run_switches(script, "b17-light").is_some(), "a value with a comma");
+        // Versions before the defaults: nothing added.
+        assert_eq!(run_switches("", "normal"), Some(Vec::new()));
     }
 
     #[test]

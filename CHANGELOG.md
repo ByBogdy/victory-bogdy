@@ -1,5 +1,11 @@
 # Changelog
 
+## Launcher 0.1.6 — 2026-12-02
+
+- **Saved games** tab: delete, keep copies, choose another, start from zero; an automatic copy before each change to the saves.
+- **Preparation:** progress and time left in the pipeline stage (the bar stood still at about 25,000), cancel, play without waiting, exit code explained, the script's default switches, and output that is not UTF-8 no longer ends the reading.
+- Picks the `znver2` or `generic` ZIP by processor; warns about a missing Visual C++ runtime. 42 launcher tests pass. Not tried on an Intel PC.
+
 ## Beta.17 AMD — 2026-12-02
 
 - Defaults (set `b17-best`): stand-in for the traced indirect light and reflections (ReTerryDavis/ReVIctory), reported title memory use capped at 2048 MB, larger Series S render-target and transient budgets (mandy), motion blur left out (vilocity). `b17-off` removes them; `b17-tex` / `b17-light` are the halves.

@@ -15,6 +15,7 @@ mod advice;
 mod pcinfo;
 mod perf;
 mod prepare;
+mod saves;
 
 const REPO: &str = "ByBogdy/victory-bogdy";
 const DISCORD: &str = "https://discord.gg/Q2qbVBvW9c";
@@ -587,12 +588,58 @@ async fn fetch_releases() -> Result<Vec<GhRelease>, String> {
     r.json().await.map_err(|e| e.to_string())
 }
 
-fn zip_asset<'a>(r: &'a GhRelease) -> Option<&'a GhAsset> {
-    r.assets.iter().find(|a| {
-        a.name.starts_with(&format!("victory-bogdy-{}-windows-x64-", r.tag_name))
-            && a.name.ends_with(".zip")
-            && a.digest.as_deref().is_some_and(|d| d.starts_with("sha256:") && d.len() == 71)
-    })
+/// Whether this processor runs the znver2 builds: they hold SSE4a, which Intel never had.
+fn runs_znver2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("sse4a")
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// The ZIP for this processor: znver2 where it runs, else the generic one. A
+/// release with only the other is still offered (`preflight` says what that means).
+fn zip_asset(r: &GhRelease) -> Option<&GhAsset> {
+    zip_asset_for(r, runs_znver2())
+}
+
+fn zip_asset_for(r: &GhRelease, znver2: bool) -> Option<&GhAsset> {
+    let head = format!("victory-bogdy-{}-windows-x64-", r.tag_name);
+    let zips = || {
+        r.assets.iter().filter(|a| {
+            a.name.starts_with(&head)
+                && a.name.ends_with(".zip")
+                && a.digest.as_deref().is_some_and(|d| d.starts_with("sha256:") && d.len() == 71)
+        })
+    };
+    let wanted = format!("{head}{}.zip", if znver2 { "znver2" } else { "generic" });
+    zips().find(|a| a.name == wanted).or_else(|| zips().next())
+}
+
+/// What would stop this version on this PC: "vcruntime" (Visual C++ runtime
+/// missing), "cpu" (a znver2 build on a processor that does not run it).
+#[tauri::command]
+fn preflight(tag: String) -> Result<Vec<&'static str>, String> {
+    let (dir, _) = start_script(&tag)?;
+    let mut out = Vec::new();
+    if let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
+        let system = root.join("System32");
+        if ["vcruntime140.dll", "vcruntime140_1.dll"].iter().any(|d| !system.join(d).is_file() && !dir.join(d).is_file()) {
+            out.push("vcruntime");
+        }
+    }
+    let built_for = std::fs::read_to_string(dir.join("build-info.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("cpuTarget")?.as_str().map(str::to_string));
+    if built_for.as_deref() == Some("znver2") && !runs_znver2() {
+        out.push("cpu");
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -947,11 +994,48 @@ async fn prepare_version(app: AppHandle, tag: String) -> Result<(), String> {
         return Err("choose the folder that holds game_scarlett_master.exe first".into());
     }
     let mode = start_mode(&c, &script);
-    let switches = if mode == "normal" { Vec::new() } else { prepare::switches_of(&script, &mode).ok_or("this version's script does not name that set")? };
+    let switches = prepare::run_switches(&script, &mode).ok_or("this version's script does not name that set")?;
     let game = PathBuf::from(c.game_dir);
     tauri::async_runtime::spawn_blocking(move || prepare::run(&tag, &dir, &game, &mode, &switches, &|p| drop(app.emit("prepare-progress", p))))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// Stops the running preparation (what it finished is kept).
+#[tauri::command]
+fn cancel_prepare() {
+    prepare::cancel();
+}
+
+fn save_places() -> Result<saves::Places, String> {
+    Ok(saves::places(&local_app_data()?.join("VIctoryBogdy")))
+}
+
+#[tauri::command]
+fn list_saves() -> Result<saves::Saves, String> {
+    Ok(saves::list(&save_places()?))
+}
+
+/// One change of the saved games (`saves`): never while the game runs. The page asks the player first.
+#[tauri::command]
+async fn change_saves(action: String, id: String) -> Result<saves::Saves, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if prepare::game_running() {
+            return Err("close the game before changing the saved games".to_string());
+        }
+        let p = save_places()?;
+        match action.as_str() {
+            "keep" => drop(saves::keep(&p, &id, false)?.ok_or("there are no saved games yet")?),
+            "restore" => saves::restore(&p, &id)?,
+            "start-over" => saves::start_over(&p)?,
+            "delete-slot" => saves::delete_slot(&p, &id)?,
+            "delete-copy" => saves::delete_copy(&p, &id)?,
+            _ => return Err("unknown action".into()),
+        }
+        Ok(saves::list(&p))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Something the launcher itself put on the disk that can go.
@@ -1259,6 +1343,10 @@ pub fn run() {
             open_issue,
             prepare_status,
             prepare_version,
+            cancel_prepare,
+            preflight,
+            list_saves,
+            change_saves,
             cleanup_scan,
             cleanup_delete
         ])
