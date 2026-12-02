@@ -2,7 +2,7 @@
 
 Necesitas Windows x64, PowerShell 7, hardware compatible, tu instalación local autorizada del juego y sus datos externos requeridos. Esta descarga contiene el runtime experimental; no incluye el juego, tablas BCPack ni el SDK de AMD. Funcionar en el PC del autor no garantiza compatibilidad con todos los equipos.
 
-> **Lo más fácil:** el [VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md) ([0.1.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.6)) hace por ti los pasos 1, 4 y 5, comprueba el SHA-256 de cada descarga, prepara los shaders en la primera partida de cada modo y te recomienda ajustes para tu PC («Mi PC»). Lo de abajo es la forma manual.
+> **Lo más fácil:** el [VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md) ([0.1.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.7)) hace por ti los pasos 1, 4 y 5, comprueba el SHA-256 de cada descarga, prepara los shaders en la primera partida de cada modo y te recomienda ajustes para tu PC («Mi PC»). Lo de abajo es la forma manual.
 
 ## 1. Descarga el ZIP completo
 
@@ -77,6 +77,7 @@ La primera preparación puede tardar. El lanzador prepara shaders y luego intent
 
 ## Si todavía falla
 
+- **PLAY_AMD.ps1 … is not digitally signed / no está firmado digitalmente:** casi siempre es que bajaste el código con **Code → Download ZIP** (la carpeta se llama `victory-bogdy-main` y no lleva `victory-amd.exe`, así que no puede arrancar el juego). Descarga el ZIP de la versión o usa el launcher. Si sale con el ZIP de la versión: botón derecho en el ZIP → **Propiedades** → **Desbloquear** → Aceptar, y extráelo otra vez en una carpeta nueva. No hace falta cambiar la directiva de ejecución de Windows.
 - **PowerShell 7 is required:** instala PowerShell 7 y vuelve a abrir la terminal.
 - **The required local title executable is missing:** revisa la carpeta del paso 5 y conserva su nombre original.
 - **AMD PC SDK is missing:** repite el instalador del paso 3 dentro de la carpeta extraída.

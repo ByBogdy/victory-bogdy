@@ -2,7 +2,7 @@
 
 You need Windows x64, PowerShell 7, compatible hardware, your authorized local game installation and the required external data. This experimental runtime download does not include the game, BCPack tables or AMD SDK. Working on the maintainer's PC does not establish compatibility with every system.
 
-> **Easiest:** the [VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md) ([0.1.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.6)) does steps 1, 4 and 5 for you, checks every download's SHA-256, prepares shaders on the first start of each mode and recommends settings for your PC (*My PC*). The steps below are the manual way.
+> **Easiest:** the [VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md) ([0.1.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.7)) does steps 1, 4 and 5 for you, checks every download's SHA-256, prepares shaders on the first start of each mode and recommends settings for your PC (*My PC*). The steps below are the manual way.
 
 ## 1. Download and extract the complete ZIP
 
@@ -77,6 +77,7 @@ First preparation can take time. The launcher prepares shaders and then attempts
 
 ## Troubleshooting
 
+- **PLAY_AMD.ps1 … is not digitally signed:** almost always the source code was downloaded with **Code → Download ZIP** (the folder is named `victory-bogdy-main` and has no `victory-amd.exe`, so it cannot start the game). Download the release ZIP or use the launcher. If the release ZIP shows it: right-click the ZIP → **Properties** → **Unblock** → OK, and extract it again into a new folder. There is no need to change Windows' execution policy.
 - **PowerShell 7 is required:** install PowerShell 7 and reopen the terminal.
 - **The required local title executable is missing:** check the directory in step 5 and retain the original filename.
 - **AMD PC SDK is missing:** repeat step 3 from the extracted runtime directory.

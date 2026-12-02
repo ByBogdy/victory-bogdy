@@ -10,9 +10,9 @@ Independent community project under GPL-3.0-or-later. Rockstar Games, Take-Two, 
 
 | Download | When to use it |
 | --- | --- |
-| [VIctory Bogdy Launcher 0.1.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.6) | Recommended for a first install. It verifies downloads, keeps installed betas separate and remembers your settings. |
+| [VIctory Bogdy Launcher 0.1.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.7) | Recommended for a first install. It verifies downloads, keeps installed betas separate and remembers your settings. |
 | [Beta 17 · ZIP · **AMD** Ryzen 3000 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip) | For manual setup on a modern AMD processor (`znver2`). Includes the runtime, launch scripts and build manifest. |
-| [Beta 17 · ZIP · **Intel** and older AMD](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-generic.zip) | For manual setup on an Intel or older AMD processor (`generic`). Not played yet, nor tried on an Intel PC. The processor counts, not the graphics card; launcher 0.1.6 chooses by itself. |
+| [Beta 17 · ZIP · **Intel** and older AMD](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-generic.zip) | For manual setup on an Intel or older AMD processor (`generic`). Not played yet, nor tried on an Intel PC. The processor counts, not the graphics card; launcher 0.1.7 chooses by itself. |
 
 The runtime and launcher have separate version numbers. The beta 17 runtime was built from [`d5dbc8c`](https://github.com/ByBogdy/victory-bogdy/commit/d5dbc8c). Use this repository’s releases for official downloads. [Release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.17) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
 
