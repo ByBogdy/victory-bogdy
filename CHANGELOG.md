@@ -1,5 +1,11 @@
 # Changelog
 
+## Beta.17 AMD — 2026-12-02
+
+- Defaults (set `b17-best`): stand-in for the traced indirect light and reflections (ReTerryDavis/ReVIctory), reported title memory use capped at 2048 MB, larger Series S render-target and transient budgets (mandy), motion blur left out (vilocity). `b17-off` removes them; `b17-tex` / `b17-light` are the halves.
+- CPU ports from ReVIctory (pool jobs without a lock, partial selection of slots due); BC7 dictionary, unmapped-ends and bake page-write fixes. Four shader-translator ports opt-in.
+- `PREPARE_AMD.ps1` accepts a comma in a switch value. No real FPS gain over beta.16 measured. See audit 021.
+
 ## Launcher 0.1.5 — 2026-12-01
 
 - **Analyse my PC** (*My PC* tab): reads the CPU (model, cores, threads), graphics card (name, dedicated VRAM and driver version through DXGI), RAM, display mode, Resizable BAR / Smart Access Memory (D3D12 GPU upload heaps), hardware-accelerated GPU scheduling, Windows Game Mode and free space, and recommends picture, AMD FSR quality, frame generation, ray tracing and texture room from rules based on the test PC's measurements, each with a plain-language reason; *Apply* writes the same settings as the F1 menu (ray tracing is left as chosen).

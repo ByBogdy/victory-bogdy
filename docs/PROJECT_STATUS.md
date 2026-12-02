@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.17 AMD — 2026-12-02
+
+Lit interiors (ReVIctory's stand-in for the traced indirect light) and clearly better textures in the tester's opinion, now the defaults; short sessions, 0 errors, 18.8-19.9 real FPS at 2,000-2,700 draws. No real FPS gain over beta.16 demonstrated; exteriors, long sessions and 8 GB cards not verified. See [audit 021](reports/AUDIT_021_BETA17_SOURCE.md).
+
 ## Beta.16 AMD — 2026-12-01
 
 Sharper textures (FSR mip bias, sharpening, 16x anisotropy), frame generation without double images of fast objects, shader and copy fixes from the forks, and the tester's best-of CPU/submission set as the default. Short sessions on the test PC: cutscenes 27.5 real FPS (peaks 29; beta.15 ~26), 19.7 in the world in one session; test build values (`b16-normal`) median 24.1 (beta.15 22.8), 17 frames > 100 ms (26); 0 errors. First cutscene laggy, bar flicker (`fg-bars`), first rt-lite start may compile live; 30 real FPS not reached. See [audit 020](reports/AUDIT_020_BETA16_SOURCE.md).

@@ -1,5 +1,10 @@
 # Verified test record
 
+## 2026-12-02 — beta.17 source and sessions (runtime `5996c0b`, test build `BETA17A`)
+
+- `victory-gpu` 693, `victory-hle` 204, `victory-formats` 51, `victory-shader` 330 and `victory-loader` 49 library tests passed on the merged tree, run before `5996c0b` made four translator ports opt-in. The launcher script cases pass with the new defaults.
+- Short sessions, 0 errors, 0 device removals; details and limits in [audit 021](reports/AUDIT_021_BETA17_SOURCE.md) and the release notes.
+
 ## 2026-12-01 — beta.16 source and sessions (runtime `97097db`, test build `BETA16B`; final source `perf/amd-beta16`)
 
 - Required source validation passes; `victory-gpu` 678, `victory-hle` 202, `victory-shader` 326, `victory-loader` 46, `victory-formats` 50 library tests pass; launcher script 51 cases (beta.16 defaults in run and preparation, `b16-normal`, `b16-best`, RT sets without `BVH_SKIP`, `PREPARE_AMD.ps1` alone); Discord presence tests pass.

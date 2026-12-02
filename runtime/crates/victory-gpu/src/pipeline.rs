@@ -64,6 +64,11 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Its part in ReVIctory's stand-in, when that one is chosen
+    /// (`crate::ambient_rv`, `VICTORY_AMBIENT_RV=1`; else none). From
+    /// ReTerryDavis/ReVIctory b1d65e8bd3/81a5b56a3c.
+    #[cfg(windows)]
+    pub(crate) ambient_rv: Option<crate::ambient_rv::Role>,
     /// A pixel program of the title's full-screen blur (menus over the scene:
     /// the weapon wheel), [`crate::streamline::fsr::is_screen_blur`].
     #[cfg(windows)]
@@ -122,6 +127,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 ambient: (stage == "compute")
                     .then(|| crate::ambient::role(bytes))
+                    .flatten(),
+                #[cfg(windows)]
+                ambient_rv: (stage == "compute" && crate::ambient_rv::chosen())
+                    .then(|| crate::ambient_rv::role(bytes))
                     .flatten(),
                 // From trustno1-coder/VIctory-NVIDIA PR #2746 (4d32a155): the menu blur, by name.
                 #[cfg(windows)]

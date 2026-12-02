@@ -39,7 +39,7 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
         'pipe-nowait','pipe-nowait-100','fsr-auto','fsr-newest','fsr-cadence-raw','pipe-wait','fsr-3','pipe-nowait-all',
         'tex-bias','tex-sharp','tex-aniso','tex-cold','held-ab','held-copy-off','rt-lite-b16','rtoff-skip','pace-free','fg-bars','hang-safe','packed-off','sections64','map-aside','mem-d','b16-tex',
         'compact','stencil','ldsneg','e-off','copyfit-off','askgap512','refresh-adaptive','detile-bands','texture-extras','mesh-link','rt-lite-bound','map-aside-split','split-6core-off','mem-peel','batch-trust','batch-trust-fenced','rt-lite-ambcap','mesh-old','guardrest-ab','guardrest500','askfirst','askfirst-ab','offline','composer','fssm','loopguard-off',
-        'shader-legacy','brdf-old','uav-order-off','tex-off','b16-best','b16-normal','fg-nosnap','fg-min28')][string]$Experiment='none')
+        'shader-legacy','brdf-old','uav-order-off','tex-off','b16-best','b16-normal','fg-nosnap','fg-min28','b17-tex','b17-light','b17-best','b17-off')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # Named comparison sets; nothing else from the caller's environment reaches the runtime.
@@ -60,6 +60,13 @@ function Get-DefaultSwitches([System.Collections.IDictionary]$Chosen) {
 function Get-RunSwitches([string]$Name) {
     $chosen = Get-ExperimentSwitches $Name
     $run = Get-DefaultSwitches $chosen
+    # Beta.17 defaults (the operator's preferred 'b17-best': textures + indirect light stand-ins), none of them in the
+    # shader cache key. Not in the beta.16 sets, the single beta.17 sets, the ray tracing sets or the ambient sets.
+    $own = @($chosen.Keys | Where-Object { $_ -in @('VICTORY_BVH_BUILDER','VICTORY_RT_NATIVE') -or $_ -like 'VICTORY_AMBIENT*' })
+    if ($Name -notin @('b16-best','b16-normal','b17-off','b17-tex','b17-light') -and !$own.Count) {
+        $best = Get-ExperimentSwitches 'b17-best'
+        foreach ($key in $best.Keys) { if (!$chosen.Contains($key)) { $run[$key] = $best[$key] } }
+    }
     foreach ($key in $chosen.Keys) { $run[$key] = $chosen[$key] }
     return $run
 }
@@ -176,6 +183,14 @@ function Get-ExperimentSwitches([string]$Name) {
         'tex-off' { return [ordered]@{ VICTORY_FSR_MIP_BIAS = '0'; VICTORY_FSR_SHARPNESS = 'title'; VICTORY_ANISOTROPY = 'title' } }
         # beta16 final: these are the defaults (Get-DefaultSwitches), so 'b16-best' changes nothing;
         # 'b16-normal' returns to the earlier defaults.
+        # beta17: texture memory experiments (title told less of its memory used; Series S render-target/transient budgets of Series X).
+        'b17-tex' { return [ordered]@{ VICTORY_TITLE_USED_MB = '2048'; VICTORY_SERIES_S_LARGER = '1' } }
+        # beta17: ReVIctory 925ac0a32f RT stand-ins with ReVIctory's own defaults, plus the title's motion blur left out (vilocity a0aa988).
+        'b17-light' { return [ordered]@{ VICTORY_AMBIENT_RV = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_CAMERA = '1'; VICTORY_AMBIENT_ALPHA = '2'; VICTORY_AMBIENT_LIGHTS = '1'; VICTORY_AMBIENT_SECONDARY = '1'; VICTORY_AMBIENT_LOCAL_GATE = '1'; VICTORY_AMBIENT_SETTLE = '250,3'; VICTORY_REFLECT_STANDIN = '1'; VICTORY_REFLECT_GLASS = '1'; VICTORY_REFLECT_WATER = '1'; VICTORY_REFLECT_RAYMISS = '1'; VICTORY_NO_MOTION_BLUR = '1' } }
+        # Both of the above together (textures + indirect light stand-ins).
+        'b17-best' { return [ordered]@{ VICTORY_TITLE_USED_MB = '2048'; VICTORY_SERIES_S_LARGER = '1'; VICTORY_AMBIENT_RV = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_CAMERA = '1'; VICTORY_AMBIENT_ALPHA = '2'; VICTORY_AMBIENT_LIGHTS = '1'; VICTORY_AMBIENT_SECONDARY = '1'; VICTORY_AMBIENT_LOCAL_GATE = '1'; VICTORY_AMBIENT_SETTLE = '250,3'; VICTORY_REFLECT_STANDIN = '1'; VICTORY_REFLECT_GLASS = '1'; VICTORY_REFLECT_WATER = '1'; VICTORY_REFLECT_RAYMISS = '1'; VICTORY_NO_MOTION_BLUR = '1' } }
+        # beta17: without the beta.17 defaults (the beta.16 ones stay).
+        'b17-off' { return [ordered]@{ VICTORY_TITLE_USED_MB = '0' } }
         'b16-best' { return [ordered]@{ VICTORY_BVH_SKIP = '1'; VICTORY_ASK_FIRST = '1'; VICTORY_BATCH_TRUST = '1'; VICTORY_BATCH_EXACT = '1'; VICTORY_GUARD_REST = '500'; VICTORY_LOOP_GUARD = '0' } }
         'b16-normal' { return [ordered]@{ VICTORY_BVH_SKIP = '0'; VICTORY_ASK_FIRST = '0'; VICTORY_BATCH_TRUST = '0'; VICTORY_BATCH_EXACT = '0'; VICTORY_GUARD_REST = '3000'; VICTORY_LOOP_GUARD = '1' } }
         'fg-nosnap' { return [ordered]@{ VICTORY_FG_SNAPSHOT = '0' } }

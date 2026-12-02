@@ -93,3 +93,5 @@ Beta.12 adapts, each under GPL-3.0-or-later with local changes and tests recorde
 Before importing a component, record its repository, exact commit, original path, notices, applicable license and any local modifications. Review provenance of data tables and SDK assets separately; a source repository's license must not be treated as proof that unrelated proprietary files are redistributable.
 
 Official technical sources consulted include [AMD GPUOpen](https://gpuopen.com/), [AMD FSR SDK](https://gpuopen.com/amd-fsr-sdk/), [Microsoft Direct3D 12](https://learn.microsoft.com/windows/win32/direct3d12/direct3d-12-graphics) and [Rust](https://doc.rust-lang.org/). No SDK integration is claimed by listing these sources.
+
+Beta.17: ReTerryDavis/ReVIctory (RT stand-ins, CPU ports), ProjectLeonida/mandy, TaynanGT/Vice-Tay, voidopcode/vilocity and fxceless/victory-fork, named at each change. The last three were blocked on GitHub by DMCA notices on 2026-12-01; they are excluded from the next beta on. See audit 021.

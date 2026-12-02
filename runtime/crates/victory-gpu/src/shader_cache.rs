@@ -139,6 +139,14 @@ fn build() -> [u8; 32] {
             "VICTORY_LDS_FIRST_INIT",
             "VICTORY_LOOPS_WAVE",
             "VICTORY_RDNA_FLOAT",
+            // beta17 picture ports (`emit::legacy_mad_flush`, `cvt_saturate`,
+            // `lshl_add_scc`, `div_fixup_zero_first`): opt-in, keyed only
+            // while set, so beta16's translations and the driver's cache of
+            // them stay valid.
+            "VICTORY_LEGACY_MAD_FLUSH",
+            "VICTORY_CVT_SATURATE",
+            "VICTORY_LSHL_ADD_SCC",
+            "VICTORY_DIV_FIXUP_ZERO_FIRST",
         ] {
             if let Some(value) = std::env::var_os(name) {
                 bytes.extend_from_slice(name.as_bytes());

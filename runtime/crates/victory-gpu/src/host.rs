@@ -13324,12 +13324,14 @@ impl Meter {
                 if all > 0 || parts[7] > 0 {
                     let [made_ns, after_ns, flipped_ns, made, after, flipped] = shown;
                     let [due_by_memory, remade, due_list] = ahead_of;
+                    let [selected, unsorted] = crate::descriptor::host::due_select_taken();
                     tracing::info!(
                         "the pass over textures picked by index, its parts in the last 5 seconds: slots shown: {} ms made at \
                          once ({made}), {} ms shown after their upload ({after}), {} ms flipped ({flipped}); nothing to bring \
                          up to date: {} views of textures the host writes, {} without a texture, {} the host's own texture, {} of \
                          them made at once; before the loops: {due_by_memory} ms making slots due, {remade} ms views made again \
-                         and slots flipped, {due_list} ms taking the slots due, {} ms the rest",
+                         and slots flipped, {due_list} ms taking the slots due ({selected} orders by selection, {unsorted} slots \
+                         due left unsorted, VICTORY_DUE_SELECT), {} ms the rest",
                         made_ns / 1_000_000,
                         after_ns / 1_000_000,
                         flipped_ns / 1_000_000,
