@@ -910,6 +910,41 @@ impl<T> HeapRanges<T> {
     }
 }
 
+/// beta17: whether a shader view's description (D3D12_SHADER_RESOURCE_VIEW_DESC's
+/// words, as the title wrote them) names the stencil plane of a depth-stencil
+/// texture: formats X32_TYPELESS_G8X24_UINT (47 on the PC) and
+/// X24_TYPELESS_G8_UINT (22), or a 2D view (dimension 4) of plane 1 (word 6;
+/// word 5 is its levels). The same test as `stencil_view` in
+/// [`State::ambient`], for ReVIctory's stand-in (`State::rv_depth`).
+fn stencil_plane(d: &[u32; 10]) -> bool {
+    matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
+}
+
+#[cfg(test)]
+mod stencil_plane_tests {
+    use super::stencil_plane;
+
+    #[test]
+    fn should_name_the_stencil_plane_when_its_format_or_plane_says_so() {
+        // X24_TYPELESS_G8_UINT, X32_TYPELESS_G8X24_UINT (the title's 120 too).
+        assert!(stencil_plane(&[22, 4, 0, 0, 0, 1, 0, 0, 0, 0]));
+        assert!(stencil_plane(&[47, 4, 0, 0, 0, 1, 0, 0, 0, 0]));
+        assert!(stencil_plane(&[120, 4, 0, 0, 0, 1, 0, 0, 0, 0]));
+        // A 2D view of plane 1 of an R32G8X24 texture.
+        assert!(stencil_plane(&[46, 4, 0, 0, 0, 1, 1, 0, 0, 0]));
+    }
+
+    #[test]
+    fn should_keep_the_depth_plane_when_it_is_plane_0() {
+        // R32_FLOAT_X8X24_TYPELESS (46), R32_FLOAT (41), R24_UNORM_X8_TYPELESS (21).
+        assert!(!stencil_plane(&[46, 4, 0, 0, 0, 1, 0, 0, 0, 0]));
+        assert!(!stencil_plane(&[41, 4, 0, 0, 0, 1, 0, 0, 0, 0]));
+        assert!(!stencil_plane(&[21, 4, 0, 0, 0, 1, 0, 0, 0, 0]));
+        // Plane 1 of a view that is not 2D (a 2D array, dimension 5) is left alone.
+        assert!(!stencil_plane(&[41, 5, 0, 0, 0, 1, 1, 0, 0, 0]));
+    }
+}
+
 #[cfg(test)]
 mod heap_range_tests {
     use super::{HEAP_ROUND, HeapRanges};
@@ -2303,7 +2338,8 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
-            if stage.shader.ambient.is_some() {
+            // (`ambient_rv`: from ReTerryDavis/ReVIctory b1d65e8bd3/81a5b56a3c.)
+            if stage.shader.ambient.is_some() || stage.shader.ambient_rv.is_some() {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
@@ -4490,6 +4526,15 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+        // From ReTerryDavis/ReVIctory b1d65e8bd3/81a5b56a3c: their stand-in,
+        // when chosen (`VICTORY_AMBIENT_RV=1`; `crate::ambient::on` is then false).
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient_rv)
+            && crate::ambient_rv::on()
+            && self.ambient_rv(list, p, role, [x, y, z])
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -4854,6 +4899,437 @@ impl State {
             crate::ambient::note_miss(MissNote::Ran(layer));
         }
         ran
+    }
+
+    /// ReVIctory's stand-in after a dispatch of `p` (`crate::ambient_rv`,
+    /// chosen with `VICTORY_AMBIENT_RV=1`). Whether it recorded anything.
+    /// `groups`: the dispatch's (0 for an indirect one).
+    ///
+    /// From ReTerryDavis/ReVIctory b1d65e8bd3/81a5b56a3c (`State::ambient` in
+    /// their draw.rs at 925ac0a32f): the real camera per view, the alpha
+    /// froxels, ray-miss bounds, secondary views, local lights, the laser and
+    /// particle depth stand-ins.
+    fn ambient_rv(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        role: crate::ambient_rv::Role,
+        groups: [u32; 3],
+    ) -> bool {
+        use crate::ambient_rv::{
+            AIR, ALPHA, DEPTH, LASER_LIST, LASER_MASK, LASER_OUT, LIGHT, LIGHT_CB, LIGHT_COLORS,
+            LIGHT_LIST, PARTICLE_COUNTS, PARTICLE_EMITTERS, PARTICLE_STATE, RADIANCE, RAW_LIGHT,
+            RAW_LIGHT_CB, RAYMISS_DEPTH, RAYMISS_META, RAYMISS_OUT, Role, SECONDARY_F32,
+            SECONDARY_U32, SKY_PROBE, VIEW_LIGHTS, VIEW_RAYMISS, VIEW_RESOLVE, VIEW_SECONDARY,
+            Views,
+        };
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let entry = |kind: ResourceType, at: (u8, u32)| self.rv_table_view(t, kind, at);
+        let handle = |kind: ResourceType, at: (u8, u32)| self.rv_table_handle(t, kind, at);
+        let camera_on = crate::live::AMBIENT_CAMERA.get();
+        let after = |views: &Views| crate::ambient_rv::after(list, role, views);
+        match role {
+            Role::RayMiss => {
+                let probe = entry(ResourceType::Srv, SKY_PROBE)
+                    .filter(|(p, _)| {
+                        p.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && p.Format.0 == 67
+                            && p.DepthOrArraySize == 6
+                    })
+                    .map(|(_, h)| h);
+                let raymiss_views = (
+                    entry(ResourceType::Uav, RAYMISS_OUT).filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
+                    }),
+                    entry(ResourceType::Srv, RAYMISS_DEPTH).filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 41
+                    }),
+                    entry(ResourceType::Srv, RAYMISS_META).filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 42
+                    }),
+                    handle(ResourceType::Srv, VIEW_RAYMISS),
+                );
+                if let (
+                    Some((out_d, out_h)),
+                    Some((dep_d, dep_h)),
+                    Some((meta_d, meta_h)),
+                    Some(view_h),
+                ) = raymiss_views
+                    && (out_d.Width, out_d.Height) == (dep_d.Width, dep_d.Height)
+                    && (out_d.Width, out_d.Height) == (meta_d.Width, meta_d.Height)
+                {
+                    let camera = camera_on
+                        .then(|| self.rv_table_camera(t, VIEW_RAYMISS))
+                        .flatten();
+                    return after(&Views {
+                        image: out_h,
+                        depth: dep_h,
+                        aux0: Some(meta_h),
+                        aux1: Some(view_h),
+                        format: out_d.Format.0 as u32,
+                        size: [out_d.Width as u32, out_d.Height],
+                        slices: 1,
+                        probe,
+                        camera,
+                    });
+                }
+                let Some(probe) = probe else {
+                    once!("ReVIctory stand-in: no sky probe after CS_RayMiss, another table");
+                    return false;
+                };
+                return after(&Views {
+                    image: probe,
+                    depth: probe,
+                    aux0: None,
+                    aux1: None,
+                    format: 0,
+                    size: [0, 0],
+                    slices: 6,
+                    probe: Some(probe),
+                    camera: None,
+                });
+            }
+            Role::Secondary => {
+                // beta17: the output first, then the depth plane of its size
+                // (`rv_depth`: not the stencil plane); ReVIctory takes the view
+                // at DEPTH as it is and the output of the same size.
+                let target = entry(ResourceType::Uav, SECONDARY_U32)
+                    .filter(|(of, _)| {
+                        of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && of.Format.0 == 42
+                    })
+                    .or_else(|| {
+                        entry(ResourceType::Uav, SECONDARY_F32).filter(|(of, _)| {
+                            of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                                && matches!(of.Format.0, 26 | 10)
+                        })
+                    });
+                let Some((of, image)) = target else {
+                    once!("ReVIctory stand-in: no output image for the secondary views");
+                    return false;
+                };
+                let Some((seen, depth)) = self.rv_depth(t, role, DEPTH, (of.Width, of.Height))
+                else {
+                    once!("ReVIctory stand-in: no depth for the secondary views, another table");
+                    return false;
+                };
+                if (of.Width, of.Height) != (seen.Width, seen.Height) {
+                    once!("ReVIctory stand-in: no output image for the secondary views");
+                    return false;
+                }
+                let camera = camera_on
+                    .then(|| self.rv_table_camera(t, VIEW_SECONDARY))
+                    .flatten();
+                return after(&Views {
+                    image,
+                    depth,
+                    aux0: None,
+                    aux1: None,
+                    format: of.Format.0 as u32,
+                    size: [of.Width as u32, of.Height],
+                    slices: 1,
+                    probe: None,
+                    camera,
+                });
+            }
+            Role::Lights => {
+                let (Some(list_h), Some(colors_h), Some(view_h)) = (
+                    handle(ResourceType::Srv, LIGHT_LIST),
+                    handle(ResourceType::Srv, LIGHT_COLORS),
+                    handle(ResourceType::Srv, VIEW_LIGHTS),
+                ) else {
+                    once!(
+                        "ReVIctory stand-in: no local light buffers after CS_ShadowTileBalanceRTCost"
+                    );
+                    return false;
+                };
+                return after(&Views {
+                    image: list_h,
+                    depth: list_h,
+                    aux0: Some(colors_h),
+                    aux1: Some(view_h),
+                    format: 0,
+                    size: [384, 1],
+                    slices: 1,
+                    probe: None,
+                    camera: None,
+                });
+            }
+            Role::Laser => {
+                let (Some(list_h), Some(mask_h), Some(out_h)) = (
+                    handle(ResourceType::Srv, LASER_LIST),
+                    handle(ResourceType::Srv, LASER_MASK),
+                    handle(ResourceType::Uav, LASER_OUT),
+                ) else {
+                    once!(
+                        "ReVIctory stand-in: no laser buffers after CS_LaserLightShadowRaytracing"
+                    );
+                    return false;
+                };
+                return after(&Views {
+                    image: out_h,
+                    depth: list_h,
+                    aux0: Some(mask_h),
+                    aux1: None,
+                    format: 0,
+                    size: [384, 1],
+                    slices: 1,
+                    probe: None,
+                    camera: None,
+                });
+            }
+            Role::Particle => {
+                let (Some(counts_h), Some(emitters_h), Some(state_h)) = (
+                    handle(ResourceType::Srv, PARTICLE_COUNTS),
+                    handle(ResourceType::Srv, PARTICLE_EMITTERS),
+                    handle(ResourceType::Uav, PARTICLE_STATE),
+                ) else {
+                    once!("ReVIctory stand-in: no particle buffers after CS_CollisionRaytraced");
+                    return false;
+                };
+                let emitter_idx = match self.roots_ref(true).get(2) {
+                    Some(Root::Constants(c)) => c.first().copied().unwrap_or(0),
+                    _ => 0,
+                };
+                return after(&Views {
+                    image: state_h,
+                    depth: counts_h,
+                    aux0: Some(emitters_h),
+                    aux1: None,
+                    format: 0,
+                    size: [groups[0], emitter_idx],
+                    slices: 1,
+                    probe: None,
+                    camera: None,
+                });
+            }
+            _ => {}
+        }
+        let image = match role {
+            Role::Resolve { cb: false } => entry(ResourceType::Uav, LIGHT),
+            Role::Resolve { cb: true } => entry(ResourceType::Uav, LIGHT_CB),
+            Role::Radiance => entry(ResourceType::Uav, RADIANCE),
+            Role::Air => entry(ResourceType::Uav, AIR),
+            Role::Alpha => entry(ResourceType::Uav, ALPHA),
+            Role::Reflect(kind) => kind
+                .slots
+                .iter()
+                .find_map(|&at| entry(ResourceType::Uav, at)),
+            Role::RayMiss | Role::Secondary | Role::Lights | Role::Laser | Role::Particle => {
+                return false;
+            }
+        };
+        // beta17: the depth plane, not the stencil plane of the same texture
+        // (`rv_depth`); ReVIctory reads the view at the place as it is.
+        let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+        let depth = match (role, size) {
+            (Role::Resolve { .. }, Some(size)) => self.rv_depth(t, role, DEPTH, size),
+            (Role::Reflect(kind), Some(size)) => self.rv_depth(t, role, kind.depth, size),
+            (Role::Resolve { .. } | Role::Reflect(_), None) => None,
+            _ => image,
+        };
+        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            once!(?role, "ReVIctory stand-in: other tables");
+            return false;
+        };
+        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
+        let format = if matches!(role, Role::Resolve { .. } | Role::Reflect(_)) {
+            42
+        } else {
+            26
+        };
+        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        if of.Format.0 != format
+            || (seen.Width, seen.Height) != (of.Width, of.Height)
+            || volume != matches!(role, Role::Air | Role::Alpha)
+        {
+            once!(
+                ?role,
+                format = of.Format.0,
+                "ReVIctory stand-in: another image"
+            );
+            return false;
+        }
+        let camera = role
+            .view_slot()
+            .filter(|_| camera_on)
+            .and_then(|at| self.rv_table_camera(t, at));
+        if role.view_slot().is_some() && camera_on && camera.is_none() {
+            once!(
+                ?role,
+                "ReVIctory stand-in: no camera constants, the fixed 0.1 m / 0.45 instead"
+            );
+        }
+        let raw_light = match role {
+            Role::Resolve { cb } => {
+                entry(ResourceType::Srv, if cb { RAW_LIGHT_CB } else { RAW_LIGHT })
+                    .filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && d.Format.0 == 67
+                            && (d.Width, d.Height) == (of.Width, of.Height)
+                    })
+                    .map(|(_, h)| h)
+            }
+            _ => None,
+        };
+        let view_buf = matches!(role, Role::Resolve { .. })
+            .then(|| handle(ResourceType::Srv, VIEW_RESOLVE))
+            .flatten();
+        after(&Views {
+            image,
+            depth,
+            aux0: raw_light,
+            aux1: view_buf,
+            format: of.Format.0 as u32,
+            size: [of.Width as u32, of.Height],
+            slices: u32::from(of.DepthOrArraySize),
+            probe: None,
+            camera,
+        })
+    }
+
+    /// Reads `[near, tan_y]` from the title's 288-byte view constants at
+    /// `(slot, offset)` of the bound compute table (`crate::ambient_rv`,
+    /// `VICTORY_AMBIENT_CAMERA`). From ReTerryDavis/ReVIctory b1d65e8bd3:
+    /// `table_camera`.
+    fn rv_table_camera(
+        &self,
+        t: &crate::pipeline::Translated,
+        (slot, offset): (u8, u32),
+    ) -> Option<[f32; 2]> {
+        t.used.iter().find(|u| {
+            u.kind == ResourceType::Srv
+                && u.root == RootType::Table
+                && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })?;
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let (address, len) = match &view {
+            View::Constant(address, size) => (*address, u64::from(*size)),
+            other => crate::descriptor::host::buffer_range(other)?,
+        };
+        if len < 60 {
+            return None;
+        }
+        let mut bytes = [0u8; 60];
+        if !crate::host::read_into(address as *const u8, &mut bytes) {
+            return None;
+        }
+        crate::ambient_rv::camera_from_view(&bytes)
+    }
+
+    /// The view a compute shader of the bound pipeline reads through a table
+    /// at (root parameter, dwords into the table): its texture's or buffer's
+    /// description and its place in the bound view heap (tables made afresh
+    /// for the dispatch are found where they were made, `ambient_tables`). A
+    /// placed record names its host texture, as in [`Self::ambient`]. From
+    /// ReTerryDavis/ReVIctory b1d65e8bd3: `table_view`.
+    fn rv_table_view(
+        &self,
+        t: &crate::pipeline::Translated,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        let handle = self.rv_table_handle(t, kind, (slot, offset))?;
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        let resource = match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => r,
+            _ => return None,
+        };
+        let host = crate::resource::host_resource(resource as This)?;
+        // SAFETY: a live resource.
+        let desc = unsafe { host.GetDesc() };
+        Some((desc, handle))
+    }
+
+    /// The place in the bound view heap of the view a compute shader of the
+    /// bound pipeline reads through a table at (root parameter, dwords into
+    /// the table), whatever it views (buffers too). From
+    /// ReTerryDavis/ReVIctory 81a5b56a3c: `table_handle`.
+    fn rv_table_handle(
+        &self,
+        t: &crate::pipeline::Translated,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let heap = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()?;
+        t.used.iter().find(|u| {
+            u.kind == kind
+                && u.root == RootType::Table
+                && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })?;
+        let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
+            Some(m) => m.1,
+            None => self.user_value(true, slot, RootType::Table, 0),
+        };
+        Some(heap.gpu_handle((start + offset * 4) / 32))
+    }
+
+    /// beta17: the scene's depth for ReVIctory's stand-in, read at `at` of
+    /// the bound compute table, unless that view names the stencil plane of a
+    /// depth-stencil texture ([`stencil_plane`]): read as depth, every point
+    /// is at the far plane, and the estimate has no places, normals nor
+    /// creases (a lead from another port of this title: its stand-in never
+    /// ran, the resolve binding the stencil plane where the depth was
+    /// looked for). Then, as [`Self::ambient`] does for this fork's stand-in,
+    /// the first other view of the program's tables that is a 2D depth of
+    /// `size` and not a stencil plane: the depth plane of the same texture
+    /// where the dispatch reads it.
+    fn rv_depth(
+        &self,
+        t: &crate::pipeline::Translated,
+        role: crate::ambient_rv::Role,
+        at: (u8, u32),
+        size: (u64, u32),
+    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+        };
+        let stencil_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return false;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)
+                .map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+            matches!(view, Some(View::Shader(_, Some(d))) if stencil_plane(&d))
+        };
+        if !stencil_at(at) {
+            return self.rv_table_view(t, ResourceType::Srv, at);
+        }
+        once!(
+            ?role,
+            ?at,
+            "ReVIctory stand-in: the depth place names a stencil plane; the depth plane is taken from another place of the tables (counted once)"
+        );
+        t.used
+            .iter()
+            .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+            .map(|u| (u.slot, u.table_offset_dwords))
+            .filter(|&place| place != at && !stencil_at(place))
+            .filter_map(|place| self.rv_table_view(t, ResourceType::Srv, place))
+            .find(|(d, _)| {
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && (d.Width, d.Height) == size
+                    && matches!(
+                        d.Format,
+                        DXGI_FORMAT_R32_TYPELESS
+                            | DXGI_FORMAT_D32_FLOAT
+                            | DXGI_FORMAT_R32G8X24_TYPELESS
+                            | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                            | DXGI_FORMAT_R24G8_TYPELESS
+                            | DXGI_FORMAT_D24_UNORM_S8_UINT
+                    )
+            })
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -6579,6 +7055,20 @@ impl State {
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
+        }
+        // From ReTerryDavis/ReVIctory b1d65e8bd3/81a5b56a3c: the reflections'
+        // resolves run indirectly (`crate::ambient_rv`, when chosen); as above,
+        // the execution held back is recorded first.
+        if kind == DISPATCH
+            && !joined
+            && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient_rv)
+            && crate::ambient_rv::on()
+        {
+            unsettle_indirect(list);
+            if self.ambient_rv(list, p, role, [0, 0, 0]) {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }

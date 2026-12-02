@@ -158,6 +158,13 @@ fn set() -> Set {
 /// the reflection bounds of `VICTORY_RT_REFLECT_BOUND` ([`rt_bound`]) and
 /// the diffuse cap of `VICTORY_AMBIENT_RT` ([`rt_cap`]).
 pub(crate) fn on(role: Role) -> bool {
+    // From ReTerryDavis/ReVIctory b1d65e8bd3/81a5b56a3c: with their stand-in
+    // chosen (`VICTORY_AMBIENT_RV=1`, `crate::ambient_rv`) this one stays out
+    // of the way; that one is off while the builder runs, and then all here
+    // is as before.
+    if crate::ambient_rv::on() {
+        return false;
+    }
     let builder = crate::pipeline::builder_runs();
     if builder && rt_bound().is_some() && rt_bound_keeps(role) {
         return true;

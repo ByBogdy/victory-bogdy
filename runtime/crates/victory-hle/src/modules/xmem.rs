@@ -417,6 +417,37 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 }
 
 /// The system allocator behind [`XMemAlloc`].
+// From ReTerryDavis/ReVIctory PR #10 (head 326b5607): XMemAllocDefault's big
+// blocks from write-watched memory (VICTORY_ALLOC_WATCHED_KB, off by default).
+/// The least size of a block [`XMemAllocDefault`] takes from write-watched
+/// virtual memory below 2^40 instead of the host heap, in bytes
+/// (`VICTORY_ALLOC_WATCHED_KB=<n>`; unset or 0: none, every block from the
+/// host heap as before).
+///
+/// The host heap's memory is not write-watched, so a title buffer in it is
+/// compared whole wherever a refresh looks for what the CPU wrote (upstream
+/// measured one buffer of 21 MB looked at twice a frame, 11.7 ms of the
+/// refreshing threads for 0.15 MB changed). Opt-in: where the title's memory
+/// comes from changes.
+fn watched_from() -> usize {
+    static FROM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        std::env::var("VICTORY_ALLOC_WATCHED_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1 << 10)
+    })
+}
+
+/// The blocks [`XMemAllocDefault`] took from virtual memory ([`watched_from`]).
+static WATCHED_BLOCKS: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Since the start: blocks taken so ([`watched_from`]), and their bytes.
+static WATCHED_TAKEN: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
         return XMemVirtualAlloc(
@@ -430,6 +461,42 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    // A big block from write-watched memory below 2^40 (`watched_from`).
+    let from = watched_from();
+    if from != 0 && size >= from && layout.align() <= 2 * MIB {
+        let pages = if layout.align() > 64 << 10 {
+            PAGES_2M
+        } else {
+            0
+        };
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            size,
+            MEM_RESERVE | MEM_COMMIT | pages,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        if !at.is_null() {
+            WATCHED_BLOCKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(at as usize);
+            let n = WATCHED_TAKEN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let bytes = WATCHED_TAKEN[1]
+                .fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed)
+                + size as u64;
+            if n <= 32 || n.is_power_of_two() {
+                tracing::info!(
+                    size,
+                    at = format_args!("{at:p}"),
+                    blocks = n,
+                    mb = bytes >> 20,
+                    "XMemAllocDefault: a big block from write-watched memory (VICTORY_ALLOC_WATCHED_KB); so far"
+                );
+            }
+            return at;
+        }
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -461,6 +528,15 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
             VirtualFree(address, 0, MEM_RELEASE);
+            return;
+        }
+        if watched_from() != 0
+            && WATCHED_BLOCKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(address as usize))
+        {
+            title_virtual_free(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
@@ -3312,7 +3388,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: reported_title_use(counters.PagefileUsage),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
@@ -3326,18 +3402,43 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // title asking.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
+    // beta17: the first eight askings are all logged, to learn how often the
+    // title budgets from this (one line per 1,024 hid it).
+    if asked < 8 || asked.is_multiple_of(1024) {
         tracing::info!(
             asked = asked + 1,
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            committed_mb = counters.PagefileUsage >> 20,
             "the title asks how much memory it uses"
         );
     }
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
     1
+}
+
+/// beta17: what the title is told it uses. Our process's commit counts the
+/// layer's own memory (caches, the card's mirrors) and the title's whole
+/// reserved range, so at the title's first asking it reads ~96 % of its
+/// Series S limit used where a console would read little; a title that sizes
+/// its texture streaming from the room left would keep lower mip levels.
+/// `VICTORY_TITLE_USED_MB=<n>` (opt-in experiment) reports at most `n` MiB;
+/// unset or 0: the whole commit, as before.
+fn reported_title_use(committed: usize) -> usize {
+    static CAP: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
+        std::env::var("VICTORY_TITLE_USED_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb << 20)
+    });
+    title_use_capped(committed, *CAP)
+}
+
+fn title_use_capped(committed: usize, cap: Option<usize>) -> usize {
+    cap.map_or(committed, |cap| committed.min(cap))
 }
 
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other
@@ -3605,6 +3706,16 @@ mod tests {
         let mut after = WorkingSet::default();
         XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
         assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
+    }
+
+    #[test]
+    fn title_use_is_capped_only_when_asked() {
+        assert_eq!(title_use_capped(7_484 * MIB, None), 7_484 * MIB);
+        assert_eq!(
+            title_use_capped(7_484 * MIB, Some(2_048 * MIB)),
+            2_048 * MIB
+        );
+        assert_eq!(title_use_capped(512 * MIB, Some(2_048 * MIB)), 512 * MIB);
     }
 
     #[test]

@@ -279,6 +279,38 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
             .any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
+/// The first pass of the title's motion blur, its downsample
+/// (`CS_MotionBlurDownSample*`, four variants). From voidopcode/vilocity
+/// a0aa988 (through ProjectLeonida/mandy's `play-nvidia.ps1`): the blur
+/// spans one frame's movement, so below the console's 30 frames a second its
+/// smears grow longer and its tiles show as blocks of an older picture when
+/// the camera turns. Without the downsample the later passes find no movement
+/// and blur nothing; leaving out a later pass instead pastes stale tiles.
+/// Opt-in (`VICTORY_NO_MOTION_BLUR=1`): a change of look, not a fix.
+const MOTION_BLUR: [&str; 4] = [
+    "51e19585b4753814",
+    "aaabcd7a8ec90db8",
+    "9f3ecb8d133084bf",
+    "2a00e6082220d9a5",
+];
+
+fn motion_blur_off(asked: Option<&str>) -> bool {
+    asked.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
+
+fn motion_blur_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let off = motion_blur_off(std::env::var("VICTORY_NO_MOTION_BLUR").ok().as_deref());
+        if off {
+            tracing::info!("the title's motion blur is left out (VICTORY_NO_MOTION_BLUR=1)");
+        }
+        off
+    }) && shaders
+        .iter()
+        .any(|s| MOTION_BLUR.contains(&s.hash.as_str()))
+}
+
 /// The two meshlet culls an RDNA 4 card loses the device in
 /// (`meshlet_culling:CS_BatchCullPreSkinnedMeshlets_Prev` and
 /// `CS_BatchCullMeshlets_Prev`).
@@ -337,6 +369,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
+    }
+    if motion_blur_left_out(shaders) {
+        return Some("the title's motion blur downsample, left out (VICTORY_NO_MOTION_BLUR=1)");
     }
     if water_light_left_out(shaders) {
         return Some(
@@ -1914,6 +1949,8 @@ mod tests {
                 #[cfg(windows)]
                 ambient: None,
                 #[cfg(windows)]
+                ambient_rv: None,
+                #[cfg(windows)]
                 blur: false,
                 #[cfg(windows)]
                 translated: OnceLock::new(),
@@ -1944,6 +1981,21 @@ mod tests {
         assert!(!rdna4_cull_skip(None, None));
         assert!(rdna4_cull_skip(Some("1"), rx7800xt));
         assert!(rdna4_cull_skip(Some("1"), None));
+    }
+
+    /// The motion blur is left out only when asked (vilocity a0aa988).
+    #[test]
+    fn motion_blur_is_left_out_only_when_asked() {
+        assert!(!motion_blur_off(None));
+        assert!(!motion_blur_off(Some("0")));
+        assert!(!motion_blur_off(Some("")));
+        assert!(motion_blur_off(Some("1")));
+        assert!(motion_blur_off(Some(" on ")));
+        assert!(
+            MOTION_BLUR
+                .iter()
+                .all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        );
     }
 
     /// `VICTORY_COMPILE_TIMEBOX`: 60 s unless set, 0 or nonsense is off.

@@ -20,7 +20,7 @@ $ErrorActionPreference='Stop'
 $reserved=@('VICTORY_HOME','VICTORY_GAME_DIR','VICTORY_CACHE_DIR','VICTORY_DATA_DIR')
 foreach($key in $RuntimeSwitches.Keys){
     $value=[string]$RuntimeSwitches[$key]
-    if([string]$key -cnotmatch '^VICTORY_[A-Z0-9_]{1,60}$' -or [string]$key -in $reserved -or $value -notmatch '^[A-Za-z0-9._+-]{0,64}$'){throw "Runtime switch not accepted: $key"}
+    if([string]$key -cnotmatch '^VICTORY_[A-Z0-9_]{1,60}$' -or [string]$key -in $reserved -or $value -notmatch '^[A-Za-z0-9._+,-]{0,64}$'){throw "Runtime switch not accepted: $key"}
 }
 # Beta.16 defaults, as PLAY_AMD.ps1 (Get-DefaultSwitches) starts the run: unless the run's switches name them.
 # VICTORY_LOOP_GUARD is in the shader cache key, so a preparation started alone matches a default run.

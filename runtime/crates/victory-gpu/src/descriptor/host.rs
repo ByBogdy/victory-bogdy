@@ -1437,6 +1437,31 @@ fn join(ranges: &mut Vec<(u64, u64)>) {
     });
 }
 
+/// Ranges kept for the next one-shot bake ([`BAKE_PAGE_WRITTEN`]).
+const BAKE_MOST: usize = 1 << 14;
+
+/// Keeps `ranges` for the next one-shot bake, at most [`BAKE_MOST`] of them.
+/// From ProjectLeonida/mandy 2ab0b4b9d (Kal0s-design, after TaynanGT/Vice-Tay
+/// af7a9ed): DirectStorage can finish many batches between two bakes, and
+/// past the limit the lowest ranges were dropped, so textures written there
+/// kept their old bytes through the bake. Now neighbours are joined in pairs
+/// until few enough (every changed byte still covered; a bake looks at a
+/// little more memory than changed).
+fn retain_bake_writes(kept: &mut Vec<(u64, u64)>, ranges: Vec<(u64, u64)>) {
+    kept.extend(ranges);
+    if kept.len() > 256 {
+        join(kept);
+        while kept.len() > BAKE_MOST {
+            // Sorted and disjoint: each pair becomes one range over both.
+            let merged: Vec<(u64, u64)> = kept
+                .chunks(2)
+                .map(|pair| (pair[0].0, pair[pair.len() - 1].1))
+                .collect();
+            *kept = merged;
+        }
+    }
+}
+
 /// Frames for which a slot a draw read through a table counts as a table's
 /// slot ([`HostHeap::tabled`]).
 const TABLED_FRAMES: u64 = 240;
@@ -2156,6 +2181,47 @@ mod beta6_queue_tests {
         assert_eq!(actual, expected);
     }
 
+    /// `VICTORY_DUE_SELECT`: selection gives exactly what the whole sort gave,
+    /// for every budget, with and without `recheck_last`.
+    #[test]
+    fn selected_order_matches_the_whole_sort() {
+        let mut seed = 77u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        for round in 0..40u64 {
+            let (n_again, n_fresh) = ((next() % 50) as usize, (next() % 300) as usize);
+            // Unique write numbers, shuffled.
+            let mut writes: Vec<u64> = (1..=(n_again + n_fresh) as u64)
+                .map(|w| w * 3 + round)
+                .collect();
+            for i in (1..writes.len()).rev() {
+                writes.swap(i, (next() % (i as u64 + 1)) as usize);
+            }
+            let again: Vec<_> = (0..n_again)
+                .map(|i| {
+                    let checked = (next() % 2 == 0).then_some((i as u64, 4096, 7, 1, 0));
+                    (next() % 100, i as u32, writes[i], checked)
+                })
+                .collect();
+            let fresh: Vec<_> = (0..n_fresh)
+                .map(|i| (next() % 100, (1000 + i) as u32, writes[n_again + i]))
+                .collect();
+            for max in [1usize, 2, 3, 7, 10, 49, 50, 51, 120, 349, 350, 351, 4096] {
+                for recheck_last in [false, true] {
+                    assert_eq!(
+                        Due::ordered_selected(again.clone(), fresh.clone(), max, recheck_last),
+                        Due::ordered_sorted(again.clone(), fresh.clone(), max, recheck_last),
+                        "round {round} max {max} recheck_last {recheck_last}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Explicit synthetic timing lab; not a GPU or gameplay FPS test.
     #[test]
     #[ignore = "explicit optimized queue timing lab"]
@@ -2226,10 +2292,21 @@ impl Due {
         max: usize,
         recheck_last: bool,
     ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        let Due {
-            mut again,
-            mut fresh,
-        } = self;
+        let Due { again, fresh } = self;
+        if due_select() {
+            return Due::ordered_selected(again, fresh, max, recheck_last);
+        }
+        Due::ordered_sorted(again, fresh, max, recheck_last)
+    }
+
+    /// [`Due::ordered_with`] with every slot due sorted (as before
+    /// `VICTORY_DUE_SELECT`).
+    fn ordered_sorted(
+        mut again: Vec<(u64, u32, u64, Option<Checked>)>,
+        mut fresh: Vec<(u64, u32, u64)>,
+        max: usize,
+        recheck_last: bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         // By the number of the write, counted over the run.
         again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
         fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
@@ -2263,6 +2340,113 @@ impl Due {
         }
         (order, known)
     }
+
+    // From ReTerryDavis/ReVIctory 925ac0a32f (`TextureQueue::in_order`): the
+    // slots due are partly selected, not sorted whole, when a pass takes fewer
+    // than are due. Re-implemented here for `Due` (its `again` part, the
+    // `recheck_last` split and the `known` column).
+    /// [`Due::ordered_with`] by partial selection ([`due_select`]): the same
+    /// slots in the same order (write numbers are unique), but of a backlog of
+    /// tens of thousands only the `max` a pass takes are sorted.
+    fn ordered_selected(
+        again: Vec<(u64, u32, u64, Option<Checked>)>,
+        mut fresh: Vec<(u64, u32, u64)>,
+        max: usize,
+        recheck_last: bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        let all = again.len() + fresh.len();
+        let (again, recheck) = if recheck_last {
+            let (recheck, rest): (Vec<_>, Vec<_>) = again.into_iter().partition(|a| a.3.is_some());
+            (
+                newest_of(rest, max, |a| a.2),
+                newest_of(recheck, max, |a| a.2),
+            )
+        } else {
+            (newest_of(again, max, |a| a.2), Vec::new())
+        };
+        let mut order: Vec<(u32, u64)> = Vec::with_capacity(max.min(all));
+        order.extend(again.iter().map(|&(_, index, write, _)| (index, write)));
+        let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
+        let need = max.saturating_sub(order.len());
+        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        if need > 0 && !fresh.is_empty() {
+            if fresh.len() <= need {
+                fresh.sort_unstable_by(newest_first);
+                let (mut new, mut old) = (0, fresh.len());
+                while new < old {
+                    order.push((fresh[new].1, fresh[new].2));
+                    new += 1;
+                    if new < old {
+                        old -= 1;
+                        order.push((fresh[old].1, fresh[old].2));
+                    }
+                }
+            } else {
+                // The newest `hi` and the oldest `lo`, taken in turns.
+                let (hi, lo) = (need.div_ceil(2), need / 2);
+                fresh.select_nth_unstable_by(hi, newest_first);
+                fresh[..hi].sort_unstable_by(newest_first);
+                if lo > 0 {
+                    let tail = &mut fresh[hi..];
+                    let split = tail.len() - lo;
+                    tail.select_nth_unstable_by(split, newest_first);
+                    tail[split..].sort_unstable_by(newest_first);
+                }
+                let len = fresh.len();
+                for i in 0..hi {
+                    order.push((fresh[i].1, fresh[i].2));
+                    if i < lo {
+                        let oldest = fresh[len - 1 - i];
+                        order.push((oldest.1, oldest.2));
+                    }
+                }
+            }
+        }
+        order.truncate(max);
+        known.resize(order.len(), None);
+        for &(_, index, write, checked) in recheck.iter().take(max.saturating_sub(order.len())) {
+            order.push((index, write));
+            known.push(checked);
+        }
+        DUE_SELECT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DUE_SELECT[1].fetch_add(
+            all.saturating_sub(order.len()) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        (order, known)
+    }
+}
+
+/// The `n` entries of `v` with the newest write (`write`), newest first:
+/// selected, then only those sorted.
+fn newest_of<T>(mut v: Vec<T>, n: usize, write: impl Fn(&T) -> u64) -> Vec<T> {
+    let newest_first = |a: &T, b: &T| write(b).cmp(&write(a));
+    if v.len() > n {
+        v.select_nth_unstable_by(n, newest_first);
+        v.truncate(n);
+    }
+    v.sort_unstable_by(newest_first);
+    v
+}
+
+/// Whether the slots due are ordered by partial selection
+/// ([`Due::ordered_selected`]; `VICTORY_DUE_SELECT=0`: sorted whole, as
+/// before). Exact: the same slots in the same order, less work.
+fn due_select() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DUE_SELECT").is_none_or(|v| v != "0"))
+}
+
+/// Since the last 5-second line ([`due_select_taken`]): passes whose slots
+/// due were ordered by selection, and the slots due they left unsorted.
+static DUE_SELECT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`DUE_SELECT`], from now on 0.
+pub(crate) fn due_select_taken() -> [u64; 2] {
+    DUE_SELECT
+        .each_ref()
+        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// `VICTORY_RECHECK_LAST=1` (off by default): slots looked at again only for
@@ -3744,16 +3928,10 @@ impl HostHeap {
         let due = crate::watch::page_writes() & 2 != 0;
         let made_due = self.slots_written_under(&ranges, frame, due)[2];
         if !due {
-            let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-            kept.extend(ranges);
-            if kept.len() > 256 {
-                join(&mut kept);
-                const MOST: usize = 1 << 14;
-                if kept.len() > MOST {
-                    let drop_n = kept.len() - MOST;
-                    kept.drain(..drop_n);
-                }
-            }
+            retain_bake_writes(
+                &mut BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()),
+                ranges,
+            );
         }
         made_due
     }
@@ -7581,6 +7759,42 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mandy 2ab0b4b9d: past the limit the kept bake ranges are made fewer,
+    /// not dropped, so every byte written is still in one of them.
+    #[test]
+    fn bake_writes_keep_every_change_across_batches() {
+        let mut kept = Vec::new();
+        let mut changes = Vec::new();
+        for batch in 0..3u64 {
+            let ranges: Vec<(u64, u64)> = (0..BAKE_MOST as u64 * 2)
+                .map(|i| {
+                    let start = (3 * i + batch) * 8;
+                    (start, start + 2)
+                })
+                .collect();
+            changes.extend_from_slice(&ranges);
+            retain_bake_writes(&mut kept, ranges);
+            assert!(
+                kept.len() <= BAKE_MOST,
+                "batch {batch}: {} kept",
+                kept.len()
+            );
+            // `kept` is sorted and disjoint: the range that could cover a
+            // change is the last one starting at or before it.
+            let lost = changes
+                .iter()
+                .filter(|&&(s, e)| {
+                    let i = kept.partition_point(|&(ks, _)| ks <= s);
+                    !(i > 0 && e <= kept[i - 1].1)
+                })
+                .count();
+            assert_eq!(
+                lost, 0,
+                "batch {batch}: a changed range no kept range covers"
+            );
+        }
+    }
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);

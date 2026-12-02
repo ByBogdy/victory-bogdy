@@ -416,6 +416,17 @@ pub fn run(
         // it; from ReTerryDavis/ReVIctory 59143e23).
         // SAFETY: as above.
         unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
+        // Series S given the other consoles' render-target pool and 64 KiB-page
+        // heap (VICTORY_SERIES_S_LARGER=1; off without it; from
+        // ProjectLeonida/mandy hooks.rs SERIES_S_LARGER).
+        // SAFETY: as above.
+        unsafe {
+            victory_loader::budgets::apply_asked(
+                image.base(),
+                size,
+                matches!(console, Console::SeriesS),
+            )
+        };
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given

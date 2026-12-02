@@ -5,6 +5,8 @@
 | Name | Switches | Compares |
 | --- | --- | --- |
 | `none` (default) | — | The build as released |
+| `b17-off` | `VICTORY_TITLE_USED_MB=0` and none of the beta.17 defaults | Beta.17's textures and light against the same executable without them |
+| `b17-tex`, `b17-light`, `b17-best` | see `scripts/PLAY_AMD.ps1` | One half of beta.17 alone, or both (`b17-best` = the defaults) |
 | `ro-off` | `VICTORY_GPU_RO_SKIP=0` | Shader UAV writes declared over read-only GPU pages again (before beta.9) |
 | `beta10-extra` | `VICTORY_MERGE_STRIPES=1`, `VICTORY_BURY_THREAD=1`, `VICTORY_TITLE_AFFINITY=ignore` | Beta.10's opt-in changes together: 64-stripe merge lock (VIctory-NVIDIA #1561 part B), COM releases on a thread of their own (#1358), the title's thread affinity calls ignored (Marvisak #3635) |
 | `fault-ask-old` | `VICTORY_FAULT_ASK=1` | Write faults ask Windows about a block another thread is opening again, as before foxhound 4349ab56 |

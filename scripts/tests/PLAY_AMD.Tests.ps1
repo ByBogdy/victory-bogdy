@@ -312,6 +312,13 @@ exit 0
         Assert ($prep.B16 -eq $observed.B16) 'The preparation did not use the run''s VICTORY_LOOP_GUARD (shader cache key) and other defaults.'
         $meta=Get-ChildItem -LiteralPath (Join-Path $scratch 'prep-none') -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
         Assert ($meta.LauncherOverrides.VICTORY_LOOP_GUARD -eq '0' -and $meta.LauncherOverrides.VICTORY_GUARD_REST -eq '500') 'The beta.16 defaults are not recorded in the launch metadata.'
+        Assert ($meta.LauncherOverrides.VICTORY_TITLE_USED_MB -eq '2048' -and $meta.LauncherOverrides.VICTORY_AMBIENT_RV -eq '1' -and $meta.LauncherOverrides.VICTORY_AMBIENT_SETTLE -eq '250,3') 'The beta.17 defaults are not recorded in the launch metadata.'
+        foreach($set in 'b17-off','b16-best','rt-lite'){
+            $dir=Join-Path $scratch ('b17-'+$set)
+            & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment $set | Out-Null
+            $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+            Assert ((!$over.PSObject.Properties['VICTORY_TITLE_USED_MB'] -or $over.VICTORY_TITLE_USED_MB -eq '0') -and !$over.PSObject.Properties['VICTORY_AMBIENT_RV']) "-Experiment $set got the beta.17 defaults."
+        }
         Remove-Item -LiteralPath $prepared
         & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-normal') -SettingsFile $noSettings -Experiment b16-normal | Out-Null
         $prep=Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json

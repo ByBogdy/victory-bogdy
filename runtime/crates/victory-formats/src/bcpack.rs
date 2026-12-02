@@ -258,9 +258,21 @@ impl Tables {
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
-    /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8,
+    /// 16 + 16 i16). Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        // beta17: independent fix of BC7 dictionary entries read one slot off.
+        // `VICTORY_BCPACK_DICT_ALL32=0` reads them as before (word skipped).
+        let all32 = std::env::var("VICTORY_BCPACK_DICT_ALL32").map_or(true, |v| v.trim() != "0");
+        Self::parse_with(bytes, all32)
+    }
+
+    /// [`Tables::parse`] with the BC7 dictionary layout chosen: `all32` reads
+    /// the 32 index slots of an entry in order right after its two widths
+    /// bytes, as the platform decoder does (the first of them, a word that
+    /// usually repeats the widths, is pixel 0's index); `false` is the old
+    /// reading, which skipped that word and shifted every index by one pixel.
+    fn parse_with(bytes: &[u8], all32: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -351,11 +363,22 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
-                    *v = r.u16() as i16;
+                // beta17: independent fix of the slot order. The 32 index
+                // words follow the widths in pixel order: set 0 pixels 0-15,
+                // then set 1. The first word looks like the widths repeated,
+                // but the decoder takes it as pixel 0's index (only its low
+                // `bits[0]` bits count, see `add_index`).
+                let flat = ix.ix.as_flattened_mut();
+                if all32 {
+                    for v in flat.iter_mut() {
+                        *v = r.u16() as i16;
+                    }
+                } else {
+                    // Old reading: that word skipped, 31 slots from pixel 0.
+                    r.u16();
+                    for v in &mut flat[..31] {
+                        *v = r.u16() as i16;
+                    }
                 }
                 (ep, ix)
             })
@@ -2478,9 +2501,38 @@ mod tests {
     fn bc7_dictionary_indices_line_up() {
         let t = Tables::builtin().unwrap();
         for (k, (_, ix)) in t.bc7.iter().enumerate() {
+            // Only the low `bits[0]` bits of a slot count (`add_index`).
+            let pixel0 = ix.ix[0][0] & ((1 << ix.bits[0]) - 1);
             let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
+            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&pixel0);
             assert!(ok, "entry {k}: {:?}", ix.ix);
         }
+    }
+
+    /// beta17: independent fix. A BC7 dictionary entry's 32 index words are
+    /// read in pixel order right after the two widths bytes: the first word
+    /// is pixel 0 of set 0 and the last is pixel 15 of set 1.
+    #[test]
+    fn bc7_dictionary_reads_all_32_index_slots_in_order() {
+        const ENTRY: usize = 2 + 48 + 2 + 64;
+        let mut raw = tables();
+        let first = TABLES_SIZE - DICTIONARY * ENTRY;
+        let e = &mut raw[first..first + ENTRY];
+        e[50] = 4; // widths: set 0 has 4 bits
+        e[51] = 2; // set 1 has 2 bits
+        for (k, w) in e[52..].chunks_exact_mut(2).enumerate() {
+            w.copy_from_slice(&(100 + k as u16).to_le_bytes());
+        }
+        let ix = Tables::parse_with(&raw, true).unwrap().bc7[0].1;
+        assert_eq!(ix.bits, [4, 2]);
+        let want: Vec<i16> = (100..132).collect();
+        assert_eq!(ix.ix.as_flattened(), &want[..]);
+        // The old reading dropped pixel 0's word and shifted the rest by one.
+        let old = Tables::parse_with(&raw, false).unwrap().bc7[0].1;
+        assert_eq!(&old.ix.as_flattened()[..31], &want[1..]);
+        assert_eq!(old.ix[1][15], 0);
+        // The entry after it starts where 32 words end.
+        let next = Tables::parse_with(&raw, true).unwrap().bc7[1].1;
+        assert_eq!(next.ix.as_flattened(), &[0; 32][..]);
     }
 }

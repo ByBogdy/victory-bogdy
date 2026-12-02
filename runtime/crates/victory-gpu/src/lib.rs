@@ -18,6 +18,10 @@
 #[cfg(windows)]
 mod ahead;
 mod ambient;
+// From ReTerryDavis/ReVIctory b1d65e8bd3/81a5b56a3c: their stand-in, chosen with
+// `VICTORY_AMBIENT_RV=1`, and the switches it reads while the title runs.
+#[cfg(windows)]
+mod ambient_rv;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 pub mod branding;
@@ -60,6 +64,8 @@ mod inplace;
 #[cfg(windows)]
 mod land;
 pub mod list;
+#[cfg(windows)]
+mod live;
 #[cfg(windows)]
 mod memory;
 pub mod object;

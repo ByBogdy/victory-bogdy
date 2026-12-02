@@ -1303,8 +1303,41 @@ fn inline() -> bool {
 
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line).
+#[cfg(feature = "diagnostics")]
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+// From ReTerryDavis/ReVIctory 925ac0a32f (`bump_named_whole`): the count of
+// views named whole is batched per thread. Here it is only read by the
+// diagnostics build's memory line (`views_kept`), so a release build does not
+// count at all: every recording thread added to the same two counters for
+// every view it wrote (hundreds of thousands a second, one line of the
+// processor's memory bouncing between them).
+/// One more view named whole of kind `which` ([`NAMED_WHOLE`]), added by
+/// this thread in batches of 64; nothing outside diagnostics builds.
+#[inline]
+fn named_whole(which: usize) {
+    #[cfg(feature = "diagnostics")]
+    {
+        thread_local! {
+            static MINE: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+        }
+        let _ = MINE.try_with(|mine| {
+            let mut counts = mine.get();
+            counts[which] += 1;
+            if counts[which] >= 64 {
+                NAMED_WHOLE[which].fetch_add(
+                    u64::from(counts[which]),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                counts[which] = 0;
+            }
+            mine.set(counts);
+        });
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = which;
+}
 
 /// The two record words of the 62 bits `payload` of kind `kind`.
 fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
@@ -1583,12 +1616,11 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if inline() {
         match &view {
             View::Constant(address, size) => {
                 if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                    named_whole(0);
                     return words;
                 }
             }
@@ -1606,7 +1638,7 @@ fn words_for(view: View) -> [u32; 2] {
                         number
                     });
                     if let Some(shape) = known {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        named_whole(1);
                         return placed_words(shape, address);
                     }
                 }

@@ -587,6 +587,45 @@ pub fn mac_acc_mods() -> bool {
     translator_switch(&ON, "VICTORY_MAC_ACC_MODS", true)
 }
 
+/// `VICTORY_LEGACY_MAD_FLUSH` (opt-in `1`, beta17: every shader changes and the driver recompiles all, ~1 s a pipeline; unset: as before): `v_mac_legacy_f32` and
+/// `v_mad_legacy_f32` read a subnormal factor as a zero, as the console
+/// does, so the zero-factor rule makes subnormal × infinity 0 instead of an
+/// infinity that later turned into a black pixel. From fxceless/victory-fork
+/// f6a09d3 (through ProjectLeonida/mandy's `flush_subnormal`).
+pub fn legacy_mad_flush() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_LEGACY_MAD_FLUSH", false)
+}
+
+/// `VICTORY_CVT_SATURATE` (opt-in `1`, beta17: every shader changes and the driver recompiles all, ~1 s a pipeline; unset: as before): `v_cvt_{i32,u32,flr_i32,
+/// rpi_i32}_f32` clamp their operand to the integer range before the cast,
+/// NaN to 0 and past the top to the top (+inf and 2^31 give 0x7fffffff), as
+/// RDNA 2 does; a DXIL conversion out of range is undefined (a negative level
+/// of a depth pyramid in the culling programs). From ReTerryDavis/ReVIctory
+/// a892756, through voidopcode/vilocity eaa934e.
+pub fn cvt_saturate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_CVT_SATURATE", false)
+}
+
+/// `VICTORY_LSHL_ADD_SCC` (opt-in `1`, beta17: every shader changes and the driver recompiles all, ~1 s a pipeline; unset: as before): `s_lshl{1..4}_add_u32` set
+/// SCC to the carry of the 33-bit result (bits shifted out, or the add
+/// wrapping), as the ISA says; it was left stale. From ReTerryDavis/ReVIctory
+/// 9c99926, through voidopcode/vilocity eaa934e.
+pub fn lshl_add_scc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_LSHL_ADD_SCC", false)
+}
+
+/// `VICTORY_DIV_FIXUP_ZERO_FIRST` (opt-in `1`, beta17: every shader changes and the driver recompiles all, ~1 s a pipeline; unset: as before): `v_div_fixup_f32`
+/// resolves 0/y and x/inf to a signed zero before a NaN quotient's infinity,
+/// in the ISA's order. beta17: independent fix (the finding of
+/// DoubleGhosty/cool_fox 2b2b00fa and voidopcode/vilocity 83bcc2a).
+pub fn div_fixup_zero_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    translator_switch(&ON, "VICTORY_DIV_FIXUP_ZERO_FIRST", false)
+}
+
 /// `VICTORY_VMEM_ALIGN4` (on; `0`: as before): dword-or-wider
 /// `buffer_load_*`/`buffer_store_*` and scalar loads by address or from a
 /// buffer clear the two low bits of their byte address, as the console does
