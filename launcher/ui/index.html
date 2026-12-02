@@ -28,6 +28,7 @@
   <div class="shell">
     <nav class="sidebar">
       <button class="nav active" data-view="play"><span class="ico">&#x25B6;</span><span data-i18n="nav.play">Jugar</span></button>
+      <button class="nav" data-view="saves"><span class="ico">&#x2756;</span><span data-i18n="nav.saves">Partidas</span></button>
       <button class="nav" data-view="versions"><span class="ico">&#x29C9;</span><span data-i18n="nav.versions">Versiones</span></button>
       <button class="nav" data-view="pc"><span class="ico">&#x25A3;</span><span data-i18n="nav.pc">Mi PC</span></button>
       <button class="nav" data-view="perf"><span class="ico">&#x2197;</span><span data-i18n="nav.perf">Rendimiento</span></button>
@@ -86,11 +87,33 @@
         <div class="panel prep" id="prep" hidden>
           <div class="prep-text" id="prep-text"></div>
           <div class="bar"><div id="prep-bar"></div></div>
+          <div class="row-buttons">
+            <button class="ghost" id="prep-cancel" data-i18n="prep.cancel">Cancelar</button>
+            <button class="ghost" id="prep-skip" data-i18n="prep.skip">Jugar sin esperar</button>
+          </div>
         </div>
 
         <div class="update" id="new-version" hidden></div>
         <div class="checks" id="checks"></div>
         <div class="update" id="launcher-update" hidden></div>
+      </section>
+
+      <!-- SAVES -->
+      <section class="view" id="view-saves">
+        <div class="view-head">
+          <h2 data-i18n="saves.title">Partidas</h2>
+          <button class="ghost" id="saves-over" data-i18n="saves.over">Empezar de cero</button>
+        </div>
+        <p class="muted small" data-i18n="saves.note"></p>
+        <div class="panel">
+          <h3 data-i18n="saves.now">En el juego ahora</h3>
+          <div id="saves-slots"></div>
+        </div>
+        <div class="panel">
+          <h3 data-i18n="saves.copies">Copias guardadas</h3>
+          <div class="pick"><input id="saves-name" maxlength="48"><button class="ghost" id="saves-keep" data-i18n="saves.keep">Guardar copia</button></div>
+          <div id="saves-copies"></div>
+        </div>
       </section>
 
       <!-- VERSIONS -->

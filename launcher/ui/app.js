@@ -73,6 +73,15 @@ Object.assign(STRINGS.es, {
   'profile.label': 'Perfil', 'profile.apply': 'Aplicar', 'profile.save': 'Guardar actual…', 'profile.delete': 'Borrar',
   'prof.quality': 'Calidad', 'prof.performance': 'Rendimiento', 'prof.rt-pretty': 'RT bonito', 'profile.ask': 'Nombre del perfil (guarda imagen, FSR, generación, filtrado, texturas y ray tracing):',
   'profile.applied': 'Perfil aplicado', 'profile.builtin': 'Los perfiles del launcher no se borran.', rollback: '↩ Jugar la anterior: ',
+  'nav.saves': 'Partidas', 'prep.compiling': 'Compilando pipelines (la parte larga): ', 'prep.cancel': 'Cancelar', 'prep.skip': 'Jugar sin esperar',
+  'prep.cancelled': 'Preparación parada. Lo ya hecho se conserva y la próxima vez sigue desde ahí.', 'prep.anyway': 'Puedes jugar sin preparar: habrá más tirones mientras compila.',
+  'pre.vcruntime': 'Falta Microsoft Visual C++ 2015-2022 x64: instálalo desde la web de Microsoft y vuelve a probar. ¿Continuar de todos modos?',
+  'pre.cpu': 'Esta versión está compilada para AMD Zen 2 o superior y tu procesador no tiene todas sus instrucciones: puede cerrarse. Si la versión ofrece ZIP genérico, desinstálala y vuelve a instalarla. ¿Continuar de todos modos?',
+  'saves.title': 'Partidas', 'saves.over': 'Empezar de cero', 'saves.now': 'En el juego ahora', 'saves.copies': 'Copias guardadas', 'saves.keep': 'Guardar copia',
+  'saves.note': 'Cierra el juego antes de cambiar algo. Antes de cada cambio se guarda una copia automática de todo (se conservan las 10 últimas); tus copias con nombre no se borran solas.',
+  'saves.slot': 'Partida ', 'saves.none': 'No hay partidas guardadas.', 'saves.nocopies': 'Todavía no hay copias.', 'saves.use': 'Usar esta', 'saves.delete': 'Borrar', 'saves.name': 'Mi partida', 'saves.slots': ' partida(s)', 'saves.auto': 'Automática', 'saves.done': 'Hecho',
+  'saves.askOver': '¿Empezar la historia de cero? Se quitan las partidas y el perfil del jugador (los ajustes del juego se quedan). Antes se guarda una copia.',
+  'saves.askSlot': '¿Borrar esta partida? Antes se guarda una copia automática.', 'saves.askUse': '¿Jugar con esta copia? Sustituye a las partidas actuales, que antes se guardan.', 'saves.askCopy': '¿Borrar esta copia para siempre? No se puede deshacer.',
   'prep.start': 'Preparando shaders y pipelines de este modo (solo la primera vez)…', 'prep.shaders': 'Preparando shaders: ', 'prep.pipelines': 'Preparando pipelines: ',
   'prep.of': ' de ', 'prep.eta': ' · quedan ~', 'prep.done': 'Preparado. Arrancando…', 'prep.fail': 'La preparación falló: ',
   'pc.title': 'Analizar mi PC', 'pc.analyse': 'Analizar', 'pc.note': 'Se lee con las herramientas de Windows (DXGI, D3D12, registro). Nada sale de tu PC.',
@@ -115,6 +124,15 @@ Object.assign(STRINGS.en, {
   'profile.label': 'Profile', 'profile.apply': 'Apply', 'profile.save': 'Save current…', 'profile.delete': 'Delete',
   'prof.quality': 'Quality', 'prof.performance': 'Performance', 'prof.rt-pretty': 'Pretty RT', 'profile.ask': 'Profile name (keeps picture, FSR, frame generation, filtering, textures and ray tracing):',
   'profile.applied': 'Profile applied', 'profile.builtin': "The launcher's own profiles cannot be deleted.", rollback: '↩ Play the previous one: ',
+  'nav.saves': 'Saved games', 'prep.compiling': 'Compiling pipelines (the long part): ', 'prep.cancel': 'Cancel', 'prep.skip': 'Play without waiting',
+  'prep.cancelled': 'Preparation stopped. What was done is kept and the next time goes on from there.', 'prep.anyway': 'You can play without preparing: expect more stutters while it compiles.',
+  'pre.vcruntime': 'Microsoft Visual C++ 2015-2022 x64 is missing: install it from Microsoft and try again. Continue anyway?',
+  'pre.cpu': 'This version is built for AMD Zen 2 or newer and your processor lacks some of its instructions: it may crash. If the version offers a generic ZIP, remove it and install it again. Continue anyway?',
+  'saves.title': 'Saved games', 'saves.over': 'Start from zero', 'saves.now': 'In the game now', 'saves.copies': 'Kept copies', 'saves.keep': 'Keep a copy',
+  'saves.note': 'Close the game before changing anything. Every change first keeps an automatic copy of everything (the last 10 stay); your own named copies are never removed on their own.',
+  'saves.slot': 'Saved game ', 'saves.none': 'There are no saved games.', 'saves.nocopies': 'No copies yet.', 'saves.use': 'Use this one', 'saves.delete': 'Delete', 'saves.name': 'My game', 'saves.slots': ' saved game(s)', 'saves.auto': 'Automatic', 'saves.done': 'Done',
+  'saves.askOver': "Start the story from zero? The saved games and the player profile are taken away (the game's settings stay). A copy is kept first.",
+  'saves.askSlot': 'Delete this saved game? An automatic copy is kept first.', 'saves.askUse': 'Play with this copy? It replaces the current saved games, which are kept first.', 'saves.askCopy': 'Delete this copy for good? This cannot be undone.',
   'prep.start': "Preparing this mode's shaders and pipelines (first time only)…", 'prep.shaders': 'Preparing shaders: ', 'prep.pipelines': 'Preparing pipelines: ',
   'prep.of': ' of ', 'prep.eta': ' · about ', 'prep.done': 'Prepared. Starting…', 'prep.fail': 'The preparation failed: ',
   'pc.title': 'Analyse my PC', 'pc.analyse': 'Analyse', 'pc.note': "Read with Windows' own tools (DXGI, D3D12, registry). Nothing leaves your PC.",
@@ -155,6 +173,25 @@ Object.assign(STRINGS.en, {
 let lang = (() => { try { return localStorage.getItem('lang') || 'es'; } catch { return 'es'; } })();
 const t = (k) => STRINGS[lang][k] ?? STRINGS.es[k] ?? k;
 
+// The launcher's own messages come in English; the ones a player meets, in Spanish too.
+const ERRORS_ES = [
+  ['a DLL is missing: install Microsoft Visual C++ 2015-2022 x64 and try again', 'falta una DLL: instala Microsoft Visual C++ 2015-2022 x64 y vuelve a probar'],
+  ['a system DLL is too old: update Windows and the graphics driver', 'una DLL del sistema es antigua: actualiza Windows y el driver de la gráfica'],
+  ['this processor does not have an instruction this version uses: choose a build for your processor', 'tu procesador no tiene una instrucción que usa esta versión: hace falta una compilada para él'],
+  ['the preparation crashed (often the graphics driver): update the driver and try again', 'la preparación se cerró de golpe (a menudo es el driver de la gráfica): actualízalo y vuelve a probar'],
+  ['Windows ran out of memory: close other programs or enlarge the page file', 'Windows se quedó sin memoria: cierra programas o amplía el archivo de paginación'],
+  ['the preparation stopped itself after an internal error', 'la preparación se paró por un error interno'],
+  ['the preparation reported an error: its log says which', 'la preparación dio un error: su registro dice cuál'],
+  ['the preparation failed', 'la preparación falló'],
+  ['What was finished is kept.', 'Lo ya hecho se conserva.'],
+  ['close the game before preparing', 'cierra el juego antes de preparar'],
+  ['close the game before changing the saved games', 'cierra el juego antes de cambiar las partidas'],
+  ['there are no saved games yet', 'todavía no hay partidas guardadas'],
+  ['the name of the copy is not valid', 'el nombre de la copia no es válido'],
+  ['the copy failed, nothing was changed', 'la copia falló, no se cambió nada'],
+];
+const errText = (e) => (lang === 'es' ? ERRORS_ES.reduce((s, [en, es]) => s.replace(en, es), String(e)) : String(e));
+
 let state = null;
 let releases = [];
 let filter = 'all';
@@ -164,7 +201,7 @@ function applyLang() {
   document.documentElement.lang = lang;
   $$('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
   $$('.lang button').forEach((b) => b.classList.toggle('active', b.dataset.lang === lang));
-  renderChecks(); renderReleases(); renderProfiles(); renderAnalysis(); renderPerf();
+  renderChecks(); renderReleases(); renderProfiles(); renderAnalysis(); renderPerf(); renderSaves();
 }
 
 function toast(msg, kind = '') {
@@ -178,6 +215,7 @@ function show(view) {
   $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
   if (view === 'versions' && !releases.length) loadReleases();
   if (view === 'news') loadNews();
+  if (view === 'saves') loadSaves();
   if (view === 'pc' && !analysis) analyse();
   if (view === 'perf') loadPerf();
 }
@@ -452,29 +490,86 @@ function etaText(s) {
 T.event.listen('prepare-progress', ({ payload: p }) => {
   if (p.stage === 'start') showPrep(t('prep.start'), 2);
   else if (p.stage === 'shaders') showPrep(`${t('prep.shaders')}${p.done}`, 10);
-  else if (p.stage === 'pipelines') showPrep(`${t('prep.pipelines')}${p.done}${t('prep.of')}${p.total}${etaText(p.eta_s)}`, 10 + (90 * p.done) / Math.max(1, p.total));
+  else if (p.stage === 'compiling') showPrep(`${t('prep.compiling')}${p.done}${t('prep.of')}${p.total}${etaText(p.eta_s)}`, 10 + (80 * p.done) / Math.max(1, p.total));
+  else if (p.stage === 'pipelines') showPrep(`${t('prep.pipelines')}${p.done}${t('prep.of')}${p.total}${etaText(p.eta_s)}`, 90 + (10 * p.done) / Math.max(1, p.total));
   else if (p.stage === 'done') showPrep(t('prep.done'), 100);
 });
 
 // Prepares the version for this mode the first time (with progress), then starts it.
-async function startGame(tag) {
+// "Play without waiting" stops the preparation and starts without it.
+let skipPrep = false;
+async function startGame(tag, skip = false) {
   if (!tag || preparing) return;
   const btn = $('#btn-play'); btn.disabled = true;
   try {
     await saveSettings();
-    let prepared = false;
-    const status = await invoke('prepare_status', { tag });
-    if (!status.prepared) {
-      preparing = true; renderRollback(); showPrep(t('prep.start'), 2);
+    for (const why of await invoke('preflight', { tag })) if (!confirm(t(`pre.${why}`))) return;
+    let prepared = skip;
+    if (!skip && !(await invoke('prepare_status', { tag })).prepared) {
+      preparing = true; skipPrep = false; renderRollback(); $('#prep-cancel').hidden = false; showPrep(t('prep.start'), 2);
       try { await invoke('prepare_version', { tag }); prepared = true; }
-      catch (e) { toast(t('prep.fail') + e, 'err'); return; }
-      finally { preparing = false; setTimeout(() => { $('#prep').hidden = true; }, 2500); }
+      catch (e) {
+        if (!skipPrep) {
+          const stopped = String(e) === 'cancelled';
+          // The panel stays, with the reason and the way to play anyway.
+          $('#prep-cancel').hidden = true;
+          showPrep(`${stopped ? t('prep.cancelled') : t('prep.fail') + errText(e)} ${t('prep.anyway')}`, 0);
+          return;
+        }
+        prepared = true;
+      }
+      finally { preparing = false; }
     }
+    $('#prep').hidden = true;
     const rtPrep = await invoke('play', { tag, prepared });
     toast(rtPrep ? t('rtPreparing') : t('started'), 'ok');
-  } catch (e) { toast(String(e), 'err'); }
+  } catch (e) { toast(errText(e), 'err'); }
   finally { renderRollback(); setTimeout(() => { btn.disabled = false; renderChecks(); }, 4000); }
 }
+
+$('#prep-cancel').onclick = () => invoke('cancel_prepare');
+$('#prep-skip').onclick = () => {
+  if (preparing) { skipPrep = true; invoke('cancel_prepare'); } else startGame($('#play-version').value, true);
+};
+
+let saves = null;
+const when = (s) => new Date(s * 1000).toLocaleString(lang);
+
+async function loadSaves() {
+  try { saves = await invoke('list_saves'); renderSaves(); } catch (e) { toast(errText(e), 'err'); }
+}
+
+async function changeSaves(action, id, ask) {
+  if (ask && !confirm(t(ask))) return;
+  try { saves = await invoke('change_saves', { action, id }); toast(t('saves.done'), 'ok'); } catch (e) { toast(errText(e), 'err'); }
+  renderSaves();
+}
+
+function saveRow(title, facts, buttons) {
+  const row = el('div', 'saverow'); const left = el('div');
+  left.append(el('div', '', title), el('div', 'muted small', facts));
+  const actions = el('div', 'row-buttons');
+  for (const [key, run] of buttons) { const b = el('button', 'ghost', t(key)); b.onclick = run; actions.append(b); }
+  row.append(left, actions);
+  return row;
+}
+
+function renderSaves() {
+  if (!saves) return;
+  $('#saves-name').placeholder = t('saves.name');
+  const slots = $('#saves-slots'); slots.replaceChildren();
+  if (!saves.slots.length) slots.append(el('div', 'muted', t('saves.none')));
+  for (const s of saves.slots) slots.append(saveRow(`${t('saves.slot')}${Number(s.name.slice(4))} (${s.name})`, `${when(s.modified)} · ${Math.ceil(s.bytes / 1024)} KB`, [['saves.delete', () => changeSaves('delete-slot', s.id, 'saves.askSlot')]]));
+  const copies = $('#saves-copies'); copies.replaceChildren();
+  if (!saves.copies.length) copies.append(el('div', 'muted', t('saves.nocopies')));
+  for (const c of saves.copies) {
+    copies.append(saveRow(c.automatic ? t('saves.auto') : c.name, `${when(c.created)} · ${c.slots}${t('saves.slots')}`,
+      [['saves.use', () => changeSaves('restore', c.id, 'saves.askUse')], ['saves.delete', () => changeSaves('delete-copy', c.id, 'saves.askCopy')]]));
+  }
+}
+
+$('#saves-over').onclick = () => changeSaves('start-over', '', 'saves.askOver');
+$('#saves-keep').onclick = () => { changeSaves('keep', $('#saves-name').value.trim() || t('saves.name')); $('#saves-name').value = ''; };
 
 T.event.listen('game-closed', ({ payload }) => {
   lastSession = payload;
