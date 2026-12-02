@@ -10,8 +10,9 @@ Independent community project under GPL-3.0-or-later. Rockstar Games, Take-Two, 
 
 | Download | When to use it |
 | --- | --- |
-| [VIctory Bogdy Launcher 0.1.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.5) | Recommended for a first install. It verifies downloads, keeps installed betas separate and remembers your settings. |
-| [Beta 17 · ZIP · Windows x64 (znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip) | For manual setup or a reproducible test. Includes the runtime, launch scripts and build manifest. |
+| [VIctory Bogdy Launcher 0.1.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.6) | Recommended for a first install. It verifies downloads, keeps installed betas separate and remembers your settings. |
+| [Beta 17 · ZIP · **AMD** Ryzen 3000 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip) | For manual setup on a modern AMD processor (`znver2`). Includes the runtime, launch scripts and build manifest. |
+| [Beta 17 · ZIP · **Intel** and older AMD](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-generic.zip) | For manual setup on an Intel or older AMD processor (`generic`). Not played yet, nor tried on an Intel PC. The processor counts, not the graphics card; launcher 0.1.6 chooses by itself. |
 
 The runtime and launcher have separate version numbers. The beta 17 runtime was built from [`d5dbc8c`](https://github.com/ByBogdy/victory-bogdy/commit/d5dbc8c). Use this repository’s releases for official downloads. [Release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.17) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
 
@@ -47,7 +48,9 @@ To verify the beta 17 archive manually, run the command below in your download f
 Get-FileHash .\victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip -Algorithm SHA256
 ```
 
-`9b23d30ac6c5f25907b6502403b49e0379189e7726c71fdbf64c0739dbda5a4e`
+AMD (`znver2`): `9b23d30ac6c5f25907b6502403b49e0379189e7726c71fdbf64c0739dbda5a4e`
+
+Intel and older AMD (`generic`): `d9b95678db7375394f807ad4e88530c1d90de300c108e766ea68610614e0ed0f`
 
 ## Performance on the test PC
 

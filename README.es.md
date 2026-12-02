@@ -10,8 +10,9 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 
 | Descarga | Cuándo elegirla |
 | --- | --- |
-| [VIctory Bogdy Launcher 0.1.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.5) | Recomendado para la primera instalación. Verifica las descargas, instala cada beta por separado y recuerda tus ajustes. |
-| [Beta 17 · ZIP · Windows x64 (znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip) | Para instalar a mano o reproducir una prueba. Incluye el ejecutable, los scripts de inicio y el manifiesto de compilación. |
+| [VIctory Bogdy Launcher 0.1.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.6) | Recomendado para la primera instalación. Verifica las descargas, instala cada beta por separado y recuerda tus ajustes. |
+| [Beta 17 · ZIP · **AMD** Ryzen 3000 o superior](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip) | Para instalar a mano en un procesador AMD moderno (`znver2`). Incluye el ejecutable, los scripts de inicio y el manifiesto. |
+| [Beta 17 · ZIP · **Intel** y AMD antiguos](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-generic.zip) | Para instalar a mano en un procesador Intel o un AMD más antiguo (`generic`). Aún no se ha jugado ni probado en un Intel. Cuenta el procesador, no la gráfica; el lanzador 0.1.6 elige solo. |
 
 El lanzador y el entorno de ejecución se versionan por separado. La beta 17 se compiló a partir de [`d5dbc8c`](https://github.com/ByBogdy/victory-bogdy/commit/d5dbc8c). Las descargas oficiales se publican en este repositorio. [Notas de la beta](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.17) · [Todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases)
 
@@ -47,7 +48,9 @@ Para verificar a mano el ZIP de la beta 17, ejecuta este comando en la carpeta d
 Get-FileHash .\victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip -Algorithm SHA256
 ```
 
-`9b23d30ac6c5f25907b6502403b49e0379189e7726c71fdbf64c0739dbda5a4e`
+AMD (`znver2`): `9b23d30ac6c5f25907b6502403b49e0379189e7726c71fdbf64c0739dbda5a4e`
+
+Intel y AMD antiguos (`generic`): `d9b95678db7375394f807ad4e88530c1d90de300c108e766ea68610614e0ed0f`
 
 ## Rendimiento en el equipo de pruebas
 
