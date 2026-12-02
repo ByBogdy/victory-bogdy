@@ -11,9 +11,9 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 | Descarga | Cuándo elegirla |
 | --- | --- |
 | [VIctory Bogdy Launcher 0.1.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.5) | Recomendado para la primera instalación. Verifica las descargas, instala cada beta por separado y recuerda tus ajustes. |
-| [Beta 16 · ZIP · Windows x64 (znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.16/victory-bogdy-v0.2.0-beta.16-windows-x64-znver2.zip) | Para instalar a mano o reproducir una prueba. Incluye el ejecutable, los scripts de inicio y el manifiesto de compilación. |
+| [Beta 17 · ZIP · Windows x64 (znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip) | Para instalar a mano o reproducir una prueba. Incluye el ejecutable, los scripts de inicio y el manifiesto de compilación. |
 
-El lanzador y el entorno de ejecución se versionan por separado. La beta 16 se compiló a partir de [`4e1be9a`](https://github.com/ByBogdy/victory-bogdy/commit/4e1be9a). Las descargas oficiales se publican en este repositorio. [Notas de la beta](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.16) · [Todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases)
+El lanzador y el entorno de ejecución se versionan por separado. La beta 17 se compiló a partir de [`d5dbc8c`](https://github.com/ByBogdy/victory-bogdy/commit/d5dbc8c). Las descargas oficiales se publican en este repositorio. [Notas de la beta](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.17) · [Todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases)
 
 ## Antes de empezar
 
@@ -24,9 +24,9 @@ El lanzador y el entorno de ejecución se versionan por separado. La beta 16 se 
 ### Primer inicio con el lanzador
 
 1. Abre `VIctory-Bogdy-Launcher.exe`. En **Ajustes**, selecciona la carpeta que contiene `game_scarlett_master.exe` y el archivo de tablas BCPack.
-2. En **Versiones → Betas**, instala la beta 16. El lanzador contrasta el SHA-256 del ZIP con el publicado en GitHub y comprueba el ejecutable extraído con `build-info.json`.
+2. En **Versiones → Betas**, instala la beta 17. El lanzador contrasta el SHA-256 del ZIP con el publicado en GitHub y comprueba el ejecutable extraído con `build-info.json`.
 3. Abre **Mi PC** para revisar el modo de imagen, la calidad de FSR y los ajustes de texturas que recomienda para tu equipo. Pulsa **Aplicar** si quieres usarlos.
-4. En **Jugar**, selecciona la beta 16 y deja que termine la preparación inicial de shaders y pipelines. El lanzador registra la preparación de cada versión y modo.
+4. En **Jugar**, selecciona la beta 17 y deja que termine la preparación inicial de shaders y pipelines. El lanzador registra la preparación de cada versión y modo.
 5. Durante la partida, pulsa **F1** para ajustar la imagen o la generación de fotogramas. Guarda la partida antes de elegir **Guardar y reiniciar**. Al salir, abre **Rendimiento** para comparar sesiones o volver a una beta anterior.
 
 ### Instalación manual con el ZIP
@@ -41,15 +41,17 @@ $env:VICTORY_BCPACK_TABLES = 'D:\BCPack\bcpack-tables.bin'
 
 Cuando se te pida, indica la carpeta del juego. La variable de entorno se aplica a esa sesión de terminal. Para una salida de 2560×1440 con la escena a 1920×1080, puedes iniciar `PLAY_AMD_1440P.cmd`. Si abres `victory-amd.exe` por sí solo, verás la ayuda de la línea de comandos.
 
-Para verificar a mano el ZIP de la beta 16, ejecuta este comando en la carpeta de descargas y compara el resultado con el SHA-256 publicado.
+Para verificar a mano el ZIP de la beta 17, ejecuta este comando en la carpeta de descargas y compara el resultado con el SHA-256 publicado.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v0.2.0-beta.16-windows-x64-znver2.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip -Algorithm SHA256
 ```
 
-`2062763e3a6fdcc5ecac23abfe98c99f511c8a00c1979ddfde7d6e761cf3bc49`
+`9b23d30ac6c5f25907b6502403b49e0379189e7726c71fdbf64c0739dbda5a4e`
 
 ## Rendimiento en el equipo de pruebas
+
+**Beta 17** (mismo equipo y modo, sesiones de dos a tres minutos en un interior iluminado, con la build de prueba del mismo código): 18,8–19,9 FPS reales con unos 2.000–2.700 dibujos por fotograma y 16,0–16,7 con 3.300–4.500; 0 errores. **No se ha demostrado una mejora de FPS sobre la beta 16**, y el ejecutable publicado es una compilación nueva de ese código que no se ha jugado.
 
 El mantenedor probó el ejecutable publicado de la beta 16 con un Ryzen 5 3600X, una Radeon RX 9060 XT de 16 GB (Adrenalin 26.11.2), 64 GB de DDR4 a 2666 MHz, un SSD SATA y una pantalla de 2560×1440 en Windows 11. Las mediciones corresponden al modo Series S con AMD FSR en Calidad y generación de fotogramas 2×. **Los FPS reales cuentan los fotogramas renderizados por el juego** y excluyen los generados.
 
@@ -61,7 +63,15 @@ El mantenedor probó el ejecutable publicado de la beta 16 con un Ryzen 5 3600X,
 
 La escena y los ajustes influyen en cada sesión. Queda por verificar la estabilidad en partidas largas, el guardado y la carga de partidas, y alcanzar 30 FPS reales sostenidos.
 
-## Novedades de beta.16
+## Novedades de beta.17
+
+- **Interiores con luz (por defecto):** un sustituto de la luz indirecta y los reflejos que el juego calcula con ray tracing (ReTerryDavis/ReVIctory). El probador vio el interior «muchísimo mejor».
+- **Texturas más nítidas (por defecto):** el juego ya no cree que casi no le queda memoria y Series S recibe más presupuesto. El probador: «se ven mucho mejor».
+- **Sin desenfoque de movimiento**, que por debajo de 30 FPS dejaba estelas. Arreglos de texturas BC7 y cambios de CPU.
+- La primera entrada tras instalar puede ir muy lenta (unos 3 FPS durante medio minuto en una sesión; en la siguiente no se repitió). Exteriores, sesiones largas y gráficas de 8 GB, sin verificar.
+- ¿Va peor en tu PC? `-Experiment b17-off` quita estas novedades. [Notas](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.17) · [auditoría 021](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_021_BETA17_SOURCE.md)
+
+## Beta.16 (anterior)
 
 - **Texturas más nítidas:** mientras la escena se escala, las texturas usan un sesgo de mip de FSR de −0,5, nitidez FSR 0,4 y filtrado anisotrópico 16x (launcher y menú F1: 16x o el valor del juego), sin perder FPS en nuestra prueba.
 - **Sin imágenes dobles con generación de fotogramas:** la generación de FSR 3 lee la profundidad y el movimiento copiados al escalar, antes de dibujar el minimapa, así que una lancha rápida ya no sale dos veces (VIctory-NVIDIA PR #3690).
@@ -112,7 +122,7 @@ Comunidad: **https://discord.gg/Q2qbVBvW9c**
 <details>
 <summary>Historial de rendimiento y cambios de betas anteriores</summary>
 
-## Beta.15 (anterior)
+## Beta.15
 
 - **Escenas más fluidas:** la cadena de presentación de FSR sale del proveedor FidelityFX más nuevo disponible; las presentaciones tardías bajaron de una de cada cuatro a menos de una de cada diez en nuestra prueba de escenas.
 - **Esperas más cortas por pipelines nuevos:** un dibujo deja de esperar en cuanto el driver empieza a compilar su pipeline (VIctory-NVIDIA #2580, #2414); los cálculos siguen esperando del todo, así que las sombras no salen negras con la caché de shaders vacía. Los pipelines rechazados por falta de memoria se vuelven a pedir (#2616).
@@ -171,6 +181,7 @@ Resultados de sesiones del mantenedor en un solo PC. Las escenas cambian entre v
 | beta.13 | FPS reales + generados, arreglos, protección del compilador; ray tracing más ligero en memoria | 17,4 con 3.000–4.000, 16,6 con 4.000–5.000; rt-lite 15,8 (Series S + FSR + FG) |
 | beta.14 | Envíos en su propio hilo, BCPack más rápido, arreglos de texturas | 19,2 / 19,6 con 2.000–4.000 objetos, envío 34,5 ms; rt-lite 19,0 / 15,9 (Series S + FSR + FG) |
 | beta.15 | Presentación FSR más estable, esperas de pipelines más cortas, arreglos de shaders, lecturas más ligeras | escenas unos 26 (25,2–27), 19–23 en el mundo; rt-lite escenas 20–21, mundo 15–17 (Series S + FSR + FG) |
-| **beta.16** | **Texturas más nítidas, sin imágenes dobles en la generación, escenas más fluidas, arreglos de shaders de los forks** | escenas unos 27,5 (picos 29), 19,7–21,6 en el mundo; b16-normal mediana 24,1 (Series S + FSR + FG) |
+| beta.16 | Texturas más nítidas, sin imágenes dobles en la generación, escenas más fluidas, arreglos de shaders de los forks | escenas unos 27,5 (picos 29), 19,7–21,6 en el mundo; b16-normal mediana 24,1 (Series S + FSR + FG) |
+| **beta.17** | **Interiores con luz, texturas más nítidas, sin desenfoque de movimiento** | interior 18,8–19,9 (2.000–2.700 dibujos); sin mejora de FPS demostrada (Series S + FSR + FG) |
 
 </details>

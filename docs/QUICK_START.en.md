@@ -1,4 +1,4 @@
-# Starting beta.16, step by step
+# Starting beta.17, step by step
 
 You need Windows x64, PowerShell 7, compatible hardware, your authorized local game installation and the required external data. This experimental runtime download does not include the game, BCPack tables or AMD SDK. Working on the maintainer's PC does not establish compatibility with every system.
 
@@ -6,7 +6,7 @@ You need Windows x64, PowerShell 7, compatible hardware, your authorized local g
 
 ## 1. Download and extract the complete ZIP
 
-[Download the beta.16 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.16/victory-bogdy-v0.2.0-beta.16-windows-x64-znver2.zip).
+[Download the beta.17 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip).
 
 Right-click the ZIP → **Extract all**. Use a new folder such as `C:\VIctory-Bogdy`. Open the extracted folder; these files must stay together:
 
@@ -84,7 +84,7 @@ First preparation can take time. The launcher prepares shaders and then attempts
 - **Selected runtime does not match its build manifest:** extract the complete ZIP into a new folder, keeping its EXE and `build-info.json` together.
 - For other failures, report the **exact error/code**, CPU, GPU and Windows version. Keep raw logs, saves and personal paths private.
 
-Beta.16 is experimental and targets `znver2`. Startup and performance on every CPU/GPU are unverified. `PLAY_AMD_1440P.cmd` gives the best picture on a 1440p screen; `PLAY_AMD_FSR.cmd` is the Series S + AMD FSR mode, and both prepare the same way. In the game, **F1** opens the AMD settings menu: save in the game before using "SAVE AND RESTART NOW". The maintainer's about 18 FPS in-world at 1440p without forest flicker is one local observation; prolonged stability, full image quality and save/reload remain pending. Download only from the official releases page; there is no official installer that includes the game.
+Beta.17 is experimental and targets `znver2`. Startup and performance on every CPU/GPU are unverified. `PLAY_AMD_1440P.cmd` gives the best picture on a 1440p screen; `PLAY_AMD_FSR.cmd` is the Series S + AMD FSR mode, and both prepare the same way. In the game, **F1** opens the AMD settings menu: save in the game before using "SAVE AND RESTART NOW". The maintainer's about 18 FPS in-world at 1440p without forest flicker is one local observation; prolonged stability, full image quality and save/reload remain pending. Download only from the official releases page; there is no official installer that includes the game.
 
 ## Optional Discord presence
 

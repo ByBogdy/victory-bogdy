@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.17 AMD released — 2026-12-02
+
+[v0.2.0-beta.17](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.17) (signed `d5dbc8c`, EXE `0ecb8200…b9b0`, ZIP `9b23d30a…5a4e`): lit interiors, sharper textures and no motion blur as the defaults. No FPS gain over beta.16 demonstrated; exteriors, long sessions and 8 GB cards not verified. See [audit 021](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_021_BETA17_SOURCE.md).
+
 ## Beta.16 AMD released — 2026-12-01
 
 [v0.2.0-beta.16](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.16) (signed `4e1be9a`, EXE `35185cf5…9417`, ZIP `2062763e…bc49`): sharper textures (FSR mip bias −0.5, sharpening 0.4, anisotropy 16x), frame generation fed by depth and motion copied at the upscaling (no speedboat double image), the tester's best-of cutscene set as default, shader and copy fixes from the forks, RT preparation storing RT-only pipelines; 8 internal audit findings fixed. Release EXE on the test PC (Series S + FSR quality + FG x2): cutscenes about 27.5 real FPS (peaks 28–29; beta.15 about 26), 19.7–21.6 in the world, 0 errors, 0 device removals; `b16-normal` median 24.1 (beta.15 22.8). Launcher 0.1.5. Next: beta.17, stable 30 FPS in cutscenes, less CPU and RAM for mid-range PCs, RT preparation fix, first-cutscene lag, letterbox flicker fix, F1 keyboard fix.
