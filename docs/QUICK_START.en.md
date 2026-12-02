@@ -2,7 +2,7 @@
 
 You need Windows x64, PowerShell 7, compatible hardware, your authorized local game installation and the required external data. This experimental runtime download does not include the game, BCPack tables or AMD SDK. Working on the maintainer's PC does not establish compatibility with every system.
 
-> **Easiest:** the [VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md) ([0.1.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.5)) does steps 1, 4 and 5 for you, checks every download's SHA-256, prepares shaders on the first start of each mode and recommends settings for your PC (*My PC*). The steps below are the manual way.
+> **Easiest:** the [VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md) ([0.1.6](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.6)) does steps 1, 4 and 5 for you, checks every download's SHA-256, prepares shaders on the first start of each mode and recommends settings for your PC (*My PC*). The steps below are the manual way.
 
 ## 1. Download and extract the complete ZIP
 
