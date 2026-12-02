@@ -1,5 +1,9 @@
 # Verified test record
 
+## 2026-12-02 — beta.17 application release
+
+Source validation and 51 launcher-script cases pass. Release EXE `0ecb8200…b9b0` from signed `d5dbc8c`, ZIP `9b23d30a…5a4e` (digests verified on GitHub). The sessions were played with the test build of `5996c0b` (same runtime code before `cargo fmt`), not with this executable: 18.8–19.9 base FPS at about 2,000–2,700 draws, 16.0–16.7 at 3,300–4,500, 0 errors. Details: [audit 021](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_021_BETA17_SOURCE.md).
+
 ## 2026-12-01 — beta.16 application release
 
 Required source validation, 1,302 runtime library tests and 51 launcher-script cases pass. Release EXE `35185cf5…9417` from signed `4e1be9a` (byte-identical to the tested build), ZIP `2062763e…bc49` (digests verified on GitHub): play on the test PC (Series S + AMD FSR quality + FG x2, room 80 %, short sessions) cutscenes about 27.5 real FPS (peaks 28–29; beta.15 about 26), 19.7–21.6 in the world depending on the area, 0 errors, 0 device removals; `b16-normal` median 41.5 ms = 24.1 real FPS (beta.15 43.9 ms = 22.8), p95 70.9 ms (70.7), 17 frames over 100 ms (26), cutscenes about 27. Details: [audit 020](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_020_BETA16_SOURCE.md).

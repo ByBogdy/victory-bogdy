@@ -11,9 +11,9 @@ Independent community project under GPL-3.0-or-later. Rockstar Games, Take-Two, 
 | Download | When to use it |
 | --- | --- |
 | [VIctory Bogdy Launcher 0.1.5](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.5) | Recommended for a first install. It verifies downloads, keeps installed betas separate and remembers your settings. |
-| [Beta 16 · ZIP · Windows x64 (znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.16/victory-bogdy-v0.2.0-beta.16-windows-x64-znver2.zip) | For manual setup or a reproducible test. Includes the runtime, launch scripts and build manifest. |
+| [Beta 17 · ZIP · Windows x64 (znver2)](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip) | For manual setup or a reproducible test. Includes the runtime, launch scripts and build manifest. |
 
-The runtime and launcher have separate version numbers. The beta 16 runtime was built from [`4e1be9a`](https://github.com/ByBogdy/victory-bogdy/commit/4e1be9a). Use this repository’s releases for official downloads. [Release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.16) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
+The runtime and launcher have separate version numbers. The beta 17 runtime was built from [`d5dbc8c`](https://github.com/ByBogdy/victory-bogdy/commit/d5dbc8c). Use this repository’s releases for official downloads. [Release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.17) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
 
 ## Before you start
 
@@ -24,9 +24,9 @@ The runtime and launcher have separate version numbers. The beta 16 runtime was 
 ### First run with the launcher
 
 1. Open `VIctory-Bogdy-Launcher.exe`. Under **Settings**, select the folder containing `game_scarlett_master.exe` and your BCPack tables file.
-2. Under **Versions → Betas**, install beta 16. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
+2. Under **Versions → Betas**, install beta 17. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
 3. Open **My PC** to review the suggested picture mode, FSR quality and texture settings. Select **Apply** to use them.
-4. Open **Play**, select beta 16 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
+4. Open **Play**, select beta 17 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
 5. Press **F1** in game to adjust the picture or frame generation. Save your game before choosing **Save and restart**. After exiting, open **Performance** to compare sessions or return to an earlier beta.
 
 ### Manual setup with the ZIP
@@ -41,15 +41,17 @@ $env:VICTORY_BCPACK_TABLES = 'D:\BCPack\bcpack-tables.bin'
 
 Enter the game folder when prompted. The environment variable applies to this terminal session. For 2560×1440 output with a 1920×1080 scene, you can start `PLAY_AMD_1440P.cmd` instead. Opening `victory-amd.exe` by itself displays command-line help.
 
-To verify the beta 16 archive manually, run the command below in your download folder and compare the result with the published SHA-256.
+To verify the beta 17 archive manually, run the command below in your download folder and compare the result with the published SHA-256.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v0.2.0-beta.16-windows-x64-znver2.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip -Algorithm SHA256
 ```
 
-`2062763e3a6fdcc5ecac23abfe98c99f511c8a00c1979ddfde7d6e761cf3bc49`
+`9b23d30ac6c5f25907b6502403b49e0379189e7726c71fdbf64c0739dbda5a4e`
 
 ## Performance on the test PC
+
+**Beta 17** (same PC and mode, two to three minute sessions in a lit interior, with the test build of the same code): 18.8–19.9 base FPS at about 2,000–2,700 draws per frame and 16.0–16.7 at 3,300–4,500; 0 errors. **No FPS gain over beta 16 was demonstrated**, and the published executable is a new build of that code that has not been played.
 
 The maintainer tested the beta 16 release executable on a Ryzen 5 3600X, Radeon RX 9060 XT 16 GB (Adrenalin 26.11.2), 64 GB DDR4-2666 and a SATA SSD under Windows 11, using a 2560×1440 display. The following observations use the Series S picture mode with AMD FSR Quality and 2× frame generation. **Base FPS counts frames rendered by the game** and excludes generated frames.
 
@@ -61,7 +63,15 @@ The maintainer tested the beta 16 release executable on a Ryzen 5 3600X, Radeon 
 
 Scene and settings affect each run. Sustained 30 base FPS, long-session stability and save/reload reliability remain open test goals.
 
-## What's new in beta.16
+## What's new in beta.17
+
+- **Lit interiors (default):** a stand-in for the indirect light and reflections the title traces rays for (ReTerryDavis/ReVIctory). The tester found the interior "much, much better".
+- **Sharper textures (default):** the title no longer thinks it is almost out of memory, and Series S gets a larger budget. Tester: "much better".
+- **No motion blur**, which smeared below 30 FPS. BC7 texture fixes and CPU changes.
+- The first entry after installing can be very slow (about 3 FPS for half a minute in one session; the next start did not repeat it). Exteriors, long sessions and 8 GB cards are not verified.
+- Worse on your PC? `-Experiment b17-off` removes these defaults. [Notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.17) · [audit 021](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_021_BETA17_SOURCE.md)
+
+## Beta.16 (previous)
 
 - **Sharper textures:** while the scene is upscaled, textures use an FSR mip bias of −0.5, FSR sharpening 0.4 and 16x anisotropic filtering (launcher and F1 menu: 16x or the title's value), with no FPS lost in our test.
 - **No double images with frame generation:** FSR 3 frame generation reads depth and motion copied at the upscaling, before the minimap is drawn, so a fast speedboat no longer shows twice (VIctory-NVIDIA PR #3690).
@@ -112,7 +122,7 @@ Community: **https://discord.gg/Q2qbVBvW9c**
 <details>
 <summary>Performance history and earlier beta changes</summary>
 
-## Beta.15 (previous)
+## Beta.15
 
 - **Smoother cutscenes:** the FSR swap chain now comes from the newest FidelityFX provider available; late presents fell from about a quarter to under a tenth in our cutscene test.
 - **Shorter waits for new pipelines:** a draw stops waiting once the driver starts compiling its pipeline (VIctory-NVIDIA #2580, #2414); compute dispatches still wait in full, so shadows are not black on an empty shader cache. Pipelines refused for want of memory are asked for again (#2616).
@@ -171,6 +181,7 @@ Results from the maintainer's sessions on one PC. Scenes differ between versions
 | beta.13 | Real + generated FPS, audit fixes, compiler guard; lighter ray tracing memory | 17.4 at 3,000–4,000, 16.6 at 4,000–5,000; rt-lite 15.8 (Series S + FSR + FG) |
 | beta.14 | Submissions sent by their own thread, faster BCPack decoding, texture fixes | 19.2 / 19.6 at 2,000–4,000 draws, submitting 34.5 ms; rt-lite 19.0 / 15.9 (Series S + FSR + FG) |
 | beta.15 | Steadier FSR presentation, shorter pipeline waits, shader fixes, lighter read-backs | cutscenes about 26 (25.2–27), 19–23 in the world; rt-lite cutscenes 20–21, world 15–17 (Series S + FSR + FG) |
-| **beta.16** | **Sharper textures, no frame-generation double images, smoother cutscenes, fork shader fixes** | cutscenes about 27.5 (peaks 29), 19.7–21.6 in the world; b16-normal median 24.1 (Series S + FSR + FG) |
+| beta.16 | Sharper textures, no frame-generation double images, smoother cutscenes, fork shader fixes | cutscenes about 27.5 (peaks 29), 19.7–21.6 in the world; b16-normal median 24.1 (Series S + FSR + FG) |
+| **beta.17** | **Lit interiors, sharper textures, no motion blur** | interior 18.8–19.9 (2,000–2,700 draws); no FPS gain demonstrated (Series S + FSR + FG) |
 
 </details>
