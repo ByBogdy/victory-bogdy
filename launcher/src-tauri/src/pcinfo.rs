@@ -10,7 +10,10 @@ use crate::advice::PcInfo;
 use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12CreateDevice, ID3D12Device, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16, D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL,
+    D3D_SHADER_MODEL_6_0, D3D_SHADER_MODEL_6_6,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -60,6 +63,35 @@ fn cores_threads() -> (u32, u32) {
     let used = (len / item) as usize;
     let cores = items[..used.min(items.len())].iter().filter(|i| i.Relationship == RelationProcessorCore).count() as u32;
     (cores, threads)
+}
+
+/// Windows' build number (22000 and up is Windows 11).
+pub fn windows_build() -> Option<u32> {
+    reg_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuild")?.parse().ok()
+}
+
+/// Whether the default adapter runs shader model 6.6 with Windows' own Direct3D 12;
+/// `None` without an answer. A runtime that does not know 6.6 refuses the question.
+pub fn shader_model_66() -> Option<bool> {
+    // SAFETY: plain COM calls with owned results; the structure is ours for the call.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter = factory.EnumAdapters1(0).ok()?;
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+        let device = device?;
+        let ask = |model| {
+            let mut m = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: model };
+            device
+                .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&mut m as *mut D3D12_FEATURE_DATA_SHADER_MODEL).cast(), std::mem::size_of_val(&m) as u32)
+                .ok()
+                .map(|()| m.HighestShaderModel.0)
+        };
+        match ask(D3D_SHADER_MODEL_6_6) {
+            Some(m) => Some(m >= D3D_SHADER_MODEL_6_6.0),
+            None => ask(D3D_SHADER_MODEL_6_0).map(|_| false),
+        }
+    }
 }
 
 /// The first hardware adapter: name, vendor, dedicated VRAM (MiB), driver version, Resizable BAR.
@@ -163,5 +195,6 @@ mod tests {
         let pc = super::read();
         println!("{pc:#?}");
         assert!(pc.threads > 0 && pc.ram_mb > 0);
+        println!("build {:?}, shader model 6.6 {:?}", super::windows_build(), super::shader_model_66());
     }
 }

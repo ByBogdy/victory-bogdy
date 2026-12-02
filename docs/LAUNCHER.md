@@ -1,6 +1,6 @@
 # VIctory Bogdy Launcher
 
-A small Windows app (Tauri: Rust + WebView2) that installs, configures and starts this project's releases. Source: [`launcher/`](../launcher). Licence GPL-3.0-or-later. It never ships or downloads game files, texture tables or the AMD SDK.
+A small Windows app (Tauri: Rust + WebView2) that installs, configures and starts this project's releases. Source: [`launcher/`](../launcher). Licence GPL-3.0-or-later. It never ships or downloads game files or texture tables; it fetches AMD's FSR files or Microsoft's Direct3D 12 runtime only after you agree.
 
 ## What it does
 
@@ -12,6 +12,8 @@ A small Windows app (Tauri: Rust + WebView2) that installs, configures and start
 - **Saved games (0.1.6):** lists the story's saves, deletes one, keeps named copies, plays another copy or starts from zero (saves and player profile go, the game's settings stay). Each change to the saves first copies the whole `saves` folder to `%LOCALAPPDATA%\VIctoryBogdy\launcher\saves` (the last 10 automatic copies stay; named copies until the player deletes them, which is final). Refused while the game runs. Covered by tests on scratch folders; whether the title then begins a new story was not checked in the game.
 - **Preparation (0.1.6):** the bar follows the long pipeline stage too (it used to stand still at about 25,000 shaders), with the total and time left; *Cancel*, *Play without waiting*, the reason and code when it fails, and a warning for a missing Visual C++ runtime or a build for another processor. It prepares with the script's own default switches.
 - **Processor (0.1.6):** installs a release's `znver2` ZIP where the processor runs it (SSE4a, AVX2, BMI2, FMA), else its `generic` ZIP; a release with only one ZIP is still offered.
+- **Missing libraries (0.1.7):** at *Play*, if AMD's FSR files are missing it offers to run the version's own `scripts/INSTALL_AMD_FSR.ps1`; on Windows 10 below shader model 6.6 it offers Microsoft's `D3D12Core.dll` 1.614.1 from NuGet in the version's `D3D12` folder (pinned SHA-256; Windows' own files are not touched). *Cancel* starts without them.
+- **Default picture (0.1.7):** Series S + FSR with 2X frame generation. Players on the old default, or with an FSR picture and generation off, get it once, with a notice; another picture is left alone. Below 30 real FPS fast objects can look double: set it to *Off*.
 - **News:** the newest notice the project posted to Discord. **Updates:** says when a newer launcher (`launcher-vX.Y.Z` release) exists, by version number, each time it opens.
 - Links to the Discord community and this repository. Spanish and English.
 

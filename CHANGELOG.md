@@ -1,5 +1,12 @@
 # Changelog
 
+## Launcher 0.1.7 — 2026-12-02
+
+- **Frame generation that did not turn on:** pressing Play says when AMD's FSR files are missing and offers the version's own `INSTALL_AMD_FSR.ps1` (AMD's official repository, SHA-256 and signature checked), and when 2X is set with a picture without FSR and offers Series S + FSR.
+- **Windows 10 below shader model 6.6:** offers Microsoft's `D3D12Core.dll` 1.614.1 (NuGet package and file against pinned SHA-256) in the version's own folder. Not tried on a Windows 10 PC.
+- **Default:** Series S + FSR with 2X frame generation for new players, *Restore* and, once, for those on the old default or with an FSR picture and generation off. Below 30 real FPS fast objects can look double: set it to *Off*.
+- 47 launcher tests pass. The dialogs at Play were not confirmed by a player.
+
 ## Launcher 0.1.6 — 2026-12-02
 
 - **Saved games** tab: delete, keep copies, choose another, start from zero; an automatic copy before each change to the saves.

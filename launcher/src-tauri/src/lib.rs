@@ -15,6 +15,7 @@ mod advice;
 mod pcinfo;
 mod perf;
 mod prepare;
+mod providers;
 mod saves;
 
 const REPO: &str = "ByBogdy/victory-bogdy";
@@ -90,6 +91,47 @@ pub struct Config {
     rt_prepared: BTreeMap<String, u32>,
     /// The player's own saved profiles, by name (kept by the launcher, not by the settings page).
     profiles: BTreeMap<String, Profile>,
+    /// Which default picture was already given (kept by the launcher): [`DEFAULTS_ROUND`].
+    defaults_round: u32,
+}
+
+/// The picture a player starts with: Series S + AMD FSR with 2X frame generation.
+const DEFAULT_PICTURE: &str = "series-s-fsr";
+const DEFAULT_FRAMEGEN: &str = "2";
+/// Raised when the defaults change, to give them once to the players who have the old ones.
+const DEFAULTS_ROUND: u32 = 1;
+
+/// The settings with the default picture given once: to new players, to those on the old
+/// default (1080p to 1440p) and, as 2X, to those whose picture has FSR. Another picture is
+/// the player's own choice and stays. `None`: nothing to change.
+fn with_default_picture(current: &BTreeMap<String, String>) -> Option<BTreeMap<String, String>> {
+    let picture = current.get("VICTORY_MENU_PICTURE").map_or("", String::as_str);
+    let new = match picture {
+        "" | "1080p-to-1440p" => DEFAULT_PICTURE,
+        p if providers::picture_has_fsr(p) => p,
+        _ => return None,
+    };
+    let mut out = current.clone();
+    out.insert("VICTORY_MENU_PICTURE".into(), new.into());
+    out.insert("VICTORY_MENU_FRAMEGEN".into(), DEFAULT_FRAMEGEN.into());
+    (out != *current).then_some(out)
+}
+
+/// Gives the default picture once; whether an existing player's settings changed (the page says so).
+#[tauri::command]
+fn give_default_picture() -> Result<bool, String> {
+    let mut config = read_config();
+    if config.defaults_round >= DEFAULTS_ROUND {
+        return Ok(false);
+    }
+    let current = read_settings();
+    let changed = with_default_picture(&current);
+    if let Some(new) = &changed {
+        write_settings(new)?;
+    }
+    config.defaults_round = DEFAULTS_ROUND;
+    write_config(&config)?;
+    Ok(changed.is_some() && !current.is_empty())
 }
 
 /// A saved set of choices: the picture keys of the F1 menu, texture room and ray tracing.
@@ -455,6 +497,7 @@ fn save_config(config: Config) -> Result<State, String> {
     let saved = read_config();
     c.rt_prepared = saved.rt_prepared;
     c.profiles = saved.profiles;
+    c.defaults_round = saved.defaults_round;
     write_config(&c)?;
     Ok(get_state())
 }
@@ -621,7 +664,10 @@ fn zip_asset_for(r: &GhRelease, znver2: bool) -> Option<&GhAsset> {
 }
 
 /// What would stop this version on this PC: "vcruntime" (Visual C++ runtime
-/// missing), "cpu" (a znver2 build on a processor that does not run it).
+/// missing), "cpu" (a znver2 build on a processor that does not run it), "d3d12"
+/// (Windows 10 without shader model 6.6: Microsoft's runtime can be fetched); and what
+/// would leave frame generation off without a word: "fsr" (AMD's SDK missing), "fgpic"
+/// (2X with a picture without FSR).
 #[tauri::command]
 fn preflight(tag: String) -> Result<Vec<&'static str>, String> {
     let (dir, _) = start_script(&tag)?;
@@ -639,7 +685,37 @@ fn preflight(tag: String) -> Result<Vec<&'static str>, String> {
     if built_for.as_deref() == Some("znver2") && !runs_znver2() {
         out.push("cpu");
     }
+    if providers::needs_d3d12(pcinfo::windows_build(), pcinfo::shader_model_66(), &dir) {
+        out.push("d3d12");
+    }
+    let settings = read_settings();
+    let get = |k: &str, or: &str| settings.get(k).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| or.into());
+    let sdk_missing = local_app_data().is_ok_and(|l| providers::fsr_missing(&providers::fsr_dir(&l)));
+    out.extend(providers::picture_warnings(&get("VICTORY_MENU_PICTURE", DEFAULT_PICTURE), &get("VICTORY_MENU_FRAMEGEN", DEFAULT_FRAMEGEN), sdk_missing));
     Ok(out)
+}
+
+/// Fetches what a start lacks, when the player says so: "fsr" (AMD's SDK, by the version's own
+/// script) or "d3d12" (Microsoft's runtime, beside the version's program). See [`providers`].
+#[tauri::command]
+async fn install_provider(tag: String, which: String) -> Result<(), String> {
+    let (dir, _) = start_script(&tag)?;
+    match which.as_str() {
+        "fsr" => {
+            let script = dir.join("scripts").join("INSTALL_AMD_FSR.ps1");
+            if !script.is_file() {
+                return Err("this version has no AMD SDK installer".into());
+            }
+            let shell = pwsh().ok_or("PowerShell 7 is required")?;
+            tauri::async_runtime::spawn_blocking(move || providers::install_fsr(&shell, &script)).await.map_err(|e| e.to_string())??;
+            if providers::fsr_missing(&providers::fsr_dir(&local_app_data()?)) {
+                return Err("AMD's SDK is still missing after its installer".into());
+            }
+            Ok(())
+        }
+        "d3d12" => providers::install_d3d12(client()?, dir).await,
+        _ => Err("unknown library".into()),
+    }
 }
 
 #[tauri::command]
@@ -1167,7 +1243,7 @@ fn play(app: AppHandle, tag: String, prepared: Option<bool>) -> Result<bool, Str
         let done = completed_preparations(&dir.join("prepared-sets.txt"), RT_SET);
         config.rt_prepared.insert(tag.clone(), done);
     }
-    let picture = read_settings().get("VICTORY_MENU_PICTURE").cloned().unwrap_or_else(|| "1080p-to-1440p".into());
+    let picture = read_settings().get("VICTORY_MENU_PICTURE").cloned().unwrap_or_else(|| DEFAULT_PICTURE.into());
     let mut args: Vec<String> = vec![
         "-NoProfile".into(),
         "-ExecutionPolicy".into(),
@@ -1345,6 +1421,8 @@ pub fn run() {
             prepare_version,
             cancel_prepare,
             preflight,
+            install_provider,
+            give_default_picture,
             list_saves,
             change_saves,
             cleanup_scan,
@@ -1357,6 +1435,23 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_give_the_default_picture_only_over_the_old_defaults() {
+        let s = |p: &str, f: &str| {
+            let all = [("VICTORY_MENU_PICTURE", p), ("VICTORY_MENU_FRAMEGEN", f), ("VICTORY_FPS_LINE", "0")];
+            all.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>()
+        };
+        let want = Some(s("series-s-fsr", "2"));
+        assert_eq!(with_default_picture(&s("", "")), want);
+        assert_eq!(with_default_picture(&s("1080p-to-1440p", "0")), want);
+        assert_eq!(with_default_picture(&s("series-s-fsr", "0")), want);
+        assert_eq!(with_default_picture(&s("1080p-fsr", "0")), Some(s("1080p-fsr", "2")));
+        assert_eq!(with_default_picture(&s("series-s-fsr", "2")), None);
+        for own in ["native-1440p", "series-x", "series-s"] {
+            assert_eq!(with_default_picture(&s(own, "0")), None, "{own}");
+        }
+    }
 
     /// A table file of the right shape: each used bucket shares 65536 evenly
     /// enough to tile it (synthetic numbers, not the format's tables).

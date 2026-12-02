@@ -9,7 +9,7 @@ const STRINGS = {
   es: {
     'nav.play': 'Jugar', 'nav.versions': 'Versiones', 'nav.settings': 'Ajustes', 'nav.news': 'Noticias',
     'hero.sub': 'Port experimental para AMD', 'play.version': 'Versión', 'play.picture': 'Imagen', 'play.button': 'JUGAR',
-    'pic.1440': '1440p (escena 1080p) · recomendado', 'pic.native': '1440p nativo', 'pic.fsr': 'Series S + AMD FSR',
+    'pic.1440': '1440p (escena 1080p)', 'pic.native': '1440p nativo', 'pic.fsr': 'Series S + AMD FSR · recomendado',
     'pic.s': 'Series S sin FSR', 'pic.x': 'Series X (por defecto del juego)', 'pic.1080fsr': '1440p (escena 1080p) + AMD FSR (+FG)',
     's.rt': 'Ray tracing (experimental)', 'settings.rtnote': 'Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.',
     'settings.rtwins': 'El ray tracing está activado: el modo de prueba no se usa.', 'settings.rtmissing': 'La versión elegida no tiene ray tracing: arranca sin él.',
@@ -21,7 +21,7 @@ const STRINGS = {
     'tables.copied': 'Tablas BCPack encontradas y colocadas: ', 'tables.ok': 'Tablas BCPack correctas.', 'tables.invalid': 'Ese archivo no es una tabla BCPack válida (tamaño o contenido). Elige tu archivo bcpack-tables.bin.', 'tables.missing': 'No se encontraron tus tablas BCPack. No vienen con el proyecto (no se pueden redistribuir): necesitas tu propio archivo bcpack-tables.bin. Déjalo en Descargas, el Escritorio, Documentos o la carpeta del juego y pulsa «Buscar», o elígelo con «Elegir…».',
     'open.game': 'Abrir juego', 'open.versions': 'Abrir versiones', 'open.logs': 'Abrir registros',
     'settings.picture': 'Imagen y texturas', 'settings.fsrq': 'Calidad AMD FSR', 'q.quality': 'Calidad', 'q.balanced': 'Equilibrado',
-    'q.performance': 'Rendimiento', 'settings.fg': 'Generación de fotogramas (Series S + FSR)', off: 'Apagada',
+    'q.performance': 'Rendimiento', 'settings.fg': 'Generación de fotogramas (imagen con FSR). Con menos de 30 FPS reales, lo rápido puede verse doble: ponla en Apagada', off: 'Apagada',
     'settings.aniso': 'Filtrado de texturas', 'aniso.game': 'El del juego', 'aniso.16': '16x anisotrópico',
     'settings.room': 'Espacio para texturas (% de la VRAM)', 'settings.reserve': 'Reserva de VRAM (MiB)',
     'settings.game.h': 'Juego', 's.fps': 'FPS arriba', 's.panel': 'Panel de estadísticas', 's.full': 'Pantalla completa',
@@ -39,7 +39,7 @@ const STRINGS = {
   en: {
     'nav.play': 'Play', 'nav.versions': 'Versions', 'nav.settings': 'Settings', 'nav.news': 'News',
     'hero.sub': 'Experimental AMD port', 'play.version': 'Version', 'play.picture': 'Picture', 'play.button': 'PLAY',
-    'pic.1440': '1440p (1080p scene) · recommended', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR',
+    'pic.1440': '1440p (1080p scene)', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR · recommended',
     'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)', 'pic.1080fsr': '1440p (1080p scene) + AMD FSR (+FG)',
     's.rt': 'Ray tracing (experimental)', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
     'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing: it starts without it.',
@@ -51,7 +51,7 @@ const STRINGS = {
     'tables.copied': 'BCPack tables found and put in place: ', 'tables.ok': 'BCPack tables are fine.', 'tables.invalid': 'That file is not a valid BCPack table file (size or content). Choose your bcpack-tables.bin.', 'tables.missing': 'Your BCPack tables were not found. They do not come with the project (they cannot be redistributed): you need your own bcpack-tables.bin. Leave it in Downloads, Desktop, Documents or the game folder and press Find, or pick it with Choose….',
     'open.game': 'Open game', 'open.versions': 'Open versions', 'open.logs': 'Open logs',
     'settings.picture': 'Picture and textures', 'settings.fsrq': 'AMD FSR quality', 'q.quality': 'Quality', 'q.balanced': 'Balanced',
-    'q.performance': 'Performance', 'settings.fg': 'Frame generation (Series S + FSR)', off: 'Off',
+    'q.performance': 'Performance', 'settings.fg': 'Frame generation (FSR picture). Below 30 real FPS fast things can look double: set it to Off', off: 'Off',
     'settings.aniso': 'Texture filtering', 'aniso.game': "The game's own", 'aniso.16': '16x anisotropic',
     'settings.room': 'Room for textures (% of VRAM)', 'settings.reserve': 'VRAM reserve (MiB)',
     'settings.game.h': 'Game', 's.fps': 'FPS at the top', 's.panel': 'Stats panel', 's.full': 'Fullscreen',
@@ -75,6 +75,12 @@ Object.assign(STRINGS.es, {
   'profile.applied': 'Perfil aplicado', 'profile.builtin': 'Los perfiles del launcher no se borran.', rollback: '↩ Jugar la anterior: ',
   'nav.saves': 'Partidas', 'prep.compiling': 'Compilando pipelines (la parte larga): ', 'prep.cancel': 'Cancelar', 'prep.skip': 'Jugar sin esperar',
   'prep.cancelled': 'Preparación parada. Lo ya hecho se conserva y la próxima vez sigue desde ahí.', 'prep.anyway': 'Puedes jugar sin preparar: habrá más tirones mientras compila.',
+  'defaults.given': 'Nuevo ajuste por defecto: imagen Series S + FSR (o la tuya con FSR) y generación de fotogramas 2X. Puedes cambiarlo cuando quieras.',
+  'pre.fsr': 'Faltan los archivos de AMD FSR: sin ellos no hay FSR ni generación de fotogramas. ¿Descargarlos ahora de la web oficial de AMD (se comprueban su firma y su SHA-256)? Si cancelas, el juego empieza sin FSR.',
+  'pre.fgpic': 'La generación de fotogramas está en 2X, pero la imagen elegida no usa FSR y no se activará. ¿Cambiar la imagen a Series S + FSR? Si cancelas, el juego empieza con tu imagen y sin generación de fotogramas.',
+  'pre.d3d12': 'Tu Windows 10 no llega a Shader Model 6.6 y el juego no puede dibujar. ¿Descargar D3D12Core.dll 1.614 de Microsoft (NuGet) en la carpeta de esta versión? Los archivos de Windows no se tocan.',
+  'pre.d3d12.no': 'Sin ese archivo lo más probable es que el juego falle. ¿Continuar de todos modos?',
+  'pre.fetching': 'Descargando y comprobando...', 'pre.fetched': 'Instalado y comprobado', 'pre.fetchfail': 'No se pudo instalar. ¿Empezar sin ello? ',
   'pre.vcruntime': 'Falta Microsoft Visual C++ 2015-2022 x64: instálalo desde la web de Microsoft y vuelve a probar. ¿Continuar de todos modos?',
   'pre.cpu': 'Esta versión está compilada para AMD Zen 2 o superior y tu procesador no tiene todas sus instrucciones: puede cerrarse. Si la versión ofrece ZIP genérico, desinstálala y vuelve a instalarla. ¿Continuar de todos modos?',
   'saves.title': 'Partidas', 'saves.over': 'Empezar de cero', 'saves.now': 'En el juego ahora', 'saves.copies': 'Copias guardadas', 'saves.keep': 'Guardar copia',
@@ -126,6 +132,12 @@ Object.assign(STRINGS.en, {
   'profile.applied': 'Profile applied', 'profile.builtin': "The launcher's own profiles cannot be deleted.", rollback: '↩ Play the previous one: ',
   'nav.saves': 'Saved games', 'prep.compiling': 'Compiling pipelines (the long part): ', 'prep.cancel': 'Cancel', 'prep.skip': 'Play without waiting',
   'prep.cancelled': 'Preparation stopped. What was done is kept and the next time goes on from there.', 'prep.anyway': 'You can play without preparing: expect more stutters while it compiles.',
+  'defaults.given': 'New default: Series S + FSR picture (or your own FSR picture) and 2X frame generation. You can change it whenever you like.',
+  'pre.fsr': "AMD's FSR files are missing: without them there is no FSR and no frame generation. Download them now from AMD's official repository (signature and SHA-256 checked)? Cancel starts the game without FSR.",
+  'pre.fgpic': 'Frame generation is set to 2X, but the chosen picture does not use FSR, so it will not turn on. Change the picture to Series S + FSR? Cancel starts with your picture and no frame generation.',
+  'pre.d3d12': "Your Windows 10 stops below Shader Model 6.6 and the game cannot draw. Download Microsoft's D3D12Core.dll 1.614 (NuGet) into this version's folder? Windows' own files are not touched.",
+  'pre.d3d12.no': 'Without that file the game will most likely fail. Continue anyway?',
+  'pre.fetching': 'Downloading and checking...', 'pre.fetched': 'Installed and checked', 'pre.fetchfail': 'It could not be installed. Start without it? ',
   'pre.vcruntime': 'Microsoft Visual C++ 2015-2022 x64 is missing: install it from Microsoft and try again. Continue anyway?',
   'pre.cpu': 'This version is built for AMD Zen 2 or newer and your processor lacks some of its instructions: it may crash. If the version offers a generic ZIP, remove it and install it again. Continue anyway?',
   'saves.title': 'Saved games', 'saves.over': 'Start from zero', 'saves.now': 'In the game now', 'saves.copies': 'Kept copies', 'saves.keep': 'Keep a copy',
@@ -245,8 +257,8 @@ function renderChecks() {
 
 function renderSettings() {
   const s = state.settings;
-  $('#play-picture').value = s.VICTORY_MENU_PICTURE || '1080p-to-1440p';
-  $$('select[data-key]').forEach((el) => { el.value = s[el.dataset.key] ?? el.options[0].value; });
+  $('#play-picture').value = s.VICTORY_MENU_PICTURE || 'series-s-fsr';
+  $$('select[data-key]').forEach((el) => { el.value = s[el.dataset.key] ?? (el.dataset.key === 'VICTORY_MENU_FRAMEGEN' ? '2' : el.options[0].value); });
   $$('input[type=checkbox][data-key]').forEach((el) => {
     const v = s[el.dataset.key];
     el.checked = v === undefined ? (el.dataset.key === 'VICTORY_FPS_LINE' || el.dataset.key === 'VICTORY_DISCORD_PRESENCE') : v === el.dataset.on;
@@ -421,7 +433,7 @@ function wire() {
   $$('[data-folder]').forEach((b) => { b.onclick = () => invoke('open_folder', { which: b.dataset.folder }).catch((e) => toast(String(e), 'err')); });
   $('#btn-reset').onclick = async () => {
     try {
-      state = await invoke('save_settings', { settings: { VICTORY_MENU_PICTURE: '1080p-to-1440p', VICTORY_FPS_LINE: '1', VICTORY_PANEL: '0', VICTORY_ANISOTROPY: '', VICTORY_DISCORD_PRESENCE: '' } });
+      state = await invoke('save_settings', { settings: { VICTORY_MENU_PICTURE: 'series-s-fsr', VICTORY_MENU_FRAMEGEN: '2', VICTORY_FPS_LINE: '1', VICTORY_PANEL: '0', VICTORY_ANISOTROPY: '', VICTORY_DISCORD_PRESENCE: '' } });
       await saveConfig({ texture_room: 80, texture_reserve_mb: 3072, skip_preparation: false, ray_tracing: false });
       renderSettings(); toast(t('saved'), 'ok');
     } catch (e) { toast(String(e), 'err'); }
@@ -497,13 +509,33 @@ T.event.listen('prepare-progress', ({ payload: p }) => {
 
 // Prepares the version for this mode the first time (with progress), then starts it.
 // "Play without waiting" stops the preparation and starts without it.
+// What the preflight found: the libraries that can be fetched are offered, the rest is asked about.
+// "No" to those starts without them, as before; false stops the start.
+async function settle(tag, why) {
+  if (why === 'fsr' || why === 'd3d12') {
+    if (!confirm(t(`pre.${why}`))) return why === 'fsr' || confirm(t('pre.d3d12.no'));
+    toast(t('pre.fetching'), 'ok');
+    try { await invoke('install_provider', { tag, which: why }); toast(t('pre.fetched'), 'ok'); return true; }
+    catch (e) { return confirm(t('pre.fetchfail') + errText(e)); }
+  }
+  if (why === 'fgpic') {
+    if (confirm(t('pre.fgpic'))) {
+      $('#play-picture').value = 'series-s-fsr';
+      await saveSettings();
+      for (const next of await invoke('preflight', { tag })) if (next === 'fsr' && !(await settle(tag, next))) return false;
+    }
+    return true;
+  }
+  return confirm(t(`pre.${why}`));
+}
+
 let skipPrep = false;
 async function startGame(tag, skip = false) {
   if (!tag || preparing) return;
   const btn = $('#btn-play'); btn.disabled = true;
   try {
     await saveSettings();
-    for (const why of await invoke('preflight', { tag })) if (!confirm(t(`pre.${why}`))) return;
+    for (const why of await invoke('preflight', { tag })) if (!(await settle(tag, why))) return;
     let prepared = skip;
     if (!skip && !(await invoke('prepare_status', { tag })).prepared) {
       preparing = true; skipPrep = false; renderRollback(); $('#prep-cancel').hidden = false; showPrep(t('prep.start'), 2);
@@ -723,10 +755,12 @@ async function findTables(loud) {
 }
 
 (async () => {
+  const gave = await invoke('give_default_picture').catch(() => false);
   wire();
   state = await invoke('get_state');
   if (!state.tables_ok) await findTables(false);
   renderSettings(); applyLang();
+  if (gave) toast(t('defaults.given'), 'ok');
   checkUpdate();
   loadExperiments();
   loadReleases();
