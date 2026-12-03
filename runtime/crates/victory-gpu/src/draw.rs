@@ -158,6 +158,9 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Entries of tables not made afresh already brought up to date ([`table_same`]).
+    static SAME_ENTRIES: std::cell::RefCell<SameEntries> =
+        const { std::cell::RefCell::new(SameEntries(0, Vec::new())) };
     /// The buffer ranges (title address, bytes) the command being prepared
     /// declared its shaders write; `None`: not known (more than
     /// [`EXACT_MOST`], or a store by address). From eikkapine/victory-amd
@@ -212,6 +215,35 @@ fn early_budgets() -> (u64, u64) {
 fn bake_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
+}
+
+/// Frames until a texture not all there at its upload is looked at again
+/// (`VICTORY_TEXTURE_AGAIN_FRAMES`, 1 to 600; 120 unless set, which is 9 s at 13 fps. The idea of a
+/// shorter wait: monte-alt/vesper aa1aaf15).
+fn again_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        again_frames_of(
+            std::env::var("VICTORY_TEXTURE_AGAIN_FRAMES")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn again_frames_of(set: Option<&str>) -> u64 {
+    set.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(120, |frames| frames.clamp(1, 600))
+}
+
+#[cfg(test)]
+#[test]
+fn should_wait_120_frames_when_no_other_wait_is_set() {
+    let of = again_frames_of;
+    assert_eq!(
+        (of(None), of(Some("x")), of(Some("15")), of(Some("0"))),
+        (120, 120, 15, 1)
+    );
 }
 
 /// Whether a texture found changed with nothing to tell of it is looked at
@@ -3695,7 +3727,14 @@ impl State {
         let took = now
             .saturating_sub(PASSED.swap(now, Ordering::Relaxed))
             .max(1);
-        let most = (4000 / took).clamp(16, 256);
+        // (`took` is since the last pass, of any heap and list: with several a frame this is often
+        // 256 frames, 18 s at 14 frames a second.)
+        let held_most = (4000 / took).clamp(16, 256);
+        // (Not for slots held back for want of room: they cost a look each and change nothing.)
+        let most = match look_ms() {
+            Some(ms) => look_frames(ms, frame_ms(frame, now)),
+            None => held_most,
+        };
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
@@ -4018,9 +4057,9 @@ impl State {
                     HEAP_TEXTURES_HELD_ROOM.fetch_add(1, Ordering::Relaxed);
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
+                        // (`held_most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
-                        tells.tell(index, write, Told::Held(frame + most));
+                        tells.tell(index, write, Told::Held(frame + held_most));
                         if refused > 1024 {
                             break;
                         }
@@ -4314,10 +4353,10 @@ impl State {
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
-            // title mapped: again in 120 frames, as before).
+            // title mapped: again in [`again_frames`]).
             let again = match partly {
                 Some(mapped) => Some((frame + 1, mapped)),
-                None => (!whole).then_some((frame + 120, 0)),
+                None => (!whole).then_some((frame + again_frames(), 0)),
             };
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
@@ -5214,6 +5253,14 @@ impl State {
         if len < 60 {
             return None;
         }
+        // (The whole view for ML frame generation, `crate::fg_camera`.)
+        if len >= 224 && crate::fg_camera::noting() {
+            let mut whole = [0u8; 224];
+            if crate::host::read_into(address as *const u8, &mut whole) {
+                crate::fg_camera::note(&whole);
+                return crate::ambient_rv::camera_from_view(&whole);
+            }
+        }
         let mut bytes = [0u8; 60];
         if !crate::host::read_into(address as *const u8, &mut bytes) {
             return None;
@@ -5929,6 +5976,7 @@ impl State {
         }
     }
 
+    /// Brings the entry `u` of a table not made afresh up to date for this draw.
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -5940,13 +5988,41 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+        let before = TESTED_DEPTH.get();
+        let key = (table_same() && u.kind != ResourceType::Uav).then(|| SameEntry {
+            handle,
+            heap: std::ptr::from_ref(heap) as usize,
+            kind: u.kind,
+            // SAFETY: a descriptor slot in title memory.
+            record: unsafe { (handle as *const [u64; 4]).read_unaligned() },
+            stores: STORES.get(),
+            tested: before.0,
+        });
+        if let Some(key) = &key {
+            if let Some(depth) = SAME_ENTRIES.with_borrow(|s| s.known(list.epoch(), key)) {
+                if depth {
+                    TESTED_DEPTH.set((before.0, true));
+                }
+                return;
+            }
+            TESTED_DEPTH.set((before.0, false));
+        }
+        let view = host.mirror(index, handle, true);
+        if let Some(view) = &view {
+            readable(list, u.kind, view);
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
+            if crate::descriptor::host::is_texture_view(view) {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
+            }
+        }
+        if let Some(key) = key {
+            let depth = TESTED_DEPTH.get().1;
+            TESTED_DEPTH.set((before.0, before.1 || depth));
+            if view.is_some() {
+                // (The epoch as it is now: what this changed itself it need not do again.)
+                SAME_ENTRIES.with_borrow_mut(|s| s.note(list.epoch(), key, depth));
             }
         }
     }
@@ -7910,5 +7986,200 @@ mod batch_trust_tests {
         assert!(!record_written(&written, 0x0FC0));
         assert!(!record_written(&written, 0x1040));
         assert!(!record_written(&[], 0x1000));
+    }
+}
+
+/// Whether an entry of a table not made afresh, read again in a list for the same reader with
+/// nothing changed in the list since ([`HostList::epoch`]), is left as it is
+/// (`VICTORY_TABLE_SAME=1`; off: every entry is gone through again at every draw). Not entries
+/// read as unordered access. The idea is Darner's (codefloe TrustNo1/Darner, `DARNER_TABLE_SAME`,
+/// GPL-3.0); here a reader that can store to buffers is told from one that cannot, as for the
+/// tables made afresh.
+fn table_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_SAME").is_some_and(|v| v == "1"))
+}
+
+/// An entry as it was read: where, the heap, as what, its record, and who reads it.
+#[derive(Clone, Copy, PartialEq)]
+struct SameEntry {
+    handle: u64,
+    heap: usize,
+    kind: ResourceType,
+    record: [u64; 4],
+    stores: bool,
+    tested: usize,
+}
+
+/// The entries brought up to date in the list of an epoch (no two lists share one), each with
+/// whether that read the tested depth target.
+struct SameEntries(u64, Vec<(SameEntry, bool)>);
+
+impl SameEntries {
+    const MOST: usize = 256;
+
+    fn known(&self, epoch: u64, key: &SameEntry) -> Option<bool> {
+        if self.0 != epoch {
+            return None;
+        }
+        self.1
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|&(_, depth)| depth)
+    }
+
+    fn note(&mut self, epoch: u64, key: SameEntry, depth: bool) {
+        if self.0 != epoch {
+            self.0 = epoch;
+            self.1.clear();
+        }
+        if self.1.len() < Self::MOST {
+            self.1.push((key, depth));
+        }
+    }
+}
+
+#[cfg(test)]
+mod table_same_tests {
+    use super::{ResourceType, SameEntries, SameEntry};
+
+    #[test]
+    fn should_know_an_entry_only_for_the_same_reader_record_and_epoch() {
+        let key = SameEntry {
+            handle: 0x1000,
+            heap: 7,
+            kind: ResourceType::Srv,
+            record: [1, 2, 3, 4],
+            stores: false,
+            tested: 0,
+        };
+        let mut seen = SameEntries(0, Vec::new());
+        assert_eq!(seen.known(5, &key), None);
+        seen.note(5, key, true);
+        assert_eq!(seen.known(5, &key), Some(true));
+        assert_eq!(seen.known(6, &key), None, "something changed in the list");
+        assert_eq!(
+            seen.known(
+                5,
+                &SameEntry {
+                    record: [1, 2, 3, 5],
+                    ..key
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            seen.known(
+                5,
+                &SameEntry {
+                    stores: true,
+                    ..key
+                }
+            ),
+            None
+        );
+        assert_eq!(seen.known(5, &SameEntry { tested: 9, ..key }), None);
+        seen.note(
+            6,
+            SameEntry {
+                handle: 0x2000,
+                ..key
+            },
+            false,
+        );
+        assert_eq!(
+            seen.known(6, &key),
+            None,
+            "the entries of the epoch before are gone"
+        );
+    }
+
+    #[test]
+    fn should_keep_no_more_than_the_most() {
+        let mut seen = SameEntries(1, Vec::new());
+        for handle in 0..1000 {
+            let key = SameEntry {
+                handle,
+                heap: 0,
+                kind: ResourceType::Srv,
+                record: [0; 4],
+                stores: false,
+                tested: 0,
+            };
+            seen.note(1, key, false);
+        }
+        assert_eq!(seen.1.len(), SameEntries::MOST);
+    }
+}
+
+/// The longest wait, in milliseconds, between two looks at a texture slot whose memory is not
+/// there yet (`VICTORY_TEXTURE_LOOK_MS=<ms>`; unset or 0: by the time between passes, as before).
+/// The idea is jaxe's (eikkapine/jaxe `3592b6a`, `JAXE_TEXTURE_LOOK_MS`, GPL-3.0).
+fn look_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_TEXTURE_LOOK_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&ms| ms > 0);
+        if let Some(ms) = ms {
+            tracing::info!(
+                ms,
+                "texture slots waiting for their memory are looked at at least this often (VICTORY_TEXTURE_LOOK_MS)"
+            );
+        }
+        ms
+    })
+}
+
+/// The frames in `ms`, a frame taking `frame_ms`.
+fn look_frames(ms: u64, frame_ms: u64) -> u64 {
+    (ms / frame_ms.max(1)).clamp(1, 256)
+}
+
+/// The frame a pass was in and when, and the milliseconds of a frame lately.
+#[derive(Clone, Copy)]
+struct Pace(u64, u64, f64);
+
+impl Pace {
+    /// A pass in `frame` at `now`; the milliseconds of a frame. Further passes of the same frame
+    /// change nothing.
+    fn pass(&mut self, frame: u64, now: u64) -> u64 {
+        if frame > self.0 {
+            if self.0 != 0 {
+                let each = now.saturating_sub(self.1) as f64 / (frame - self.0) as f64;
+                self.2 = self.2 * 0.9 + each.clamp(1.0, 2000.0) * 0.1;
+            }
+            (self.0, self.1) = (frame, now);
+        }
+        (self.2 as u64).max(1)
+    }
+}
+
+/// [`Pace::pass`] of the run.
+fn frame_ms(frame: u64, now: u64) -> u64 {
+    static PACE: std::sync::Mutex<Pace> = std::sync::Mutex::new(Pace(0, 0, 50.0));
+    PACE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pass(frame, now)
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::{Pace, look_frames};
+
+    #[test]
+    fn should_count_looks_by_the_frames_time_when_passes_come_several_a_frame() {
+        let mut pace = Pace(0, 0, 50.0);
+        let mut ms = 0;
+        for frame in 1..200u64 {
+            for pass in 0..4 {
+                ms = pace.pass(frame, 1000 + frame * 70 + pass);
+            }
+        }
+        assert!((68..=71).contains(&ms), "{ms}");
+        assert_eq!(look_frames(350, ms), 350 / ms);
+        assert_eq!(look_frames(350, 1000), 1);
+        assert_eq!(look_frames(350, 0), 256);
     }
 }

@@ -264,14 +264,18 @@ pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
 /// A queue of its own that new memory is waited for with ([`mapped`]).
 struct Aside {
     queue: ID3D12CommandQueue,
-    list: ID3D12CommandList,
+    /// The same copy recorded [`ASIDE_LISTS`] times, each with the fence
+    /// value its last execution ends with: one is sent again only once that
+    /// is reached.
+    lists: Vec<(ID3D12CommandList, u64)>,
     fence: ID3D12Fence,
-    event: windows::Win32::Foundation::HANDLE,
     value: u64,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
 }
-// SAFETY: D3D12 objects are free-threaded, the event is waited on by one
-// thread at a time (the lock).
+/// How many waits of [`mapped`] may be in the air at once
+/// (`VICTORY_MAPPED_APART=1`).
+const ASIDE_LISTS: usize = 8;
+// SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Aside {}
 
 /// New memory of the card is mapped into its address space when this
@@ -280,14 +284,34 @@ unsafe impl Send for Aside {}
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
+///
+/// One thread at a time waits, the others behind its lock, unless
+/// `VICTORY_MAPPED_APART=1` (off): then the lock is held to send the copy
+/// alone, and each thread waits for its own copy's fence value beside the
+/// others. What is waited for is the same.
+#[track_caller]
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    mapped_for(device, std::panic::Location::caller())
+}
+
+fn mapped_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAPPED_APART").is_some_and(|v| v == "1"))
+}
+
+/// [`mapped`], counted for the place in the code that made the memory.
+fn mapped_for(
+    device: &ID3D12Device,
+    at: &'static std::panic::Location<'static>,
+) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: plain object creation; the objects the list names are kept.
+    let locked = started.elapsed().as_micros() as u64;
+    // SAFETY: plain object creation; the objects the lists name are kept.
     unsafe {
         if aside.is_none() {
             let buffer = |kind: D3D12_HEAP_TYPE,
@@ -328,15 +352,18 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 })?;
             let allocator: ID3D12CommandAllocator =
                 device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.CopyBufferRegion(&to, 0, &from, 0, 16);
-            list.Close()?;
+            let mut lists = Vec::with_capacity(ASIDE_LISTS);
+            for _ in 0..ASIDE_LISTS {
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                list.CopyBufferRegion(&to, 0, &from, 0, 16);
+                list.Close()?;
+                lists.push((list.cast()?, 0));
+            }
             *aside = Some(Aside {
                 queue,
-                list: list.cast()?,
+                lists,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                event: CreateEventW(None, false, false, None)?,
                 value: 0,
                 _keep: (allocator, [from, to]),
             });
@@ -344,18 +371,32 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         let Some(a) = aside.as_mut() else {
             return Ok(());
         };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        let value = a.value + 1;
+        let turn = (value % ASIDE_LISTS as u64) as usize;
+        // A null event: the call returns once the value is reached.
+        let reached = |fence: &ID3D12Fence, value: u64| -> windows::core::Result<()> {
+            if fence.GetCompletedValue() < value {
+                fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            }
+            Ok(())
+        };
+        reached(&a.fence, a.lists[turn].1)?;
+        a.queue
+            .ExecuteCommandLists(&[Some(a.lists[turn].0.clone())]);
+        a.queue.Signal(&a.fence, value)?;
+        a.value = value;
+        a.lists[turn].1 = value;
+        let fence = a.fence.clone();
+        if mapped_apart() {
+            drop(aside);
         }
+        reached(&fence, value)?;
     }
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
+    note_mapped(at, us, locked);
     let n = MAPPED[0].load(Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
         tracing::info!(
@@ -363,8 +404,81 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
             MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
         );
+        tracing::info!(
+            "of them, by thread and by what made the memory (VICTORY_MAPPED_APART={}): {}",
+            u8::from(mapped_apart()),
+            mapped_by()
+        );
     }
     Ok(())
+}
+
+/// Waits of [`mapped`] of one thread name from one place in the code.
+#[derive(Clone, Copy, Default)]
+struct MappedBy {
+    times: u64,
+    us: u64,
+    /// Of them waiting for the lock, behind other threads' waits.
+    locked: u64,
+}
+
+type MappedPlaces = std::collections::HashMap<(String, &'static str, u32), MappedBy>;
+static MAPPED_BY: OnceLock<Mutex<MappedPlaces>> = OnceLock::new();
+
+/// A thread's name without its number: one entry for all of a pool's.
+fn pool_name(name: Option<&str>) -> &str {
+    name.unwrap_or("a thread without a name")
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .trim_end_matches('-')
+}
+
+fn note_mapped(at: &'static std::panic::Location<'static>, us: u64, locked: u64) {
+    let thread = std::thread::current();
+    let name = pool_name(thread.name()).to_owned();
+    let mut by = MAPPED_BY
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let one = by.entry((name, at.file(), at.line())).or_default();
+    one.times += 1;
+    one.us += us;
+    one.locked += locked;
+}
+
+/// The eight that waited longest, since the start.
+fn mapped_by() -> String {
+    let by = MAPPED_BY
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut all: Vec<_> = by.iter().collect();
+    all.sort_by_key(|(_, one)| std::cmp::Reverse(one.us));
+    all.iter()
+        .take(8)
+        .map(|((thread, file, line), one)| {
+            let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            format!(
+                "{thread} at {file}:{line} {} times {:.1} ms ({:.1} behind the lock)",
+                one.times,
+                one.us as f64 / 1000.0,
+                one.locked as f64 / 1000.0
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[cfg(test)]
+mod mapped_tests {
+    use super::pool_name;
+
+    #[test]
+    fn should_group_a_pools_threads_when_they_are_numbered() {
+        assert_eq!(pool_name(Some("victory-wide-3")), "victory-wide");
+        assert_eq!(pool_name(Some("victory-wide-12")), "victory-wide");
+        assert_eq!(pool_name(Some("victory-submit")), "victory-submit");
+        assert_eq!(pool_name(None), "a thread without a name");
+    }
 }
 
 /// Times, microseconds and the longest of [`mapped`].
@@ -2984,6 +3098,37 @@ impl<T> Spare<T> {
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// Whether a list's small first chunk may be a kept one of 4 MiB when none of its own size is
+/// kept, instead of a new buffer (`VICTORY_SCRATCH_ANY_SIZE=1`; off; the idea is Darner's,
+/// codefloe TrustNo1/Darner, GPL-3.0; written here).
+fn scratch_any_size() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_ANY_SIZE").is_some_and(|v| v == "1"))
+}
+
+/// The size of the kept chunk a list's first one of `size` bytes is to be: its own, or 4 MiB if
+/// only such ones are kept and `any`.
+fn chunk_size<T>(spare: &Spare<T>, size: u64, any: bool) -> u64 {
+    let kept = |size: u64| spare.kept.iter().any(|(_, s)| *s == size);
+    if any && size == SCRATCH_FIRST && !kept(size) && kept(SCRATCH_CHUNK) {
+        SCRATCH_CHUNK
+    } else {
+        size
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn should_take_a_big_chunk_only_when_no_small_one_is_kept() {
+    let mut spare: Spare<u8> = Spare::new();
+    assert_eq!(chunk_size(&spare, SCRATCH_FIRST, true), SCRATCH_FIRST);
+    assert!(spare.give(1, SCRATCH_CHUNK, u64::MAX).is_none());
+    assert_eq!(chunk_size(&spare, SCRATCH_FIRST, true), SCRATCH_CHUNK);
+    assert_eq!(chunk_size(&spare, SCRATCH_FIRST, false), SCRATCH_FIRST);
+    assert!(spare.give(2, SCRATCH_FIRST, u64::MAX).is_none());
+    assert_eq!(chunk_size(&spare, SCRATCH_FIRST, true), SCRATCH_FIRST);
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -10360,6 +10505,13 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
+            // (Another list may take that chunk first: then one of its size is made.)
+            let size = if scratch_any_size() {
+                let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+                chunk_size(&spare, size, true)
+            } else {
+                size
+            };
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
@@ -11937,8 +12089,15 @@ impl Batch {
         // many: then beside the others.
         const FEW: usize = 256;
         let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
+        let mut many = spans.len() > FEW;
+        if many && sift_many() {
+            // (Very many: sifted in blocks on the threads first, so that only
+            // the rest is asked about and handed out one by one.)
+            let all = spans.len();
+            spans = sift(spans);
+            many = false;
+            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        } else if !many {
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
@@ -12106,6 +12265,15 @@ impl Batch {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
+        let mut sifted = false;
+        if light && self.refreshes.len() > FEW && sift_many() {
+            let started = std::time::Instant::now();
+            let all = self.refreshes.len();
+            self.refreshes = sift(std::mem::take(&mut self.refreshes));
+            sifted = true;
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+        }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
@@ -12132,7 +12300,7 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                    if !sifted && refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
                     }
@@ -12161,6 +12329,70 @@ impl Batch {
         }
         if ahead {
             crate::watch::ask_ahead_done();
+        }
+    }
+}
+
+/// A host copy and the range of title memory to bring it up to date with.
+type Refreshed = (std::sync::Arc<crate::shadow::Shadow>, usize, usize);
+
+/// `VICTORY_SIFT_MANY=1` (off; independent work): a flush of very many
+/// refreshes leaves out those known to copy nothing first, in blocks on the
+/// kept threads, before the write watch is asked about the rest. Without it
+/// all are asked about and each is a number of its own to the threads.
+fn sift_many() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SIFT_MANY").is_some_and(|v| v == "1"))
+}
+
+/// The refreshes that may copy something, in their order ([`sift_many`]).
+fn sift(all: Vec<Refreshed>) -> Vec<Refreshed> {
+    sift_by(all, |(shadow, from, to)| {
+        !shadow.nothing_new(*from, *to - *from)
+    })
+}
+
+/// Those of `all` that `keep` says, asked for in blocks on the kept threads.
+fn sift_by<T: Clone + Send + Sync + 'static>(
+    all: Vec<T>,
+    keep: impl Fn(&T) -> bool + Send + Sync + 'static,
+) -> Vec<T> {
+    // One word of answers a block: no two threads write the same one.
+    let blocks = all.len().div_ceil(64);
+    let kept: std::sync::Arc<Vec<std::sync::atomic::AtomicU64>> =
+        std::sync::Arc::new((0..blocks).map(|_| Default::default()).collect());
+    let all = std::sync::Arc::new(all);
+    {
+        let (all, kept) = (all.clone(), kept.clone());
+        crate::shadow::wide_each(blocks, move |b| {
+            let word = all[b * 64..all.len().min(b * 64 + 64)]
+                .iter()
+                .enumerate()
+                .fold(0u64, |word, (i, one)| word | u64::from(keep(one)) << i);
+            kept[b].store(word, Ordering::Release);
+        });
+    }
+    let mut rest = Vec::new();
+    for (b, word) in kept.iter().enumerate() {
+        let mut word = word.load(Ordering::Acquire);
+        while word != 0 {
+            rest.push(all[b * 64 + word.trailing_zeros() as usize].clone());
+            word &= word - 1;
+        }
+    }
+    rest
+}
+
+#[cfg(test)]
+mod sift_tests {
+    use super::sift_by;
+
+    #[test]
+    fn should_keep_the_same_ones_in_order_when_sifted_in_blocks() {
+        for n in [0usize, 1, 63, 64, 65, 257, 7136] {
+            let all: Vec<usize> = (0..n).collect();
+            let want: Vec<usize> = all.iter().copied().filter(|i| i % 7 == 3).collect();
+            assert_eq!(sift_by(all, |i| i % 7 == 3), want, "{n}");
         }
     }
 }
@@ -14351,6 +14583,7 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
         if size == crate::ahead::SIZE
@@ -14358,11 +14591,16 @@ impl Host {
         {
             return Some(made);
         }
+        if let Some(made) = crate::ahead::sizes::shared(size) {
+            return Some(made);
+        }
         self.shared_buffer_now(size)
     }
 
     /// [`Host::shared_buffer`], made now.
+    #[track_caller]
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let at = std::panic::Location::caller();
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -14401,7 +14639,7 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    mapped_for(&self.device, at)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -14446,11 +14684,13 @@ impl Host {
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
+    #[track_caller]
     pub(crate) fn mapped_card_buffer(
         &self,
         size: u64,
         written: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
+        let at = std::panic::Location::caller();
         if !self.mapped_card_memory() {
             return None;
         }
@@ -14494,7 +14734,7 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    mapped_for(&self.device, at)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -14509,7 +14749,18 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        if let Some(made) = crate::ahead::sizes::card(size) {
+            return Some(made);
+        }
+        self.uav_buffer_now(size)
+    }
+
+    /// [`Host::uav_buffer`], made now.
+    #[track_caller]
+    pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
+        let at = std::panic::Location::caller();
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -14552,7 +14803,7 @@ impl Host {
                     .as_ref()
                     .map_or(Ok(()), |b| resident(&self.device, b))
             })
-            .and_then(|()| mapped(&self.device));
+            .and_then(|()| mapped_for(&self.device, at));
         match made {
             Ok(()) => buffer,
             Err(e) => {

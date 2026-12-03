@@ -42,6 +42,13 @@ fn asked() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
 }
 
+/// `VICTORY_PANEL_PLAIN=1`: pixel letters on a black box, as before; else the settings menu's
+/// look ([`super::menu::look`]).
+fn plain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PANEL_PLAIN").is_some_and(|v| v == "1"))
+}
+
 /// Whether it is shown now.
 pub(super) fn shown() -> &'static AtomicBool {
     static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
@@ -332,7 +339,15 @@ impl Buffers {
         let Some(colours) = colours(self.format) else {
             return;
         };
-        let picture = painted(lines, self.shape, self.scale, colours, self.pitch as usize);
+        let pitch = self.pitch as usize;
+        let looked = (self.shape == PANEL && !plain())
+            .then(|| {
+                let size = size(self.shape, self.scale);
+                super::menu::look::numbers(lines, size, self.scale, CELL.1, self.format, pitch)
+            })
+            .flatten();
+        let picture =
+            looked.unwrap_or_else(|| painted(lines, self.shape, self.scale, colours, pitch));
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe {
@@ -675,6 +690,65 @@ mod tests {
             }),
             "FPS 35.6 (REAL 17.8 - GENERACION X2, EST.)"
         );
+    }
+
+    /// Writes the panel as a picture to look at (`VICTORY_PANEL_PICTURE_OUT`, run with --ignored).
+    #[test]
+    #[ignore]
+    fn paints_the_numbers_to_a_file() {
+        let out = std::env::var("VICTORY_PANEL_PICTURE_OUT").expect("a file to write");
+        let lines: Vec<String> = [
+            "FPS 14.2  FRAME 70.4 MS  LONGEST 103",
+            "FRAME GEN OFF",
+            "DRAWS 3120  DROPPED 0",
+            "SUBMIT BUSY 48.1  WAITS FOR GPU 2.4",
+            "GPU BUSY 31.0  IDLE BEHIND US 36.2",
+            "COPY BACK 1.9 MS",
+            "MB UP 24  TEXTURES 12  BACK 3",
+            "RAM 21.4 GB  IN MEMORY 18.8",
+            "VRAM 10.2/15.1 GB  SHARED 1.3",
+            "THIS PANEL 60 US A FRAME",
+        ]
+        .map(str::to_owned)
+        .into();
+        let (width, height) = size(PANEL, 2);
+        let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let mut picture = Vec::new();
+        for _ in 0..3 {
+            let began = Instant::now();
+            let pitch = width as usize * 4;
+            picture =
+                crate::host::menu::look::numbers(&lines, (width, height), 2, CELL.1, format, pitch)
+                    .expect("painted");
+            println!("{width}x{height} in {:?}", began.elapsed());
+        }
+        for _ in 0..3 {
+            let began = Instant::now();
+            let colours = colours(format).expect("known");
+            let plain = painted(&lines, PANEL, 2, colours, width as usize * 4);
+            println!("plain {} in {:?}", plain.len(), began.elapsed());
+        }
+        let mut file = Vec::from(*b"BM");
+        file.extend((54 + picture.len() as u32).to_le_bytes());
+        file.extend([0; 4]);
+        for v in [54u32, 40, width, (-(height as i32)) as u32, 1 | 32 << 16] {
+            file.extend(v.to_le_bytes());
+        }
+        file.extend([0; 24]);
+        file.extend(&picture);
+        std::fs::write(out, file).expect("written");
+    }
+
+    #[test]
+    fn should_fill_the_numbers_box_in_the_menus_look() {
+        let (width, height) = size(PANEL, 1);
+        let pitch = (width as usize * 4).next_multiple_of(256);
+        let lines = vec!["FPS 14.2".to_owned(); LINES as usize];
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let out =
+            crate::host::menu::look::numbers(&lines, (width, height), 1, CELL.1, format, pitch)
+                .expect("GDI paints");
+        assert_eq!(out.len(), pitch * height as usize);
     }
 
     #[test]

@@ -301,6 +301,7 @@ pub fn run(
     // whole run (two blocks of 114.7 MB each for the title, in
     // physical memory: run 65's memory map).
     let image_name = prepared.file_name();
+    let retail = prepared.original_hash.to_hex().as_str() == native_1440p::RETAIL_BUILD;
     drop(prepared);
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
@@ -416,17 +417,6 @@ pub fn run(
         // it; from ReTerryDavis/ReVIctory 59143e23).
         // SAFETY: as above.
         unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
-        // Series S given the other consoles' render-target pool and 64 KiB-page
-        // heap (VICTORY_SERIES_S_LARGER=1; off without it; from
-        // ProjectLeonida/mandy hooks.rs SERIES_S_LARGER).
-        // SAFETY: as above.
-        unsafe {
-            victory_loader::budgets::apply_asked(
-                image.base(),
-                size,
-                matches!(console, Console::SeriesS),
-            )
-        };
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
@@ -451,6 +441,17 @@ pub fn run(
             None => {
                 println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is")
             }
+        }
+    }
+    // How far the title draws its detail (VICTORY_LOD_SCALE, off without it).
+    #[cfg(windows)]
+    if execute && let Some(scale) = victory_loader::lod_scale::asked() {
+        if retail {
+            let size = image.info().size_of_image as usize;
+            victory_loader::lod_scale::hold(image.base(), size, scale);
+            println!("world detail   {scale} (VICTORY_LOD_SCALE)");
+        } else {
+            println!("world detail   left alone: not the retail executable of version 1.0.2.1");
         }
     }
     if !execute {

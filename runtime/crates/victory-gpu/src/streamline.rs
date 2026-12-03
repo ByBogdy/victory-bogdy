@@ -1576,6 +1576,12 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
         ),
         None => (Source::Host(depth), Source::Host(motion)),
     };
+    let pose = if crate::fg_camera::wanted() {
+        let camera = up.camera.planes_in_order();
+        crate::fg_camera::take(camera.fov_y, camera.near)
+    } else {
+        None
+    };
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
     pending.push(Noted {
@@ -1584,6 +1590,7 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
         motion,
         camera: up.camera,
         frame_ms: up.frame_ms,
+        pose,
     });
     drop(pending);
     host.mark_upscale(id);
@@ -1596,6 +1603,7 @@ struct Noted {
     motion: Source,
     camera: plan::Camera,
     frame_ms: f32,
+    pose: Option<crate::ambient_rv::CameraFrame>,
 }
 
 /// What FSR 3 frame generation reads at a present ([`fresh_inputs`]): depth
@@ -1605,6 +1613,8 @@ pub(crate) struct Inputs {
     pub(crate) motion: (ID3D12Resource, u32),
     pub(crate) camera: plan::Camera,
     pub(crate) frame_ms: f32,
+    /// The camera in the world (`VICTORY_FG_ML=1`, [`crate::fg_camera`]).
+    pub(crate) pose: Option<crate::ambient_rv::CameraFrame>,
 }
 
 impl Source {
@@ -1629,6 +1639,7 @@ pub(crate) fn fresh_inputs() -> Option<Inputs> {
         motion: n.motion.current(),
         camera: n.camera,
         frame_ms: n.frame_ms,
+        pose: n.pose,
     })
 }
 
@@ -2906,6 +2917,8 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
                 camera,
                 frame_ms: 16.7,
+                // (The check's scene stands still before a camera of its own.)
+                pose: crate::fg_camera::wanted().then(|| crate::fg_camera::still(&camera)),
             });
             if let Some(copy) = &copy {
                 lock(&HUD_SUBMITTED).push(Copied {

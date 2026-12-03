@@ -1,5 +1,10 @@
 # Verified test record
 
+## 2026-12-03 — beta.18 source and sessions (runtime `73a55da`, test build `18N`)
+
+- 715 `victory-gpu` library tests and the 51 launcher-script cases passed on `73a55da`, with the formats, hle, shader and loader library tests of the same chain; 5,232 of 5,232 recorded pipelines prepared.
+- Nine short sessions (one of them beta.17), every exit code 0, no panic or device-removed line; details and limits in [audit 022](reports/AUDIT_022_BETA18_SOURCE.md).
+
 ## 2026-12-02 — beta.17 source and sessions (runtime `5996c0b`, test build `BETA17A`)
 
 - `victory-gpu` 693, `victory-hle` 204, `victory-formats` 51, `victory-shader` 330 and `victory-loader` 49 library tests passed on the merged tree, run before `5996c0b` made four translator ports opt-in. The launcher script cases pass with the new defaults.

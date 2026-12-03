@@ -5,8 +5,10 @@
 | Name | Switches | Compares |
 | --- | --- | --- |
 | `none` (default) | — | The build as released |
-| `b17-off` | `VICTORY_TITLE_USED_MB=0` and none of the beta.17 defaults | Beta.17's textures and light against the same executable without them |
-| `b17-tex`, `b17-light`, `b17-best` | see `scripts/PLAY_AMD.ps1` | One half of beta.17 alone, or both (`b17-best` = the defaults) |
+| `b18-off` (also `b17-off`) | `VICTORY_TITLE_USED_MB=0` and none of the beta.18 defaults | Beta.18's defaults against the same executable without them |
+| `b18m` | see `scripts/PLAY_AMD.ps1` | The defaults of beta.18, by name |
+| `lod-full` | `VICTORY_LOD_SCALE=1` over the defaults | The title's own distant detail against beta.18's shorter one |
+| `b17-tex`, `b17-light`, `b17-best` | see `scripts/PLAY_AMD.ps1` | One half of beta.17's defaults alone, or both, without the parts removed in beta.18 |
 | `ro-off` | `VICTORY_GPU_RO_SKIP=0` | Shader UAV writes declared over read-only GPU pages again (before beta.9) |
 | `beta10-extra` | `VICTORY_MERGE_STRIPES=1`, `VICTORY_BURY_THREAD=1`, `VICTORY_TITLE_AFFINITY=ignore` | Beta.10's opt-in changes together: 64-stripe merge lock (VIctory-NVIDIA #1561 part B), COM releases on a thread of their own (#1358), the title's thread affinity calls ignored (Marvisak #3635) |
 | `fault-ask-old` | `VICTORY_FAULT_ASK=1` | Write faults ask Windows about a block another thread is opening again, as before foxhound 4349ab56 |
@@ -76,6 +78,11 @@
 | `map-once`, `readback-pool-ab`, `copy-beside` | `VICTORY_MAP_ONCE=1`; `VICTORY_READBACK_POOL=ab`; `VICTORY_COPY_BESIDE=1` | Beta.15 team D A/Bs |
 | `rt-lite-b15`, `rt-lite-geometry`, `rt-lite-b14rt`, `rt-lite-glass`, `rt-lite-faults`, `rt-lite-exact` | rt-lite + victory-proton switches | **Changes the picture (ray tracing)**; rt-lite-b15 was slower on the test PC |
 | `b16-normal`, `b16-best` | `VICTORY_BVH_SKIP=0`, `ASK_FIRST=0`, `BATCH_TRUST=0`, `BATCH_EXACT=0`, `GUARD_REST=3000`, `LOOP_GUARD=1`; the beta.16 defaults | Beta.16 test build's values (median 24.1 FPS, cutscenes ~27); `b16-best` = the release defaults (cutscenes 27.5) |
+| `b18-cpu` | b17-best and `VICTORY_MAPPED_APART=1` | Waits for new card memory go beside each other instead of one behind another; not measured yet |
+| `b18-tex` | b17-best, `VICTORY_KEEP_SHOWN=2`, `VICTORY_TEXTURE_STAGE_MS=24` | Textures keep what they showed until the new one is there, longer texture passes; not measured yet |
+| `b18-bar` | b17-best and `VICTORY_WINDOWS_BAR_MB=1024` | Windows of title memory in card memory the CPU maps; needs Resizable BAR; not measured yet |
+| `b18b` | b17-best, `VICTORY_SIFT_MANY=1`, `VICTORY_MAPPED_APART=1`, `VICTORY_PRESSURE_RELATIVE=1` | CPU round: very many refreshes sifted first; not measured yet |
+| `b18c` | `b18b`, `VICTORY_KEEP_COPIED_LEVELS=1`, `VICTORY_KEEP_SHOWN=2`, `VICTORY_TEXTURE_STAGE_MS=24`, `VICTORY_FG_ML=1` | Textures and AMD's ML frame generation with the title's camera; not measured yet |
 | `tex-off`, `fg-nosnap`, `fg-min28`, `fg-bars` | `VICTORY_FSR_MIP_BIAS=0` + `SHARPNESS`/`ANISOTROPY=title`; `VICTORY_FG_SNAPSHOT=0`; `VICTORY_FG_MIN_FPS=28`; `VICTORY_FG_BARS=1` | Beta.15's textures (**changes the picture**); FG without the snapshot; FG off below 28 real FPS; bars kept out of FG |
 | `loopguard-off`, `packed-off`, `mesh-old`, `held-copy-off`, `copyfit-off` | one beta.16 switch `=0` each | Beta.15's shader or copy behaviour |
 | `rtoff-skip`, `askfirst`, `batch-trust`, `guardrest500`, `map-aside`, `pace-free`, `sections64`, `mem-peel`, `composer`, `rt-lite-b16`, `rt-lite-bound`, `rt-lite-ambcap` and the other beta.16 sets | see [audit 020](reports/AUDIT_020_BETA16_SOURCE.md) | Ports kept opt-in; RT sets **change the picture** |

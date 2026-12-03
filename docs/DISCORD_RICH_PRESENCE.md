@@ -8,7 +8,9 @@ Presence starts only after the title's main thread is launched. Inspection, impo
 
 Desactivar (ES): añade `-NoDiscordPresence` a la línea de `PLAY_AMD.ps1` de tu lanzador, o define `VICTORY_DISCORD_PRESENCE=0` antes de abrirlo.
 
-If Discord rejects an artwork-bearing request, the helper attempts text-only activity. An acknowledged activity request does not independently prove that the image or profile entry is visible. The actual profile appearance must be checked during gameplay; other applications and Discord settings can affect it.
+From beta.18 the activity has two buttons: `PLAY` opens the project's GitHub releases and `DISCORD` its Discord invite. Discord shows them to other users, not on the player's own profile.
+
+If Discord rejects an artwork-bearing request, the helper attempts it without the artwork, then without the buttons. An acknowledged activity request does not independently prove that the image or profile entry is visible. The actual profile appearance must be checked during gameplay; other applications and Discord settings can affect it.
 
 For local diagnosis, `%LOCALAPPDATA%\VIctoryBogdy\presence\status-<runtime-pid>.json` records only bounded aggregate state: application ID, phase, whether a request was acknowledged, whether it requested artwork and timestamp. It never records raw Discord replies, user/account data or credentials. Keep this local file out of public reports. `Ready` proves only the connection handshake. `AcknowledgedEver` proves Discord accepted an activity request in that session. Neither proves displayed artwork or FPS performance.
 

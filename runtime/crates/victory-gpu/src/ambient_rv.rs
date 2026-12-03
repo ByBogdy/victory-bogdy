@@ -396,21 +396,20 @@ pub(crate) const FALLBACK_CAMERA: [f32; 2] = [0.1, 0.45];
 /// Full camera frame decoded from the title's 288-byte view constants buffer
 /// (basis vectors, world camera position solved from frustum planes 0..2, and
 /// perspective parameters). Mirrors `decode_view288` in `SOURCE_EXT`.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
-struct CameraFrame {
-    pos: [f32; 3],
-    right: [f32; 3],
-    up: [f32; 3],
-    forward: [f32; 3],
-    tan_x: f32,
-    tan_y: f32,
-    near: f32,
-    far: f32,
+pub(crate) struct CameraFrame {
+    pub(crate) pos: [f32; 3],
+    pub(crate) right: [f32; 3],
+    pub(crate) up: [f32; 3],
+    pub(crate) forward: [f32; 3],
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) tan_x: f32,
+    pub(crate) tan_y: f32,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
 }
 
-#[cfg(test)]
-fn camera_frame_from_view(bytes: &[u8]) -> Option<CameraFrame> {
+pub(crate) fn camera_frame_from_view(bytes: &[u8]) -> Option<CameraFrame> {
     if bytes.len() < 224 {
         return None;
     }

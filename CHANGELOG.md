@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.0-beta.18 — 2026-12-03
+
+- **Defaults:** the tester's set `b18m` (`scripts/PLAY_AMD.ps1`): beta.17's textures and lit interiors without the changes beta.17 added from sources since withdrawn, plus memory, texture-queue and CPU changes. `b18-off` leaves them out; `lod-full` keeps them with the title's own distant detail.
+- **Distant detail drops sooner** (`VICTORY_LOD_SCALE=0.5`): fewer draws for a CPU-bound PC.
+- **F1 and F3 redesigned:** smooth text, painted only when something changes.
+- **Keyboard:** the en-US layout is loaded when absent, scan codes follow the front window's layout, and a settings menu that cannot be painted closes. Meant for a report of a dead keyboard whose cause is not confirmed.
+- **Ray tracing (`rt-lite`)** now runs with the beta.18 defaults, as it was played.
+- **Motion blur is back** and the larger Series S budgets are gone: both went with those changes. Changes published up to beta.16 remain, with their credits.
+- Short sessions; see [audit 022](docs/reports/AUDIT_022_BETA18_SOURCE.md).
+
 ## Launcher 0.1.7 — 2026-12-02
 
 - **Frame generation that did not turn on:** pressing Play says when AMD's FSR files are missing and offers the version's own `INSTALL_AMD_FSR.ps1` (AMD's official repository, SHA-256 and signature checked), and when 2X is set with a picture without FSR and offers Series S + FSR.

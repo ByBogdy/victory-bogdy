@@ -87,7 +87,7 @@ pub(crate) struct Shadow {
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    ranged: Mutex<Ranges>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -5548,13 +5548,10 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged
-            .iter()
-            .filter(|r| r.0 <= from && to <= r.1)
-            .map(|r| r.2)
-            .max()
-            .unwrap_or(0)
+        self.ranged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .taken(from, to)
     }
 
     /// [`Shadow::update_free`] of several gaps (in order, apart) around
@@ -5747,11 +5744,10 @@ impl Shadow {
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
+            self.ranged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note(from, to, now, range_memo());
         }
         bytes
     }
@@ -8202,5 +8198,87 @@ mod wait_spin_tests {
         let began = std::time::Instant::now();
         spin_for(300, || false);
         assert!(began.elapsed() >= std::time::Duration::from_micros(300));
+    }
+}
+
+/// Whether a copy remembers more of the ranges it took whole than two
+/// (`VICTORY_RANGE_MEMO=1`; off). A 64 KiB page that a range holds in part is never noted in
+/// `copied`, so a range the two slots have forgotten is read again at its next refresh though
+/// nobody wrote it. The idea is Darner's (codefloe TrustNo1/Darner, `DARNER_RANGE_MEMO`, GPL-3.0);
+/// written here for our lock. The proof is the two slots' own: a page written after the asking
+/// is copied again.
+fn range_memo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RANGE_MEMO").is_some_and(|v| v == "1"))
+}
+
+/// Ranges of title memory a copy took whole (from, to, the asking after which).
+#[derive(Default)]
+struct Ranges {
+    /// The last one and the longest.
+    two: [(usize, usize, u64); 2],
+    /// [`range_memo`]: a place for each by its ends, the newest there; empty until used.
+    memo: Vec<(usize, usize, u64)>,
+}
+
+impl Ranges {
+    const MEMO: usize = 64;
+
+    fn place(from: usize, to: usize) -> usize {
+        let ends = (from as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (to as u64).rotate_left(32);
+        (ends.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 58) as usize
+    }
+
+    /// The latest asking after which a known range holding `[from, to)` was taken (0: none).
+    fn taken(&self, from: usize, to: usize) -> u64 {
+        self.two
+            .iter()
+            .chain(self.memo.get(Self::place(from, to)))
+            .filter(|r| r.0 <= from && to <= r.1)
+            .map(|r| r.2)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn note(&mut self, from: usize, to: usize, now: u64, memo: bool) {
+        self.two[0] = (from, to, now);
+        if to - from >= self.two[1].1 - self.two[1].0 {
+            self.two[1] = (from, to, now);
+        }
+        if memo {
+            if self.memo.is_empty() {
+                self.memo = vec![(0, 0, 0); Self::MEMO];
+            }
+            self.memo[Self::place(from, to)] = (from, to, now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod range_memo_tests {
+    use super::Ranges;
+
+    #[test]
+    fn should_know_an_older_range_only_when_the_memo_is_on() {
+        for memo in [false, true] {
+            let mut ranges = Ranges::default();
+            ranges.note(0x1100, 0x1200, 5, memo);
+            ranges.note(0x8000, 0x9000, 6, memo);
+            ranges.note(0x2000, 0x2100, 7, memo);
+            assert_eq!(ranges.taken(0x2000, 0x2100), 7);
+            assert_eq!(ranges.taken(0x8000, 0x9000), 6);
+            let kept = Ranges::place(0x1100, 0x1200) != Ranges::place(0x8000, 0x9000)
+                && Ranges::place(0x1100, 0x1200) != Ranges::place(0x2000, 0x2100);
+            assert!(kept, "the test's ranges lie apart");
+            assert_eq!(ranges.taken(0x1100, 0x1200), if memo { 5 } else { 0 });
+            assert_eq!(ranges.taken(0x1100, 0x1201), 0, "a longer one is not known");
+        }
+    }
+
+    #[test]
+    fn should_keep_places_inside_the_memo() {
+        for i in 0..10_000usize {
+            assert!(Ranges::place(i * 0x340, i * 0x340 + 0x77) < Ranges::MEMO);
+        }
     }
 }

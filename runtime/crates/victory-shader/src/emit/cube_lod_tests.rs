@@ -244,7 +244,8 @@ fn a_compute_sample_takes_its_level_from_the_quad() {
         MaxAnisotropy: 1,
         ..Default::default()
     };
-    for (name, warp) in [("WARP", true), ("hardware", false)] {
+    // Cross-lane code declares WaveSize(32), which WARP refuses (valu_tests).
+    for (name, warp) in [("hardware", false)] {
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {name} device; skipped");
             continue;

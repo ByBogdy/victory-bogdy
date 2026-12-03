@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.18 AMD — 2026-12-03
+
+The tester found textures and FPS better than beta.17's. Short sessions on the test PC, 0 errors: real FPS without frame generation, by a straight-line fit of frame time on draws over 5-second log lines: 18.8 / 16.7 / 12.8 at 2,500 / 4,000 / 8,000 draws per frame (16 lines), against 17.3 / 15.7 / 12.5 for beta.17 (6 lines); routes were not identical. The longest session lasted about 8 minutes. Textures ahead of a moving car still arrive late. See [audit 022](reports/AUDIT_022_BETA18_SOURCE.md).
+
 ## Beta.17 AMD — 2026-12-02
 
 Lit interiors (ReVIctory's stand-in for the traced indirect light) and clearly better textures in the tester's opinion, now the defaults; short sessions, 0 errors, 18.8-19.9 real FPS at 2,000-2,700 draws. No real FPS gain over beta.16 demonstrated; exteriors, long sessions and 8 GB cards not verified. See [audit 021](reports/AUDIT_021_BETA17_SOURCE.md).

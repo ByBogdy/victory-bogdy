@@ -46,11 +46,14 @@ mod external;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 pub mod fence;
+mod fg_camera;
 pub mod frame;
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
 mod host;
+#[cfg(all(windows, not(feature = "diagnostics")))]
+mod own_heap;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool =

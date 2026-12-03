@@ -313,12 +313,23 @@ exit 0
         $meta=Get-ChildItem -LiteralPath (Join-Path $scratch 'prep-none') -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json
         Assert ($meta.LauncherOverrides.VICTORY_LOOP_GUARD -eq '0' -and $meta.LauncherOverrides.VICTORY_GUARD_REST -eq '500') 'The beta.16 defaults are not recorded in the launch metadata.'
         Assert ($meta.LauncherOverrides.VICTORY_TITLE_USED_MB -eq '2048' -and $meta.LauncherOverrides.VICTORY_AMBIENT_RV -eq '1' -and $meta.LauncherOverrides.VICTORY_AMBIENT_SETTLE -eq '250,3') 'The beta.17 defaults are not recorded in the launch metadata.'
-        foreach($set in 'b17-off','b16-best','rt-lite'){
+        Assert ($meta.LauncherOverrides.VICTORY_MIMALLOC -eq '1' -and $meta.LauncherOverrides.VICTORY_TEXTURE_LOOK_MS -eq '350' -and $meta.LauncherOverrides.VICTORY_GONE_NEUTRAL -eq '1' -and !$meta.LauncherOverrides.PSObject.Properties['VICTORY_SUBMIT_FRAMES']) 'The beta.18 defaults are not recorded in the launch metadata.'
+        foreach($set in 'b17-off','b18-off','b16-best'){
             $dir=Join-Path $scratch ('b17-'+$set)
             & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment $set | Out-Null
             $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
             Assert ((!$over.PSObject.Properties['VICTORY_TITLE_USED_MB'] -or $over.VICTORY_TITLE_USED_MB -eq '0') -and !$over.PSObject.Properties['VICTORY_AMBIENT_RV']) "-Experiment $set got the beta.17 defaults."
+            Assert (!$over.PSObject.Properties['VICTORY_MIMALLOC']) "-Experiment $set got the beta.18 defaults."
         }
+        # Ray tracing was played with the beta.18 defaults: it gets them, without VICTORY_BVH_SKIP.
+        $dir=Join-Path $scratch 'b18-rt-lite'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment rt-lite | Out-Null
+        $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+        Assert ($over.VICTORY_RT_NATIVE -eq '1' -and $over.VICTORY_MIMALLOC -eq '1' -and $over.VICTORY_TITLE_USED_MB -eq '2048' -and !$over.PSObject.Properties['VICTORY_BVH_SKIP']) '-Experiment rt-lite did not get the beta.18 defaults.'
+        $dir=Join-Path $scratch 'b18-lod-full'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment lod-full | Out-Null
+        $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+        Assert ($over.VICTORY_LOD_SCALE -eq '1' -and $over.VICTORY_MIMALLOC -eq '1') '-Experiment lod-full is not the beta.18 defaults with the full world detail.'
         Remove-Item -LiteralPath $prepared
         & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory (Join-Path $scratch 'prep-normal') -SettingsFile $noSettings -Experiment b16-normal | Out-Null
         $prep=Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json
