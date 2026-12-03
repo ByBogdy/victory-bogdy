@@ -10,9 +10,9 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 
 | Descarga | Cuándo elegirla |
 | --- | --- |
-| [VIctory Bogdy Launcher 0.1.8](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.8) | Recomendado para la primera instalación. Verifica las descargas, instala cada beta por separado y recuerda tus ajustes. |
+| [VIctory Bogdy Launcher 0.2.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.2.0) | Recomendado para la primera instalación. Verifica las descargas, instala cada beta por separado y recuerda tus ajustes. Nuevo: jugar en el móvil (experimental). |
 | [Beta 19 · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-znver2.zip) | Para instalar a mano en un procesador AMD moderno (`znver2`). Incluye el ejecutable, los scripts de inicio y el manifiesto. |
-| [Beta 19 · ZIP · **Intel** y AMD antiguos](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-generic.zip) | Para instalar a mano en un procesador Intel o un AMD más antiguo (`generic`). Aún no se ha jugado ni probado en un Intel. Cuenta el procesador, no la gráfica; el lanzador 0.1.8 elige solo. |
+| [Beta 19 · ZIP · **Intel** y AMD antiguos](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-generic.zip) | Para instalar a mano en un procesador Intel o un AMD más antiguo (`generic`). Aún no se ha jugado ni probado en un Intel. Cuenta el procesador, no la gráfica; el lanzador 0.2.0 elige solo. |
 
 El lanzador y el entorno de ejecución se versionan por separado. La beta 19 se compiló a partir de [`799bafc`](https://github.com/ByBogdy/victory-bogdy/commit/799bafc). Las descargas oficiales se publican en este repositorio. [Notas de la beta](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.19) · [Todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases)
 
@@ -53,6 +53,8 @@ AMD (`znver2`): `afbe5767792e6171790ae594db9addb838b0e44c7d137a1db29be446d44d169
 Intel y AMD antiguos (`generic`): `57547ba606c94866ddd03234d68d16c9e0b0e7129095ab733051ff6b7a7bc032`
 
 ## Rendimiento en el equipo de pruebas
+
+Componentes y ajustes de Windows y AMD Adrenalin del equipo de pruebas: **[PC de pruebas](docs/TEST_PC.es.md)**.
 
 **Beta 19** (mismo equipo, sin generación de fotogramas, con la build de prueba del mismo código y el mismo ajuste): 22,3 / 18,5 / 12,7 FPS base con 2.500 / 4.000 / 8.000 dibujos por fotograma en una sesión de unos 9 minutos; la beta 18 dio 19,0 / 16,0 / 11,3 esa misma tarde y 19,9 / 16,8 / 11,8 al mediodía. Una sesión corta del mismo conjunto de la beta 19 dio 18,3 / 16,3 / 12,6. Recorridos distintos y un solo PC: una orientación, no una comparación estricta.
 
