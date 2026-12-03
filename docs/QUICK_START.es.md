@@ -1,12 +1,12 @@
-# Cómo arrancar beta.18, paso a paso
+# Cómo arrancar beta.19, paso a paso
 
 Necesitas Windows x64, PowerShell 7, hardware compatible, tu instalación local autorizada del juego y sus datos externos requeridos. Esta descarga contiene el runtime experimental; no incluye el juego, tablas BCPack ni el SDK de AMD. Funcionar en el PC del autor no garantiza compatibilidad con todos los equipos.
 
-> **Lo más fácil:** el [VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md) ([0.1.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.7)) hace por ti los pasos 1, 4 y 5, comprueba el SHA-256 de cada descarga, prepara los shaders en la primera partida de cada modo y te recomienda ajustes para tu PC («Mi PC»). Lo de abajo es la forma manual.
+> **Lo más fácil:** el [VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md) ([0.1.8](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.8)) hace por ti los pasos 1, 4 y 5, comprueba el SHA-256 de cada descarga, prepara los shaders en la primera partida de cada modo y te recomienda ajustes para tu PC («Mi PC»). Lo de abajo es la forma manual.
 
 ## 1. Descarga el ZIP completo
 
-[Descargar el ZIP de beta.18](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.18/victory-bogdy-v0.2.0-beta.18-windows-x64-znver2.zip).
+[Descargar el ZIP de beta.19](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-znver2.zip).
 
 En el ZIP, botón derecho → **Extraer todo**. Usa una carpeta nueva, por ejemplo `C:\VIctory-Bogdy`. Abre la carpeta extraída: debes ver estos archivos juntos:
 
@@ -85,7 +85,7 @@ La primera preparación puede tardar. El lanzador prepara shaders y luego intent
 - **Selected runtime does not match its build manifest:** extrae otra vez el ZIP completo en una carpeta nueva; conserva el EXE y `build-info.json` de la misma versión.
 - Si sigue cerrándose, comparte el **mensaje/código exacto**, CPU, GPU y versión de Windows. Evita publicar logs completos, partidas o rutas personales.
 
-Beta.18 es experimental y está compilada para `znver2`. No se garantiza que arranque o rinda igual en todos los procesadores y gráficas. `PLAY_AMD_1440P.cmd` da la mejor imagen en una pantalla 1440p; `PLAY_AMD_FSR.cmd` es el modo Series S + AMD FSR, y los dos preparan igual. Dentro del juego, **F1** abre el menú de ajustes AMD: guarda en el juego antes de usar «SAVE AND RESTART NOW». Los unos 18 FPS en el mundo a 1440p sin parpadeo en el bosque corresponden a una prueba del autor; siguen pendientes pruebas prolongadas, la calidad de imagen completa y guardar/cargar. Descarga solo desde la página oficial de releases: no existe ningún instalador oficial con el juego incluido.
+Beta.19 es experimental y está compilada para `znver2`. No se garantiza que arranque o rinda igual en todos los procesadores y gráficas. `PLAY_AMD_1440P.cmd` da la mejor imagen en una pantalla 1440p; `PLAY_AMD_FSR.cmd` es el modo Series S + AMD FSR, y los dos preparan igual. Dentro del juego, **F1** abre el menú de ajustes AMD: guarda en el juego antes de usar «SAVE AND RESTART NOW». Los unos 18 FPS en el mundo a 1440p sin parpadeo en el bosque corresponden a una prueba del autor; siguen pendientes pruebas prolongadas, la calidad de imagen completa y guardar/cargar. Descarga solo desde la página oficial de releases: no existe ningún instalador oficial con el juego incluido.
 
 ## Discord opcional
 

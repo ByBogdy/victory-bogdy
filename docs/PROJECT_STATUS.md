@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.19 AMD released — 2026-12-03
+
+[v0.2.0-beta.19](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.19) (signed `799bafc`, EXE `efadec7b…2693`, AMD ZIP `afbe5767…169a`, Intel ZIP `57547ba6…c032`): graphics heap twin, longroad pieces and texture look backoff as the defaults; ray tracing keeps the beta.18 values. The FPS figures are an indication, not a strict comparison; one black texture seen, cause unknown; long sessions, 8 GB cards, NVIDIA and Intel not verified. See [audit 023](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_023_BETA19_SOURCE.md).
+
 ## Beta.18 AMD released — 2026-12-03
 
 [v0.2.0-beta.18](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.18) (signed `d64dcf7`, EXE `7d2266c0…28a8`, AMD ZIP `c5d22289…1a01`, Intel ZIP `d157c208…855f`): better textures in the tester's opinion, new F1 and F3, shorter distant detail. The FPS figures are an indication, not a strict comparison; textures ahead of a moving car still arrive late; long sessions and 8 GB cards not verified. See [audit 022](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_022_BETA18_SOURCE.md).
