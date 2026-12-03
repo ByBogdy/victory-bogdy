@@ -1,4 +1,4 @@
-# Starting beta.19, step by step
+# Starting beta.20, step by step
 
 You need Windows x64, PowerShell 7, compatible hardware, your authorized local game installation and the required external data. This experimental runtime download does not include the game, BCPack tables or AMD SDK. Working on the maintainer's PC does not establish compatibility with every system.
 
@@ -6,7 +6,7 @@ You need Windows x64, PowerShell 7, compatible hardware, your authorized local g
 
 ## 1. Download and extract the complete ZIP
 
-[Download the beta.19 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-znver2.zip).
+[Download the beta.20 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.20/victory-bogdy-v0.2.0-beta.20-windows-x64-znver2.zip).
 
 Right-click the ZIP → **Extract all**. Use a new folder such as `C:\VIctory-Bogdy`. Open the extracted folder; these files must stay together:
 
