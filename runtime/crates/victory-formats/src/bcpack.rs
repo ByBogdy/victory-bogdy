@@ -1200,7 +1200,11 @@ fn with_history<T: Clone + Default + 'static, R>(
     f: impl FnOnce(&mut [T]) -> R,
 ) -> R {
     if history_reuse() {
-        let mut own = ring.with(|cell| cell.try_borrow_mut().ok().map(|mut v| std::mem::take(&mut *v)));
+        let mut own = ring.with(|cell| {
+            cell.try_borrow_mut()
+                .ok()
+                .map(|mut v| std::mem::take(&mut *v))
+        });
         if let Some(v) = own.as_mut() {
             if v.len() != HISTORY {
                 *v = vec![T::default(); HISTORY];
@@ -1532,7 +1536,9 @@ fn bc6<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    with_history(&BC6_HISTORY, |history| bc6_with(records, out, dictionary, history))
+    with_history(&BC6_HISTORY, |history| {
+        bc6_with(records, out, dictionary, history)
+    })
 }
 
 fn bc6_with<'a>(

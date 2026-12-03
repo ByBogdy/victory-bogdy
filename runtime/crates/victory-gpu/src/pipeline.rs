@@ -437,7 +437,8 @@ fn writes(program: &victory_shader::NativeProgram) -> bool {
     };
     code.iter().any(|i| {
         i.encoding == Encoding::Mimg
-            && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+            && i.name()
+                .is_none_or(|n| n.contains("store") || n.contains("atomic"))
     })
 }
 

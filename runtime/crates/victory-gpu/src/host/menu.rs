@@ -27,8 +27,8 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT,
-    VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN,
+    VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -312,7 +312,9 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                             // The mouse works the open menu too (players asked, 2026-12-03): the
                             // left button as Enter, the right one as Down. Closed, it is the game's.
                             let vk = match mouse_key(vk) {
-                                Some(_) if !crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) => None,
+                                Some(_) if !crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) => {
+                                    None
+                                }
                                 Some(key) => Some(key),
                                 None => Some(vk),
                             };
@@ -1199,7 +1201,9 @@ mod tests {
         assert_eq!(mouse_key(VK_LBUTTON), Some(VK_RETURN));
         assert_eq!(mouse_key(VK_RBUTTON), Some(VK_DOWN));
         assert_eq!(mouse_key(VK_F1), None);
-        assert!("UP/DOWN/RCLICK PICK  LEFT/RIGHT CHANGE  ENTER/CLICK DOES IT".len() <= COLUMNS as usize);
+        assert!(
+            "UP/DOWN/RCLICK PICK  LEFT/RIGHT CHANGE  ENTER/CLICK DOES IT".len() <= COLUMNS as usize
+        );
     }
 
     #[test]

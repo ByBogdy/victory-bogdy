@@ -139,7 +139,9 @@ pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i3
     if title_boost() && disable != 0 {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            tracing::info!("the title turned the priority boost off; kept on (VICTORY_TITLE_BOOST=1)");
+            tracing::info!(
+                "the title turned the priority boost off; kept on (VICTORY_TITLE_BOOST=1)"
+            );
         });
         return sys::set_priority_boost(process, 0);
     }

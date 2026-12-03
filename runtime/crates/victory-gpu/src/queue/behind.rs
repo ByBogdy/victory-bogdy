@@ -1519,8 +1519,18 @@ mod tests {
     fn the_title_is_let_go_as_the_present_ahead_comes_near() {
         let lane: Lane<T> = Lane::new();
         let log: Log = Default::default();
-        lane.push(1, [T::Run("a", log.clone()), T::Run("b", log.clone()), T::Present("one", log.clone())]);
-        lane.push(1, [T::Run("c", log.clone()), T::Present("two", log.clone())]);
+        lane.push(
+            1,
+            [
+                T::Run("a", log.clone()),
+                T::Run("b", log.clone()),
+                T::Present("one", log.clone()),
+            ],
+        );
+        lane.push(
+            1,
+            [T::Run("c", log.clone()), T::Present("two", log.clone())],
+        );
         let released = |ahead| Lane::<T>::released(&lane.lock(), 1, ahead);
         // Two submissions in front of the present ahead.
         assert!(!released(0) && !released(1) && released(2));

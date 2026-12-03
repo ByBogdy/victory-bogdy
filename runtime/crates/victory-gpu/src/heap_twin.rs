@@ -311,7 +311,11 @@ pub(crate) fn sync(needed: u64) {
     } else {
         // A submission without a title stamp still needs a sync. With no
         // pending write of ours, try one ask per contiguous run of chunks.
-        let most = if twin_join() && !ours && needed == 0 { None } else { Some(PIECE) };
+        let most = if twin_join() && !ours && needed == 0 {
+            None
+        } else {
+            Some(PIECE)
+        };
         sync_all(true, most);
         STATS[0].fetch_add(1, Relaxed);
     }
@@ -447,7 +451,11 @@ fn serial_piece() -> Option<usize> {
 fn sync_one(t: &Twin, parallel: bool, most: Option<usize>) -> bool {
     let mut after = t.after.lock().unwrap_or_else(|e| e.into_inner());
     let joined = parallel && most.is_none() && can_join(&after);
-    let most = if parallel && !joined { Some(PIECE) } else { most };
+    let most = if parallel && !joined {
+        Some(PIECE)
+    } else {
+        most
+    };
     let pieces = pieces(t.used.len(), |c| t.used[c].load(SeqCst), most);
     let done: Vec<AtomicU64> = pieces.iter().map(|_| AtomicU64::new(0)).collect();
     let seen: &[u64] = &after;
