@@ -1,0 +1,76 @@
+// What the maintainer measured on one PC, as docs/HISTORY.md tells it: real FPS in the world, frame
+// generation never counted. Add a version here when its numbers are in that file.
+'use strict';
+const MODES = [
+  { es: 'Primeras betas', en: 'First betas' },
+  { es: '1080p a 1440p', en: '1080p to 1440p' },
+  { es: 'Series S + AMD FSR', en: 'Series S + AMD FSR' },
+];
+const FPS = [
+  { v: '1', m: 0, lo: 13, hi: 15, es: 'Primera jugable.', en: 'First playable one.' },
+  { v: '2', m: 0, lo: 15.6, hi: 18.8, es: 'Texturas incompletas; cierre inesperado.', en: 'Textures incomplete; unexpected close.' },
+  { v: '3', m: 0, lo: 14.5, hi: 20.2, es: 'Mejor imagen hasta entonces; parpadeos y un cierre.', en: 'Best picture until then; flicker and one crash.' },
+  { v: '4', m: 0, lo: 15.3, hi: 25.5, es: 'Mediana 20,9; escenas variables.', en: 'Median 20.9; varied scenes.' },
+  { v: '5', m: 0, lo: 12.5, hi: 25.8, es: 'Mediana 19,45; escenas variables.', en: 'Median 19.45; varied scenes.' },
+  { v: '6', m: 0, lo: 17.7, hi: 19.4, es: 'La más estable hasta entonces.', en: 'The most stable until then.' },
+  { v: '7', m: 0, lo: 14, hi: 20.1, es: '19,1–20,1 normal; 14–18 en zonas pesadas.', en: '19.1–20.1 normal; 14–18 in heavy areas.' },
+  { v: '8.1', m: 1, lo: 11, hi: 16, es: 'Unos 16 con 3.000–5.000 objetos; 11–13 en lo más cargado.', en: 'About 16 at 3,000–5,000 draws; 11–13 in the heaviest areas.' },
+  { v: '9', m: 1, lo: 17, hi: 18, es: 'Con 3.000–5.000 objetos.', en: 'At 3,000–5,000 draws.' },
+  { v: '10', m: 1, lo: 17.4, hi: 18.6, es: 'Con 3.000–5.000 objetos.', en: 'At 3,000–5,000 draws.' },
+  { v: '11', m: 1, lo: 16.6, hi: 18.5, es: 'Con 3.000–5.000 objetos.', en: 'At 3,000–5,000 draws.' },
+  { v: '12', m: 2, lo: 17.9, hi: 17.9, es: 'Con 3.000–4.000 objetos; escenas 24–26.', en: 'At 3,000–4,000 draws; cutscenes 24–26.' },
+  { v: '13', m: 2, lo: 16.6, hi: 17.4, es: 'Con 3.000–5.000 objetos.', en: 'At 3,000–5,000 draws.' },
+  { v: '14', m: 2, lo: 19.2, hi: 19.6, es: 'Con 2.000–4.000 objetos.', en: 'At 2,000–4,000 draws.' },
+  { v: '15', m: 2, lo: 19, hi: 23, es: 'En el mundo; escenas unos 26.', en: 'In the world; cutscenes about 26.' },
+  { v: '16', m: 2, lo: 19.7, hi: 21.6, es: 'Según la zona; escenas unos 27,5.', en: 'By area; cutscenes about 27.5.' },
+  { v: '17', m: 2, lo: 16, hi: 19.9, es: 'Con 2.000–4.500 objetos, con la build de prueba; sin mejora de FPS demostrada.', en: 'At 2,000–4,500 draws, with the test build; no FPS gain shown.' },
+  { v: '18', m: 2, lo: 12.8, hi: 18.8, es: '18,8 / 16,7 / 12,8 con 2.500 / 4.000 / 8.000 objetos, con la build de prueba; orientativo.', en: '18.8 / 16.7 / 12.8 at 2,500 / 4,000 / 8,000 draws, with the test build; an indication.' },
+];
+const TIMELINE = [
+  { d: '2026-11-28', es: ['Primera alpha y betas 1 a 7', 'En un solo día: de la primera versión jugable, a 13–15 FPS y con texturas incompletas, a la beta 7, con unos 19–20 FPS en zonas normales y texturas mucho mejores.'], en: ['First alpha and betas 1 to 7', 'In one day: from the first playable version, at 13–15 FPS with incomplete textures, to beta 7, at about 19–20 FPS in normal areas with much better textures.'] },
+  { d: '2026-11-29', es: ['Betas 8.1 a 12 y primer launcher', 'Desaparece el parpadeo del bosque, llegan el modo 1440p y el menú F1, se corrigen las texturas negras de cerca y el ray tracing pasa a ser opcional.'], en: ['Betas 8.1 to 12 and the first launcher', 'The forest flicker goes, the 1440p mode and the F1 menu arrive, black close-up textures are fixed and ray tracing becomes an option.'] },
+  { d: '2026-11-30', es: ['Betas 13 y 14', 'El trabajo de enviar cada fotograma pasa a un hilo propio: de unos 17 a unos 19 FPS en el mundo.'], en: ['Betas 13 and 14', 'Sending each frame moves to a thread of its own: from about 17 to about 19 FPS in the world.'] },
+  { d: '2026-12-01', es: ['Betas 15 y 16, launcher 0.1.5', 'Escenas más fluidas, unos 27,5 FPS reales en la beta 16, texturas más nítidas y una generación de fotogramas sin imágenes dobles.'], en: ['Betas 15 and 16, launcher 0.1.5', 'Smoother cutscenes, about 27.5 real FPS in beta 16, sharper textures and frame generation without double images.'] },
+  { d: '2026-12-02', es: ['Beta 17, launchers 0.1.6 y 0.1.7', 'Interiores con luz, gestor de partidas en el launcher y primera compilación genérica para Intel y AMD anteriores.'], en: ['Beta 17, launchers 0.1.6 and 0.1.7', 'Lit interiors, a save manager in the launcher and the first generic build for Intel and older AMD.'] },
+  { d: '2026-12-03', es: ['Beta 18', 'Mejores texturas y menús F1 y F3 nuevos.'], en: ['Beta 18', 'Better textures and new F1 and F3 menus.'] },
+];
+const FEATURES = [
+  [['Pensado para AMD', 'Traducción de shaders y compilación znver2 para Ryzen (Zen 2 o posterior) y Radeon; hay otra compilación genérica.'], ['Made for AMD', 'Shader translation and a znver2 build for Ryzen (Zen 2 or newer) and Radeon; there is a generic build too.']],
+  [['AMD FSR 4 y FSR 3', 'Escalado con el SDK oficial de AMD y generación de fotogramas 2X opcional.'], ['AMD FSR 4 and FSR 3', 'Upscaling with AMD’s official SDK and optional 2X frame generation.']],
+  [['Modos de imagen', 'Series S con FSR o escena a 1080p mostrada a 1440p.'], ['Picture modes', 'Series S with FSR, or a 1080p scene shown at 1440p.']],
+  [['Menú F1 en el juego', 'Imagen, FSR, filtrado de texturas, FPS y pantalla completa, con guardar y reiniciar.'], ['In-game F1 menu', 'Picture, FSR, texture filtering, FPS and full screen, with save and restart.']],
+  [['Launcher propio', 'Instala varias versiones, comprueba su SHA-256, analiza tu PC y compara tus partidas.'], ['Its own launcher', 'Installs several versions, checks their SHA-256, analyses your PC and compares your sessions.']],
+  [['Gestor de partidas', 'Copias de seguridad, cambio de partida y empezar de cero desde el launcher.'], ['Save manager', 'Back up, switch or start over from the launcher.']],
+  [['Preparación de shaders', 'Se preparan antes de jugar para reducir los tirones.'], ['Shader preparation', 'Prepared before you play, to cut stutter.']],
+  [['Ray tracing opcional', 'Experimental y apagado por defecto: más calidad de luz a cambio de FPS.'], ['Optional ray tracing', 'Experimental and off by default: better light at the cost of FPS.']],
+];
+const STEPS = [
+  ['Descarga VIctory-Bogdy-Launcher.exe de nuestras versiones y ábrelo.', 'Download VIctory-Bogdy-Launcher.exe from our releases and open it.'],
+  ['En Ajustes, elige la carpeta del juego y tu archivo de tablas BCPack.', 'In Settings, choose the game folder and your BCPack tables file.'],
+  ['En Versiones, instala la última beta. El launcher comprueba la descarga.', 'In Versions, install the latest beta. The launcher checks the download.'],
+  ['En Mi PC, revisa los ajustes recomendados y aplícalos.', 'In My PC, review the recommended settings and apply them.'],
+  ['Pulsa Jugar y deja terminar la primera preparación de shaders.', 'Press Play and let the first shader preparation finish.'],
+];
+const NEEDS = [
+  ['Windows 10 u 11 de 64 bits y PowerShell 7.', 'Windows 10 or 11 (64-bit) and PowerShell 7.'],
+  ['Una gráfica con Direct3D 12 y Shader Model 6.6 o posterior.', 'A Direct3D 12 graphics card with Shader Model 6.6 or later.'],
+  ['Tu propia copia autorizada del juego, completa y en su carpeta.', 'Your own authorized copy of the game, complete and in its folder.'],
+  ['Tus tablas BCPack autorizadas.', 'Your authorized BCPack tables.'],
+];
+const STATES = [
+  ['ok', 'Hecho', 'Done', 'Arranque, menús, escenas y mundo jugables en AMD.', 'Start, menus, cutscenes and in-world play on AMD.'],
+  ['ok', 'Hecho', 'Done', 'Salida a 1440p, menú F1 y launcher con descargas verificadas.', '1440p output, the F1 menu and a launcher with verified downloads.'],
+  ['ok', 'Funciona', 'Working', 'Escalado AMD FSR 4 y generación de fotogramas 2X.', 'AMD FSR 4 upscaling and 2X frame generation.'],
+  ['wip', 'Mejorando', 'Improving', 'Texturas en alta definición: mucho mejor, aún llegan tarde a veces.', 'High-definition textures: much better, still late at times.'],
+  ['wip', 'Mejorando', 'Improving', 'Coste de CPU: es lo que limita los FPS en procesadores de 6 núcleos.', 'CPU cost: what limits the FPS on 6-core processors.'],
+  ['wip', 'Experimental', 'Experimental', 'Ray tracing: opcional y apagado por defecto.', 'Ray tracing: optional, off by default.'],
+  ['no', 'Sin conseguir', 'Not reached', '30 FPS reales y estables.', 'A stable 30 real FPS.'],
+  ['no', 'Sin probar', 'Not tested', 'Compilación genérica en un PC con Intel.', 'The generic build on an Intel PC.'],
+];
+const FAQ = [
+  [['¿Incluye el juego?', 'No. El proyecto no incluye ni enlaza archivos del juego, tablas BCPack ni SDK de consola. Tienes que aportar tu copia autorizada.'], ['Does it include the game?', 'No. The project neither includes nor links game files, BCPack tables or console SDKs. You supply your authorized copy.']],
+  [['¿Qué ZIP elijo: znver2 o generic?', 'znver2 es para AMD Zen 2 o posterior. generic es para Intel y AMD anteriores, incluidos el Ryzen 3 3200G y el Ryzen 5 3400G, que son Zen+. El genérico aún no se ha probado jugando.'], ['Which ZIP: znver2 or generic?', 'znver2 is for AMD Zen 2 or newer. generic is for Intel and older AMD, including the Ryzen 3 3200G and Ryzen 5 3400G, which are Zen+. The generic one has not been played yet.']],
+  [['¿Por qué no llega a 30 FPS?', 'El límite está en el procesador: hay que traducir miles de dibujos por fotograma. Es lo que más trabajamos en cada beta.'], ['Why not 30 FPS?', 'The limit is the processor: thousands of draws are translated every frame. It is what we work on most in each beta.']],
+  [['¿Los fotogramas generados cuentan en los FPS de esta página?', 'No. Todos los FPS de esta página son reales, sin generación de fotogramas.'], ['Do generated frames count in this page’s FPS?', 'No. All FPS on this page are real, without frame generation.']],
+  [['¿Cómo aviso de un problema?', 'Juega unos minutos, abre Rendimiento en el launcher y crea la incidencia desde allí. No subas partidas, registros completos ni datos personales.'], ['How do I report a problem?', 'Play a few minutes, open Performance in the launcher and create the issue from there. Do not upload saves, full logs or personal data.']],
+];

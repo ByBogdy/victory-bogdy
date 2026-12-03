@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src https://api.github.com https://raw.githubusercontent.com; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>VIctory Bogdy</title>
+<meta name="description" content="VIctory Bogdy: versiones, FPS reales medidos, novedades en vivo, historia y descargas del port para AMD.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="VIctory Bogdy">
+<meta property="og:description" content="Versiones, FPS reales medidos, novedades en vivo, historia y descargas.">
+<meta property="og:url" content="https://bybogdy.github.io/victory-bogdy/">
+<meta property="og:image" content="https://bybogdy.github.io/victory-bogdy/preview.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#0A0A12">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main" data-t="skip">Ir al contenido</a>
+<header class="top">
+  <a class="brand" href="#main"><img src="icon.svg" alt="" width="30" height="30"><span>VIctory <b>Bogdy</b></span></a>
+  <nav aria-label="Principal">
+    <a href="#live" data-t="nav.live">En vivo</a>
+    <a href="#fps" data-t="nav.fps">FPS</a>
+    <a href="#history" data-t="nav.history">Historia</a>
+    <a href="#releases" data-t="nav.releases">Versiones</a>
+    <a href="#install" data-t="nav.install">Instalar</a>
+    <a href="#status" data-t="nav.status">Estado</a>
+  </nav>
+  <div class="lang" role="group" aria-label="Idioma / Language">
+    <button type="button" data-lang="es" aria-pressed="true">ES</button><button type="button" data-lang="en" aria-pressed="false">EN</button>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <div class="hero-in">
+      <div>
+        <h1 data-t="hero.h">El port para AMD, versión a versión</h1>
+        <p class="lead" data-t="hero.p"></p>
+        <div class="cta">
+          <a class="btn main" data-launcher href="https://github.com/ByBogdy/victory-bogdy/releases" data-t="hero.launcher">Descargar el launcher</a>
+          <a class="btn" href="https://discord.gg/Q2qbVBvW9c" rel="noopener">Discord</a>
+          <a class="btn" href="https://github.com/ByBogdy/victory-bogdy" rel="noopener">GitHub</a>
+        </div>
+        <p class="fine" data-t="hero.need"></p>
+      </div>
+      <img class="logo" src="logo.svg" alt="Bogdy" width="440" height="440">
+    </div>
+  </section>
+
+  <section class="tiles" aria-label="GitHub">
+    <div><span data-t="tile.latest">Última beta</span><strong id="t-latest">–</strong></div>
+    <div><span data-t="tile.launcher">Launcher</span><strong id="t-launcher">–</strong></div>
+    <div><span data-t="tile.downloads">Descargas en GitHub</span><strong id="t-downloads">–</strong></div>
+    <div><span data-t="tile.count">Versiones publicadas</span><strong id="t-count">–</strong></div>
+    <div><span data-t="tile.stars">Estrellas</span><strong id="t-stars">–</strong></div>
+  </section>
+
+  <section id="live">
+    <div class="head"><h2 data-t="live.h">En vivo desde GitHub</h2><p id="live-at" role="status"></p></div>
+    <div class="two">
+      <div>
+        <h3 data-t="live.feed">Últimos cambios</h3>
+        <ul class="feed" id="feed"></ul>
+        <p><a href="https://github.com/ByBogdy/victory-bogdy/commits/experiment/amd-preload" data-t="live.all">Todos los cambios</a> · <a href="https://github.com/ByBogdy/victory-bogdy/issues" id="issues-link"></a></p>
+      </div>
+      <div>
+        <h3 data-t="live.news">Último aviso del proyecto</h3>
+        <div class="news" id="news"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="fps">
+    <h2 data-t="fps.h">FPS reales medidos</h2>
+    <p class="sub" data-t="fps.p"></p>
+    <figure>
+      <div class="chart" id="chart"></div>
+      <figcaption data-t="fps.cap"></figcaption>
+    </figure>
+    <details><summary data-t="fps.table">Ver los datos en una tabla</summary><div class="scroll"><table id="fps-table"></table></div></details>
+  </section>
+
+  <section id="history">
+    <h2 data-t="history.h">Cómo empezamos y por dónde vamos</h2>
+    <ol class="line" id="timeline"></ol>
+  </section>
+
+  <section id="features">
+    <h2 data-t="feat.h">Qué incluye el port</h2>
+    <dl class="feats" id="feats"></dl>
+  </section>
+
+  <section id="releases">
+    <h2 data-t="rel.h">Versiones y descargas</h2>
+    <p class="sub" data-t="rel.p"></p>
+    <div id="files"></div>
+    <h3 data-t="rel.list">Historial de versiones</h3>
+    <div id="rel-list" class="rels"></div>
+    <p><a href="https://github.com/ByBogdy/victory-bogdy/releases" data-t="rel.all">Todas las versiones en GitHub</a></p>
+  </section>
+
+  <section id="install">
+    <h2 data-t="inst.h">Cómo instalarlo</h2>
+    <div class="two">
+      <ol class="steps" id="steps"></ol>
+      <div>
+        <h3 data-t="inst.need">Qué necesitas</h3>
+        <ul class="plain" id="needs"></ul>
+        <p><a data-es="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/QUICK_START.es.md" data-en="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/QUICK_START.en.md" href="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/QUICK_START.es.md" data-t="inst.guide">Guía rápida completa</a> · <a data-es="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/TROUBLESHOOTING.es.md" data-en="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/TROUBLESHOOTING.md" href="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/TROUBLESHOOTING.es.md" data-t="inst.trouble">Solución de problemas</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section id="status">
+    <h2 data-t="status.h">Estado del proyecto</h2>
+    <ul class="states" id="states"></ul>
+    <h3 data-t="pc.h">Equipo de pruebas</h3>
+    <p class="sub" data-t="pc.p"></p>
+  </section>
+
+  <section id="faq">
+    <h2 data-t="faq.h">Preguntas frecuentes</h2>
+    <div id="faqs"></div>
+  </section>
+</main>
+
+<footer>
+  <p data-t="foot.legal"></p>
+  <p><a href="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/PROVENANCE.md" data-t="foot.credits">Créditos y procedencia del código</a> · <a href="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/LEGAL_AND_ASSETS.md" data-t="foot.assets">Aviso legal</a> · <a href="https://github.com/ByBogdy/victory-bogdy/blob/main/LICENSE">GPL-3.0</a></p>
+  <p class="fine" data-t="foot.privacy"></p>
+</footer>
+<noscript><p class="ns"><a href="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/HISTORY.es.md">Historial</a> · <a href="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/HISTORY.md">History</a></p></noscript>
+<div id="tip" hidden></div>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

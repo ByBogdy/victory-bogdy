@@ -27,7 +27,9 @@ foreach ($relative in $files) {
     $path = Join-Path $root $relative
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing tracked file: $relative" }
     $ext = [IO.Path]::GetExtension($relative).ToLowerInvariant()
-    if ($ext -notin @('.rs','.toml','.lock','.md','.ps1','.cmd','.yml','.yaml','.gitignore','.gitattributes','.victory-root','.sh','') -or
+    # The website (site/): its HTML, CSS, JavaScript and SVG are text source, scanned like the rest.
+    $siteWeb = $relative -match '^site/' -and $ext -in @('.html','.css','.js','.svg')
+    if (($ext -notin @('.rs','.toml','.lock','.md','.ps1','.cmd','.yml','.yaml','.gitignore','.gitattributes','.victory-root','.sh','') -and !$siteWeb) -or
         $relative -match '(?i)(^|/)(logs|backups|cache|local|dependencies|\.secrets)/|^releases/|SYSTEM_AUDIT|PC_SETTINGS_BACKUP') {
         throw "Forbidden publication artifact: $relative"
     }
