@@ -1,5 +1,9 @@
 # Verified test record
 
+## 2026-12-03 — beta.19 application release
+
+Source validation, the library tests and 51 launcher-script cases pass. Release EXE `efadec7b…2693` (znver2) and `9718e516…` (generic) from signed `799bafc`, ZIPs `afbe5767…169a` and `57547ba6…c032` (digests verified on GitHub). The sessions were played with the test build of `5946f5b` (same runtime code), not with these executables. Details: [audit 023](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_023_BETA19_SOURCE.md).
+
 ## 2026-12-03 — beta.18 application release
 
 Source validation, 715 graphics library tests and 51 launcher-script cases pass. Release EXE `7d2266c0…28a8` (znver2) and `d34c4a1b…` (generic) from signed `d64dcf7`, ZIPs `c5d22289…1a01` and `d157c208…855f` (digests verified on GitHub). The sessions were played with the test build of `73a55da` (same runtime code), not with these executables.

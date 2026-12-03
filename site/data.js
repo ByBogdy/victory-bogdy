@@ -25,6 +25,7 @@ const FPS = [
   { v: '16', m: 2, lo: 19.7, hi: 21.6, es: 'Según la zona; escenas unos 27,5.', en: 'By area; cutscenes about 27.5.' },
   { v: '17', m: 2, lo: 16, hi: 19.9, es: 'Con 2.000–4.500 objetos, con la build de prueba; sin mejora de FPS demostrada.', en: 'At 2,000–4,500 draws, with the test build; no FPS gain shown.' },
   { v: '18', m: 2, lo: 12.8, hi: 18.8, es: '18,8 / 16,7 / 12,8 con 2.500 / 4.000 / 8.000 objetos, con la build de prueba; orientativo.', en: '18.8 / 16.7 / 12.8 at 2,500 / 4,000 / 8,000 draws, with the test build; an indication.' },
+  { v: '19', m: 2, lo: 12.7, hi: 22.3, es: '22,3 / 18,5 / 12,7 con 2.500 / 4.000 / 8.000 objetos en una partida de unos 9 minutos, con la build de prueba; otra corta dio 18,3 / 16,3 / 12,6. Orientativo.', en: '22.3 / 18.5 / 12.7 at 2,500 / 4,000 / 8,000 draws in a session of about 9 minutes, with the test build; a short one gave 18.3 / 16.3 / 12.6. An indication.' },
 ];
 const TIMELINE = [
   { d: '2026-11-28', es: ['Primera alpha y betas 1 a 7', 'En un solo día: de la primera versión jugable, a 13–15 FPS y con texturas incompletas, a la beta 7, con unos 19–20 FPS en zonas normales y texturas mucho mejores.'], en: ['First alpha and betas 1 to 7', 'In one day: from the first playable version, at 13–15 FPS with incomplete textures, to beta 7, at about 19–20 FPS in normal areas with much better textures.'] },
@@ -32,7 +33,7 @@ const TIMELINE = [
   { d: '2026-11-30', es: ['Betas 13 y 14', 'El trabajo de enviar cada fotograma pasa a un hilo propio: de unos 17 a unos 19 FPS en el mundo.'], en: ['Betas 13 and 14', 'Sending each frame moves to a thread of its own: from about 17 to about 19 FPS in the world.'] },
   { d: '2026-12-01', es: ['Betas 15 y 16, launcher 0.1.5', 'Escenas más fluidas, unos 27,5 FPS reales en la beta 16, texturas más nítidas y una generación de fotogramas sin imágenes dobles.'], en: ['Betas 15 and 16, launcher 0.1.5', 'Smoother cutscenes, about 27.5 real FPS in beta 16, sharper textures and frame generation without double images.'] },
   { d: '2026-12-02', es: ['Beta 17, launchers 0.1.6 y 0.1.7', 'Interiores con luz, gestor de partidas en el launcher y primera compilación genérica para Intel y AMD anteriores.'], en: ['Beta 17, launchers 0.1.6 and 0.1.7', 'Lit interiors, a save manager in the launcher and the first generic build for Intel and older AMD.'] },
-  { d: '2026-12-03', es: ['Beta 18', 'Mejores texturas y menús F1 y F3 nuevos.'], en: ['Beta 18', 'Better textures and new F1 and F3 menus.'] },
+  { d: '2026-12-03', es: ['Betas 18 y 19, launcher 0.1.8', 'Beta 18: mejores texturas y menús F1 y F3 nuevos. Beta 19: copia gemela del montón de gráficos, menos trabajo de CPU por fotograma. El launcher se actualiza con un clic.'], en: ['Betas 18 and 19, launcher 0.1.8', 'Beta 18: better textures and new F1 and F3 menus. Beta 19: a graphics heap twin, less CPU work per frame. The launcher updates itself in one click.'] },
 ];
 const FEATURES = [
   [['Pensado para AMD', 'Traducción de shaders y compilación znver2 para Ryzen (Zen 2 o posterior) y Radeon; hay otra compilación genérica.'], ['Made for AMD', 'Shader translation and a znver2 build for Ryzen (Zen 2 or newer) and Radeon; there is a generic build too.']],
@@ -63,7 +64,7 @@ const STATES = [
   ['ok', 'Funciona', 'Working', 'Escalado AMD FSR 4 y generación de fotogramas 2X.', 'AMD FSR 4 upscaling and 2X frame generation.'],
   ['wip', 'Mejorando', 'Improving', 'Texturas en alta definición: mucho mejor, aún llegan tarde a veces.', 'High-definition textures: much better, still late at times.'],
   ['wip', 'Mejorando', 'Improving', 'Coste de CPU: es lo que limita los FPS en procesadores de 6 núcleos.', 'CPU cost: what limits the FPS on 6-core processors.'],
-  ['wip', 'Experimental', 'Experimental', 'Ray tracing: opcional y apagado por defecto.', 'Ray tracing: optional, off by default.'],
+  ['wip', 'Experimental', 'Experimental', 'Ray tracing: opcional y apagado por defecto; con FPS bajos y parpadeos en la última prueba.', 'Ray tracing: optional, off by default; low FPS and flicker in the last test.'],
   ['no', 'Sin conseguir', 'Not reached', '30 FPS reales y estables.', 'A stable 30 real FPS.'],
   ['no', 'Sin probar', 'Not tested', 'Compilación genérica en un PC con Intel.', 'The generic build on an Intel PC.'],
 ];
