@@ -11,10 +11,10 @@ Independent community project under GPL-3.0-or-later. Rockstar Games, Take-Two, 
 | Download | When to use it |
 | --- | --- |
 | [VIctory Bogdy Launcher 0.2.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.2.0) | Recommended for a first install. It verifies downloads, keeps installed betas separate and remembers your settings. New: play on your phone (experimental). |
-| [Beta 19 · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-znver2.zip) | For manual setup on a modern AMD processor (`znver2`). Includes the runtime, launch scripts and build manifest. |
-| [Beta 19 · ZIP · **Intel** and older AMD](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-generic.zip) | For manual setup on an Intel or older AMD processor (`generic`). Not played yet, nor tried on an Intel PC. The processor counts, not the graphics card; launcher 0.2.0 chooses by itself. |
+| [Beta 20 · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.20/victory-bogdy-v0.2.0-beta.20-windows-x64-znver2.zip) | For manual setup on a modern AMD processor (`znver2`). Includes the runtime, launch scripts and build manifest. |
+| [Beta 20 · ZIP · **Intel** and older AMD](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.20/victory-bogdy-v0.2.0-beta.20-windows-x64-generic.zip) | For manual setup on an Intel or older AMD processor (`generic`). Not played yet, nor tried on an Intel PC. The processor counts, not the graphics card; launcher 0.2.0 chooses by itself. |
 
-The runtime and launcher have separate version numbers. The beta 19 runtime was built from [`799bafc`](https://github.com/ByBogdy/victory-bogdy/commit/799bafc). Use this repository’s releases for official downloads. [Release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.19) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
+The runtime and launcher have separate version numbers. The beta 20 runtime was built from [`17e70b5`](https://github.com/ByBogdy/victory-bogdy/commit/17e70b5). Use this repository’s releases for official downloads. [Release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.19) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
 
 ## Before you start
 
@@ -25,9 +25,9 @@ The runtime and launcher have separate version numbers. The beta 19 runtime was 
 ### First run with the launcher
 
 1. Open `VIctory-Bogdy-Launcher.exe`. Under **Settings**, select the folder containing `game_scarlett_master.exe` and your BCPack tables file.
-2. Under **Versions → Betas**, install beta 19. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
+2. Under **Versions → Betas**, install beta 20. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
 3. Open **My PC** to review the suggested picture mode, FSR quality and texture settings. Select **Apply** to use them.
-4. Open **Play**, select beta 19 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
+4. Open **Play**, select beta 20 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
 5. Press **F1** in game to adjust the picture or frame generation. Save your game before choosing **Save and restart**. After exiting, open **Performance** to compare sessions or return to an earlier beta.
 
 ### Manual setup with the ZIP
@@ -42,10 +42,10 @@ $env:VICTORY_BCPACK_TABLES = 'D:\BCPack\bcpack-tables.bin'
 
 Enter the game folder when prompted. The environment variable applies to this terminal session. For 2560×1440 output with a 1920×1080 scene, you can start `PLAY_AMD_1440P.cmd` instead. Opening `victory-amd.exe` by itself displays command-line help.
 
-To verify the beta 19 archive manually, run the command below in your download folder and compare the result with the published SHA-256.
+To verify the beta 20 archive manually, run the command below in your download folder and compare the result with the published SHA-256.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v0.2.0-beta.19-windows-x64-znver2.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v0.2.0-beta.20-windows-x64-znver2.zip -Algorithm SHA256
 ```
 
 AMD (`znver2`): `afbe5767792e6171790ae594db9addb838b0e44c7d137a1db29be446d44d169a`
@@ -55,6 +55,8 @@ Intel and older AMD (`generic`): `57547ba606c94866ddd03234d68d16c9e0b0e7129095ab
 ## Performance on the test PC
 
 Components, Windows and AMD Adrenalin settings of the test PC: **[test PC](docs/TEST_PC.md)**.
+
+**Beta 20** (same PC, no frame generation, test build of the same settings; the same fit): 23.1 / 17.1 base FPS at 2,500 / 4,000 draws per frame in a session of about 3.5 minutes that stayed under 4,700 draws (8,000 not measured). Different routes and one PC: an indication.
 
 **Beta 19** (same PC, no frame generation, with the test build of the same code; the same fit): 22.3 / 18.5 / 12.7 base FPS at 2,500 / 4,000 / 8,000 draws per frame in a session of about 9 minutes; beta 18 gave 19.0 / 16.0 / 11.3 the same afternoon and 19.9 / 16.8 / 11.8 at noon. A short session of the same beta 19 set gave 18.3 / 16.3 / 12.6. Different routes and one PC: an indication, not a strict comparison.
 
@@ -70,14 +72,14 @@ The maintainer tested the beta 16 release executable on a Ryzen 5 3600X, Radeon 
 
 Scene and settings affect each run. Sustained 30 base FPS, long-session stability and save/reload reliability remain open test goals.
 
-## What's new in beta.19
+## What's new in beta.20
 
-- **Graphics heap twin (default):** the card reads the title's graphics heap from a copy in its own memory, adapted from Darner; less work goes into preparing each frame. Pieces of longroad (GPL-3.0) cut more repeated work ([credits](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROVENANCE.md)).
-- **Textures that stay away** are looked at less and less often.
-- **Ray tracing** (optional) keeps the beta.18 values: with the new defaults textures flickered (cause not isolated).
-- A black texture was seen once in the default set, cause unknown: tell us where and send a capture. Driving, textures ahead can load late.
-- Long sessions, 8 GB cards, NVIDIA and Intel are not verified.
-- Worse on your PC? `-Experiment b18m` starts with the beta.18 values. [Notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.19) · [audit 023](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_023_BETA19_SOURCE.md)
+- **Textures in time (default):** more time per frame goes to uploading textures. In testing, the black textures that appeared in front of the player in beta.19 no longer showed up.
+- **Two Darner pieces (default):** leaner graphics memory and texture decoding ([credits](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROVENANCE.md)).
+- **F1 menu with the mouse:** left click = Enter, right click = down (not yet tried in game).
+- Some textures can still flicker. Keep the texture room at 80-85 %; above 90 % can fill a 16 GB card.
+- **Beta 19 is now the recommended release** (marked *Release* in the launcher) for those who prefer the last well-tried version. Long sessions, 8 GB cards, NVIDIA and Intel are not verified.
+- Worse on your PC? `-Experiment b19d` starts with the beta.19 values. [Notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.20) · [audit 024](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_024_BETA20_SOURCE.md)
 
 Earlier betas and measured results: **[history](docs/HISTORY.md)**.
 

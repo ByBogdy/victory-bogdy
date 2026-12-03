@@ -1,4 +1,4 @@
-# Cómo arrancar beta.19, paso a paso
+# Cómo arrancar beta.20, paso a paso
 
 Necesitas Windows x64, PowerShell 7, hardware compatible, tu instalación local autorizada del juego y sus datos externos requeridos. Esta descarga contiene el runtime experimental; no incluye el juego, tablas BCPack ni el SDK de AMD. Funcionar en el PC del autor no garantiza compatibilidad con todos los equipos.
 
@@ -6,7 +6,7 @@ Necesitas Windows x64, PowerShell 7, hardware compatible, tu instalación local 
 
 ## 1. Descarga el ZIP completo
 
-[Descargar el ZIP de beta.19](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-znver2.zip).
+[Descargar el ZIP de beta.20](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.20/victory-bogdy-v0.2.0-beta.20-windows-x64-znver2.zip).
 
 En el ZIP, botón derecho → **Extraer todo**. Usa una carpeta nueva, por ejemplo `C:\VIctory-Bogdy`. Abre la carpeta extraída: debes ver estos archivos juntos:
 
