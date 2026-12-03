@@ -1176,12 +1176,63 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
     p
 }
 
+thread_local! {
+    /// Per-thread BC7 history ring, reused across calls ([`history_reuse`]).
+    static BC7_HISTORY: std::cell::RefCell<Vec<(Bc7Ep, Bc7Ix)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-thread BC6H history ring, reused across calls ([`history_reuse`]).
+    static BC6_HISTORY: std::cell::RefCell<Vec<(Bc6Ep, Bc6Ix)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `VICTORY_BC_HISTORY_REUSE=1` (off): the BC7 and BC6H history rings are
+/// kept per thread instead of allocated and zeroed at every call. [`pick`]
+/// reads only slots written earlier in the same call, so the answer is the
+/// same. From Darner (TrustNo1, GPL-3.0) bfc8c50 via the tyr0nsur/Darner
+/// mirror.
+fn history_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BC_HISTORY_REUSE").is_some_and(|v| v == "1"))
+}
+
+/// Runs `f` with a history ring of [`HISTORY`] entries: the thread's own
+/// (`ring`) under [`history_reuse`], else a new one.
+fn with_history<T: Clone + Default + 'static, R>(
+    ring: &'static std::thread::LocalKey<std::cell::RefCell<Vec<T>>>,
+    f: impl FnOnce(&mut [T]) -> R,
+) -> R {
+    if history_reuse() {
+        let mut own = ring.with(|cell| cell.try_borrow_mut().ok().map(|mut v| std::mem::take(&mut *v)));
+        if let Some(v) = own.as_mut() {
+            if v.len() != HISTORY {
+                *v = vec![T::default(); HISTORY];
+            }
+            let r = f(v);
+            let v = own.take().unwrap_or_default();
+            ring.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    *slot = v;
+                }
+            });
+            return r;
+        }
+    }
+    let mut v = vec![T::default(); HISTORY];
+    f(&mut v)
+}
+
 fn bc7<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    with_history(&BC7_HISTORY, |history| bc7_with(records, out, t, history))
+}
+
+fn bc7_with<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    t: &Tables,
+    history: &mut [(Bc7Ep, Bc7Ix)],
+) -> Result<(), Error> {
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
@@ -1481,7 +1532,15 @@ fn bc6<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    with_history(&BC6_HISTORY, |history| bc6_with(records, out, dictionary, history))
+}
+
+fn bc6_with<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    dictionary: &[(Bc6Ep, Bc6Ix)],
+    history: &mut [(Bc6Ep, Bc6Ix)],
+) -> Result<(), Error> {
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {

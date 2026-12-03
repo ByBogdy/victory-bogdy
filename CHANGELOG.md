@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0-beta.20 — 2026-12-03
+
+- **Defaults:** the tester's set `b20i` over the beta.19 defaults: 16 ms a frame for texture passes (no black textures in front in the tester's sessions), the heap twin joined and the decoder history kept (both after Darner). `-Experiment b19d` starts with the beta.19 defaults.
+- **F1 menu:** left click is Enter, right click is Down.
+- **Off:** `VICTORY_QUIET_WAITS` (grey screen), `VICTORY_TITLE_BOOST`, `VICTORY_PRESENT_RELEASE` (after MiniVI).
+- **Known:** some flicker remains. See [audit 024](docs/reports/AUDIT_024_BETA20_SOURCE.md).
+
 ## v0.2.0-beta.19 — 2026-12-03
 
 - **Defaults:** the tester's set `b19d` (`scripts/PLAY_AMD.ps1`) over the beta.18 defaults: the graphics heap twin after TrustNo1/Darner, heap buffer spans and lazy back lists after Lesloo/longroad, a list pool of 192 and the texture look backoff. `-Experiment b18m` starts with the beta.18 defaults.

@@ -975,6 +975,15 @@ fn plane_twin_barrier() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_TWIN_BARRIER").is_none_or(|v| v != "0"))
 }
+/// Whether a full wait recorded now in the title list `this` has anything
+/// to wait for (`crate::draw::State::wait_needed`).
+#[cfg(windows)]
+fn wait_needed(this: This) -> bool {
+    let mut needed = true;
+    with_state(this, |list, state| needed = state.wait_needed(list));
+    needed
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -1015,7 +1024,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        }) && wait_needed(this)
+        {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
@@ -1141,6 +1151,7 @@ fn unlike(dst: This, src: This) -> bool {
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -1731,6 +1742,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -2137,6 +2149,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -2217,6 +2230,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     {
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
@@ -2267,6 +2281,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
@@ -2375,6 +2390,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    with_state(this, |_, state| state.wrote());
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -2456,6 +2472,9 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                     );
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+            }
+            if !wait_needed(this) {
+                return;
             }
             // SAFETY: the same layout; no resource named.
             let barrier =
@@ -3071,9 +3090,15 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         // builder is this one.)
         let owed = list.take_bvh_owed();
         crate::memory::bvh_owed_merged(owed, true);
+        let owed_kept = owed;
         // (A wait for every earlier shader write: `VICTORY_CLAMP_FENCED`,
         // from eikkapine/victory-amd 803a301; otherwise as `synced`.)
         with_state(this, |_, state| state.fence());
+        // (`VICTORY_QUIET_WAITS`: nothing written since the last full wait;
+        // a barrier owed behind the structure builder is kept.)
+        if !wait_needed(this) && !owed_kept {
+            return;
+        }
         // SAFETY: the same layout; no resource named.
         let barrier =
             unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };

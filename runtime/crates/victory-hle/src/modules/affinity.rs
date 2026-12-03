@@ -103,6 +103,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetThreadGroupAffinity),
             hle_export!(SetThreadIdealProcessor),
             hle_export!(SetThreadIdealProcessorEx),
+            hle_export!(SetProcessPriorityBoost),
         ],
     }
 }
@@ -121,6 +122,28 @@ fn swap_affinity(id: u32, now: GroupAffinity, host: Option<GroupAffinity>) -> Gr
 fn swap_ideal(id: u32, now: u8, host: Option<u8>) -> u8 {
     let before = asked().entry(id).or_default().ideal.replace(now);
     before.or(host).unwrap_or(0)
+}
+
+/// `VICTORY_TITLE_BOOST=1` (off): the title turning Windows' priority boost
+/// off for the whole process is not passed on, so a thread that a wait
+/// woke still gets its short boost ahead of others, as on a PC. With the
+/// title's pins already ignored here, the other half of MiniVI's
+/// `VICTORY_TITLE_FREE` (Androtim/MiniVI 80c97d4f, GPL-3.0; frame median
+/// -2.7 ms on 12 threads with both halves there).
+fn title_boost() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_BOOST").is_some_and(|v| v == "1"))
+}
+
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    if title_boost() && disable != 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("the title turned the priority boost off; kept on (VICTORY_TITLE_BOOST=1)");
+        });
+        return sys::set_priority_boost(process, 0);
+    }
+    sys::set_priority_boost(process, disable)
 }
 
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
@@ -234,6 +257,7 @@ mod sys {
 
         #[link(name = "kernel32")]
         unsafe extern "system" {
+            pub(super) fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32;
             pub(super) fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize;
             pub(super) fn SetThreadGroupAffinity(
                 thread: *mut c_void,
@@ -320,6 +344,12 @@ mod sys {
         Some(unsafe { raw::GetThreadId(thread) }).filter(|&id| id != 0)
     }
 
+    /// The host's `SetProcessPriorityBoost`.
+    pub(super) fn set_priority_boost(process: *mut c_void, disable: i32) -> i32 {
+        // SAFETY: the title's process handle, passed on.
+        unsafe { raw::SetProcessPriorityBoost(process, disable) }
+    }
+
     /// The processors this process may use (every one, if the host does not
     /// say).
     pub(super) fn process_mask() -> usize {
@@ -366,7 +396,7 @@ mod tests {
         ] {
             assert!(module.serves(dll), "{dll}");
         }
-        assert_eq!(module.exports.len(), 5);
+        assert_eq!(module.exports.len(), 6);
     }
 
     #[test]
