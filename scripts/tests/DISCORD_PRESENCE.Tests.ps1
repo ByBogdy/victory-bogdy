@@ -51,10 +51,16 @@ try{
         $activity=Read-PresenceJson (Receive-PresenceFrame $server 3000)
         Assert-Presence ($activity.cmd -eq 'SET_ACTIVITY' -and $activity.args.pid -eq $dummy.Id) 'Activity not scoped to owned title process'
         Assert-Presence ($activity.args.activity.details -eq 'JUGANDO EN PC - GTA 6 BY BOGDY' -and $activity.args.activity.type -eq 0 -and $activity.args.activity.assets.large_image -eq 'logo') 'Activity identity/artwork differs'
+        $buttons=@($activity.args.activity.buttons)
+        Assert-Presence ($buttons.Count -eq 2 -and $buttons[0].label -eq 'PLAY' -and $buttons[0].url -eq 'https://github.com/ByBogdy/victory-bogdy/releases' -and $buttons[1].label -eq 'DISCORD' -and $buttons[1].url -eq 'https://discord.gg/Q2qbVBvW9c') 'PLAY and DISCORD buttons differ'
         if($fallback){
             Send-PresenceJson $server 1 @{evt='ERROR';nonce=$activity.nonce;data=@{code=4000}}
             $activity=Read-PresenceJson (Receive-PresenceFrame $server 3000)
             Assert-Presence ($null -eq (Get-PresenceField $activity.args.activity 'assets')) 'Rejected artwork prevented text-only fallback'
+            Assert-Presence (@($activity.args.activity.buttons).Count -eq 2) 'The buttons went with the artwork'
+            Send-PresenceJson $server 1 @{evt='ERROR';nonce=$activity.nonce;data=@{code=4000}}
+            $activity=Read-PresenceJson (Receive-PresenceFrame $server 3000)
+            Assert-Presence ($null -eq (Get-PresenceField $activity.args.activity 'buttons')) 'Rejected buttons prevented text-only fallback'
         }
         Send-PresenceJson $server 1 @{cmd='SET_ACTIVITY';nonce=$activity.nonce;data=@{}}
         $ping=[Text.Encoding]::UTF8.GetBytes('ping')

@@ -4,6 +4,8 @@ param(
     [int]$RuntimePid = 0,
     [string]$ApplicationId = '1576336210010312704',
     [string]$ImageKey = 'logo',
+    [string]$PlayUrl = 'https://github.com/ByBogdy/victory-bogdy/releases',
+    [string]$DiscordUrl = 'https://discord.gg/Q2qbVBvW9c',
     [string]$PipePrefix = 'discord-ipc-',
     [ValidateRange(1,10)][int]$PipeCount = 10,
     [string]$StatusFile,
@@ -16,6 +18,8 @@ $ErrorActionPreference = 'Stop'
 $script:RuntimePid=$RuntimePid
 $script:ApplicationId=$ApplicationId
 $script:ImageKey=$ImageKey
+$script:PlayUrl=$PlayUrl
+$script:DiscordUrl=$DiscordUrl
 $script:StopAfterSeconds=$StopAfterSeconds
 $script:ProbeOnly=$ProbeOnly
 $script:acknowledgedEver=$false
@@ -87,7 +91,7 @@ function Send-PresenceJson($Pipe, [uint32]$Opcode, $Value) {
 function Read-PresenceJson($Frame) {
     return ([Text.UTF8Encoding]::new($false,$true)).GetString($Frame.Payload) | ConvertFrom-Json -Depth 32
 }
-function New-PresenceActivity([bool]$Artwork) {
+function New-PresenceActivity([bool]$Artwork, [bool]$Button = $true) {
     $activity = [ordered]@{
         type=0
         details='JUGANDO EN PC - GTA 6 BY BOGDY'
@@ -98,10 +102,14 @@ function New-PresenceActivity([bool]$Artwork) {
     if ($Artwork -and $script:ImageKey) {
         $activity.assets=@{large_image=$script:ImageKey;large_text='GTA 6 BY BOGDY'}
     }
+    # Shown to others who look at the profile, not to the player.
+    if ($Button) {
+        $activity.buttons=@(@{label='PLAY';url=$script:PlayUrl},@{label='DISCORD';url=$script:DiscordUrl})
+    }
     return $activity
 }
-function Send-PresenceActivity($Pipe, [bool]$Artwork, [string]$Nonce) {
-    Send-PresenceJson $Pipe 1 @{cmd='SET_ACTIVITY';args=@{pid=$script:RuntimePid;activity=(New-PresenceActivity $Artwork)};nonce=$Nonce}
+function Send-PresenceActivity($Pipe, [bool]$Artwork, [string]$Nonce, [bool]$Button = $true) {
+    Send-PresenceJson $Pipe 1 @{cmd='SET_ACTIVITY';args=@{pid=$script:RuntimePid;activity=(New-PresenceActivity $Artwork $Button)};nonce=$Nonce}
 }
 function Invoke-PresenceSession($Pipe) {
     Send-PresenceJson $Pipe 0 @{v=1;client_id=$script:ApplicationId}
@@ -113,6 +121,7 @@ function Invoke-PresenceSession($Pipe) {
     if ($script:ProbeOnly) { return }
     $nonce = [Guid]::NewGuid().ToString('N')
     $artwork = ![string]::IsNullOrEmpty($script:ImageKey)
+    $button = $true
     Send-PresenceActivity $Pipe $artwork $nonce
     $acknowledged = $false
     try {
@@ -127,11 +136,11 @@ function Invoke-PresenceSession($Pipe) {
             $response = Read-PresenceJson $frame
             if ((Get-PresenceField $response 'nonce') -ne $nonce) { continue }
             if ((Get-PresenceField $response 'evt') -eq 'ERROR') {
-                if (!$artwork) { throw 'ActivityRejected' }
-                # An unavailable asset must not prevent text-only presence.
-                $artwork=$false
+                if (!$artwork -and !$button) { throw 'ActivityRejected' }
+                # An unavailable asset, then refused buttons, must not prevent text-only presence.
+                if ($artwork) { $artwork=$false } else { $button=$false }
                 $nonce=[Guid]::NewGuid().ToString('N')
-                Send-PresenceActivity $Pipe $false $nonce
+                Send-PresenceActivity $Pipe $false $nonce $button
                 continue
             }
             if ((Get-PresenceField $response 'cmd') -eq 'SET_ACTIVITY') {

@@ -14,9 +14,11 @@
 //! `VICTORY_MENU_...` settings are the launcher's own choices (picture and AMD FSR, frame
 //! generation), which it turns into its switches; the others are the switches themselves.
 //!
-//! In every build, as the stats panel is. Drawn as
-//! that panel is: white text on a black box, copied onto the swap chain's
-//! buffer, in the middle of the picture.
+//! In every build, as the stats panel is. Painted on the CPU when something in it changes
+//! ([`look`]; `VICTORY_MENU_PLAIN=1`: white pixel letters on a black box, as before) and
+//! copied onto the swap chain's buffer, in the middle of the picture, while it is shown.
+
+pub(super) mod look;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -315,13 +317,13 @@ fn keys() -> &'static Mutex<Vec<u16>> {
     })
 }
 
-/// The box's size in pixels.
+/// The box's size in pixels: the panel's, which the pixel letters have room in too.
 const fn size(scale: u32) -> (u32, u32) {
-    (
-        (COLUMNS * CELL.0 + 2 * RIM) * scale,
-        (LINES * CELL.1 + 2 * RIM) * scale,
-    )
+    (look::WIDTH * scale, look::height(ROWS) * scale)
 }
+
+const _: () = assert!(look::WIDTH >= COLUMNS * CELL.0 + 2 * RIM);
+const _: () = assert!(look::height(ROWS) >= LINES * CELL.1 + 2 * RIM);
 
 fn lit(lines: &[String], x: u32, y: u32) -> bool {
     let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
@@ -339,8 +341,12 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
+/// The lines in pixel letters; of one line (the frame rate) only the rows it takes.
 fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(scale);
+    let (width, mut height) = size(scale);
+    if lines.len() == 1 {
+        height = height.min((CELL.1 + 2 * RIM) * scale);
+    }
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
@@ -426,11 +432,14 @@ impl Buffers {
         })
     }
 
-    fn write(&mut self, lines: &[String]) {
+    fn write(&mut self, lines: &[String], page: Option<&look::Page>) {
         let Some(colours) = colours(self.format) else {
             return;
         };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
+        let pitch = self.pitch as usize;
+        let picture = page
+            .and_then(|page| look::picture(page, self.scale, self.format, pitch))
+            .unwrap_or_else(|| painted(lines, self.scale, colours, pitch));
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
         unsafe {
@@ -533,6 +542,41 @@ impl Menu {
         });
         out.push(REPO.to_owned());
         out
+    }
+
+    /// What [`look`] paints; none with `VICTORY_MENU_PLAIN=1`.
+    fn page(&self) -> Option<look::Page> {
+        static PLAIN: OnceLock<bool> = OnceLock::new();
+        if *PLAIN.get_or_init(|| std::env::var_os("VICTORY_MENU_PLAIN").is_some_and(|v| v == "1")) {
+            return None;
+        }
+        let settings = ITEMS.iter().enumerate().map(|(i, item)| look::Row {
+            label: item.label.to_owned(),
+            value: Some(shown_value(item, &self.values[i])),
+            changed: self.values[i] != self.started[i],
+            live: live(item),
+            picked: i == self.at,
+        });
+        let actions = ACTIONS.iter().enumerate().map(|(i, label)| look::Row {
+            label: (*label).to_owned(),
+            value: None,
+            changed: false,
+            live: false,
+            picked: ITEMS.len() + i == self.at,
+        });
+        Some(look::Page {
+            rows: settings.chain(actions).collect(),
+            settings: ITEMS.len(),
+            about: if self.at == ITEMS.len() + RESTART {
+                ABOUT_RESTART
+            } else if ITEMS.get(self.at).is_some_and(|i| i.var == PICTURE) {
+                ABOUT_PICTURE
+            } else {
+                [""; 3]
+            },
+            note: self.note.clone(),
+            link: REPO,
+        })
     }
 
     /// Changes item `i` by `step` (+1 / -1) through its values.
@@ -751,6 +795,10 @@ impl Menu {
             let open = Self::open();
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
                 crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
+                tracing::info!(
+                    open = !open && vk == VK_F1,
+                    "settings menu (the title gets no keys while open)"
+                );
                 self.note.clear();
                 self.changed = true;
                 continue;
@@ -797,7 +845,13 @@ impl Menu {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if self.failed {
+        if self.failed || colours(format).is_none() {
+            // A menu that cannot be shown must not keep the keyboard from the title.
+            if crate::SETTINGS_MENU_OPEN.swap(false, Ordering::Relaxed) {
+                tracing::warn!(
+                    "the settings menu cannot be painted: closed, the title has the keyboard"
+                );
+            }
             return;
         }
         // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
@@ -832,12 +886,17 @@ impl Menu {
         } else {
             None
         };
+        let page = if lines.is_some() && open {
+            self.page()
+        } else {
+            None
+        };
         let Some(buffers) = &mut self.buffers else {
             return;
         };
         if let Some(lines) = lines {
             self.changed = false;
-            buffers.write(&lines);
+            buffers.write(&lines, page.as_ref());
         }
         // The whole box in the middle, or of it the first line's part in the corner.
         let (w, h) = match &line {
@@ -988,6 +1047,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Writes the panel as a picture to look at (`VICTORY_MENU_PICTURE_OUT`, run with --ignored).
+    #[test]
+    #[ignore]
+    fn paints_the_panel_to_a_file() {
+        let out = std::env::var("VICTORY_MENU_PICTURE_OUT").expect("a file to write");
+        let started: Vec<String> = ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect();
+        let mut values = started.clone();
+        values[2] = "2".to_owned();
+        let menu = Menu {
+            values,
+            started,
+            at: 0,
+            note: "SAVED. APPLIES AT THE NEXT START".to_owned(),
+            changed: false,
+            painted: None,
+            buffers: None,
+            failed: false,
+        };
+        let (width, height) = size(2);
+        let began = std::time::Instant::now();
+        let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let page = menu.page().expect("not plain");
+        let picture = look::picture(&page, 2, format, width as usize * 4).expect("painted");
+        println!("{width}x{height} painted in {:?}", began.elapsed());
+        let mut file = Vec::from(*b"BM");
+        file.extend((54 + picture.len() as u32).to_le_bytes());
+        file.extend([0; 4]);
+        for v in [54u32, 40, width, (-(height as i32)) as u32, 1 | 32 << 16] {
+            file.extend(v.to_le_bytes());
+        }
+        file.extend([0; 24]);
+        file.extend(&picture);
+        std::fs::write(out, file).expect("written");
     }
 
     #[test]

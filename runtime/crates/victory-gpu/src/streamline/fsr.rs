@@ -352,6 +352,15 @@ fn analytical_provider(query: Query, effect: u64) -> Result<u64, String> {
     Err("AMD SDK has no analytical FSR 3 provider; ML frame generation requires verified world-camera inputs".into())
 }
 
+/// The ML generator (4.x) FidelityFX offers for the device, if any
+/// (`VICTORY_FG_ML=1`, [`crate::fg_camera`]).
+fn ml_provider(query: Query, device: *mut c_void) -> Option<u64> {
+    let list = providers(query, CREATE_FRAMEGENERATION, device).ok()?;
+    let (id, name) = newest(&list).filter(|(_, name)| name.starts_with("4."))?;
+    tracing::info!(provider = %name, "AMD FSR ML frame generation asked for, with the title's camera");
+    Some(*id)
+}
+
 /// The providers (version id, name) FidelityFX has for an effect
 /// (`ffxQueryDescGetVersions`), in its order; `device` (may be null) lets
 /// the query reach providers that come with the driver.
@@ -1625,7 +1634,32 @@ pub(crate) fn before_present(
     let frame_id = live.frame_id;
     let debug = debug_flags();
     let mut prepared = false;
-    if let Some(inputs) = &fresh {
+    let ml = crate::fg_camera::wanted();
+    if ml
+        && wanted
+        && let Some(inputs) = &fresh
+    {
+        if crate::fg_camera::count(inputs.pose.is_some()) {
+            tracing::warn!(
+                "FSR ML frame generation: no camera for 600 frames; the analytical provider takes over"
+            );
+            crate::host::settle_now(crate::host::WHY_SYNC);
+            retire(ffx, live);
+            PRESENTS_OFF.fetch_add(1, Relaxed);
+            return;
+        }
+    }
+    let usable = fresh.as_ref().filter(|i| !ml || i.pose.is_some());
+    // AMD's order is configure, prepare, generate: so with the ML provider.
+    // The analytical one keeps the order it has run with here (prepare first).
+    let early = (ml && wanted && usable.is_some()).then(|| {
+        let area = super::bars::area(device, list, base, size);
+        let code = configure_with(
+            ffx, context, swap_chain, &hudless, true, debug, area, size, frame_id,
+        );
+        (area, code)
+    });
+    if let Some(inputs) = usable {
         let camera = inputs.camera;
         let depth = Resource::texture(&inputs.depth.0, inputs.depth.1);
         let motion = Resource::texture(&inputs.motion.0, inputs.motion.1);
@@ -1662,10 +1696,11 @@ pub(crate) fn before_present(
             view_space_to_meters_factor: 1.0,
             depth,
             motion_vectors: motion,
-            camera_position: [0.0; 3],
-            camera_up: [0.0, 1.0, 0.0],
-            camera_right: [1.0, 0.0, 0.0],
-            camera_forward: [0.0, 0.0, 1.0],
+            // (Placeholders, which the analytical provider does not read.)
+            camera_position: inputs.pose.map_or([0.0; 3], |p| p.pos),
+            camera_up: inputs.pose.map_or([0.0, 1.0, 0.0], |p| p.up),
+            camera_right: inputs.pose.map_or([1.0, 0.0, 0.0], |p| p.right),
+            camera_forward: inputs.pose.map_or([0.0, 0.0, 1.0], |p| p.forward),
         };
         // SAFETY: our context and a filled description of live textures in
         // the states they are in when `list` runs.
@@ -1700,36 +1735,19 @@ pub(crate) fn before_present(
     // From PL-VIP/sureVI f4f2412e (`VICTORY_FG_BARS=1`): without the black
     // bars of a cutscene, which the generated frames otherwise moved the
     // picture into (`super::bars`).
-    let (top, rows) = if on {
-        super::bars::area(device, list, base, size)
-    } else {
-        (0, size[1])
+    let code = match early {
+        Some((_, code)) if on => code,
+        _ => {
+            let area = if on {
+                super::bars::area(device, list, base, size)
+            } else {
+                (0, size[1])
+            };
+            configure_with(
+                ffx, context, swap_chain, &hudless, on, debug, area, size, frame_id,
+            )
+        }
     };
-    let mut configure = ConfigureFrameGeneration {
-        header: Header::new(CONFIGURE_FRAMEGENERATION),
-        swap_chain: swap_chain.as_raw(),
-        present_callback: std::ptr::null(),
-        present_callback_user: std::ptr::null_mut(),
-        frame_generation_callback: Some(generate),
-        frame_generation_callback_user: (&raw mut **context).cast(),
-        frame_generation_enabled: on,
-        allow_async_workloads: false,
-        hudless_color: match (&hudless, on) {
-            (Some((texture, state)), true) => Resource::texture(texture, *state),
-            _ => Resource::NONE,
-        },
-        flags: debug,
-        only_present_generated: false,
-        generation_rect: Rect {
-            left: 0,
-            top: top as i32,
-            width: size[0] as i32,
-            height: rows as i32,
-        },
-        frame_id,
-    };
-    // SAFETY: our context and a filled description.
-    let code = unsafe { (ffx.configure)(&mut **context, (&raw mut configure).cast()) };
     if code != OK {
         once!(
             warn,
@@ -1754,6 +1772,47 @@ pub(crate) fn before_present(
     } else {
         PRESENTS_OFF.fetch_add(1, Relaxed);
     }
+}
+
+/// `ffxConfigure` of the frame generation for this frame: the rows of the
+/// picture in `(top, rows)` (`super::bars`).
+#[allow(clippy::too_many_arguments)]
+fn configure_with(
+    ffx: &Ffx,
+    context: &mut Box<Context>,
+    swap_chain: &IDXGISwapChain3,
+    hudless: &Option<(ID3D12Resource, u32)>,
+    on: bool,
+    debug: u32,
+    (top, rows): (u32, u32),
+    size: [u32; 2],
+    frame_id: u64,
+) -> u32 {
+    let mut configure = ConfigureFrameGeneration {
+        header: Header::new(CONFIGURE_FRAMEGENERATION),
+        swap_chain: swap_chain.as_raw(),
+        present_callback: std::ptr::null(),
+        present_callback_user: std::ptr::null_mut(),
+        frame_generation_callback: Some(generate),
+        frame_generation_callback_user: (&raw mut **context).cast(),
+        frame_generation_enabled: on,
+        allow_async_workloads: false,
+        hudless_color: match (hudless, on) {
+            (Some((texture, state)), true) => Resource::texture(texture, *state),
+            _ => Resource::NONE,
+        },
+        flags: debug,
+        only_present_generated: false,
+        generation_rect: Rect {
+            left: 0,
+            top: top as i32,
+            width: size[0] as i32,
+            height: rows as i32,
+        },
+        frame_id,
+    };
+    // SAFETY: our context and a filled description.
+    unsafe { (ffx.configure)(&mut **context, (&raw mut configure).cast()) }
 }
 
 fn create_context(
@@ -1800,7 +1859,10 @@ fn create_context(
         header: Header::new(5),
         id: 0,
     };
-    if let Some((id, _)) = ffx.analytical {
+    let ml = (crate::fg_camera::wanted())
+        .then(|| ml_provider(ffx.query?, device.as_raw()))
+        .flatten();
+    if let Some(id) = ml.or(ffx.analytical.map(|(id, _)| id)) {
         provider.id = id;
         provider.header.next = create.header.next;
         create.header.next = &raw mut provider.header;
@@ -1808,6 +1870,18 @@ fn create_context(
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     // SAFETY: filled descriptions that live through the call.
     let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+    if (code != OK || context.is_null()) && ml.is_some() {
+        tracing::warn!(
+            code,
+            "FSR ML frame generation: its context was not made; the analytical provider instead"
+        );
+        crate::fg_camera::give_up();
+        return create_context(ffx, device, size, render, format, flags, hudless_format);
+    }
+    if ml.is_none() && crate::fg_camera::wanted() {
+        tracing::warn!("FSR ML frame generation: no 4.x provider offered; the analytical one runs");
+        crate::fg_camera::give_up();
+    }
     if code != OK || context.is_null() {
         tracing::warn!(code, display = ?size, max_render = ?render, format = format.0, "FSR 3 frame generation: its context was not made; presents stay plain");
         return None;

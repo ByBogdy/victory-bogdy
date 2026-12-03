@@ -287,6 +287,35 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+/// `VICTORY_PRESSURE_RELATIVE=1` (off; readmet3xt-lab/foxhound 804431e): host
+/// memory pressure by the PC's own sizes ([`next_pressure_relative`]) instead
+/// of the fixed 3/4 GB to enter and 5/6 GB to leave, which a 16 GB PC hardly
+/// leaves; and under it the texture budget halves instead of a flat 64 MB
+/// ([`prefetch_limit`]).
+pub(crate) fn pressure_relative() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESSURE_RELATIVE").is_some_and(|v| v == "1"))
+}
+
+/// [`pressure_relative`]'s rule. Commit first: entered at a headroom of
+/// max(3 GB, 8 % of the commit limit) or less, left at 1.5 times that.
+/// Physical memory second: entered at 6 % of the PC's free or less, left at
+/// 10 %. Either enters; both must clear to leave.
+fn next_pressure_relative(
+    was: bool,
+    physical: u64,
+    commit: u64,
+    total_physical: u64,
+    commit_limit: u64,
+) -> bool {
+    let line = (3 * GIB).max(commit_limit / 100 * 8);
+    if was {
+        commit < line / 2 * 3 || physical < total_physical / 10
+    } else {
+        commit <= line || physical <= total_physical / 100 * 6
+    }
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB
@@ -303,7 +332,17 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = if pressure_relative() {
+        next_pressure_relative(
+            was,
+            physical,
+            commit,
+            status.ullTotalPhys,
+            status.ullTotalPageFile,
+        )
+    } else {
+        next_pressure(was, physical, commit)
+    };
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -356,6 +395,8 @@ pub(crate) fn prefetch_limit(
 ) -> u64 {
     if critical {
         bytes.min(16 << 20)
+    } else if pressure && pressure_relative() && !(limited && staging >= GIB) {
+        bytes / 2
     } else if pressure || (limited && staging >= GIB) {
         bytes.min(64 << 20)
     } else {
@@ -366,6 +407,21 @@ pub(crate) fn prefetch_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_judge_pressure_by_the_pcs_own_sizes_when_relative() {
+        let r = next_pressure_relative;
+        // 32 GB of memory, 64 GB of commit limit.
+        assert!(!r(false, 2560 * MIB, 26 * GIB, 32 * GIB, 64 * GIB));
+        assert!(r(false, 1800 * MIB, 26 * GIB, 32 * GIB, 64 * GIB));
+        assert!(r(false, 8 * GIB, 5 * GIB, 32 * GIB, 64 * GIB));
+        assert!(r(true, 3 * GIB, 26 * GIB, 32 * GIB, 64 * GIB));
+        assert!(!r(true, 4 * GIB, 26 * GIB, 32 * GIB, 64 * GIB));
+        // 16 GB of memory, 32 GB of commit limit.
+        assert!(!r(false, 1200 * MIB, 10 * GIB, 16 * GIB, 32 * GIB));
+        assert!(r(false, 900 * MIB, 10 * GIB, 16 * GIB, 32 * GIB));
+        assert!(r(false, 4 * GIB, 3 * GIB, 16 * GIB, 32 * GIB));
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {

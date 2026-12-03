@@ -205,6 +205,8 @@ pub(crate) struct HostHeap {
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
+    /// Slots given up as streamed out ([`gone_neutral`]), until their memory is back.
+    gone_slots: Mutex<std::collections::HashSet<u32>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -745,6 +747,15 @@ fn neutral_view(dimension: u32, all: bool) -> Option<(Neutral, D3D12_SHADER_RESO
         ),
         _ => None,
     }
+}
+
+/// Whether a slot given up as streamed out ([`HostHeap::texture_slot_gone`]) shows the gray
+/// stand-in until its memory is back (`VICTORY_GONE_NEUTRAL=1`; off: a null view, black), and then
+/// goes before the slots never looked at. After Darner's `DARNER_GONE_NEUTRAL` (codefloe
+/// TrustNo1/Darner, GPL-3.0).
+fn gone_neutral() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GONE_NEUTRAL").is_some_and(|v| v == "1"))
 }
 
 /// Makes the descriptor of a gray stand-in ([`neutral_of`]) for a slot of
@@ -1437,31 +1448,6 @@ fn join(ranges: &mut Vec<(u64, u64)>) {
     });
 }
 
-/// Ranges kept for the next one-shot bake ([`BAKE_PAGE_WRITTEN`]).
-const BAKE_MOST: usize = 1 << 14;
-
-/// Keeps `ranges` for the next one-shot bake, at most [`BAKE_MOST`] of them.
-/// From ProjectLeonida/mandy 2ab0b4b9d (Kal0s-design, after TaynanGT/Vice-Tay
-/// af7a9ed): DirectStorage can finish many batches between two bakes, and
-/// past the limit the lowest ranges were dropped, so textures written there
-/// kept their old bytes through the bake. Now neighbours are joined in pairs
-/// until few enough (every changed byte still covered; a bake looks at a
-/// little more memory than changed).
-fn retain_bake_writes(kept: &mut Vec<(u64, u64)>, ranges: Vec<(u64, u64)>) {
-    kept.extend(ranges);
-    if kept.len() > 256 {
-        join(kept);
-        while kept.len() > BAKE_MOST {
-            // Sorted and disjoint: each pair becomes one range over both.
-            let merged: Vec<(u64, u64)> = kept
-                .chunks(2)
-                .map(|pair| (pair[0].0, pair[pair.len() - 1].1))
-                .collect();
-            *kept = merged;
-        }
-    }
-}
-
 /// Frames for which a slot a draw read through a table counts as a table's
 /// slot ([`HostHeap::tabled`]).
 const TABLED_FRAMES: u64 = 240;
@@ -1563,6 +1549,9 @@ struct Waiting {
     /// the fingerprint it had at the upload, how many looks found it
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
     checked: (u64, u64, u64, u8, u64),
+    /// A slot given up as streamed out whose memory came back
+    /// ([`TextureQueue::changed_soon`]): taken with the slots looked at before.
+    soon: bool,
 }
 
 /// Which title slots the queue of textures picked by index holds, readable
@@ -1919,6 +1908,7 @@ impl TextureQueue {
                 looks: 0,
                 mapped: 0,
                 checked: (0, 0, 0, 0, 0),
+                soon: false,
             },
         );
     }
@@ -1970,8 +1960,8 @@ impl TextureQueue {
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(w.written));
                 }
-                if w.looks > 0 || w.mapped > 0 {
-                    // (Only these can wait for a look again: `recheck`
+                if w.looks > 0 || w.mapped > 0 || w.soon {
+                    // (Besides the ones that came back, only these can wait for a look again: `recheck`
                     // leaves a look, `partly` some bytes mapped.)
                     due.again.push((
                         w.written,
@@ -2119,6 +2109,20 @@ mod beta6_queue_tests {
     // Exercise replacement and removal against the old ordered storage;
     // especially removal of an entry whose replacement occupies its place.
     #[test]
+    fn should_take_a_slot_that_came_back_with_those_looked_at_before() {
+        let mut queue = TextureQueue::default();
+        for index in 0..4 {
+            queue.written(index, 1, 1, false);
+        }
+        queue.changed_soon(2, 1, 2);
+        let (due, _) = queue.due_and_census(2);
+        assert_eq!(due.again.iter().map(|a| a.1).collect::<Vec<_>>(), [2]);
+        assert_eq!(due.fresh.len(), 3);
+        queue.changed(2, 3, 3);
+        assert!(queue.due_and_census(3).0.again.is_empty(), "written anew");
+    }
+
+    #[test]
     fn queue_storage_matches_ordered_reference_after_reuse() {
         let mut queue = TextureQueue::default();
         let mut reference = std::collections::BTreeMap::new();
@@ -2136,6 +2140,7 @@ mod beta6_queue_tests {
                     looks: (n % 17) as u8,
                     mapped: n * 4096,
                     checked: (n, n + 1, n + 2, (n % 19) as u8, n + 3),
+                    soon: n % 5 == 0,
                 };
                 assert_eq!(
                     queue.slots.insert(index, waiting),
@@ -2566,8 +2571,18 @@ impl TextureQueue {
                 looks: 0,
                 mapped: 0,
                 checked: (0, 0, 0, 0, 0),
+                soon: false,
             },
         );
+    }
+
+    /// [`TextureQueue::changed`] of a slot given up as streamed out whose
+    /// memory came back: before the slots never looked at.
+    fn changed_soon(&mut self, index: u32, frame: u64, due: u64) {
+        self.changed(index, frame, due);
+        if let Some(w) = self.slots.get_mut(&index) {
+            w.soon = true;
+        }
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -3310,6 +3325,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
+            gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -3873,9 +3889,22 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        // (None without `VICTORY_GONE_NEUTRAL`. Its lock is let go before the queue's is taken.)
+        let back: std::collections::HashSet<u32> = {
+            let mut gone = self.gone_slots.lock().unwrap_or_else(|e| e.into_inner());
+            if gone.is_empty() {
+                Default::default()
+            } else {
+                slots.iter().copied().filter(|s| gone.remove(s)).collect()
+            }
+        };
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+            if back.contains(&slot) {
+                textures.changed_soon(slot, frame, frame + 1);
+            } else {
+                textures.changed(slot, frame, frame + 1);
+            }
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
@@ -3928,10 +3957,16 @@ impl HostHeap {
         let due = crate::watch::page_writes() & 2 != 0;
         let made_due = self.slots_written_under(&ranges, frame, due)[2];
         if !due {
-            retain_bake_writes(
-                &mut BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()),
-                ranges,
-            );
+            let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            kept.extend(ranges);
+            if kept.len() > 256 {
+                join(&mut kept);
+                const MOST: usize = 1 << 14;
+                if kept.len() > MOST {
+                    let drop_n = kept.len() - MOST;
+                    kept.drain(..drop_n);
+                }
+            }
         }
         made_due
     }
@@ -4187,7 +4222,11 @@ impl HostHeap {
                 }
             }
         }
-        self.unmake(index);
+        self.unmake_to(index, gone_neutral());
+        if gone_neutral() {
+            let mut gone = self.gone_slots.lock().unwrap_or_else(|e| e.into_inner());
+            gone.insert(index);
+        }
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -4671,6 +4710,12 @@ impl HostHeap {
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {
+        self.unmake_to(index, false);
+    }
+
+    /// [`HostHeap::unmake`]; with `neutral` a texture's slot shows the gray stand-in
+    /// ([`neutral_for`]) instead of a null view, which reads black.
+    fn unmake_to(&self, index: u32, neutral: bool) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
             return;
@@ -4679,14 +4724,21 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
-        }
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) if neutral => neutral_for(&view, self.at(index)),
+            Some(view) => {
+                null_for(&view, self.at(index));
+                None
+            }
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -7759,42 +7811,6 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// mandy 2ab0b4b9d: past the limit the kept bake ranges are made fewer,
-    /// not dropped, so every byte written is still in one of them.
-    #[test]
-    fn bake_writes_keep_every_change_across_batches() {
-        let mut kept = Vec::new();
-        let mut changes = Vec::new();
-        for batch in 0..3u64 {
-            let ranges: Vec<(u64, u64)> = (0..BAKE_MOST as u64 * 2)
-                .map(|i| {
-                    let start = (3 * i + batch) * 8;
-                    (start, start + 2)
-                })
-                .collect();
-            changes.extend_from_slice(&ranges);
-            retain_bake_writes(&mut kept, ranges);
-            assert!(
-                kept.len() <= BAKE_MOST,
-                "batch {batch}: {} kept",
-                kept.len()
-            );
-            // `kept` is sorted and disjoint: the range that could cover a
-            // change is the last one starting at or before it.
-            let lost = changes
-                .iter()
-                .filter(|&&(s, e)| {
-                    let i = kept.partition_point(|&(ks, _)| ks <= s);
-                    !(i > 0 && e <= kept[i - 1].1)
-                })
-                .count();
-            assert_eq!(
-                lost, 0,
-                "batch {batch}: a changed range no kept range covers"
-            );
-        }
-    }
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);

@@ -1961,7 +1961,13 @@ impl<'a> Lower<'a> {
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                || !x.st.wide.is_empty()
+                // (implicit levels are taken from the lanes of each quad)
+                || super::compute_lod()
+                    && insts().any(|i| {
+                        let n = i.name();
+                        n.starts_with("image_sample") && !n.contains("_l")
+                    });
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -5147,28 +5153,6 @@ impl<'a> Lower<'a> {
 
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
-        self.legacy_mul_with(a, b, false)
-    }
-
-    /// Whether `x` is a zero factor of a legacy multiply: `x == 0`, or with
-    /// `flush` any magnitude below the smallest normal (a subnormal is read
-    /// as a zero, as the console's legacy multiply-add reads its sources).
-    fn legacy_zero_factor(&mut self, x: V, flush: bool) -> V {
-        let c = self.cur;
-        if flush {
-            // From fxceless/victory-fork f6a09d3: |x| < 2^-126 is a zero.
-            let magnitude = self.unary(6, x);
-            let smallest = self.s.m.f32(0x0080_0000);
-            self.s.m.cmp(c, pred::OLT, magnitude, smallest)
-        } else {
-            let zero = self.s.m.f32(0);
-            self.s.m.cmp(c, pred::OEQ, x, zero)
-        }
-    }
-
-    /// [`Self::legacy_mul`], with `flush` a subnormal factor counts as a zero
-    /// ([`super::legacy_mad_flush`]): subnormal × infinity is 0, not infinity.
-    fn legacy_mul_with(&mut self, a: V, b: V, flush: bool) -> V {
         let c = self.cur;
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
@@ -5180,17 +5164,8 @@ impl<'a> Lower<'a> {
                 self.s.m.bounded(a, 12).is_some(),
                 self.s.m.bounded(b, 12).is_some(),
             );
-            // With `flush` a subnormal constant is a zero factor too.
-            let least = if flush {
-                f32::MIN_POSITIVE
-            } else {
-                f32::from_bits(1)
-            };
-            let not_zero = |l: &Self, x: V| {
-                l.s.m
-                    .float_k(x)
-                    .is_some_and(|k| k.abs() >= least && k.is_finite())
-            };
+            let not_zero =
+                |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
@@ -5202,13 +5177,13 @@ impl<'a> Lower<'a> {
                     self.binary(36, a, b)
                 }
             };
-            let z = self.legacy_zero_factor(asked, flush);
+            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             return self.s.m.select(c, z, zero, m);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
-        let az = self.legacy_zero_factor(a, flush);
-        let bz = self.legacy_zero_factor(b, flush);
+        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
         self.s.m.select(c, z, zero, m)
     }
@@ -7810,21 +7785,9 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let n = u32::from(name.as_bytes()[6] - b'0');
-                let k = self.s.m.i32(n);
+                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                let r = self.s.m.bin(c, Bin::Add, t, b);
-                // From ReTerryDavis/ReVIctory 9c99926 (through voidopcode/vilocity
-                // eaa934e): SCC is whether `(a << n) + b` needs a 33rd bit, bits
-                // shifted out of `a` or the add wrapping (`VICTORY_LSHL_ADD_SCC`).
-                let scc = super::lshl_add_scc().then(|| {
-                    let (back, z) = (self.s.m.i32(32 - n), self.s.m.i32(0));
-                    let out = self.s.m.bin(c, Bin::LShr, a, back);
-                    let shifted_out = self.s.m.cmp(c, pred::NE, out, z);
-                    let wrapped = self.s.m.cmp(c, pred::IULT, r, t);
-                    self.s.m.bin(c, Bin::Or, shifted_out, wrapped)
-                });
-                (r, scc)
+                (self.s.m.bin(c, Bin::Add, t, b), None)
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -10286,30 +10249,16 @@ impl<'a> Lower<'a> {
                 let both_inf = self.s.m.bin(c, Bin::And, n_inf, d_inf);
                 let both_zero = self.s.m.bin(c, Bin::And, n_zero, d_zero);
                 let invalid = self.s.m.bin(c, Bin::Or, both_inf, both_zero);
-                // beta17: independent fix of a NaN quotient's infinity winning
-                // over 0/y and x/inf (`VICTORY_DIV_FIXUP_ZERO_FIRST`): the ISA
-                // resolves the zero cases first, then a NaN quotient
-                // (overflow in the reciprocal path) as a signed infinity.
-                let zero_first = super::div_fixup_zero_first();
                 let make_inf = {
                     let t = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
-                    if zero_first {
-                        t
-                    } else {
-                        self.s.m.bin(c, Bin::Or, t, q_nan)
-                    }
+                    self.s.m.bin(c, Bin::Or, t, q_nan)
                 };
                 let make_zero = self.s.m.bin(c, Bin::Or, d_inf, n_zero);
                 let signed_q = self.s.m.bin(c, Bin::Or, sign, q_abs);
                 let signed_inf = self.s.m.bin(c, Bin::Or, sign, kinf);
                 let n_qnan = self.s.m.bin(c, Bin::Or, ni, kqnan_bit);
                 let d_qnan = self.s.m.bin(c, Bin::Or, di, kqnan_bit);
-                let quotient = if zero_first {
-                    self.s.m.select(c, q_nan, signed_inf, signed_q)
-                } else {
-                    signed_q
-                };
-                let r = self.s.m.select(c, make_zero, sign, quotient);
+                let r = self.s.m.select(c, make_zero, sign, signed_q);
                 let r = self.s.m.select(c, make_inf, signed_inf, r);
                 let r = self.s.m.select(c, invalid, kneg_qnan, r);
                 let r = self.s.m.select(c, d_nan, d_qnan, r);
@@ -10350,9 +10299,7 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                     _ => {
-                        // From fxceless/victory-fork f6a09d3: a subnormal
-                        // factor is a zero (`VICTORY_LEGACY_MAD_FLUSH`).
-                        let m = self.legacy_mul_with(a, bb, super::legacy_mad_flush());
+                        let m = self.legacy_mul(a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
@@ -10361,8 +10308,7 @@ impl<'a> Lower<'a> {
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let m = if name == "v_mad_legacy_f32" {
-                    // From fxceless/victory-fork f6a09d3 (`VICTORY_LEGACY_MAD_FLUSH`).
-                    self.legacy_mul_with(a, bb, super::legacy_mad_flush())
+                    self.legacy_mul(a, bb)
                 } else {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
@@ -10445,37 +10391,7 @@ impl<'a> Lower<'a> {
                 } else {
                     Cast::FpToSi
                 };
-                // From ReTerryDavis/ReVIctory a892756 (through voidopcode/vilocity
-                // eaa934e): a DXIL conversion out of range is undefined, so the
-                // operand is clamped first (`VICTORY_CVT_SATURATE`): NaN to 0,
-                // past the bottom to the bottom, past the top to the top.
-                let over = if super::cvt_saturate() {
-                    // The largest floats inside each range.
-                    let (low, high, top) = if name == "v_cvt_u32_f32" {
-                        (0.0f32, 4_294_967_040.0f32, u32::MAX)
-                    } else {
-                        (-2_147_483_648.0f32, 2_147_483_520.0f32, i32::MAX as u32)
-                    };
-                    let nan = self.is_nan_f32(a);
-                    let (low, high) = (self.s.m.f32(low.to_bits()), self.s.m.f32(high.to_bits()));
-                    let over = self.s.m.cmp(c, pred::OGT, a, high);
-                    let lo = self.s.m.cmp(c, pred::OLT, a, low);
-                    let t = self.s.m.select(c, lo, low, a);
-                    let t = self.s.m.select(c, over, high, t);
-                    let zero = self.s.m.f32(0);
-                    a = self.s.m.select(c, nan, zero, t);
-                    Some((over, top))
-                } else {
-                    None
-                };
                 let r = self.s.m.cast(c, op, a, self.s.t.i32);
-                let r = match over {
-                    Some((over, top)) => {
-                        let top = self.s.m.i32(top);
-                        self.s.m.select(c, over, top, r)
-                    }
-                    None => r,
-                };
                 int(self, r)
             }
             "v_cvt_f32_f64" => {

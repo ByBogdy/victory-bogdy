@@ -14,6 +14,8 @@
 //! A buffer taken from here is what [`crate::host::Host::shared_buffer`] or
 //! [`crate::host::Host::uav_buffer`] would have made then: new, zeroed, its memory there.
 
+pub(crate) mod sizes;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -171,7 +173,7 @@ fn fill() {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(Shared(buffer, data as usize));
         }
-        if more_card && let Some(buffer) = host.uav_buffer(SIZE) {
+        if more_card && let Some(buffer) = host.uav_buffer_now(SIZE) {
             CARD.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(Card(buffer));

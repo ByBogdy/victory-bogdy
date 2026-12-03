@@ -1199,7 +1199,7 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyboardLayout, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1346,10 +1346,24 @@ mod host {
                     .collect();
                 down.extend(held);
             }
+            if down.is_empty() {
+                return Vec::new();
+            }
+            // The virtual keys are those of the layout of the window in front (the English one
+            // with `VICTORY_IME_ENGLISH=1`), not of this thread's: the scan codes by the same.
+            // SAFETY: plain queries.
+            let layout = unsafe {
+                GetKeyboardLayout(GetWindowThreadProcessId(
+                    GetForegroundWindow(),
+                    std::ptr::null_mut(),
+                ))
+            };
             down.into_iter()
                 .map(|vk| KeyState {
                     // SAFETY: plain query.
-                    scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                    scan_code: unsafe {
+                        MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, layout)
+                    },
                     virtual_key: vk,
                     // shortcut: no characters (code point 0);
                     // the title reads scan codes and virtual keys only.

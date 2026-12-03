@@ -168,7 +168,14 @@ fn english_input() {
                 .iter()
                 .take(count)
                 .find(|&&h| h as usize & 0xffff_ffff == 0x0409_0409)
-                .copied();
+                .copied()
+                .or_else(|| {
+                    // Not one of the user's: Windows' own is loaded, with no word to the shell.
+                    // (It stays in this session's list of layouts until the user signs out.)
+                    let id = windows_sys::core::w!("00000409");
+                    let loaded = kb::LoadKeyboardLayoutW(id, kb::KLF_NOTELLSHELL);
+                    (!loaded.is_null()).then_some(loaded)
+                });
             if found.is_none() {
                 tracing::warn!("en-US keyboard layout unavailable; keeping current input language");
             }
