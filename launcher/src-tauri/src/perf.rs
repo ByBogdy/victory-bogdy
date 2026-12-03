@@ -272,13 +272,18 @@ pub struct ReportInput<'a> {
     pub pc: Option<&'a crate::advice::PcInfo>,
     pub settings: &'a std::collections::BTreeMap<String, String>,
     pub texture_room: u32,
+    /// The version chosen in the launcher (named when nothing was played), and what the version
+    /// reported on was built for.
+    pub selected: &'a str,
+    pub build: &'a str,
 }
 
 pub fn report(input: &ReportInput, secrets: &[String]) -> String {
     let mut t = String::new();
     let s = input.session;
     t += "## Version / Versión\n";
-    t += &format!("- {} (launcher {})\n\n", s.map_or("-", |s| s.tag.as_str()), input.launcher);
+    let chosen = if input.selected.is_empty() { "-" } else { input.selected };
+    t += &format!("- {} (launcher {}, build {})\n\n", s.map_or(chosen, |s| s.tag.as_str()), input.launcher, input.build);
     t += "## PC / Equipo\n";
     if let Some(pc) = input.pc {
         t += &format!("- GPU and driver / GPU y driver: {} ({} MB VRAM), driver {}\n", pc.gpu, pc.vram_mb, if pc.driver.is_empty() { "-" } else { &pc.driver });
@@ -404,7 +409,7 @@ mod tests {
         let session = Session { tag: "v0.2.0-beta.15".into(), mode: "normal".into(), picture: "series-s-fsr".into(), when: 1, summary: summarize(LOG) };
         let pc = crate::advice::PcInfo { gpu: "AMD Radeon RX 9060 XT".into(), cpu: "Ryzen 5 3600X".into(), cores: 6, threads: 12, ..Default::default() };
         let settings = std::collections::BTreeMap::from([("VICTORY_MENU_FSR_QUALITY".to_string(), "quality".to_string())]);
-        let text = report(&ReportInput { launcher: "0.1.5", session: Some(&session), pc: Some(&pc), settings: &settings, texture_room: 80 }, &[]);
+        let text = report(&ReportInput { launcher: "0.1.5", session: Some(&session), pc: Some(&pc), settings: &settings, texture_room: 80, selected: "v0.2.0-beta.18", build: "znver2" }, &[]);
         for part in ["## Version / Versión", "v0.2.0-beta.15", "## PC / Equipo", "RX 9060 XT", "(6/12)", "## Mode / Modo", "FSR quality", "## Numbers / Cifras", "18.0", "Log errors / Errores en el registro: 1"] {
             assert!(text.contains(part), "{part} missing:\n{text}");
         }

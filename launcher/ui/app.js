@@ -26,6 +26,8 @@ const STRINGS = {
     'settings.room': 'Espacio para texturas (% de la VRAM)', 'settings.reserve': 'Reserva de VRAM (MiB)',
     'settings.game.h': 'Juego', 's.fps': 'FPS arriba', 's.panel': 'Panel de estadísticas', 's.full': 'Pantalla completa',
     's.mouse': 'Capturar ratón', 's.ime': 'Teclado en inglés', 's.discord': 'Discord Rich Presence',
+    's.build': 'Compilación para tu procesador', 'build.auto': 'Automática (recomendado)', 'build.zen2': 'AMD Zen 2 o posterior', 'build.generic': 'Genérica (Intel y AMD anteriores)',
+    'build.again': 'Guardado. Para aplicarlo, quita e instala otra vez la versión.', updateNow: 'Actualizar ahora', updating: 'Descargando el launcher…',
     's.skip': 'Saltar preparación de shaders', reset: 'Recomendado', 'settings.note': 'Son los mismos ajustes que el menú F1 dentro del juego.',
     'news.title': 'Noticias',
     install: 'Instalar', installed: 'Instalada', remove: 'Quitar', notes: 'Notas de la versión', beta: 'BETA', release: 'RELEASE',
@@ -56,6 +58,8 @@ const STRINGS = {
     'settings.room': 'Room for textures (% of VRAM)', 'settings.reserve': 'VRAM reserve (MiB)',
     'settings.game.h': 'Game', 's.fps': 'FPS at the top', 's.panel': 'Stats panel', 's.full': 'Fullscreen',
     's.mouse': 'Capture the mouse', 's.ime': 'English keyboard', 's.discord': 'Discord Rich Presence',
+    's.build': 'Build for your processor', 'build.auto': 'Automatic (recommended)', 'build.zen2': 'AMD Zen 2 or newer', 'build.generic': 'Generic (Intel and older AMD)',
+    'build.again': 'Saved. To apply it, remove the version and install it again.', updateNow: 'Update now', updating: 'Downloading the launcher…',
     's.skip': 'Skip shader preparation', reset: 'Recommended', 'settings.note': 'These are the same settings as the in-game F1 menu.',
     'news.title': 'News',
     install: 'Install', installed: 'Installed', remove: 'Remove', notes: 'Release notes', beta: 'BETA', release: 'RELEASE',
@@ -117,6 +121,7 @@ Object.assign(STRINGS.es, {
   'perf.title': 'Rendimiento', 'perf.view': 'Ver informe', 'perf.copy': 'Copiar', 'perf.issue': 'Abrir issue en GitHub', 'perf.compare': 'Comparar betas instaladas',
   'perf.note': 'Medido con el registro del propio juego al cerrarlo: FPS reales (mediana de ventanas de 5 s). «Escenas ligeras» = pocas llamadas de dibujo por fotograma (cinemáticas y planos cerrados). El informe no lleva tu nombre, rutas ni identificadores, y nada se envía solo.',
   'perf.none': 'Aún no hay partidas medidas: juega desde el launcher y, al cerrar el juego, aparece aquí.', 'perf.last': 'Última partida', copied: 'Copiado',
+  'perf.noSession': 'Aún no hay ninguna partida: juega unos minutos con esta versión y el informe llevará las cifras.',
   'perf.issueNote': 'Se abre GitHub con el informe ya escrito: revísalo y envíalo tú si quieres.',
   'col.version': 'Versión', 'col.mode': 'Modo', 'col.sessions': 'Partidas', 'col.light': 'Escenas ligeras', 'col.world': 'Mundo', 'col.all': 'Todo', 'col.long': '>100 ms', 'col.errors': 'Errores',
   'fps.title': 'Resumen de la partida', 'fps.light': 'FPS reales en escenas ligeras (cinemáticas)', 'fps.world': 'FPS reales en el mundo', 'fps.all': 'FPS reales (todo lo jugado)',
@@ -174,6 +179,7 @@ Object.assign(STRINGS.en, {
   'perf.title': 'Performance', 'perf.view': 'View report', 'perf.copy': 'Copy', 'perf.issue': 'Open GitHub issue', 'perf.compare': 'Compare installed betas',
   'perf.note': "Measured from the game's own log when it closes: real FPS (median of 5-second windows). Light scenes = few draws per frame (cutscenes and close shots). The report has no name, paths or identifiers, and nothing is sent by itself.",
   'perf.none': 'No measured sessions yet: play from the launcher and, when the game closes, it shows here.', 'perf.last': 'Last session', copied: 'Copied',
+  'perf.noSession': 'Nothing played yet: play a few minutes with this version and the report will carry the numbers.',
   'perf.issueNote': 'GitHub opens with the report already written: check it and submit it yourself if you want.',
   'col.version': 'Version', 'col.mode': 'Mode', 'col.sessions': 'Sessions', 'col.light': 'Light scenes', 'col.world': 'World', 'col.all': 'All', 'col.long': '>100 ms', 'col.errors': 'Errors',
   'fps.title': 'Session summary', 'fps.light': 'Real FPS in light scenes (cutscenes)', 'fps.world': 'Real FPS in the world', 'fps.all': 'Real FPS (all played)',
@@ -201,6 +207,10 @@ const ERRORS_ES = [
   ['there are no saved games yet', 'todavía no hay partidas guardadas'],
   ['the name of the copy is not valid', 'el nombre de la copia no es válido'],
   ['the copy failed, nothing was changed', 'la copia falló, no se cambió nada'],
+  ['close the game first', 'cierra antes el juego y la preparación'],
+  ['no newer launcher', 'no hay un launcher más nuevo'],
+  ["the download does not match GitHub's SHA-256: nothing was changed", 'la descarga no coincide con el SHA-256 de GitHub: no se cambió nada'],
+  ['unexpected download', 'la descarga no es la esperada: no se cambió nada'],
 ];
 const errText = (e) => (lang === 'es' ? ERRORS_ES.reduce((s, [en, es]) => s.replace(en, es), String(e)) : String(e));
 
@@ -265,6 +275,7 @@ function renderSettings() {
   });
   $('#game-dir').value = state.config.game_dir; $('#tables-path').value = state.config.tables_path;
   $('#skip-prep').checked = state.config.skip_preparation;
+  $('#cpu-build').value = state.config.cpu_build || '';
   $('#ray-tracing').checked = state.config.ray_tracing;
   renderRtNotes();
   $('#texture-room').value = state.config.texture_room; $('#texture-room-v').textContent = `${state.config.texture_room} %`;
@@ -371,6 +382,11 @@ async function install(tag) {
   finally { busy.delete(tag); renderReleases(); renderChecks(); showNewVersion(); loadExperiments(); }
 }
 
+T.event.listen('launcher-progress', ({ payload }) => {
+  const b = $('#launcher-update button'); if (!b || !payload.total) return;
+  b.textContent = `${t('updating')} ${Math.min(100, (payload.done / payload.total) * 100).toFixed(0)} %`;
+});
+
 T.event.listen('install-progress', ({ payload }) => {
   const bar = document.getElementById(`bar-${payload.tag.replaceAll('.', '_')}`); if (!bar) return;
   bar.hidden = false;
@@ -395,8 +411,15 @@ async function checkUpdate() {
     const v = await invoke('launcher_update');
     if (!v) return;
     const el = $('#launcher-update'); el.hidden = false; el.replaceChildren(document.createTextNode(t('updateAvail') + v + ' '));
+    const now = document.createElement('button'); now.className = 'ghost'; now.textContent = t('updateNow');
+    now.onclick = async () => {
+      if (preparing) { toast(t('prep.start'), 'err'); return; }
+      now.disabled = true; now.textContent = t('updating');
+      try { await invoke('update_launcher'); }
+      catch (e) { toast(errText(e), 'err'); now.disabled = false; now.textContent = t('updateNow'); }
+    };
     const b = document.createElement('button'); b.className = 'ghost'; b.textContent = t('openReleases');
-    b.onclick = () => invoke('open_link', { which: 'releases' }); el.append(b);
+    b.onclick = () => invoke('open_link', { which: 'releases' }); el.append(now, document.createTextNode(' '), b);
   } catch { /* offline: nothing to say */ }
 }
 
@@ -415,6 +438,7 @@ function wire() {
   $$('select[data-key], input[type=checkbox][data-key]').forEach((el) => { el.onchange = saveSettings; });
   $('#play-version').onchange = async (e) => { await saveConfig({ selected: e.target.value }); loadExperiments(); };
   $('#experiment').onchange = (e) => saveConfig({ experiment: e.target.value });
+  $('#cpu-build').onchange = async (e) => { await saveConfig({ cpu_build: e.target.value }); toast(t('build.again'), 'ok'); loadReleases(); };
   $('#skip-prep').onchange = (e) => saveConfig({ skip_preparation: e.target.checked });
   $('#ray-tracing').onchange = (e) => saveConfig({ ray_tracing: e.target.checked });
   $('#texture-room').oninput = (e) => { $('#texture-room-v').textContent = `${e.target.value} %`; };
@@ -454,9 +478,9 @@ function wire() {
   };
   $('#btn-analyse').onclick = analyse;
   $('#btn-apply-rec').onclick = applyRecommendation;
-  $('#btn-report-view').onclick = async () => { const pre = $('#perf-report'); pre.textContent = await invoke('perf_report'); pre.hidden = false; };
+  $('#btn-report-view').onclick = async () => { await beforeReport(); const pre = $('#perf-report'); pre.textContent = await invoke('perf_report'); pre.hidden = false; };
   $('#btn-report-copy').onclick = copyReport;
-  $('#btn-report-issue').onclick = async () => { try { await invoke('open_issue'); toast(t('perf.issueNote'), 'ok'); } catch (e) { toast(String(e), 'err'); } };
+  $('#btn-report-issue').onclick = async () => { try { const played = await beforeReport(); if (!played) return; await invoke('open_issue'); toast(t('perf.issueNote'), 'ok'); } catch (e) { toast(String(e), 'err'); } };
   $('#clean-scan').onclick = scanClean;
   $('#clean-delete').onclick = deleteClean;
   $('#fps-close').onclick = () => $('#fps-dialog').close();
@@ -707,7 +731,19 @@ function renderPerf() {
   }
 }
 
+// The PC's facts go into every report; a report without a played session says little: the first
+// try says so, a second one goes on (a game that does not start has no session).
+let toldNoSession = false;
+async function beforeReport() {
+  try { await invoke('analyse_pc'); } catch { /* the report says it is missing */ }
+  const played = (await invoke('history')).length > 0;
+  if (played || toldNoSession) return true;
+  toldNoSession = true; toast(t('perf.noSession'), 'err');
+  return false;
+}
+
 async function copyReport() {
+  await beforeReport();
   const text = await invoke('perf_report');
   try { await navigator.clipboard.writeText(text); }
   catch {

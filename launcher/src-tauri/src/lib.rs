@@ -17,6 +17,7 @@ mod perf;
 mod prepare;
 mod providers;
 mod saves;
+mod selfupdate;
 
 const REPO: &str = "ByBogdy/victory-bogdy";
 const DISCORD: &str = "https://discord.gg/Q2qbVBvW9c";
@@ -91,6 +92,8 @@ pub struct Config {
     rt_prepared: BTreeMap<String, u32>,
     /// The player's own saved profiles, by name (kept by the launcher, not by the settings page).
     profiles: BTreeMap<String, Profile>,
+    /// The build to install: "znver2", "generic", or empty for the one this processor is for.
+    cpu_build: String,
     /// Which default picture was already given (kept by the launcher): [`DEFAULTS_ROUND`].
     defaults_round: u32,
 }
@@ -491,6 +494,9 @@ fn save_config(config: Config) -> Result<State, String> {
     if c.experiment.len() > 40 || !c.experiment.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-') {
         return Err("invalid test mode".into());
     }
+    if !["", "znver2", "generic"].contains(&c.cpu_build.as_str()) {
+        return Err("invalid build".into());
+    }
     c.texture_room = c.texture_room.clamp(50, 97);
     c.texture_reserve_mb = c.texture_reserve_mb.min(8192);
     // The launcher's own count, never the page's copy.
@@ -631,7 +637,8 @@ async fn fetch_releases() -> Result<Vec<GhRelease>, String> {
     r.json().await.map_err(|e| e.to_string())
 }
 
-/// Whether this processor runs the znver2 builds: they hold SSE4a, which Intel never had.
+/// Whether this processor is one the znver2 builds are made for: they hold SSE4a, which Intel
+/// never had, and may hold what came with Zen 2 ([`zen2_marks`]).
 fn runs_znver2() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -639,15 +646,69 @@ fn runs_znver2() -> bool {
             && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("bmi2")
             && std::arch::is_x86_feature_detected!("fma")
+            && has_zen2_marks()
     }
     #[cfg(not(target_arch = "x86_64"))]
     false
 }
 
+/// CLWB and RDPID in CPUID leaf 7's EBX and ECX: Zen 2 brought both. Zen and Zen+ have neither,
+/// and the Ryzen 3 3200G and Ryzen 5 3400G are Zen+ whatever their number says.
+fn zen2_marks(ebx: u32, ecx: u32) -> bool {
+    ebx & (1 << 24) != 0 && ecx & (1 << 22) != 0
+}
+
+/// [`zen2_marks`] of this processor.
+#[cfg(target_arch = "x86_64")]
+#[allow(unused_unsafe)]
+fn has_zen2_marks() -> bool {
+    // SAFETY: every x86-64 processor has CPUID; leaf 7 is read only where there is one.
+    unsafe {
+        if std::arch::x86_64::__cpuid(0).eax < 7 {
+            return false;
+        }
+        let leaf = std::arch::x86_64::__cpuid_count(7, 0);
+        zen2_marks(leaf.ebx, leaf.ecx)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn should_take_a_processor_for_zen2_only_with_clwb_and_rdpid() {
+    let (clwb, rdpid) = (1u32 << 24, 1u32 << 22);
+    assert!(zen2_marks(clwb | 1 << 5, rdpid | 1));
+    assert!(!zen2_marks(1 << 5, 0));
+    assert!(!zen2_marks(clwb, 0));
+    assert!(!zen2_marks(0, rdpid));
+}
+
 /// The ZIP for this processor: znver2 where it runs, else the generic one. A
 /// release with only the other is still offered (`preflight` says what that means).
 fn zip_asset(r: &GhRelease) -> Option<&GhAsset> {
-    zip_asset_for(r, runs_znver2())
+    zip_asset_for(r, wants_znver2(&read_config().cpu_build, runs_znver2()))
+}
+
+/// The player's choice of build, else what the processor is for.
+fn wants_znver2(choice: &str, runs: bool) -> bool {
+    match choice {
+        "znver2" => true,
+        "generic" => false,
+        _ => runs,
+    }
+}
+
+/// What an installed version was built for ("znver2" or the generic target), as its manifest says.
+fn built_for(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("build-info.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(v.get("cpuTarget")?.as_str()?.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn should_follow_the_players_build_before_the_processor() {
+    assert!(wants_znver2("", true) && !wants_znver2("", false));
+    assert!(wants_znver2("znver2", false) && !wants_znver2("generic", true));
 }
 
 fn zip_asset_for(r: &GhRelease, znver2: bool) -> Option<&GhAsset> {
@@ -678,11 +739,7 @@ fn preflight(tag: String) -> Result<Vec<&'static str>, String> {
             out.push("vcruntime");
         }
     }
-    let built_for = std::fs::read_to_string(dir.join("build-info.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("cpuTarget")?.as_str().map(str::to_string));
-    if built_for.as_deref() == Some("znver2") && !runs_znver2() {
+    if built_for(&dir).as_deref() == Some("znver2") && !runs_znver2() {
         out.push("cpu");
     }
     if providers::needs_d3d12(pcinfo::windows_build(), pcinfo::shader_model_66(), &dir) {
@@ -1004,8 +1061,18 @@ fn build_report() -> String {
     let history = read_history();
     let pc: Option<advice::PcInfo> = pc_file().ok().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok());
     let settings = read_settings();
+    let tag = history.last().map_or(c.selected.as_str(), |s| s.tag.as_str());
+    let built = versions_dir().ok().filter(|_| valid_tag(tag)).and_then(|d| built_for(&d.join(tag)));
     perf::report(
-        &perf::ReportInput { launcher: LAUNCHER_VERSION, session: history.last(), pc: pc.as_ref(), settings: &settings, texture_room: c.texture_room },
+        &perf::ReportInput {
+            launcher: LAUNCHER_VERSION,
+            selected: &c.selected,
+            build: built.as_deref().unwrap_or("-"),
+            session: history.last(),
+            pc: pc.as_ref(),
+            settings: &settings,
+            texture_room: c.texture_room,
+        },
         &private_values(),
     )
 }
@@ -1367,31 +1434,82 @@ async fn latest_news(lang: String) -> Result<String, String> {
 /// A newer launcher on the releases page (tags `launcher-vX.Y.Z`), if any.
 #[tauri::command]
 async fn launcher_update() -> Result<Option<String>, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
-    let list: Vec<serde_json::Value> = client()?
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-    let parse = |v: &str| -> Option<(u32, u32, u32)> {
-        let mut it = v.split('.').map(|p| p.parse::<u32>().ok());
-        Some((it.next()??, it.next()??, it.next()??))
-    };
-    let mine = parse(LAUNCHER_VERSION);
-    let newest = list
+    Ok(newest_launcher(&fetch_releases().await?).map(|(v, _)| v))
+}
+
+/// The newest launcher release above this one that has its verifiable file: version and file.
+fn newest_launcher(list: &[GhRelease]) -> Option<(String, &GhAsset)> {
+    let mine = selfupdate::version_of(&format!("launcher-v{LAUNCHER_VERSION}"));
+    let (version, r) = list
         .iter()
-        .filter_map(|r| r.get("tag_name")?.as_str()?.strip_prefix("launcher-v").map(str::to_string))
-        .filter_map(|v| parse(&v).map(|p| (p, v)))
-        .max_by_key(|(p, _)| *p);
-    Ok(newest.filter(|(p, _)| Some(*p) > mine).map(|(_, v)| v))
+        .filter(|r| !r.draft)
+        .filter_map(|r| selfupdate::version_of(&r.tag_name).map(|v| (v, r)))
+        .max_by_key(|(v, _)| *v)?;
+    if Some(version) <= mine {
+        return None;
+    }
+    let asset = r.assets.iter().find(|a| a.name == selfupdate::ASSET && a.digest.as_deref().and_then(selfupdate::sha_of).is_some())?;
+    Some((r.tag_name.trim_start_matches("launcher-v").to_string(), asset))
+}
+
+/// Replaces this launcher with the newest one and starts it: see [`selfupdate`]. Never while the
+/// game runs (its summary would be lost) or prepares.
+#[tauri::command]
+async fn update_launcher(app: AppHandle) -> Result<(), String> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    if tauri::async_runtime::spawn_blocking(prepare::game_running).await.map_err(|e| e.to_string())? {
+        return Err("close the game first".into());
+    }
+    let releases = fetch_releases().await?;
+    let (version, asset) = newest_launcher(&releases).ok_or("no newer launcher")?;
+    if !selfupdate::from_our_releases(&asset.browser_download_url, GITHUB) || asset.size > selfupdate::MOST {
+        return Err("unexpected download".into());
+    }
+    let want = asset.digest.as_deref().and_then(selfupdate::sha_of).ok_or("no SHA-256")?;
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    let new = selfupdate::new_of(&program);
+    let resp = client()?.get(&asset.browser_download_url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("download answered {}", resp.status()));
+    }
+    let mut file = tokio::fs::File::create(&new).await.map_err(|e| e.to_string())?;
+    let (mut hasher, mut done) = (Sha256::new(), 0u64);
+    let mut stream = resp.bytes_stream();
+    let got: Result<(), String> = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            done += chunk.len() as u64;
+            if done > selfupdate::MOST {
+                return Err("unexpected download".into());
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            let _ = app.emit("launcher-progress", Progress { tag: version.clone(), stage: "download", done, total: asset.size });
+        }
+        file.sync_all().await.map_err(|e| e.to_string())
+    }
+    .await;
+    drop(file);
+    let checked = got.and_then(|()| {
+        if hex::encode(hasher.finalize()) == want {
+            Ok(())
+        } else {
+            Err("the download does not match GitHub's SHA-256: nothing was changed".to_string())
+        }
+    });
+    if let Err(e) = checked.and_then(|()| selfupdate::swap(&program, &new)) {
+        let _ = std::fs::remove_file(&new);
+        return Err(e);
+    }
+    std::process::Command::new(&program).spawn().map_err(|e| e.to_string())?;
+    app.exit(0);
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    selfupdate::clean();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -1408,6 +1526,7 @@ pub fn run() {
             experiments,
             latest_news,
             launcher_update,
+            update_launcher,
             detect_tables,
             apply_profile,
             save_profile,
