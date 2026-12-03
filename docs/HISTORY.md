@@ -72,4 +72,5 @@ Results from the maintainer's sessions on one PC. Scenes differ between versions
 | beta.14 | Submissions sent by their own thread, faster BCPack decoding, texture fixes | 19.2 / 19.6 at 2,000–4,000 draws, submitting 34.5 ms; rt-lite 19.0 / 15.9 (Series S + FSR + FG) |
 | beta.15 | Steadier FSR presentation, shorter pipeline waits, shader fixes, lighter read-backs | cutscenes about 26 (25.2–27), 19–23 in the world; rt-lite cutscenes 20–21, world 15–17 (Series S + FSR + FG) |
 | beta.16 | Sharper textures, no frame-generation double images, smoother cutscenes, fork shader fixes | cutscenes about 27.5 (peaks 29), 19.7–21.6 in the world; b16-normal median 24.1 (Series S + FSR + FG) |
-| **beta.17** | **Lit interiors, sharper textures, no motion blur** | interior 18.8–19.9 (2,000–2,700 draws); no FPS gain demonstrated (Series S + FSR + FG) |
+| beta.17 | Lit interiors, sharper textures, no motion blur | interior 18.8–19.9 (2,000–2,700 draws); no FPS gain demonstrated (Series S + FSR + FG) |
+| **beta.18** | **Better textures, new F1 and F3, without the changes beta.17 brought from closed projects** | 18.8 / 16.7 / 12.8 at 2,500 / 4,000 / 8,000 draws, no frame generation; an indication (Series S + FSR) |

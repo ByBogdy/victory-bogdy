@@ -1,5 +1,9 @@
 # Verified test record
 
+## 2026-12-03 — beta.18 application release
+
+Source validation, 715 graphics library tests and 51 launcher-script cases pass. Release EXE `7d2266c0…28a8` (znver2) and `d34c4a1b…` (generic) from signed `d64dcf7`, ZIPs `c5d22289…1a01` and `d157c208…855f` (digests verified on GitHub). The sessions were played with the test build of `73a55da` (same runtime code), not with these executables.
+
 ## 2026-12-02 — beta.17 application release
 
 Source validation and 51 launcher-script cases pass. Release EXE `0ecb8200…b9b0` from signed `d5dbc8c`, ZIP `9b23d30a…5a4e` (digests verified on GitHub). The sessions were played with the test build of `5996c0b` (same runtime code before `cargo fmt`), not with this executable: 18.8–19.9 base FPS at about 2,000–2,700 draws, 16.0–16.7 at 3,300–4,500, 0 errors. Details: [audit 021](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_021_BETA17_SOURCE.md).

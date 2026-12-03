@@ -12,7 +12,7 @@ body:
     id: version
     attributes:
       label: Beta and launcher version / Versión de la beta y del launcher
-      placeholder: beta.17, launcher 0.1.7
+      placeholder: beta.18, launcher 0.1.7
     validations:
       required: true
   - type: input

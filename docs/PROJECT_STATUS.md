@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.18 AMD released — 2026-12-03
+
+[v0.2.0-beta.18](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.18) (signed `d64dcf7`, EXE `7d2266c0…28a8`, AMD ZIP `c5d22289…1a01`, Intel ZIP `d157c208…855f`): better textures in the tester's opinion, new F1 and F3, shorter distant detail. The FPS figures are an indication, not a strict comparison; textures ahead of a moving car still arrive late; long sessions and 8 GB cards not verified. See [audit 022](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_022_BETA18_SOURCE.md).
+
 ## Beta.17 AMD released — 2026-12-02
 
 [v0.2.0-beta.17](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.17) (signed `d5dbc8c`, EXE `0ecb8200…b9b0`, ZIP `9b23d30a…5a4e`): lit interiors, sharper textures and no motion blur as the defaults. No FPS gain over beta.16 demonstrated; exteriors, long sessions and 8 GB cards not verified. See [audit 021](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_021_BETA17_SOURCE.md).
