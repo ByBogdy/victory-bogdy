@@ -198,3 +198,14 @@ dialog::backdrop { background: rgba(0, 0, 0, .55); }
 .saverow:last-child { border-bottom: 0; }
 #view-saves .panel { margin-top: 14px; }
 #saves-copies { margin-top: 10px; }
+
+/* Play from the phone: numbered steps, green when done. */
+.msteps { list-style: none; margin: 0 0 14px; padding: 18px; display: grid; gap: 16px; }
+.mstep { display: grid; grid-template-columns: 34px 1fr; gap: 12px; align-items: start; }
+.mstep b { display: block; font-size: 14px; }
+.mstep p { margin: 3px 0 8px; color: var(--muted); font-size: 13px; line-height: 1.45; }
+.mnum { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-weight: 700;
+  border: 1px solid var(--panel-line); background: rgba(255, 255, 255, .04); }
+.mstep.done .mnum { background: var(--ok); border-color: var(--ok); color: #000; }
+.mlogin { display: flex; gap: 8px; flex-wrap: wrap; }
+.mlogin input { flex: 1 1 160px; }

@@ -239,7 +239,7 @@ pub fn list(p: &Places) -> Saves {
             })
         })
         .collect();
-    slots.sort_by(|a, b| b.modified.cmp(&a.modified));
+    slots.sort_by_key(|s| std::cmp::Reverse(s.modified));
     Saves {
         slots,
         copies: copies(p),

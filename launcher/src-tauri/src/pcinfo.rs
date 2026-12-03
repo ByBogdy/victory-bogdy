@@ -45,6 +45,11 @@ fn reg_dword(key: HKEY, sub: &str, value: &str) -> Option<u32> {
     (r == ERROR_SUCCESS).then_some(v)
 }
 
+/// Whether a Windows service (or driver) of that name is registered.
+pub fn service_present(name: &str) -> bool {
+    name.chars().all(|c| c.is_ascii_alphanumeric()) && reg_dword(HKEY_LOCAL_MACHINE, &format!(r"SYSTEM\CurrentControlSet\Services\{name}"), "Start").is_some()
+}
+
 /// Physical cores and logical processors.
 fn cores_threads() -> (u32, u32) {
     let threads = std::thread::available_parallelism().map_or(0, |n| n.get() as u32);

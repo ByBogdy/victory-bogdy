@@ -222,6 +222,7 @@ const busy = new Set();
 function applyLang() {
   document.documentElement.lang = lang;
   $$('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
+  $$('[data-i18n-ph]').forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
   $$('.lang button').forEach((b) => b.classList.toggle('active', b.dataset.lang === lang));
   renderChecks(); renderReleases(); renderProfiles(); renderAnalysis(); renderPerf(); renderSaves();
 }
@@ -240,6 +241,7 @@ function show(view) {
   if (view === 'saves') loadSaves();
   if (view === 'pc' && !analysis) analyse();
   if (view === 'perf') loadPerf();
+  if (view === 'mobile') loadMobile();
 }
 
 function renderChecks() {
@@ -431,6 +433,9 @@ function wire() {
   $$('.nav[data-view]').forEach((b) => { b.onclick = () => show(b.dataset.view); });
   $('#btn-discord').onclick = () => invoke('open_link', { which: 'discord' });
   $('#btn-github').onclick = () => invoke('open_link', { which: 'github' });
+  $$('[data-link]').forEach((b) => { b.onclick = () => invoke('open_link', { which: b.dataset.link }); });
+  $('#m-add').onclick = addToSunshine;
+  $('#m-refresh').onclick = loadMobile;
   $$('.lang button').forEach((b) => { b.onclick = () => { lang = b.dataset.lang; try { localStorage.setItem('lang', lang); } catch {} applyLang(); }; });
   $$('.tab').forEach((b) => { b.onclick = () => { filter = b.dataset.filter; $$('.tab').forEach((x) => x.classList.toggle('active', x === b)); renderReleases(); }; });
   $('#btn-refresh').onclick = loadReleases;
@@ -801,3 +806,91 @@ async function findTables(loud) {
   loadExperiments();
   loadReleases();
 })();
+
+// Launcher 0.2.0: play from the phone (Sunshine + Moonlight).
+Object.assign(STRINGS.es, {
+  "nav.mobile": "Móvil",
+  "m.title": "Jugar en el móvil",
+  "m.check": "Comprobar",
+  "m.intro": "El juego sigue funcionando en este PC y tú lo ves y lo controlas desde el móvil. Se prepara una sola vez, siguiendo estos pasos. Los que ya están hechos se marcan en verde.",
+  "m.sun.h": "Instala Sunshine en este PC",
+  "m.sun.p": "Es gratis y envía la imagen al móvil. Al abrirlo la primera vez te pide crear un usuario y una contraseña: apúntalos, los usarás en el paso 3.",
+  "m.sun.b": "Descargar Sunshine",
+  "m.pad.h": "Activa el mando virtual",
+  "m.pad.p": "Para que los botones del móvil lleguen al juego, Sunshine necesita un driver de mando: ViGEmBus (gratis) o el de Sunshine. Es un driver de Windows: lo instalas tú si quieres. Sin él se ve la imagen, pero el juego no recibe el mando.",
+  "m.pad.b": "Cómo instalarlo",
+  "m.add.h": "Añade el juego a Sunshine",
+  "m.add.p": "Escribe el usuario y la contraseña de Sunshine y pulsa «Añadir». No se guardan en ningún sitio.",
+  "m.add.b": "Añadir",
+  "m.user": "Usuario de Sunshine",
+  "m.pass": "Contraseña de Sunshine",
+  "m.moon.h": "Instala Moonlight en el móvil",
+  "m.moon.p": "En Android o iPhone, busca «Moonlight Game Streaming» en la tienda. Es gratis.",
+  "m.moon.b": "Ver Moonlight",
+  "m.pin.h": "Empareja el móvil",
+  "m.pin.p": "Con el móvil en la misma wifi, abre Moonlight y toca tu PC: te dará un PIN de 4 cifras. Pulsa «Poner el PIN» y escríbelo en la pestaña «PIN» de la página de Sunshine (si el navegador avisa del certificado, es normal: es tu propio PC).",
+  "m.pin.b": "Poner el PIN",
+  "m.go.h": "¡A jugar!",
+  "m.go.p": "En Moonlight toca «GTA 6 BY BOGDY». El juego se abre solo en el PC, con la versión y los ajustes de «Jugar». Al cerrar el juego, la conexión se corta. Antes, juega una vez en el PC con esa versión para que prepare sus shaders.",
+  "m.fps.h": "¿Quita FPS?",
+  "m.fps.p": "Solo mientras juegas en el móvil: enviar el vídeo cuesta algo. Si no lo usas, el juego va exactamente igual.",
+  "m.touch.h": "Pantalla táctil",
+  "m.touch.p": "Moonlight puede mostrar botones en la pantalla. Sirven para pasear y para los menús; para conducir o apuntar, mejor un mando Bluetooth.",
+  "m.away.h": "Fuera de casa",
+  "m.away.p": "Empieza probando en tu wifi. Para jugar desde fuera hace falta una VPN como Tailscale; no abras puertos del router.",
+  "m.added": "Listo: «GTA 6 BY BOGDY» ya está en Sunshine.",
+  "mobile.badLogin": "Usuario o contraseña de Sunshine incorrectos.",
+  "mobile.noLogin": "Escribe el usuario y la contraseña de Sunshine.",
+  "mobile.notRunning": "Sunshine no está abierto en este PC (paso 1).",
+});
+Object.assign(STRINGS.en, {
+  "nav.mobile": "Phone",
+  "m.title": "Play on your phone",
+  "m.check": "Check",
+  "m.intro": "The game keeps running on this PC while you see and control it from your phone. Set it up once with these steps; the ones already done turn green.",
+  "m.sun.h": "Install Sunshine on this PC",
+  "m.sun.p": "It is free and sends the picture to the phone. The first time you open it, it asks you to create a user name and password: note them down, step 3 needs them.",
+  "m.sun.b": "Download Sunshine",
+  "m.pad.h": "Turn on the virtual gamepad",
+  "m.pad.p": "For the phone’s buttons to reach the game, Sunshine needs a gamepad driver: ViGEmBus (free) or Sunshine’s own. It is a Windows driver, so installing it is your choice. Without it you see the picture, but the game gets no gamepad.",
+  "m.pad.b": "How to install it",
+  "m.add.h": "Add the game to Sunshine",
+  "m.add.p": "Type your Sunshine user name and password and press “Add”. They are not saved anywhere.",
+  "m.add.b": "Add",
+  "m.user": "Sunshine user name",
+  "m.pass": "Sunshine password",
+  "m.moon.h": "Install Moonlight on the phone",
+  "m.moon.p": "On Android or iPhone, search the store for “Moonlight Game Streaming”. It is free.",
+  "m.moon.b": "See Moonlight",
+  "m.pin.h": "Pair the phone",
+  "m.pin.p": "With the phone on the same Wi-Fi, open Moonlight and tap your PC: it shows a 4-digit PIN. Press “Enter the PIN” and type it in the “PIN” tab of Sunshine’s page (a certificate warning in the browser is normal: it is your own PC).",
+  "m.pin.b": "Enter the PIN",
+  "m.go.h": "Play!",
+  "m.go.p": "In Moonlight, tap “GTA 6 BY BOGDY”. The game opens on the PC by itself, with the version and settings of “Play”. Closing the game ends the connection. Play that version once on the PC first, so it prepares its shaders.",
+  "m.fps.h": "Does it cost FPS?",
+  "m.fps.p": "Only while you play on the phone: sending the video costs something. When you do not use it, the game runs exactly the same.",
+  "m.touch.h": "Touch screen",
+  "m.touch.p": "Moonlight can show buttons on the screen. They work for walking around and menus; for driving or aiming, a Bluetooth gamepad is better.",
+  "m.away.h": "Away from home",
+  "m.away.p": "Start on your own Wi-Fi. Playing from elsewhere needs a VPN such as Tailscale; do not open router ports.",
+  "m.added": "Done: “GTA 6 BY BOGDY” is now in Sunshine.",
+  "mobile.badLogin": "Wrong Sunshine user name or password.",
+  "mobile.noLogin": "Type your Sunshine user name and password.",
+  "mobile.notRunning": "Sunshine is not open on this PC (step 1).",
+});
+let mobileAdded = false;
+async function loadMobile() {
+  let s;
+  try { s = await invoke('mobile_state'); } catch (e) { toast(String(e), 'err'); return; }
+  const done = { 1: s.installed && s.running, 2: s.vigem, 3: mobileAdded };
+  for (const [n, ok] of Object.entries(done)) $(`#mstep-${n}`).classList.toggle('done', !!ok);
+}
+async function addToSunshine() {
+  const user = $('#m-user').value, pass = $('#m-pass');
+  try {
+    await invoke('mobile_add', { user, pass: pass.value });
+    mobileAdded = true; toast(t('m.added'), 'ok');
+  } catch (e) { toast(t(String(e)), 'err'); }
+  pass.value = '';
+  loadMobile();
+}
