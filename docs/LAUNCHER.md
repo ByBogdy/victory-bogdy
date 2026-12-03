@@ -14,6 +14,9 @@ A small Windows app (Tauri: Rust + WebView2) that installs, configures and start
 - **Processor (0.1.6):** installs a release's `znver2` ZIP where the processor runs it (SSE4a, AVX2, BMI2, FMA), else its `generic` ZIP; a release with only one ZIP is still offered.
 - **Missing libraries (0.1.7):** at *Play*, if AMD's FSR files are missing it offers to run the version's own `scripts/INSTALL_AMD_FSR.ps1`; on Windows 10 below shader model 6.6 it offers Microsoft's `D3D12Core.dll` 1.614.1 from NuGet in the version's `D3D12` folder (pinned SHA-256; Windows' own files are not touched). *Cancel* starts without them.
 - **Default picture (0.1.7):** Series S + FSR with 2X frame generation. Players on the old default, or with an FSR picture and generation off, get it once, with a notice; another picture is left alone. Below 30 real FPS fast objects can look double: set it to *Off*.
+- **Build (0.1.8):** *znver2* only on AMD Zen 2 or newer (Zen+ chips such as the Ryzen 3 3200G and Ryzen 5 3400G get *generic*). *Settings* can fix the build: automatic, *znver2* or *generic*, applied when a version is installed or reinstalled.
+- **One-click update (0.1.8):** downloads the newest `launcher-v*` release file of this repository, checks GitHub's SHA-256, swaps the program by rename, and restarts. Refused while the game runs. Launchers before 0.1.8 are updated by hand.
+- **Reports (0.1.8):** carry the PC's facts, the chosen version and its build. Without a played session the first click on the issue button warns and the second goes on.
 - **News:** the newest notice the project posted to Discord. **Updates:** says when a newer launcher (`launcher-vX.Y.Z` release) exists, by version number, each time it opens.
 - Links to the Discord community and this repository. Spanish and English.
 
