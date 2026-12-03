@@ -39,7 +39,7 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
         'pipe-nowait','pipe-nowait-100','fsr-auto','fsr-newest','fsr-cadence-raw','pipe-wait','fsr-3','pipe-nowait-all',
         'tex-bias','tex-sharp','tex-aniso','tex-cold','held-ab','held-copy-off','rt-lite-b16','rtoff-skip','pace-free','fg-bars','hang-safe','packed-off','sections64','map-aside','mem-d','b16-tex',
         'compact','stencil','ldsneg','e-off','copyfit-off','askgap512','refresh-adaptive','detile-bands','texture-extras','mesh-link','rt-lite-bound','map-aside-split','split-6core-off','mem-peel','batch-trust','batch-trust-fenced','rt-lite-ambcap','mesh-old','guardrest-ab','guardrest500','askfirst','askfirst-ab','offline','composer','fssm','loopguard-off',
-        'shader-legacy','brdf-old','uav-order-off','tex-off','b16-best','b16-normal','fg-nosnap','fg-min28','b17-tex','b17-light','b17-best','b18-cpu','b18-tex','b18-bar','b18b','b18c','b18d','b18e','b18f','b18g','b18h','b18i','b18j','b18k','b18l','b18m','b18n','b17-off','b18-off','lod-full','b19a','b19b','b19c','b19d','b19e')][string]$Experiment='none')
+        'shader-legacy','brdf-old','uav-order-off','tex-off','b16-best','b16-normal','fg-nosnap','fg-min28','b17-tex','b17-light','b17-best','b18-cpu','b18-tex','b18-bar','b18b','b18c','b18d','b18e','b18f','b18g','b18h','b18i','b18j','b18k','b18l','b18m','b18n','b17-off','b18-off','lod-full','b19a','b19b','b19c','b19d','b19e','b20a','b20b','b20c','b20d','b20e','b20f','b20h','b20i')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # Named comparison sets; nothing else from the caller's environment reaches the runtime.
@@ -72,6 +72,12 @@ function Get-RunSwitches([string]$Name) {
         # Not with ray tracing: textures flickered there (rt-lite, 2026-12-03), so it stays with the beta.18 values.
         if ($Name -notlike 'b19*' -and !$chosen.Contains('VICTORY_RT_NATIVE')) {
             $best = Get-ExperimentSwitches 'b19d'
+            foreach ($key in $best.Keys) { if (!$chosen.Contains($key)) { $run[$key] = $best[$key] } }
+        }
+        # Beta.20 defaults (the operator's played 'b20i': no black textures in front, the heap twin's write watch asked
+        # once per run, decoder history kept, 16 ms a frame for the texture passes). The beta.20 sets name their own.
+        if ($Name -notlike 'b19*' -and $Name -notlike 'b20*' -and !$chosen.Contains('VICTORY_RT_NATIVE')) {
+            $best = Get-ExperimentSwitches 'b20i'
             foreach ($key in $best.Keys) { if (!$chosen.Contains($key)) { $run[$key] = $best[$key] } }
         }
     }
@@ -207,6 +213,24 @@ function Get-ExperimentSwitches([string]$Name) {
         # in the card's memory (b19d), constant buffers read there (b19e).
         'b19c' { return [ordered]@{ VICTORY_TEXTURE_LOOK_BACKOFF = '1'; VICTORY_INDEX_HEAP_SPANS = '1'; VICTORY_LAZY_BACKS = '1'; VICTORY_LIST_POOL_MOST = '192' } }
         'b19d' { return [ordered]@{ VICTORY_TEXTURE_LOOK_BACKOFF = '1'; VICTORY_INDEX_HEAP_SPANS = '1'; VICTORY_LAZY_BACKS = '1'; VICTORY_LIST_POOL_MOST = '192'; VICTORY_HEAP_TWIN = '1' } }
+        # Beta.20 tests over the beta.19 defaults, from Darner: full GPU waits with nothing written since the last one
+        # left out (b20a); and the heap twin's write watch asked once per run, decoder history kept per thread (b20b).
+        'b20a' { return [ordered]@{ VICTORY_QUIET_WAITS = '1' } }
+        # Without the quiet waits (b20a/b20b showed a grey screen while loading, 2026-12-03): the other two pieces alone.
+        'b20c' { return [ordered]@{ VICTORY_TWIN_JOIN = '1'; VICTORY_BC_HISTORY_REUSE = '1' } }
+        # b20c plus MiniVI's pieces: the title's priority boost kept and its present let go two submissions early (b20d);
+        # and first texture uploads in the lists, not a copy queue of their own (b20e, RDNA-proton-line 48626ef6).
+        'b20d' { return [ordered]@{ VICTORY_TWIN_JOIN = '1'; VICTORY_BC_HISTORY_REUSE = '1'; VICTORY_TITLE_BOOST = '1'; VICTORY_PRESENT_RELEASE = '2' } }
+        'b20e' { return [ordered]@{ VICTORY_TWIN_JOIN = '1'; VICTORY_BC_HISTORY_REUSE = '1'; VICTORY_TITLE_BOOST = '1'; VICTORY_PRESENT_RELEASE = '2'; VICTORY_UPLOAD_AHEAD = '0' } }
+        # b20d with six list translators instead of eight, as 0Arbor0/Arbor-mix's measured profile (b20f).
+        'b20f' { return [ordered]@{ VICTORY_TWIN_JOIN = '1'; VICTORY_BC_HISTORY_REUSE = '1'; VICTORY_TITLE_BOOST = '1'; VICTORY_PRESENT_RELEASE = '2'; VICTORY_THIN_THREADS = '6' } }
+        # b20e with the title's streaming workers at normal priority instead of below normal (b20h): textures the
+        # title streams came late in front (2026-12-03 logs: thousands below their top level by its own views).
+        'b20h' { return [ordered]@{ VICTORY_TWIN_JOIN = '1'; VICTORY_BC_HISTORY_REUSE = '1'; VICTORY_TITLE_BOOST = '1'; VICTORY_PRESENT_RELEASE = '2'; VICTORY_UPLOAD_AHEAD = '0'; VICTORY_DSTORAGE_PRIORITY = '0' } }
+        # b20c (the user's best textures) with 16 ms a frame for the texture passes instead of 8 (b20i): textures came in
+        # late in front in beta.19 too.
+        'b20i' { return [ordered]@{ VICTORY_TWIN_JOIN = '1'; VICTORY_BC_HISTORY_REUSE = '1'; VICTORY_TEXSPK_PASS_MS = '16' } }
+        'b20b' { return [ordered]@{ VICTORY_QUIET_WAITS = '1'; VICTORY_TWIN_JOIN = '1'; VICTORY_BC_HISTORY_REUSE = '1' } }
         'b19e' { return [ordered]@{ VICTORY_TEXTURE_LOOK_BACKOFF = '1'; VICTORY_INDEX_HEAP_SPANS = '1'; VICTORY_LAZY_BACKS = '1'; VICTORY_LIST_POOL_MOST = '192'; VICTORY_HEAP_TWIN = '1'; VICTORY_CBV_ALIGN = '1' } }
         # The beta.18 defaults with the title's own world detail distance (they draw less of it: 0.5).
         'lod-full' { return [ordered]@{ VICTORY_LOD_SCALE = '1' } }

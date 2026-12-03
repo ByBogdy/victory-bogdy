@@ -330,6 +330,20 @@ exit 0
             $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
             Assert ($over.VICTORY_MIMALLOC -eq '1' -and !$over.PSObject.Properties['VICTORY_HEAP_TWIN']) "-Experiment $set is not the comparison set it was."
         }
+        # The beta.20 defaults ('b20i') come with no set named; the beta.19 comparison sets stay without them.
+        $dir=Join-Path $scratch 'b20-default'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings | Out-Null
+        $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+        Assert ($over.VICTORY_TEXSPK_PASS_MS -eq '16' -and $over.VICTORY_TWIN_JOIN -eq '1' -and $over.VICTORY_BC_HISTORY_REUSE -eq '1' -and $over.VICTORY_HEAP_TWIN -eq '1' -and !$over.PSObject.Properties['VICTORY_QUIET_WAITS']) 'The beta.20 defaults are not b20i over beta.19.'
+        $dir=Join-Path $scratch 'b20-b19c'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment b19c | Out-Null
+        $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+        Assert (!$over.PSObject.Properties['VICTORY_TWIN_JOIN']) '-Experiment b19c got the beta.20 defaults.'
+        # The beta.20 sets add their pieces over the beta.19 defaults.
+        $dir=Join-Path $scratch 'b20-b20b'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment b20b | Out-Null
+        $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+        Assert ($over.VICTORY_QUIET_WAITS -eq '1' -and $over.VICTORY_TWIN_JOIN -eq '1' -and $over.VICTORY_BC_HISTORY_REUSE -eq '1' -and $over.VICTORY_HEAP_TWIN -eq '1' -and $over.VICTORY_MIMALLOC -eq '1') '-Experiment b20b is not the beta.19 defaults with the beta.20 pieces.'
         # Ray tracing was played with the beta.18 defaults: it gets them, without VICTORY_BVH_SKIP.
         $dir=Join-Path $scratch 'b18-rt-lite'
         & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment rt-lite | Out-Null

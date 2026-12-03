@@ -1,5 +1,9 @@
 # Verified test record
 
+## 2026-12-03 — beta.20 source and sessions
+
+- The gpu, hle and formats library tests and 51 launcher-script cases pass; nine test sets played on the test PC, 0 ERROR lines in the default set's sessions; details in [audit 024](reports/AUDIT_024_BETA20_SOURCE.md).
+
 ## 2026-12-03 — beta.19 source and sessions (runtime `5946f5b`, test build `beta19c`)
 
 - The formats, gpu, hle, shader and loader library tests passed on `5946f5b`; 51 launcher-script cases pass on the release scripts.

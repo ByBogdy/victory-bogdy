@@ -9,6 +9,10 @@
 | `b18m` | see `scripts/PLAY_AMD.ps1` | The beta.18 defaults, by name; the way back from beta.19 |
 | `b19c` | beta.18 defaults and `VICTORY_TEXTURE_LOOK_BACKOFF=1`, `VICTORY_INDEX_HEAP_SPANS=1`, `VICTORY_LAZY_BACKS=1`, `VICTORY_LIST_POOL_MOST=192` | Beta.19 without the graphics heap twin |
 | `b19d` | `b19c` and `VICTORY_HEAP_TWIN=1` | The defaults of beta.19, by name (without ray tracing) |
+| `b20c` | `VICTORY_TWIN_JOIN=1`, `VICTORY_BC_HISTORY_REUSE=1` over beta.19 | Better textures, some black buildings |
+| `b20e` | `b20c` and `VICTORY_TITLE_BOOST=1`, `VICTORY_PRESENT_RELEASE=2`, `VICTORY_UPLOAD_AHEAD=0` | Black textures in front |
+| `b20h` | `b20e` and `VICTORY_DSTORAGE_PRIORITY=0` | Flicker, black textures unchanged |
+| `b20i` | `b20c` and `VICTORY_TEXSPK_PASS_MS=16` | The defaults of beta.20, by name |
 | `b19e` | `b19d` and `VICTORY_CBV_ALIGN=1` | Constant buffers read at 256 bytes: the whole picture flickered, do not use |
 | `lod-full` | `VICTORY_LOD_SCALE=1` over the defaults | The title's own distant detail against beta.18's shorter one |
 | `b17-tex`, `b17-light`, `b17-best` | see `scripts/PLAY_AMD.ps1` | One half of beta.17's defaults alone, or both, without the parts removed in beta.18 |

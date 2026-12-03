@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.20 AMD — 2026-12-03
+
+Texture passes get 16 ms a frame and two Darner pieces are on by default (set `b20i`). The tester saw no black textures in front, which beta.19 still showed, and played it for about 3.5 minutes with 0 errors: 23.1 / 17.1 FPS at 2,500 / 4,000 draws (41 lines). Some flicker remains. The F1 menu answers the mouse.
+
 ## Beta.19 AMD — 2026-12-03
 
 The graphics heap twin (Darner), heap buffer spans and lazy lists (longroad) and the texture look backoff are on by default. The tester played the default set for about 9 minutes with 0 errors and liked it best of the round. Real FPS without frame generation, by a straight-line fit at 2,500 / 4,000 / 8,000 draws: 22.3 / 18.5 / 12.7 (89 lines), against 19.0 / 16.0 / 11.3 for beta.18 the same afternoon (97 lines) and 19.9 / 16.8 / 11.8 at noon (82); a short earlier session of the same set gave 18.3 / 16.3 / 12.6. Routes were not the same: an indication on one PC. One black texture was seen, cause unknown. `VICTORY_CBV_ALIGN` (flicker) is off, and ray tracing keeps the beta.18 switches. See [audit 023](reports/AUDIT_023_BETA19_SOURCE.md).

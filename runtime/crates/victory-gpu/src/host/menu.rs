@@ -27,7 +27,8 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN,
+    VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -293,8 +294,9 @@ fn keys() -> &'static Mutex<Vec<u16>> {
         let _ = std::thread::Builder::new()
             .name("settings menu keys".into())
             .spawn(|| {
-                const WATCHED: [u16; 7] = [
-                    VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE,
+                const WATCHED: [u16; 9] = [
+                    VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_LBUTTON,
+                    VK_RBUTTON,
                 ];
                 let mut was = [false; WATCHED.len()];
                 loop {
@@ -307,7 +309,18 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                         // SAFETY: a plain query.
                         let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                         if down && !was[i] {
-                            keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                            // The mouse works the open menu too (players asked, 2026-12-03): the
+                            // left button as Enter, the right one as Down. Closed, it is the game's.
+                            let vk = match mouse_key(vk) {
+                                Some(_) if !crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) => {
+                                    None
+                                }
+                                Some(key) => Some(key),
+                                None => Some(vk),
+                            };
+                            if let Some(vk) = vk {
+                                keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                            }
                         }
                         was[i] = down;
                     }
@@ -315,6 +328,15 @@ fn keys() -> &'static Mutex<Vec<u16>> {
             });
         Mutex::new(Vec::new())
     })
+}
+
+/// The menu key a mouse button stands for: the left one Enter, the right one Down.
+fn mouse_key(vk: u16) -> Option<u16> {
+    match vk {
+        VK_LBUTTON => Some(VK_RETURN),
+        VK_RBUTTON => Some(VK_DOWN),
+        _ => None,
+    }
 }
 
 /// The box's size in pixels: the panel's, which the pixel letters have room in too.
@@ -502,7 +524,7 @@ impl Menu {
             .min(total.saturating_sub(ROWS));
         let mut out = vec![
             "GTA 6 BY BOGDY - AMD SETTINGS     F1 OR ESC CLOSES".to_owned(),
-            "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
+            "UP/DOWN/RCLICK PICK  LEFT/RIGHT CHANGE  ENTER/CLICK DOES IT".to_owned(),
             String::new(),
         ];
         for row in first..(first + ROWS).min(total) {
@@ -1174,6 +1196,16 @@ mod tests {
 
     /// The launcher (`scripts\PLAY_AMD.ps1`) takes only the keys and values it allows from the
     /// file the menu saves: every one the menu can write must be among them.
+    #[test]
+    fn mouse_buttons_stand_for_enter_and_down() {
+        assert_eq!(mouse_key(VK_LBUTTON), Some(VK_RETURN));
+        assert_eq!(mouse_key(VK_RBUTTON), Some(VK_DOWN));
+        assert_eq!(mouse_key(VK_F1), None);
+        assert!(
+            "UP/DOWN/RCLICK PICK  LEFT/RIGHT CHANGE  ENTER/CLICK DOES IT".len() <= COLUMNS as usize
+        );
+    }
+
     #[test]
     fn every_value_the_menu_saves_is_one_the_launcher_takes() {
         let launcher =
