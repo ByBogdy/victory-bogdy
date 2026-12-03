@@ -4,7 +4,7 @@ const HOME = `https://github.com/${REPO}`;
 const API = `https://api.github.com/repos/${REPO}`;
 const BRANCH = 'experiment/amd-preload';
 const BRANCHES = [BRANCH, 'main']; // Notices are published on either.
-const FRESH = 10 * 60 * 1000; // GitHub answers 60 anonymous requests an hour: one round is five or six.
+const FRESH = 20 * 60 * 1000; // GitHub answers 60 anonymous requests an hour, and the launcher shares them: one round is six.
 const TEXT = {
   es: {
     skip: 'Ir al contenido', 'nav.live': 'En vivo', 'nav.fps': 'FPS', 'nav.history': 'Historia', 'nav.releases': 'Versiones', 'nav.install': 'Instalar', 'nav.status': 'Estado',
