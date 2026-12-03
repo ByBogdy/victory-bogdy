@@ -314,18 +314,27 @@ exit 0
         Assert ($meta.LauncherOverrides.VICTORY_LOOP_GUARD -eq '0' -and $meta.LauncherOverrides.VICTORY_GUARD_REST -eq '500') 'The beta.16 defaults are not recorded in the launch metadata.'
         Assert ($meta.LauncherOverrides.VICTORY_TITLE_USED_MB -eq '2048' -and $meta.LauncherOverrides.VICTORY_AMBIENT_RV -eq '1' -and $meta.LauncherOverrides.VICTORY_AMBIENT_SETTLE -eq '250,3') 'The beta.17 defaults are not recorded in the launch metadata.'
         Assert ($meta.LauncherOverrides.VICTORY_MIMALLOC -eq '1' -and $meta.LauncherOverrides.VICTORY_TEXTURE_LOOK_MS -eq '350' -and $meta.LauncherOverrides.VICTORY_GONE_NEUTRAL -eq '1' -and !$meta.LauncherOverrides.PSObject.Properties['VICTORY_SUBMIT_FRAMES']) 'The beta.18 defaults are not recorded in the launch metadata.'
+        Assert ($meta.LauncherOverrides.VICTORY_HEAP_TWIN -eq '1' -and $meta.LauncherOverrides.VICTORY_TEXTURE_LOOK_BACKOFF -eq '1' -and $meta.LauncherOverrides.VICTORY_LIST_POOL_MOST -eq '192' -and !$meta.LauncherOverrides.PSObject.Properties['VICTORY_CBV_ALIGN']) 'The beta.19 defaults are not recorded in the launch metadata, or the flickering constant-buffer piece is on.'
         foreach($set in 'b17-off','b18-off','b16-best'){
             $dir=Join-Path $scratch ('b17-'+$set)
             & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment $set | Out-Null
             $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
             Assert ((!$over.PSObject.Properties['VICTORY_TITLE_USED_MB'] -or $over.VICTORY_TITLE_USED_MB -eq '0') -and !$over.PSObject.Properties['VICTORY_AMBIENT_RV']) "-Experiment $set got the beta.17 defaults."
             Assert (!$over.PSObject.Properties['VICTORY_MIMALLOC']) "-Experiment $set got the beta.18 defaults."
+            Assert (!$over.PSObject.Properties['VICTORY_HEAP_TWIN']) "-Experiment $set got the beta.19 defaults."
+        }
+        # The comparison sets stay what they were: beta.18 whole, and beta.19 without the heap twin.
+        foreach($set in 'b18m','b19c'){
+            $dir=Join-Path $scratch ('b19-'+$set)
+            & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment $set | Out-Null
+            $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+            Assert ($over.VICTORY_MIMALLOC -eq '1' -and !$over.PSObject.Properties['VICTORY_HEAP_TWIN']) "-Experiment $set is not the comparison set it was."
         }
         # Ray tracing was played with the beta.18 defaults: it gets them, without VICTORY_BVH_SKIP.
         $dir=Join-Path $scratch 'b18-rt-lite'
         & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment rt-lite | Out-Null
         $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
-        Assert ($over.VICTORY_RT_NATIVE -eq '1' -and $over.VICTORY_MIMALLOC -eq '1' -and $over.VICTORY_TITLE_USED_MB -eq '2048' -and !$over.PSObject.Properties['VICTORY_BVH_SKIP']) '-Experiment rt-lite did not get the beta.18 defaults.'
+        Assert ($over.VICTORY_RT_NATIVE -eq '1' -and $over.VICTORY_MIMALLOC -eq '1' -and !$over.PSObject.Properties['VICTORY_HEAP_TWIN'] -and $over.VICTORY_TITLE_USED_MB -eq '2048' -and !$over.PSObject.Properties['VICTORY_BVH_SKIP']) '-Experiment rt-lite is not the beta.18 defaults, or got the heap twin that flickered with ray tracing.'
         $dir=Join-Path $scratch 'b18-lod-full'
         & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment lod-full | Out-Null
         $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides

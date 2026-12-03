@@ -1,5 +1,9 @@
 # Project status
 
+## Beta.19 AMD — 2026-12-03
+
+The graphics heap twin (Darner), heap buffer spans and lazy lists (longroad) and the texture look backoff are on by default. The tester played the default set for about 9 minutes with 0 errors and liked it best of the round. Real FPS without frame generation, by a straight-line fit at 2,500 / 4,000 / 8,000 draws: 22.3 / 18.5 / 12.7 (89 lines), against 19.0 / 16.0 / 11.3 for beta.18 the same afternoon (97 lines) and 19.9 / 16.8 / 11.8 at noon (82); a short earlier session of the same set gave 18.3 / 16.3 / 12.6. Routes were not the same: an indication on one PC. One black texture was seen, cause unknown. `VICTORY_CBV_ALIGN` (flicker) is off, and ray tracing keeps the beta.18 switches. See [audit 023](reports/AUDIT_023_BETA19_SOURCE.md).
+
 ## Beta.18 AMD — 2026-12-03
 
 The tester found textures and FPS better than beta.17's. Short sessions on the test PC, 0 errors: real FPS without frame generation, by a straight-line fit of frame time on draws over 5-second log lines: 18.8 / 16.7 / 12.8 at 2,500 / 4,000 / 8,000 draws per frame (16 lines), against 17.3 / 15.7 / 12.5 for beta.17 (6 lines); routes were not identical. The longest session lasted about 8 minutes. Textures ahead of a moving car still arrive late. See [audit 022](reports/AUDIT_022_BETA18_SOURCE.md).

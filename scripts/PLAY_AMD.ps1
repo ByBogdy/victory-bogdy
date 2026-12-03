@@ -39,7 +39,7 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
         'pipe-nowait','pipe-nowait-100','fsr-auto','fsr-newest','fsr-cadence-raw','pipe-wait','fsr-3','pipe-nowait-all',
         'tex-bias','tex-sharp','tex-aniso','tex-cold','held-ab','held-copy-off','rt-lite-b16','rtoff-skip','pace-free','fg-bars','hang-safe','packed-off','sections64','map-aside','mem-d','b16-tex',
         'compact','stencil','ldsneg','e-off','copyfit-off','askgap512','refresh-adaptive','detile-bands','texture-extras','mesh-link','rt-lite-bound','map-aside-split','split-6core-off','mem-peel','batch-trust','batch-trust-fenced','rt-lite-ambcap','mesh-old','guardrest-ab','guardrest500','askfirst','askfirst-ab','offline','composer','fssm','loopguard-off',
-        'shader-legacy','brdf-old','uav-order-off','tex-off','b16-best','b16-normal','fg-nosnap','fg-min28','b17-tex','b17-light','b17-best','b18-cpu','b18-tex','b18-bar','b18b','b18c','b18d','b18e','b18f','b18g','b18h','b18i','b18j','b18k','b18l','b18m','b18n','b17-off','b18-off','lod-full')][string]$Experiment='none')
+        'shader-legacy','brdf-old','uav-order-off','tex-off','b16-best','b16-normal','fg-nosnap','fg-min28','b17-tex','b17-light','b17-best','b18-cpu','b18-tex','b18-bar','b18b','b18c','b18d','b18e','b18f','b18g','b18h','b18i','b18j','b18k','b18l','b18m','b18n','b17-off','b18-off','lod-full','b19a','b19b','b19c','b19d','b19e')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # Named comparison sets; nothing else from the caller's environment reaches the runtime.
@@ -67,6 +67,13 @@ function Get-RunSwitches([string]$Name) {
         !@($chosen.Keys | Where-Object { $_ -like 'VICTORY_AMBIENT*' }).Count) {
         $best = Get-ExperimentSwitches 'b18m'
         foreach ($key in $best.Keys) { if (!$chosen.Contains($key)) { $run[$key] = $best[$key] } }
+        # Beta.19 defaults (the operator's played 'b19d': the graphics heap's twin, less CPU, textures looked at later).
+        # The beta.19 comparison sets name their own pieces; 'b18m' is beta.18 whole.
+        # Not with ray tracing: textures flickered there (rt-lite, 2026-12-03), so it stays with the beta.18 values.
+        if ($Name -notlike 'b19*' -and !$chosen.Contains('VICTORY_RT_NATIVE')) {
+            $best = Get-ExperimentSwitches 'b19d'
+            foreach ($key in $best.Keys) { if (!$chosen.Contains($key)) { $run[$key] = $best[$key] } }
+        }
     }
     return $run
 }
@@ -192,6 +199,15 @@ function Get-ExperimentSwitches([string]$Name) {
         # Without the beta.18 defaults (the beta.16 ones stay); b17-off is the same start under its older name.
         'b17-off' { return [ordered]@{ VICTORY_TITLE_USED_MB = '0' } }
         'b18-off' { return [ordered]@{ VICTORY_TITLE_USED_MB = '0' } }
+        # Beta.19 tests over the beta.18 defaults: slots whose memory stays away looked at ever more seldom (b19a),
+        # and more time for a frame's texture passes as well (b19b).
+        'b19a' { return [ordered]@{ VICTORY_TEXTURE_LOOK_BACKOFF = '1' } }
+        'b19b' { return [ordered]@{ VICTORY_TEXTURE_LOOK_BACKOFF = '1'; VICTORY_TEXSPK_PASS_MS = '14' } }
+        # The ported pieces, each set over the one before: less CPU and fewer idle lists (b19c), the graphics heap's twin
+        # in the card's memory (b19d), constant buffers read there (b19e).
+        'b19c' { return [ordered]@{ VICTORY_TEXTURE_LOOK_BACKOFF = '1'; VICTORY_INDEX_HEAP_SPANS = '1'; VICTORY_LAZY_BACKS = '1'; VICTORY_LIST_POOL_MOST = '192' } }
+        'b19d' { return [ordered]@{ VICTORY_TEXTURE_LOOK_BACKOFF = '1'; VICTORY_INDEX_HEAP_SPANS = '1'; VICTORY_LAZY_BACKS = '1'; VICTORY_LIST_POOL_MOST = '192'; VICTORY_HEAP_TWIN = '1' } }
+        'b19e' { return [ordered]@{ VICTORY_TEXTURE_LOOK_BACKOFF = '1'; VICTORY_INDEX_HEAP_SPANS = '1'; VICTORY_LAZY_BACKS = '1'; VICTORY_LIST_POOL_MOST = '192'; VICTORY_HEAP_TWIN = '1'; VICTORY_CBV_ALIGN = '1' } }
         # The beta.18 defaults with the title's own world detail distance (they draw less of it: 0.5).
         'lod-full' { return [ordered]@{ VICTORY_LOD_SCALE = '1' } }
         # Beta.18: the b17-best values and, one at a time: waits for new card memory beside each other;

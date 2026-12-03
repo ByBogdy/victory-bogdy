@@ -443,6 +443,24 @@ pub fn run(
             }
         }
     }
+    // The title's graphics heap with a twin in the card's memory (VICTORY_HEAP_TWIN, off without
+    // it): how the retail executable of version 1.0.2.1 asks for it (darner-game's GraphicsHeap).
+    #[cfg(windows)]
+    if execute && retail {
+        victory_hle::heap_twin_layout(0xb90_0000, 0xb0_0000, 0x4_2000);
+        // Its constant buffers at 256 bytes (VICTORY_CBV_ALIGN=1 with the twin).
+        if victory_hle::cbv_align_asked() {
+            use victory_loader::cbv_align::{SITES, apply};
+            let size = image.info().size_of_image as usize;
+            // SAFETY: the executable's hash matched; the image stays mapped and nothing of it has
+            // run yet.
+            let done = unsafe { apply(image.base(), size, &SITES) };
+            println!(
+                "constants      at 256 bytes: {done} of {} places",
+                SITES.len()
+            );
+        }
+    }
     // How far the title draws its detail (VICTORY_LOD_SCALE, off without it).
     #[cfg(windows)]
     if execute && let Some(scale) = victory_loader::lod_scale::asked() {

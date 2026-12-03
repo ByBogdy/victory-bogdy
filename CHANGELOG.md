@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0-beta.19 — 2026-12-03
+
+- **Defaults:** the tester's set `b19d` (`scripts/PLAY_AMD.ps1`) over the beta.18 defaults: the graphics heap twin after TrustNo1/Darner, heap buffer spans and lazy back lists after Lesloo/longroad, a list pool of 192 and the texture look backoff. `-Experiment b18m` starts with the beta.18 defaults.
+- **Ray tracing** (`rt-lite`) keeps the beta.18 switches: textures flickered with the twin.
+- **Off:** `VICTORY_CBV_ALIGN` (the whole picture flickered).
+- **Known:** one black texture seen by the tester, cause unknown. Short sessions and one PC; see [audit 023](docs/reports/AUDIT_023_BETA19_SOURCE.md).
+
 ## v0.2.0-beta.18 — 2026-12-03
 
 - **Defaults:** the tester's set `b18m` (`scripts/PLAY_AMD.ps1`): beta.17's textures and lit interiors without the changes beta.17 added from sources since withdrawn, plus memory, texture-queue and CPU changes. `b18-off` leaves them out; `lod-full` keeps them with the title's own distant detail.

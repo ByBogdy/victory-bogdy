@@ -1,5 +1,10 @@
 # Verified test record
 
+## 2026-12-03 — beta.19 source and sessions (runtime `5946f5b`, test build `beta19c`)
+
+- The formats, gpu, hle, shader and loader library tests passed on `5946f5b`; 51 launcher-script cases pass on the release scripts.
+- Six sessions (one of them beta.18) on the test PC, every exit code 0, 0 ERROR lines, no panic or device-removed line; details and limits in [audit 023](reports/AUDIT_023_BETA19_SOURCE.md).
+
 ## 2026-12-03 — beta.18 source and sessions (runtime `73a55da`, test build `18N`)
 
 - 715 `victory-gpu` library tests and the 51 launcher-script cases passed on `73a55da`, with the formats, hle, shader and loader library tests of the same chain; 5,232 of 5,232 recorded pipelines prepared.
