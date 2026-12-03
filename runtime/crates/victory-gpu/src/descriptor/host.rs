@@ -2434,6 +2434,48 @@ fn newest_of<T>(mut v: Vec<T>, n: usize, write: impl Fn(&T) -> u64) -> Vec<T> {
     v
 }
 
+/// Whether a slot whose memory stays away is looked at ever more seldom
+/// (`VICTORY_TEXTURE_LOOK_BACKOFF=1`; off unless set). Memory the runtime
+/// maps makes the slot due by itself ([`TextureQueue::changed`]).
+fn look_backoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_TEXTURE_LOOK_BACKOFF").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "texture slots whose memory stays away are looked at ever more seldom (VICTORY_TEXTURE_LOOK_BACKOFF)"
+            );
+        }
+        on
+    })
+}
+
+/// The longest wait in frames before the next look of a slot looked at
+/// `looks` times in a row for nothing: `most`, and with `backoff` twice as
+/// long for every two looks after the eighth, up to 64 frames.
+fn longest_wait(most: u64, looks: u8, backoff: bool) -> u64 {
+    if !backoff {
+        return most;
+    }
+    let doubled = u32::from(looks.saturating_sub(8) / 2).min(6);
+    (most.max(1) << doubled).min(64).max(most)
+}
+
+#[cfg(test)]
+#[test]
+fn should_wait_longer_only_after_many_looks_when_backoff_is_on() {
+    for looks in [0, 9, 200] {
+        assert_eq!(longest_wait(5, looks, false), 5);
+    }
+    let waits: Vec<u64> = [0, 9, 10, 12, 14, 255]
+        .iter()
+        .map(|&looks| longest_wait(5, looks, true))
+        .collect();
+    assert_eq!(waits, [5, 5, 10, 20, 40, 64]);
+    // A longer wait asked for stays as it is.
+    assert_eq!(longest_wait(200, 255, true), 200);
+}
+
 /// Whether the slots due are ordered by partial selection
 /// ([`Due::ordered_selected`]; `VICTORY_DUE_SELECT=0`: sorted whole, as
 /// before). Exact: the same slots in the same order, less work.
@@ -2480,6 +2522,7 @@ impl TextureQueue {
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         if let Some(w) = self.same(index, write) {
+            let most = longest_wait(most, w.looks, look_backoff());
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
         }
@@ -6965,6 +7008,27 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            // `VICTORY_CBV_ALIGN`: read in the graphics heap's twin, where the
+            // title wrote it (`crate::heap_twin`), at 256 bytes.
+            if crate::heap_twin::cbv_direct()
+                && address.is_multiple_of(256)
+                && let Some((buffer, gpu)) =
+                    crate::heap_twin::constants_at(address, u64::from(constant_bytes(size)))
+                && gpu.is_multiple_of(256)
+            {
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: constant_bytes(size),
+                };
+                // SAFETY: slots of our heap; the range lies in the twin.
+                unsafe {
+                    device.CreateConstantBufferView(Some(&desc), at);
+                    if let Some(twin) = twin {
+                        device.CreateConstantBufferView(Some(&desc), twin);
+                    }
+                }
+                return Some(Some(buffer));
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {

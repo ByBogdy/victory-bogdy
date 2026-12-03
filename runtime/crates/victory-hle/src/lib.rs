@@ -31,6 +31,9 @@ pub use victory_gpu::reserve_upload_space;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
 pub use victory_gpu::streamline;
+/// The graphics heap of the build that runs, for `VICTORY_HEAP_TWIN` (before the title does).
+#[cfg(windows)]
+pub use victory_gpu::{cbv_align_asked, heap_twin_layout};
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;

@@ -51,6 +51,8 @@ pub mod frame;
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
+mod heap_twin;
+#[cfg(windows)]
 mod host;
 #[cfg(all(windows, not(feature = "diagnostics")))]
 mod own_heap;
@@ -149,6 +151,32 @@ pub fn frames_begun() -> u64 {
 // The title's calls of its ray-tracing structure builder (`victory_hle`'s
 // `bvh_builder`, `VICTORY_RT_NATIVE`; from BackseatDrivers-Unbound/VIctory-AMD-RT
 // 9492b0dc).
+/// The known build's graphics heap (`VICTORY_HEAP_TWIN`, [`heap_twin`]): how the title asks for
+/// it, and the bytes of its first parts, which get no twin. Without this the switch does nothing.
+#[cfg(windows)]
+pub fn heap_twin_layout(total: usize, prefix: usize, kind: u32) {
+    heap_twin::set_layout(heap_twin::Layout {
+        total,
+        prefix,
+        kind,
+    });
+}
+/// The heap to make private memory, when asked for: the kind and size the title asks with.
+#[cfg(windows)]
+pub fn heap_twin_wanted() -> Option<(u32, usize)> {
+    heap_twin::wanted().map(|l| (l.kind, l.total))
+}
+/// Whether the title's constant buffers are to start on 256 bytes (`VICTORY_CBV_ALIGN=1` with
+/// `VICTORY_HEAP_TWIN=1`).
+#[cfg(windows)]
+pub fn cbv_align_asked() -> bool {
+    heap_twin::cbv_align()
+}
+/// The title's graphics heap is private memory at `[at, at + len)`: its twin is made.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
 #[cfg(windows)]
 pub use inplace::{
     title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view,

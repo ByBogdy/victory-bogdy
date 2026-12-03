@@ -1861,6 +1861,9 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// When the title last submitted the list, as `crate::heap_twin` counts
+    /// (0 without the twin).
+    pub(crate) twin_seq: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     indirect_run: Mutex<
@@ -4427,6 +4430,9 @@ struct Handoff {
     take: Option<CardTake>,
     flown: bool,
     heaps: crate::descriptor::SyncedHeaps,
+    /// The title's submission count its lists need in the graphics heap's
+    /// twin (`crate::heap_twin::needed`; 0 without the twin).
+    twin_needed: u64,
     /// With `VICTORY_PRELUDE_AWAY`: the preludes being recorded on their
     /// thread and their places in `lists` (`None` there until placed).
     preludes: Vec<(usize, Recording)>,
@@ -6373,6 +6379,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                twin_seq: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 bvh_owed: std::sync::atomic::AtomicBool::new(false),
@@ -8022,6 +8029,9 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // What the CPU wrote in the twinned graphics heap, up before the
+        // lists run (`VICTORY_HEAP_TWIN`; nothing without).
+        crate::heap_twin::sync(h.twin_needed);
         // (`VICTORY_PRELUDE_AWAY`: the preludes recorded meanwhile, in their
         // places, as a submission sent where it is prepared does.)
         place_preludes(&mut h.lists, std::mem::take(&mut h.preludes));
@@ -8715,6 +8725,7 @@ impl Host {
                 take,
                 flown,
                 heaps: heaps_synced,
+                twin_needed: crate::heap_twin::needed(runs),
                 // (Placed by the sender, after the heaps' records, as below.)
                 preludes,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
@@ -8741,6 +8752,9 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // What the CPU wrote in the twinned graphics heap, up before the
+        // lists run (`VICTORY_HEAP_TWIN`; nothing without).
+        crate::heap_twin::sync(crate::heap_twin::needed(runs));
         // (`VICTORY_PRELUDE_AWAY`: the preludes recorded meanwhile.)
         place_preludes(&mut lists, preludes);
         split.part(15);
@@ -10943,6 +10957,8 @@ impl HostList {
                     }
                     crate::port::copied(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    // Into the graphics heap's twin too, if it holds the bytes.
+                    crate::heap_twin::wrote_through(dst, len);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     if scoped {
@@ -11020,8 +11036,10 @@ impl HostList {
                     let _step = crate::timeline::span("a step of ours");
                     work();
                     // It wrote title memory, where is not known here: the
-                    // submission's one asking ends, later refreshes ask anew.
+                    // submission's one asking ends, later refreshes ask anew,
+                    // and the next sync of the heap's twin is not left out.
                     if matches!(step, Step::Run(_)) {
+                        crate::heap_twin::ours(0, usize::MAX);
                         crate::watch::ask_once_end();
                     }
                     #[cfg(feature = "diagnostics")]

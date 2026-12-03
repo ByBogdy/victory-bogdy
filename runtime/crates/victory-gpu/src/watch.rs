@@ -1063,6 +1063,25 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
         })
 }
 
+/// [`writes`], only the pages written after asking `after` (the graphics
+/// heap's twin, `crate::heap_twin`).
+pub(crate) fn writes_after(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    after: u64,
+) -> Option<(u64, Vec<(usize, u64)>)> {
+    let (now, mut pages) = writes(start, end, guarded)?;
+    pages.retain(|&(_, written)| written > after);
+    Some((now, pages))
+}
+
+/// Whether the kernel watches the writes of `[start, end)` (or, `guarded`,
+/// they can be tracked by guards).
+pub(crate) fn can_track(start: usize, end: usize, guarded: bool) -> bool {
+    writes(start, end, guarded).is_some()
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the
