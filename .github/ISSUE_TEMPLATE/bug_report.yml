@@ -1,0 +1,59 @@
+name: Bug report / Informe de error
+description: A problem with a beta or the launcher / Un fallo de una beta o del launcher
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Look at the [common errors](https://github.com/ByBogdy/victory-bogdy/blob/main/docs/TROUBLESHOOTING.md) first / Mira antes los [errores comunes](https://github.com/ByBogdy/victory-bogdy/blob/main/docs/TROUBLESHOOTING.es.md).
+        This page is public. Remove usernames, personal paths, machine identifiers and credentials. No game files, saves or raw logs.
+        Esta página es pública. Quita nombres de usuario, rutas personales, identificadores del equipo y credenciales. Sin archivos del juego, partidas ni registros completos.
+  - type: input
+    id: version
+    attributes:
+      label: Beta and launcher version / Versión de la beta y del launcher
+      placeholder: beta.17, launcher 0.1.7
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: CPU, GPU and driver / CPU, gráfica y driver
+      placeholder: Ryzen 5 3600X, RX 9060 XT 16 GB, Adrenalin 26.11.2
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: What fails / Qué falla
+      options:
+        - Start or installation / Arranque o instalación
+        - Crash or freeze / Cierre o bloqueo
+        - Textures or picture / Texturas o imagen
+        - Performance / Rendimiento
+        - Keyboard, mouse or controller / Teclado, ratón o mando
+        - Launcher
+        - Other / Otro
+    validations:
+      required: true
+  - type: input
+    id: mode
+    attributes:
+      label: Picture mode, FSR quality, frame generation, ray tracing / Modo de imagen, calidad FSR, generación de fotogramas, trazado de rayos
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did and what happened / Qué hiciste y qué pasó
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Exact error text / Texto exacto del error
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy / Privacidad
+      options:
+        - label: I removed personal data and attach no game files / He quitado los datos personales y no adjunto archivos del juego
+          required: true

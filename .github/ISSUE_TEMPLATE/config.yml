@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Common errors / Errores comunes
+    url: https://github.com/ByBogdy/victory-bogdy/blob/main/docs/TROUBLESHOOTING.md
+    about: Look here first / Mira aqui primero
+  - name: Discord
+    url: https://discord.gg/Q2qbVBvW9c
+    about: Questions and help / Preguntas y ayuda

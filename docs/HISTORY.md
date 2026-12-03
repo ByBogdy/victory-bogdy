@@ -1,0 +1,75 @@
+# Earlier betas and measured history
+
+[Español](HISTORY.es.md) · [Back to the README](../README.md)
+
+What each earlier beta brought and what was observed on the test PC. Not controlled benchmarks.
+
+## Beta.16 (previous)
+
+- **Sharper textures:** while the scene is upscaled, textures use an FSR mip bias of −0.5, FSR sharpening 0.4 and 16x anisotropic filtering (launcher and F1 menu: 16x or the title's value), with no FPS lost in our test.
+- **No double images with frame generation:** FSR 3 frame generation reads depth and motion copied at the upscaling, before the minimap is drawn, so a fast speedboat no longer shows twice (VIctory-NVIDIA PR #3690).
+- **Smoother cutscenes by default:** the tester's preferred best-of set (eikkapine/victory-amd, foxhound): structure-builder calls return at once with ray tracing off, earlier write-watch asking, lighter guarding.
+- **Shader and copy fixes from the forks** (foxhound, VIctory-NVIDIA, Marvisak, eikkapine, ReVIctory), including black terrain from indirect mesh records; RT preparation now stores the RT-only pipelines.
+- If it runs worse on your PC, `-Experiment b16-normal` (test build values), `tex-off` (beta.15 textures) or `fg-nosnap` returns to earlier behaviour (please report it). Flickering lines in cutscene bars: try `-Experiment fg-bars`.
+
+## Beta.15
+
+- **Smoother cutscenes:** the FSR swap chain now comes from the newest FidelityFX provider available; late presents fell from about a quarter to under a tenth in our cutscene test.
+- **Shorter waits for new pipelines:** a draw stops waiting once the driver starts compiling its pipeline (VIctory-NVIDIA #2580, #2414); compute dispatches still wait in full, so shadows are not black on an empty shader cache. Pipelines refused for want of memory are asked for again (#2616).
+- **Shader fixes from VIctory-NVIDIA** (loops, alignment, comparisons, wave order, mesh groups, carries) and lighter texture read-backs (foxhound #116, VIctory-NVIDIA #4027).
+- **Ray tracing (optional):** same launcher switch; extra opt-in sets `rt-lite-b15` and `rt-lite-b14rt` for comparison.
+- If it runs worse on your PC, `-Experiment fsr-3` (beta.14 presentation) or `-Experiment pipe-wait` (beta.14 waits) returns to beta.14's behaviour (please report it).
+
+**Observed (test PC, Series S + AMD FSR quality + frame generation x2, real FPS, release EXE):** cutscenes about 26 (25.2–27; beta.14: 24–26), 19–23 in the world, at most 1–2 frames over 100 ms per 5 s, 0 errors; with `rt-lite` cutscenes about 20–21, 15–17 in the world, no black first start (`rt-lite-b14rt` the same, about 20.2). Details: [release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.15) · [audit 019](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_019_BETA15_SOURCE.md).
+
+## Beta.14 (earlier)
+
+- **More real FPS:** the thread that limits FPS on a 6-core CPU now hands each prepared submission to a thread of its own and starts the next one meanwhile (foxhound / VIctory-NVIDIA), with state preludes recorded on another thread, lighter memory guarding and posted texture-queue notes.
+- **Textures:** BCPack decoding up to about twice as fast with the same result, safe on Zen 2 (elaboratecl); texture flips pinned to what was uploaded; the terrain's page table made in time.
+- **Ray tracing (optional):** better too, with textures in time.
+- If it runs worse on your PC, `-Experiment b14-cpu-off` returns to beta.13's CPU path (please report it).
+
+**Observed (test PC, Series S + AMD FSR quality + frame generation x2, real FPS, release EXE):** 19.2 at 2,000–3,000 draws and 19.6 at 3,000–4,000 (beta.13: 17.3 / 17.4), median 18.8 (16.5), submitting thread 34.5 ms (36.9), cutscenes about 25–26, 0 errors; with `rt-lite` 19.0 / 15.9, cutscenes about 22. Details: [release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.14) · [audit 018](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_018_BETA14_SOURCE.md).
+
+## Beta.9 (previous)
+
+- **Faster CPU path by default:** the NVIDIA reference fork's portable settings are now ours. In the same forest area the thread that limits FPS went from 41.2 to 37.1 ms per frame, with better heavy-load frames.
+- **Read-only GPU pages:** memory the game marks GPU-read-only is no longer treated as written by shaders (adapted from VIctory-NVIDIA), removing most extra fills on the card.
+- **Less lock contention:** the queue of retired objects is split by thread.
+- **Comparison runs:** `PLAY_AMD.ps1 -Experiment` starts the same build with a named set of switches, for fair A/B tests.
+
+**Observed (6-core Zen 2 + RX 9060 XT, 1080p→1440p, 16x):** about 17–18 base FPS at 3,000–5,000 draws per frame, 0 errors, no forest flicker. Details: [release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.9) · [audit 013](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_013_BETA9_SOURCE.md).
+
+## Beta.8.1 (previous)
+
+- **Forest flicker fixed:** buffer views the game places off 16-byte boundaries keep a working copy instead of being blanked (adapted from crossducking/RAZDA4A-XEN). In play, 0 blanked views in a whole session; beta.7 made about 600 per frame where the forest flickered.
+- **Official 1440p:** `PLAY_AMD_1440P.cmd` draws the scene at 1920×1080 and shows it at 2560×1440 with the game's own temporal pass, the best-looking mode so far on a 1440p screen.
+- **AMD settings menu (F1):** picture mode, AMD FSR quality, frame generation, texture filtering, FPS line, stats panel, fullscreen, mouse capture, keyboard and Discord presence. Choices are saved; **Save and restart** reopens the game with them (save in the game first).
+- **Optional 16x texture filtering** where the game already filters anisotropically (it uses 2x–8x): sharper ground at a distance, GPU cost only. Off by default.
+- **CPU:** 32-byte compares when refreshing title memory, fewer locks and waits on the submitting path, and a whole-program optimized (LTO) build. Leaves alpha-tested foliage clear while its texture loads.
+
+**Observed (one session, 6-core Zen 2 + RX 9060 XT, 1080p→1440p, 16x):** no forest flicker; F1 save-and-restart works; about 16 base FPS at 3,000–5,000 draws per frame, 11–13 in the heaviest places. The limit is still one CPU thread. Details: [release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.8.1) · [audit 012](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_012_BETA8_SOURCE.md).
+
+## Measured history
+
+Results from the maintainer's sessions on one PC. Scenes differ between versions, so these are observations, not controlled benchmarks; base FPS excludes generated frames.
+
+| Version | Observation | Base FPS (in-world) |
+| --- | --- | --- |
+| beta.1 | First playable; normal close | 13–15 |
+| beta.2 | Peaks near 20; incomplete textures; crash | 15.6–18.8 |
+| beta.3 | Best visuals at the time; flicker; crash after ~13 min | 14.5–20.2 |
+| beta.4 | Steadier, around 20; late textures | 15.3–25.5 (median 20.9) |
+| beta.5 | Short normal session; variable scenes | 12.5–25.8 (median 19.45) |
+| beta.6 | Steadiest so far; Discord presence acknowledged | 17.7–19.4 |
+| beta.7 | Much better, non-glitching textures | 19.1–20.1 typical, 14–18 heavy |
+| beta.8.1 | Forest flicker gone; 1440p; F1 menu | about 16 at 3,000–5,000 draws, 11–13 heavy (1080p→1440p) |
+| beta.9 | NVIDIA reference defaults | 17–18 at 3,000–5,000 draws (1080p→1440p) |
+| beta.10 | Lock and work cuts from five forks; submitting thread 33 ms | 18.6 at 3,000–4,000 draws, 17.4 at 4,000–5,000 (1080p→1440p) |
+| beta.11 | Texture correctness: no black close-ups, BC7/BCPack and sampling fixes | 18.5 at 3,000–4,000 draws, 16.6 at 4,000–5,000 (1080p→1440p) |
+| beta.12 | Sky, cutscenes, CPU, FSR frame generation; opt-in ray tracing | cutscenes 24–26; 17.9 at 3,000–4,000 draws (Series S + FSR + FG) |
+| beta.13 | Real + generated FPS, audit fixes, compiler guard; lighter ray tracing memory | 17.4 at 3,000–4,000, 16.6 at 4,000–5,000; rt-lite 15.8 (Series S + FSR + FG) |
+| beta.14 | Submissions sent by their own thread, faster BCPack decoding, texture fixes | 19.2 / 19.6 at 2,000–4,000 draws, submitting 34.5 ms; rt-lite 19.0 / 15.9 (Series S + FSR + FG) |
+| beta.15 | Steadier FSR presentation, shorter pipeline waits, shader fixes, lighter read-backs | cutscenes about 26 (25.2–27), 19–23 in the world; rt-lite cutscenes 20–21, world 15–17 (Series S + FSR + FG) |
+| beta.16 | Sharper textures, no frame-generation double images, smoother cutscenes, fork shader fixes | cutscenes about 27.5 (peaks 29), 19.7–21.6 in the world; b16-normal median 24.1 (Series S + FSR + FG) |
+| **beta.17** | **Lit interiors, sharper textures, no motion blur** | interior 18.8–19.9 (2,000–2,700 draws); no FPS gain demonstrated (Series S + FSR + FG) |
