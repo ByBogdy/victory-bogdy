@@ -57,7 +57,7 @@ const svg = (tag, attrs, text) => { const e = document.createElementNS('http://w
 const saved = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const save = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private window or full */ } };
 
-let lang = ['es', 'en'].includes(saved('lang')) ? saved('lang') : (navigator.language || 'es').toLowerCase().startsWith('es') ? 'es' : 'en';
+let lang = saved('lang') === 'es' ? 'es' : 'en'; // English unless the visitor chose Spanish.
 // What GitHub answered: { at, repo, releases, commits, items, notices }; `failed` after a round without an answer.
 let live = null;
 let failed = false;
