@@ -7,7 +7,7 @@ const BRANCHES = [BRANCH, 'main']; // Notices are published on either.
 const FRESH = 20 * 60 * 1000; // GitHub answers 60 anonymous requests an hour, and the launcher shares them: one round is six.
 const TEXT = {
   es: {
-    skip: 'Ir al contenido', 'nav.live': 'En vivo', 'nav.fps': 'FPS', 'nav.history': 'Historia', 'nav.releases': 'Versiones', 'nav.install': 'Instalar', 'nav.status': 'Estado',
+    skip: 'Ir al contenido', 'nav.live': 'En vivo', 'nav.fps': 'FPS', 'nav.history': 'Historia', 'nav.releases': 'Versiones', 'nav.install': 'Instalar', 'nav.status': 'Estado', 'nav.pc': 'PC de pruebas', 'pc.parts': 'Componentes', 'pc.setup': 'Configuración', 'pc.more': 'Todos los detalles',
     'hero.h': 'El port para AMD, versión a versión',
     'hero.p': 'VIctory Bogdy adapta el runtime de código abierto VIctory a Windows, con el foco en AMD Ryzen y Radeon. Aquí puedes seguir cómo empezamos, qué trae cada versión y los FPS reales que medimos.',
     'hero.launcher': 'Descargar el launcher', 'hero.need': 'Necesitas tu propia copia autorizada del juego y tus tablas BCPack: el proyecto no incluye archivos del juego.',
@@ -22,13 +22,13 @@ const TEXT = {
     'rel.list': 'Historial de versiones', 'rel.all': 'Todas las versiones en GitHub', 'rel.open': 'Notas', 'rel.dl': 'descargas', 'rel.get': 'Descargar',
     'file.exe': 'Launcher para Windows', 'file.znver2': 'ZIP para AMD Zen 2 o posterior', 'file.generic': 'ZIP para Intel y AMD anteriores (sin probar jugando)',
     'inst.h': 'Cómo instalarlo', 'inst.need': 'Qué necesitas', 'inst.guide': 'Guía rápida completa', 'inst.trouble': 'Solución de problemas',
-    'status.h': 'Estado del proyecto', 'pc.h': 'Equipo de pruebas', 'pc.p': 'Ryzen 5 3600X, Radeon RX 9060 XT de 16 GB, 64 GB de RAM y Windows 11, con pantalla de 2560×1440. En otro equipo los resultados serán distintos.',
+    'status.h': 'Estado del proyecto', 'pc.h': 'PC de pruebas', 'pc.p': 'Ryzen 5 3600X, Radeon RX 9060 XT de 16 GB, 64 GB de RAM y Windows 11, con pantalla de 2560×1440. En otro equipo los resultados serán distintos.',
     'faq.h': 'Preguntas frecuentes',
     'foot.legal': 'Proyecto comunitario independiente bajo GPL-3.0-or-later. Rockstar Games, Take-Two, Microsoft y AMD no tienen relación con él. Las marcas son de sus dueños.',
     'foot.credits': 'Créditos y procedencia del código', 'foot.assets': 'Aviso legal', 'foot.privacy': 'Esta página no usa cookies ni analíticas. Tu navegador consulta la API pública de GitHub para mostrar los datos en vivo y guarda en tu equipo el idioma y la última respuesta.',
   },
   en: {
-    skip: 'Skip to content', 'nav.live': 'Live', 'nav.fps': 'FPS', 'nav.history': 'History', 'nav.releases': 'Releases', 'nav.install': 'Install', 'nav.status': 'Status',
+    skip: 'Skip to content', 'nav.live': 'Live', 'nav.fps': 'FPS', 'nav.history': 'History', 'nav.releases': 'Releases', 'nav.install': 'Install', 'nav.status': 'Status', 'nav.pc': 'Test PC', 'pc.parts': 'Components', 'pc.setup': 'Settings', 'pc.more': 'Full details',
     'hero.h': 'The AMD port, version by version',
     'hero.p': 'VIctory Bogdy adapts the open-source VIctory runtime to Windows, with a focus on AMD Ryzen and Radeon. Follow here how it started, what each version brings and the real FPS we measure.',
     'hero.launcher': 'Download the launcher', 'hero.need': 'You need your own authorized copy of the game and your BCPack tables: the project includes no game files.',
@@ -182,6 +182,9 @@ function render() {
   $('#steps').replaceChildren(...STEPS.map((s) => el('li', '', pick(s))));
   $('#needs').replaceChildren(...NEEDS.map((s) => el('li', '', pick(s))));
   $('#states').replaceChildren(...STATES.map(([kind, es, en, textEs, textEn]) => { const li = el('li'); li.append(el('i', kind, `${{ ok: '✓', wip: '◐', no: '○' }[kind]} ${pick([es, en])}`), el('span', '', pick([textEs, textEn]))); return li; }));
+  const specs = (rows) => rows.map(([k, v]) => { const div = el('div'); div.append(el('dt', '', pick(k)), el('dd', '', pick(v))); return div; });
+  $('#pc-parts').replaceChildren(...specs(PC_PARTS));
+  $('#pc-setup').replaceChildren(...specs(PC_SETUP));
   $('#faqs').replaceChildren(...FAQ.map((f) => { const d = el('details'); d.append(el('summary', '', pick(f)[0]), el('p', '', pick(f)[1])); return d; }));
   drawChart(); drawReleases(); drawLive();
 }

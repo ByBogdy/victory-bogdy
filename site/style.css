@@ -142,3 +142,10 @@ footer p { max-width: 84ch; margin: 0 0 10px; }
   .file { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+
+/* Test PC: label and value on one line, stacked on phones. */
+.specs { margin: 8px 0 0; }
+.specs div { display: grid; grid-template-columns: 150px 1fr; gap: 16px; padding: 10px 0; border-top: 1px solid var(--line); }
+.specs dt { color: var(--muted); }
+.specs dd { margin: 0; }
+@media (max-width: 760px) { .specs div { grid-template-columns: 1fr; gap: 2px; } }

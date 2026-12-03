@@ -33,7 +33,7 @@ const TIMELINE = [
   { d: '2026-11-30', es: ['Betas 13 y 14', 'El trabajo de enviar cada fotograma pasa a un hilo propio: de unos 17 a unos 19 FPS en el mundo.'], en: ['Betas 13 and 14', 'Sending each frame moves to a thread of its own: from about 17 to about 19 FPS in the world.'] },
   { d: '2026-12-01', es: ['Betas 15 y 16, launcher 0.1.5', 'Escenas más fluidas, unos 27,5 FPS reales en la beta 16, texturas más nítidas y una generación de fotogramas sin imágenes dobles.'], en: ['Betas 15 and 16, launcher 0.1.5', 'Smoother cutscenes, about 27.5 real FPS in beta 16, sharper textures and frame generation without double images.'] },
   { d: '2026-12-02', es: ['Beta 17, launchers 0.1.6 y 0.1.7', 'Interiores con luz, gestor de partidas en el launcher y primera compilación genérica para Intel y AMD anteriores.'], en: ['Beta 17, launchers 0.1.6 and 0.1.7', 'Lit interiors, a save manager in the launcher and the first generic build for Intel and older AMD.'] },
-  { d: '2026-12-03', es: ['Betas 18 y 19, launcher 0.1.8', 'Beta 18: mejores texturas y menús F1 y F3 nuevos. Beta 19: copia gemela del montón de gráficos, menos trabajo de CPU por fotograma. El launcher se actualiza con un clic.'], en: ['Betas 18 and 19, launcher 0.1.8', 'Beta 18: better textures and new F1 and F3 menus. Beta 19: a graphics heap twin, less CPU work per frame. The launcher updates itself in one click.'] },
+  { d: '2026-12-03', es: ['Betas 18 y 19, launchers 0.1.8 y 0.2.0', 'Beta 18: mejores texturas y menús F1 y F3 nuevos. Beta 19: copia gemela del montón de gráficos, menos trabajo de CPU por fotograma. El launcher se actualiza con un clic y, en la 0.2.0, se puede jugar en el móvil (experimental).'], en: ['Betas 18 and 19, launchers 0.1.8 and 0.2.0', 'Beta 18: better textures and new F1 and F3 menus. Beta 19: a graphics heap twin, less CPU work per frame. The launcher updates itself in one click and, in 0.2.0, you can play on your phone (experimental).'] },
 ];
 const FEATURES = [
   [['Pensado para AMD', 'Traducción de shaders y compilación znver2 para Ryzen (Zen 2 o posterior) y Radeon; hay otra compilación genérica.'], ['Made for AMD', 'Shader translation and a znver2 build for Ryzen (Zen 2 or newer) and Radeon; there is a generic build too.']],
@@ -41,6 +41,7 @@ const FEATURES = [
   [['Modos de imagen', 'Series S con FSR o escena a 1080p mostrada a 1440p.'], ['Picture modes', 'Series S with FSR, or a 1080p scene shown at 1440p.']],
   [['Menú F1 en el juego', 'Imagen, FSR, filtrado de texturas, FPS y pantalla completa, con guardar y reiniciar.'], ['In-game F1 menu', 'Picture, FSR, texture filtering, FPS and full screen, with save and restart.']],
   [['Launcher propio', 'Instala varias versiones, comprueba su SHA-256, analiza tu PC y compara tus partidas.'], ['Its own launcher', 'Installs several versions, checks their SHA-256, analyses your PC and compares your sessions.']],
+  [['Jugar en el móvil (experimental)', 'Con Sunshine en el PC y Moonlight en Android o iPhone; el launcher lo explica en seis pasos.'], ['Play on your phone (experimental)', 'With Sunshine on the PC and Moonlight on Android or iPhone; the launcher explains it in six steps.']],
   [['Gestor de partidas', 'Copias de seguridad, cambio de partida y empezar de cero desde el launcher.'], ['Save manager', 'Back up, switch or start over from the launcher.']],
   [['Preparación de shaders', 'Se preparan antes de jugar para reducir los tirones.'], ['Shader preparation', 'Prepared before you play, to cut stutter.']],
   [['Ray tracing opcional', 'Experimental y apagado por defecto: más calidad de luz a cambio de FPS.'], ['Optional ray tracing', 'Experimental and off by default: better light at the cost of FPS.']],
@@ -67,6 +68,22 @@ const STATES = [
   ['wip', 'Experimental', 'Experimental', 'Ray tracing: opcional y apagado por defecto; con FPS bajos y parpadeos en la última prueba.', 'Ray tracing: optional, off by default; low FPS and flicker in the last test.'],
   ['no', 'Sin conseguir', 'Not reached', '30 FPS reales y estables.', 'A stable 30 real FPS.'],
   ['no', 'Sin probar', 'Not tested', 'Compilación genérica en un PC con Intel.', 'The generic build on an Intel PC.'],
+];
+// The maintainer's PC, as docs/TEST_PC.md tells it (read from Windows and the AMD driver on 2026-12-03).
+const PC_PARTS = [
+  [['Procesador', 'Processor'], ['AMD Ryzen 5 3600X (6 núcleos, 12 hilos)', 'AMD Ryzen 5 3600X (6 cores, 12 threads)']],
+  [['Placa base', 'Motherboard'], ['Gigabyte B450 AORUS PRO', 'Gigabyte B450 AORUS PRO']],
+  [['Memoria', 'Memory'], ['64 GB DDR4 (4 × 16 GB) a 2666 MT/s', '64 GB DDR4 (4 × 16 GB) at 2666 MT/s']],
+  [['Gráfica', 'Graphics card'], ['AMD Radeon RX 9060 XT 16 GB', 'AMD Radeon RX 9060 XT 16 GB']],
+  [['Almacenamiento', 'Storage'], ['SSD SATA de 1 TB y disco duro de 1 TB', '1 TB SATA SSD and 1 TB hard disk']],
+  [['Pantalla', 'Display'], ['2560×1440', '2560×1440']],
+];
+const PC_SETUP = [
+  [['Windows', 'Windows'], ['Windows 11 (26220), plan Alto rendimiento, programación de GPU acelerada por hardware activada', 'Windows 11 (26220), High performance plan, hardware-accelerated GPU scheduling on']],
+  [['AMD Adrenalin', 'AMD Adrenalin'], ['26.11.2, perfil personalizado', '26.11.2, custom profile']],
+  [['Desactivado en Adrenalin', 'Off in Adrenalin'], ['Radeon Chill, Radeon Boost, Frame Rate Target Control, Instant Replay y superposición de métricas', 'Radeon Chill, Radeon Boost, Frame Rate Target Control, Instant Replay and metrics overlay']],
+  [['Sin comprobar', 'Not checked'], ['Anti-Lag, Image Sharpening, FreeSync, AFMF, HYPR-RX, V-Sync y Smart Access Memory', 'Anti-Lag, Image Sharpening, FreeSync, AFMF, HYPR-RX, V-Sync and Smart Access Memory']],
+  [['En el port', 'In the port'], ['Series S + AMD FSR Calidad, generación 2X, texturas al 80 %', 'Series S + AMD FSR Quality, 2X frame generation, texture room 80 %']],
 ];
 const FAQ = [
   [['¿Incluye el juego?', 'No. El proyecto no incluye ni enlaza archivos del juego, tablas BCPack ni SDK de consola. Tienes que aportar tu copia autorizada.'], ['Does it include the game?', 'No. The project neither includes nor links game files, BCPack tables or console SDKs. You supply your authorized copy.']],

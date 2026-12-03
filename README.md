@@ -10,9 +10,9 @@ Independent community project under GPL-3.0-or-later. Rockstar Games, Take-Two, 
 
 | Download | When to use it |
 | --- | --- |
-| [VIctory Bogdy Launcher 0.1.8](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.8) | Recommended for a first install. It verifies downloads, keeps installed betas separate and remembers your settings. |
+| [VIctory Bogdy Launcher 0.2.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.2.0) | Recommended for a first install. It verifies downloads, keeps installed betas separate and remembers your settings. New: play on your phone (experimental). |
 | [Beta 19 · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-znver2.zip) | For manual setup on a modern AMD processor (`znver2`). Includes the runtime, launch scripts and build manifest. |
-| [Beta 19 · ZIP · **Intel** and older AMD](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-generic.zip) | For manual setup on an Intel or older AMD processor (`generic`). Not played yet, nor tried on an Intel PC. The processor counts, not the graphics card; launcher 0.1.8 chooses by itself. |
+| [Beta 19 · ZIP · **Intel** and older AMD](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-generic.zip) | For manual setup on an Intel or older AMD processor (`generic`). Not played yet, nor tried on an Intel PC. The processor counts, not the graphics card; launcher 0.2.0 chooses by itself. |
 
 The runtime and launcher have separate version numbers. The beta 19 runtime was built from [`799bafc`](https://github.com/ByBogdy/victory-bogdy/commit/799bafc). Use this repository’s releases for official downloads. [Release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.19) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
 
@@ -53,6 +53,8 @@ AMD (`znver2`): `afbe5767792e6171790ae594db9addb838b0e44c7d137a1db29be446d44d169
 Intel and older AMD (`generic`): `57547ba606c94866ddd03234d68d16c9e0b0e7129095ab733051ff6b7a7bc032`
 
 ## Performance on the test PC
+
+Components, Windows and AMD Adrenalin settings of the test PC: **[test PC](docs/TEST_PC.md)**.
 
 **Beta 19** (same PC, no frame generation, with the test build of the same code; the same fit): 22.3 / 18.5 / 12.7 base FPS at 2,500 / 4,000 / 8,000 draws per frame in a session of about 9 minutes; beta 18 gave 19.0 / 16.0 / 11.3 the same afternoon and 19.9 / 16.8 / 11.8 at noon. A short session of the same beta 19 set gave 18.3 / 16.3 / 12.6. Different routes and one PC: an indication, not a strict comparison.
 
