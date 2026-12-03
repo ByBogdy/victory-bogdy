@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter};
 
 mod advice;
+mod mobile;
 mod pcinfo;
 mod perf;
 mod prepare;
@@ -1283,11 +1284,21 @@ fn cleanup_delete(ids: Vec<String>) -> Result<u64, String> {
     Ok(freed)
 }
 
-/// Starts the version; `true` when it is a ray tracing start that prepares first.
+/// A start of a version, ready to spawn: what `play` and `--play` share.
+struct StartPlan {
+    cmd: std::process::Command,
+    tag: String,
+    rt_prepare: bool,
+    marker_counts: bool,
+    session_mode: String,
+    picture: String,
+}
+
+/// Builds the start of the version with the player's settings.
 /// `prepared`: the launcher has just prepared it, so this start does not prepare again.
-#[tauri::command]
-fn play(app: AppHandle, tag: String, prepared: Option<bool>) -> Result<bool, String> {
+fn start_plan(tag: &str, prepared: Option<bool>) -> Result<StartPlan, String> {
     use std::os::windows::process::CommandExt;
+    let tag = tag.to_string();
     if !valid_tag(&tag) {
         return Err("invalid version".into());
     }
@@ -1339,22 +1350,90 @@ fn play(app: AppHandle, tag: String, prepared: Option<bool>) -> Result<bool, Str
     }
     // A console of its own, as the release's .cmd launchers have: what the start says stays readable.
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-    let mut child = cmd.creation_flags(CREATE_NEW_CONSOLE).spawn().map_err(|e| e.to_string())?;
-    // When the start ends (the game closed), its FPS summary from the runtime's own log.
+    cmd.creation_flags(CREATE_NEW_CONSOLE);
     let session_mode = start_mode(&config, &script_text);
-    let started = std::time::SystemTime::now();
-    let (app2, tag2) = (app.clone(), tag.clone());
-    std::thread::spawn(move || {
-        let _ = child.wait();
-        let session = finish_session(&tag2, &session_mode, &picture, started);
-        let _ = app2.emit("game-closed", session);
-    });
-    if rt_prepare && !marker_counts {
+    Ok(StartPlan { cmd, tag, rt_prepare, marker_counts, session_mode, picture })
+}
+
+/// A ray tracing start that prepares, counted here when the script does not note it itself.
+fn note_rt_start(plan: &StartPlan) -> Result<(), String> {
+    if plan.rt_prepare && !plan.marker_counts {
         let mut c = read_config();
-        *c.rt_prepared.entry(tag).or_insert(0) += 1;
+        *c.rt_prepared.entry(plan.tag.clone()).or_insert(0) += 1;
         write_atomic(&config_file()?, serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?.as_bytes())?;
     }
-    Ok(rt_prepare)
+    Ok(())
+}
+
+/// Starts the version; `true` when it is a ray tracing start that prepares first.
+/// `prepared`: the launcher has just prepared it, so this start does not prepare again.
+#[tauri::command]
+fn play(app: AppHandle, tag: String, prepared: Option<bool>) -> Result<bool, String> {
+    let mut plan = start_plan(&tag, prepared)?;
+    let mut child = plan.cmd.spawn().map_err(|e| e.to_string())?;
+    // When the start ends (the game closed), its FPS summary from the runtime's own log.
+    let started = std::time::SystemTime::now();
+    let (app2, tag2, mode2, picture2) = (app.clone(), plan.tag.clone(), plan.session_mode.clone(), plan.picture.clone());
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let session = finish_session(&tag2, &mode2, &picture2, started);
+        let _ = app2.emit("game-closed", session);
+    });
+    note_rt_start(&plan)?;
+    Ok(plan.rt_prepare)
+}
+
+/// The version `--play` starts: the one given, or the one chosen in the launcher.
+fn headless_tag(given: Option<&str>, chosen: &str) -> Option<String> {
+    let tag = given.unwrap_or(chosen).trim();
+    valid_tag(tag).then(|| tag.to_string())
+}
+
+/// `--play [version]`, for Sunshine (play from a phone): starts the chosen version with the
+/// player's settings, without the launcher's window, and returns only when the game closes,
+/// so the stream ends with it. Exit code 0 when the game ran; problems go to `mobile-play.log`.
+fn play_headless(given: Option<&str>) -> i32 {
+    let run = || -> Result<(), String> {
+        if prepare::game_running() {
+            return Err("the game is already running".into());
+        }
+        let tag = headless_tag(given, &read_config().selected).ok_or("no version chosen in the launcher")?;
+        let mut plan = start_plan(&tag, None)?;
+        let started = std::time::SystemTime::now();
+        let mut child = plan.cmd.spawn().map_err(|e| e.to_string())?;
+        note_rt_start(&plan)?;
+        child.wait().map_err(|e| e.to_string())?;
+        let _ = finish_session(&plan.tag, &plan.session_mode, &plan.picture, started);
+        Ok(())
+    };
+    match run() {
+        Ok(()) => {
+            if let Ok(dir) = launcher_dir() {
+                let _ = std::fs::remove_file(dir.join("mobile-play.log"));
+            }
+            0
+        }
+        Err(e) => {
+            if let Ok(dir) = launcher_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join("mobile-play.log"), format!("--play: {e}\n"));
+            }
+            1
+        }
+    }
+}
+
+/// Sunshine, the gamepad driver and the command Moonlight starts.
+#[tauri::command]
+async fn mobile_state() -> Result<mobile::MobileState, String> {
+    Ok(mobile::state(&std::env::current_exe().map_err(|e| e.to_string())?))
+}
+
+/// Adds "GTA 6 BY BOGDY" to Sunshine with the login the player typed (never saved).
+#[tauri::command]
+async fn mobile_add(user: String, pass: String) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    mobile::add_to_sunshine(&user, &pass, &mobile::play_command(&exe)).await
 }
 
 /// How many preparations with `set` a version's script noted as completed.
@@ -1371,6 +1450,11 @@ fn open_link(app: AppHandle, which: String) -> Result<(), String> {
         "discord" => DISCORD.to_string(),
         "github" => GITHUB.to_string(),
         "releases" => format!("{GITHUB}/releases"),
+        // Play from a phone: the official pages, and Sunshine's own page on this PC (PIN, login).
+        "sunshine" => "https://github.com/LizardByte/Sunshine/releases/latest".into(),
+        "sunshine-web" => "https://localhost:47990".into(),
+        "sunshine-gamepad" => "https://docs.lizardbyte.dev/projects/sunshine/latest/md_docs_2getting__started.html".into(),
+        "moonlight" => "https://moonlight-stream.org".into(),
         _ => return Err("unknown link".into()),
     };
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
@@ -1509,6 +1593,10 @@ async fn update_launcher(app: AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--play") {
+        std::process::exit(play_headless(args.get(2).map(String::as_str)));
+    }
     selfupdate::clean();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1521,6 +1609,8 @@ pub fn run() {
             install_release,
             uninstall_release,
             play,
+            mobile_state,
+            mobile_add,
             open_link,
             open_folder,
             experiments,
@@ -1554,6 +1644,14 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_play_the_given_version_or_the_chosen_one_from_the_phone() {
+        assert_eq!(headless_tag(None, "v0.2.0-beta.19").as_deref(), Some("v0.2.0-beta.19"));
+        assert_eq!(headless_tag(Some("v0.2.0-beta.18"), "v0.2.0-beta.19").as_deref(), Some("v0.2.0-beta.18"));
+        assert_eq!(headless_tag(None, ""), None);
+        assert_eq!(headless_tag(Some("../x"), "v0.2.0-beta.19"), None);
+    }
 
     #[test]
     fn should_give_the_default_picture_only_over_the_old_defaults() {

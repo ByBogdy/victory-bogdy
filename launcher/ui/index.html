@@ -32,6 +32,7 @@
       <button class="nav" data-view="versions"><span class="ico">&#x29C9;</span><span data-i18n="nav.versions">Versiones</span></button>
       <button class="nav" data-view="pc"><span class="ico">&#x25A3;</span><span data-i18n="nav.pc">Mi PC</span></button>
       <button class="nav" data-view="perf"><span class="ico">&#x2197;</span><span data-i18n="nav.perf">Rendimiento</span></button>
+      <button class="nav" data-view="mobile"><span class="ico">&#x260E;</span><span data-i18n="nav.mobile">Móvil</span></button>
       <button class="nav" data-view="settings"><span class="ico">&#x2699;</span><span data-i18n="nav.settings">Ajustes</span></button>
       <button class="nav" data-view="news"><span class="ico">&#x2709;</span><span data-i18n="nav.news">Noticias</span></button>
       <div class="spacer"></div>
@@ -244,6 +245,43 @@
       </section>
 
       <!-- NEWS -->
+      <!-- PLAY FROM THE PHONE -->
+      <section class="view" id="view-mobile">
+        <div class="view-head"><h2 data-i18n="m.title">Jugar en el móvil</h2><button class="ghost" id="m-refresh" data-i18n="m.check">Comprobar</button></div>
+        <p class="muted small" data-i18n="m.intro"></p>
+        <ol class="msteps panel">
+          <li class="mstep" id="mstep-1">
+            <span class="mnum">1</span>
+            <div><b data-i18n="m.sun.h"></b><p data-i18n="m.sun.p"></p><div class="row-buttons"><button class="ghost" data-link="sunshine" data-i18n="m.sun.b"></button></div></div>
+          </li>
+          <li class="mstep" id="mstep-2">
+            <span class="mnum">2</span>
+            <div><b data-i18n="m.pad.h"></b><p data-i18n="m.pad.p"></p><div class="row-buttons"><button class="ghost" data-link="sunshine-gamepad" data-i18n="m.pad.b"></button></div></div>
+          </li>
+          <li class="mstep" id="mstep-3">
+            <span class="mnum">3</span>
+            <div><b data-i18n="m.add.h"></b><p data-i18n="m.add.p"></p><div class="mlogin"><input id="m-user" autocomplete="off" spellcheck="false" data-i18n-ph="m.user"><input id="m-pass" type="password" autocomplete="off" data-i18n-ph="m.pass"><button class="ghost" id="m-add" data-i18n="m.add.b"></button></div></div>
+          </li>
+          <li class="mstep" id="mstep-4">
+            <span class="mnum">4</span>
+            <div><b data-i18n="m.moon.h"></b><p data-i18n="m.moon.p"></p><div class="row-buttons"><button class="ghost" data-link="moonlight" data-i18n="m.moon.b"></button></div></div>
+          </li>
+          <li class="mstep" id="mstep-5">
+            <span class="mnum">5</span>
+            <div><b data-i18n="m.pin.h"></b><p data-i18n="m.pin.p"></p><div class="row-buttons"><button class="ghost" data-link="sunshine-web" data-i18n="m.pin.b"></button></div></div>
+          </li>
+          <li class="mstep" id="mstep-6">
+            <span class="mnum">6</span>
+            <div><b data-i18n="m.go.h"></b><p data-i18n="m.go.p"></p></div>
+          </li>
+        </ol>
+        <div class="panel rec">
+          <div class="item"><b data-i18n="m.fps.h"></b><p data-i18n="m.fps.p"></p></div>
+          <div class="item"><b data-i18n="m.touch.h"></b><p data-i18n="m.touch.p"></p></div>
+          <div class="item"><b data-i18n="m.away.h"></b><p data-i18n="m.away.p"></p></div>
+        </div>
+      </section>
+
       <section class="view" id="view-news">
         <div class="view-head"><h2 data-i18n="news.title">Noticias</h2></div>
         <div class="panel news" id="news"><div class="muted" data-i18n="loading">Cargando…</div></div>
