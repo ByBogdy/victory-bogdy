@@ -86,6 +86,8 @@ const PC_SETUP = [
   [['Sin comprobar', 'Not checked'], ['Anti-Lag, Image Sharpening, FreeSync, AFMF, HYPR-RX, V-Sync y Smart Access Memory', 'Anti-Lag, Image Sharpening, FreeSync, AFMF, HYPR-RX, V-Sync and Smart Access Memory']],
   [['En el port', 'In the port'], ['Series S + AMD FSR Calidad, generación 2X, texturas al 80 %', 'Series S + AMD FSR Quality, 2X frame generation, texture room 80 %']],
 ];
+// The recommended version on the downloads list: the most tried one, until a newer one runs better.
+const RECOMMENDED = 'v0.2.0-beta.19';
 const FAQ = [
   [['¿Incluye el juego?', 'No. El proyecto no incluye ni enlaza archivos del juego, tablas BCPack ni SDK de consola. Tienes que aportar tu copia autorizada.'], ['Does it include the game?', 'No. The project neither includes nor links game files, BCPack tables or console SDKs. You supply your authorized copy.']],
   [['¿Qué ZIP elijo: znver2 o generic?', 'znver2 es para AMD Zen 2 o posterior. generic es para Intel y AMD anteriores, incluidos el Ryzen 3 3200G y el Ryzen 5 3400G, que son Zen+. El genérico aún no se ha probado jugando.'], ['Which ZIP: znver2 or generic?', 'znver2 is for AMD Zen 2 or newer. generic is for Intel and older AMD, including the Ryzen 3 3200G and Ryzen 5 3400G, which are Zen+. The generic one has not been played yet.']],

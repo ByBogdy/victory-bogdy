@@ -20,7 +20,7 @@ const TEXT = {
     'history.h': 'Cómo empezamos y por dónde vamos', 'feat.h': 'Qué incluye el port',
     'rel.h': 'Versiones y descargas', 'rel.p': 'Leídas de GitHub, con el SHA-256 que publica GitHub para cada archivo. El launcher elige el ZIP para tu procesador y comprueba la descarga.',
     'rel.list': 'Historial de versiones', 'rel.all': 'Todas las versiones en GitHub', 'rel.open': 'Notas', 'rel.dl': 'descargas', 'rel.get': 'Descargar',
-    'file.exe': 'Launcher para Windows', 'file.znver2': 'ZIP para AMD Zen 2 o posterior', 'file.generic': 'ZIP para Intel y AMD anteriores (sin probar jugando)',
+    'file.exe': 'Launcher para Windows', 'file.znver2': 'ZIP para AMD Zen 2 o posterior', 'file.generic': 'ZIP para Intel y AMD anteriores (sin probar jugando)', 'file.rec': 'Versión recomendada: la más probada y la que mejor va de momento. Las betas nuevas traen mejoras, pero se prueban menos.', 'file.rec.znver2': 'Recomendada · ZIP para AMD Zen 2 o posterior', 'file.rec.generic': 'Recomendada · ZIP para Intel y AMD anteriores', 'file.beta': 'Última beta: lo más nuevo, para quien quiera probarlo.',
     'inst.h': 'Cómo instalarlo', 'inst.need': 'Qué necesitas', 'inst.guide': 'Guía rápida completa', 'inst.trouble': 'Solución de problemas',
     'status.h': 'Estado del proyecto', 'pc.h': 'PC de pruebas', 'pc.p': 'Ryzen 5 3600X, Radeon RX 9060 XT de 16 GB, 64 GB de RAM y Windows 11, con pantalla de 2560×1440. En otro equipo los resultados serán distintos.',
     'faq.h': 'Preguntas frecuentes',
@@ -41,7 +41,7 @@ const TEXT = {
     'history.h': 'How it started and where it is', 'feat.h': 'What the port includes',
     'rel.h': 'Releases and downloads', 'rel.p': 'Read from GitHub, with the SHA-256 GitHub gives for each file. The launcher picks the ZIP for your processor and checks the download.',
     'rel.list': 'Version history', 'rel.all': 'All releases on GitHub', 'rel.open': 'Notes', 'rel.dl': 'downloads', 'rel.get': 'Download',
-    'file.exe': 'Launcher for Windows', 'file.znver2': 'ZIP for AMD Zen 2 or newer', 'file.generic': 'ZIP for Intel and older AMD (not played yet)',
+    'file.exe': 'Launcher for Windows', 'file.znver2': 'ZIP for AMD Zen 2 or newer', 'file.generic': 'ZIP for Intel and older AMD (not played yet)', 'file.rec': 'Recommended version: the most tried and the one that runs best for now. New betas bring improvements but are tried less.', 'file.rec.znver2': 'Recommended · ZIP for AMD Zen 2 or newer', 'file.rec.generic': 'Recommended · ZIP for Intel and older AMD', 'file.beta': 'Latest beta: the newest, for those who want to try it.',
     'inst.h': 'How to install it', 'inst.need': 'What you need', 'inst.guide': 'Full quick start', 'inst.trouble': 'Troubleshooting',
     'status.h': 'Project status', 'pc.h': 'Test PC', 'pc.p': 'Ryzen 5 3600X, Radeon RX 9060 XT 16 GB, 64 GB of RAM and Windows 11, with a 2560×1440 display. Results on another PC will differ.',
     'faq.h': 'Frequently asked questions',
@@ -134,6 +134,16 @@ function drawReleases() {
     $('[data-launcher]').href = releaseUrl(launchers[0].tag);
     const exe = launchers[0].assets.find((a) => a.name.endsWith('.exe'));
     if (exe) files.push(fileRow(launchers[0], exe, 'file.exe'));
+  }
+  // The recommended version (data.js RECOMMENDED): the most tried one, shown before the newest beta.
+  const rec = sorted.find((r) => r.tag === RECOMMENDED);
+  if (rec && rec !== betas[0]) {
+    files.push(el('p', 'sub', t('file.rec')));
+    for (const kind of ['znver2', 'generic']) {
+      const zip = rec.assets.find((a) => a.name.endsWith(`-${kind}.zip`));
+      if (zip) files.push(fileRow(rec, zip, `file.rec.${kind}`));
+    }
+    if (betas[0]) files.push(el('p', 'sub', t('file.beta')));
   }
   if (betas[0]) {
     $('#t-latest').textContent = betas[0].tag.replace(/^v[\d.]+-/, '');
