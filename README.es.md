@@ -11,10 +11,10 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 | Descarga | Cuándo elegirla |
 | --- | --- |
 | [VIctory Bogdy Launcher 0.1.7](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.1.7) | Recomendado para la primera instalación. Verifica las descargas, instala cada beta por separado y recuerda tus ajustes. |
-| [Beta 17 · ZIP · **AMD** Ryzen 3000 o superior](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip) | Para instalar a mano en un procesador AMD moderno (`znver2`). Incluye el ejecutable, los scripts de inicio y el manifiesto. |
-| [Beta 17 · ZIP · **Intel** y AMD antiguos](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.17/victory-bogdy-v0.2.0-beta.17-windows-x64-generic.zip) | Para instalar a mano en un procesador Intel o un AMD más antiguo (`generic`). Aún no se ha jugado ni probado en un Intel. Cuenta el procesador, no la gráfica; el lanzador 0.1.7 elige solo. |
+| [Beta 18 · ZIP · **AMD** Ryzen 3000 o superior](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.18/victory-bogdy-v0.2.0-beta.18-windows-x64-znver2.zip) | Para instalar a mano en un procesador AMD moderno (`znver2`). Incluye el ejecutable, los scripts de inicio y el manifiesto. |
+| [Beta 18 · ZIP · **Intel** y AMD antiguos](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.18/victory-bogdy-v0.2.0-beta.18-windows-x64-generic.zip) | Para instalar a mano en un procesador Intel o un AMD más antiguo (`generic`). Aún no se ha jugado ni probado en un Intel. Cuenta el procesador, no la gráfica; el lanzador 0.1.7 elige solo. |
 
-El lanzador y el entorno de ejecución se versionan por separado. La beta 17 se compiló a partir de [`d5dbc8c`](https://github.com/ByBogdy/victory-bogdy/commit/d5dbc8c). Las descargas oficiales se publican en este repositorio. [Notas de la beta](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.17) · [Todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases)
+El lanzador y el entorno de ejecución se versionan por separado. La beta 18 se compiló a partir de [`d64dcf7`](https://github.com/ByBogdy/victory-bogdy/commit/d64dcf7). Las descargas oficiales se publican en este repositorio. [Notas de la beta](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.18) · [Todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases)
 
 ## Antes de empezar
 
@@ -25,9 +25,9 @@ El lanzador y el entorno de ejecución se versionan por separado. La beta 17 se 
 ### Primer inicio con el lanzador
 
 1. Abre `VIctory-Bogdy-Launcher.exe`. En **Ajustes**, selecciona la carpeta que contiene `game_scarlett_master.exe` y el archivo de tablas BCPack.
-2. En **Versiones → Betas**, instala la beta 17. El lanzador contrasta el SHA-256 del ZIP con el publicado en GitHub y comprueba el ejecutable extraído con `build-info.json`.
+2. En **Versiones → Betas**, instala la beta 18. El lanzador contrasta el SHA-256 del ZIP con el publicado en GitHub y comprueba el ejecutable extraído con `build-info.json`.
 3. Abre **Mi PC** para revisar el modo de imagen, la calidad de FSR y los ajustes de texturas que recomienda para tu equipo. Pulsa **Aplicar** si quieres usarlos.
-4. En **Jugar**, selecciona la beta 17 y deja que termine la preparación inicial de shaders y pipelines. El lanzador registra la preparación de cada versión y modo.
+4. En **Jugar**, selecciona la beta 18 y deja que termine la preparación inicial de shaders y pipelines. El lanzador registra la preparación de cada versión y modo.
 5. Durante la partida, pulsa **F1** para ajustar la imagen o la generación de fotogramas. Guarda la partida antes de elegir **Guardar y reiniciar**. Al salir, abre **Rendimiento** para comparar sesiones o volver a una beta anterior.
 
 ### Instalación manual con el ZIP
@@ -42,19 +42,19 @@ $env:VICTORY_BCPACK_TABLES = 'D:\BCPack\bcpack-tables.bin'
 
 Cuando se te pida, indica la carpeta del juego. La variable de entorno se aplica a esa sesión de terminal. Para una salida de 2560×1440 con la escena a 1920×1080, puedes iniciar `PLAY_AMD_1440P.cmd`. Si abres `victory-amd.exe` por sí solo, verás la ayuda de la línea de comandos.
 
-Para verificar a mano el ZIP de la beta 17, ejecuta este comando en la carpeta de descargas y compara el resultado con el SHA-256 publicado.
+Para verificar a mano el ZIP de la beta 18, ejecuta este comando en la carpeta de descargas y compara el resultado con el SHA-256 publicado.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v0.2.0-beta.17-windows-x64-znver2.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v0.2.0-beta.18-windows-x64-znver2.zip -Algorithm SHA256
 ```
 
-AMD (`znver2`): `9b23d30ac6c5f25907b6502403b49e0379189e7726c71fdbf64c0739dbda5a4e`
+AMD (`znver2`): `c5d2228992c6747c59655febe071f72943cd9bd7e3a61a1a6ab32ee148421a01`
 
-Intel y AMD antiguos (`generic`): `d9b95678db7375394f807ad4e88530c1d90de300c108e766ea68610614e0ed0f`
+Intel y AMD antiguos (`generic`): `d157c2080a7f2914669c764b8fb8e1a2278b6ff787e51e98e1e2ab59c86c855f`
 
 ## Rendimiento en el equipo de pruebas
 
-**Beta 17** (mismo equipo y modo, sesiones de dos a tres minutos en un interior iluminado, con la build de prueba del mismo código): 18,8–19,9 FPS reales con unos 2.000–2.700 dibujos por fotograma y 16,0–16,7 con 3.300–4.500; 0 errores. **No se ha demostrado una mejora de FPS sobre la beta 16**, y el ejecutable publicado es una compilación nueva de ese código que no se ha jugado.
+**Beta 18** (mismo equipo, sin generación de fotogramas, con la build de prueba del mismo código; ajuste de las líneas de 5 segundos del registro): 18,8 / 16,7 / 12,8 FPS reales con 2.500 / 4.000 / 8.000 dibujos por fotograma. La beta 17 dio 17,3 / 15,7 / 12,5 con menos muestras. Sesiones cortas y recorridos no idénticos: es una orientación, no una comparación estricta. El ejecutable publicado es una compilación nueva de ese código que no se ha jugado.
 
 El mantenedor probó el ejecutable publicado de la beta 16 con un Ryzen 5 3600X, una Radeon RX 9060 XT de 16 GB (Adrenalin 26.11.2), 64 GB de DDR4 a 2666 MHz, un SSD SATA y una pantalla de 2560×1440 en Windows 11. Las mediciones corresponden al modo Series S con AMD FSR en Calidad y generación de fotogramas 2×. **Los FPS reales cuentan los fotogramas renderizados por el juego** y excluyen los generados.
 
@@ -66,13 +66,15 @@ El mantenedor probó el ejecutable publicado de la beta 16 con un Ryzen 5 3600X,
 
 La escena y los ajustes influyen en cada sesión. Queda por verificar la estabilidad en partidas largas, el guardado y la carga de partidas, y alcanzar 30 FPS reales sostenidos.
 
-## Novedades de beta.17
+## Novedades de beta.18
 
-- **Interiores con luz (por defecto):** un sustituto de la luz indirecta y los reflejos que el juego calcula con ray tracing (ReTerryDavis/ReVIctory). El probador vio el interior «muchísimo mejor».
-- **Texturas más nítidas (por defecto):** el juego ya no cree que casi no le queda memoria y Series S recibe más presupuesto. El probador: «se ven mucho mejor».
-- **Sin desenfoque de movimiento**, que por debajo de 30 FPS dejaba estelas. Arreglos de texturas BC7 y cambios de CPU.
-- La primera entrada tras instalar puede ir muy lenta (unos 3 FPS durante medio minuto en una sesión; en la siguiente no se repitió). Exteriores, sesiones largas y gráficas de 8 GB, sin verificar.
-- ¿Va peor en tu PC? `-Experiment b17-off` quita estas novedades. [Notas](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.17) · [auditoría 021](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_021_BETA17_SOURCE.md)
+- **Texturas (por defecto):** las que faltan se revisan antes y se ven grises en lugar de negras mientras llegan. El probador las ve «mucho mejor» que en la beta.17.
+- **Menú F1 y panel F3 nuevos**, que solo se pintan cuando algo cambia.
+- **CPU y memoria:** un gestor de memoria más rápido y menos trabajo repetido, con ideas de Darner, jaxe y foxhound ([créditos](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROVENANCE.md)).
+- **El detalle lejano baja antes** para aliviar el procesador; `-Experiment lod-full` lo deja completo.
+- **Se han quitado** los cambios que la beta.17 trajo de proyectos que GitHub ha cerrado, y con ellos el presupuesto mayor de Series S. Vuelve el desenfoque de movimiento.
+- En coche, las texturas de delante pueden tardar en cargar. Sesiones largas y gráficas de 8 GB, sin verificar.
+- ¿Va peor en tu PC? `-Experiment b18-off` quita estas novedades. [Notas](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.18) · [auditoría 022](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_022_BETA18_SOURCE.md)
 
 Betas anteriores y resultados medidos: **[historial](docs/HISTORY.es.md)**.
 

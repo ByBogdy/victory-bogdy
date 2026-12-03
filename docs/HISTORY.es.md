@@ -72,4 +72,5 @@ Resultados de sesiones del mantenedor en un solo PC. Las escenas cambian entre v
 | beta.14 | Envíos en su propio hilo, BCPack más rápido, arreglos de texturas | 19,2 / 19,6 con 2.000–4.000 objetos, envío 34,5 ms; rt-lite 19,0 / 15,9 (Series S + FSR + FG) |
 | beta.15 | Presentación FSR más estable, esperas de pipelines más cortas, arreglos de shaders, lecturas más ligeras | escenas unos 26 (25,2–27), 19–23 en el mundo; rt-lite escenas 20–21, mundo 15–17 (Series S + FSR + FG) |
 | beta.16 | Texturas más nítidas, sin imágenes dobles en la generación, escenas más fluidas, arreglos de shaders de los forks | escenas unos 27,5 (picos 29), 19,7–21,6 en el mundo; b16-normal mediana 24,1 (Series S + FSR + FG) |
-| **beta.17** | **Interiores con luz, texturas más nítidas, sin desenfoque de movimiento** | interior 18,8–19,9 (2.000–2.700 dibujos); sin mejora de FPS demostrada (Series S + FSR + FG) |
+| beta.17 | Interiores con luz, texturas más nítidas, sin desenfoque de movimiento | interior 18,8–19,9 (2.000–2.700 dibujos); sin mejora de FPS demostrada (Series S + FSR + FG) |
+| **beta.18** | **Mejores texturas, F1 y F3 nuevos, sin los cambios de la beta.17 venidos de proyectos cerrados** | 18,8 / 16,7 / 12,8 con 2.500 / 4.000 / 8.000 dibujos, sin generación; orientativo (Series S + FSR) |
