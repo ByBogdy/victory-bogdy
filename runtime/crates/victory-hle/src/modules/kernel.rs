@@ -425,7 +425,51 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// [`title_priority`].
+/// The highest priority a title thread gets (`VICTORY_TITLE_PRIORITY_MOST`:
+/// `normal`, `above-normal`, `highest` or a number from -2 to 15; unset or
+/// anything else: no cap, as before). The title gives about fourteen threads
+/// "highest" and six "time critical". On the console its cores are its own;
+/// on a PC of 12 hardware threads they push our list translators and
+/// helpers (normal or above normal) off processors. Capped at
+/// `above-normal` they no longer pre-empt those. (The thread that submits is
+/// one of the title's: if the title raised it, the cap lowers it too, so this
+/// is for a measured A/B, not a default.) Our own code; the idea was read in
+/// VIctory-lap `62820db` and `3744d83`.
+fn title_priority_most() -> Option<i32> {
+    static MOST: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = std::env::var("VICTORY_TITLE_PRIORITY_MOST")
+            .ok()
+            .and_then(|v| priority_level(&v));
+        if let Some(most) = most {
+            tracing::info!(
+                most,
+                "the title's thread priorities capped (VICTORY_TITLE_PRIORITY_MOST)"
+            );
+        }
+        most
+    })
+}
+
+/// A priority by name or number ([`title_priority_most`]).
+fn priority_level(text: &str) -> Option<i32> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "normal" => Some(0),
+        "above-normal" | "above_normal" | "abovenormal" => Some(1),
+        "highest" => Some(2),
+        other => other.parse::<i32>().ok().filter(|p| (-2..=15).contains(p)),
+    }
+}
+
+/// `asked`, no higher than `most`.
+fn capped_priority(asked: i32, most: Option<i32>) -> i32 {
+    match most {
+        Some(most) => asked.min(most),
+        None => asked,
+    }
+}
+
+/// [`title_priority`], [`title_priority_most`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET
@@ -435,6 +479,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     } else {
         title_priority(priority)
     };
+    let priority = capped_priority(priority, title_priority_most());
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
@@ -687,6 +732,21 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_cap_title_priorities_only_when_a_most_is_set() {
+        assert_eq!(priority_level("above-normal"), Some(1));
+        assert_eq!(priority_level(" Normal "), Some(0));
+        assert_eq!(priority_level("highest"), Some(2));
+        assert_eq!(priority_level("15"), Some(15));
+        assert_eq!(priority_level("16"), None);
+        assert_eq!(priority_level("fast"), None);
+        let asked = [-1, 0, 1, 2, 15];
+        let capped: Vec<i32> = asked.iter().map(|&p| capped_priority(p, Some(1))).collect();
+        assert_eq!(capped, [-1, 0, 1, 1, 1]);
+        let left: Vec<i32> = asked.iter().map(|&p| capped_priority(p, None)).collect();
+        assert_eq!(left, asked);
+    }
 
     /// The title's idle and lowest threads run below normal; the others as
     /// it sets them.

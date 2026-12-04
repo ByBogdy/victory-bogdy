@@ -3430,6 +3430,111 @@ fn rehash_runs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
 }
 
+/// Whether `card_take`/`card_record` test which copies (and buffers) they
+/// already have by a set of addresses (`VICTORY_CARD_SETS`, on; `=0` gives
+/// the scans back). Per submission each copy looked at was scanned for among
+/// the declared ones, each copy made whole among the dirty ones and among
+/// those made whole, each buffer among those moved to a read state: some
+/// thousands against some thousands, about 48 submissions a frame, on the
+/// submitting thread. The same copies are kept in the same order, so the
+/// same lists are recorded (`card_sets_tests`). On by default because the
+/// result is the same. (Idea: foxhound 4b1b8da; our own code.)
+fn card_sets() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SETS").is_none_or(|v| v != "0"))
+}
+
+/// A set of addresses (of copies, of buffers) by [`AddressHash`].
+type AddressSet = std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>;
+
+/// The items whose key is not among `listed`, in their order: what
+/// `items.filter(|i| !listed.any(|l| l == key(i)))` gives, with one look per
+/// item instead of a scan ([`card_sets`]).
+fn not_among<T>(
+    items: impl Iterator<Item = T>,
+    listed: impl Iterator<Item = usize>,
+    key: impl Fn(&T) -> usize,
+) -> Vec<T> {
+    let listed: AddressSet = listed.collect();
+    if listed.is_empty() {
+        return items.collect();
+    }
+    items.filter(|i| !listed.contains(&key(i))).collect()
+}
+
+#[cfg(test)]
+mod card_sets_tests {
+    use super::{AddressSet, not_among};
+
+    /// Addresses 16 apart as copies' are, with repeats and overlaps.
+    fn addresses(seed: u64, n: usize, spread: usize) -> Vec<usize> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                0x7ff0_0000_0000 + (x as usize % spread.max(1)) * 16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn should_keep_what_the_scan_kept_in_order_when_filtering_looked_copies() {
+        for seed in 1..200u64 {
+            let n = (seed as usize * 37) % 400;
+            let m = (seed as usize * 53) % 300;
+            let spread = 1 + (seed as usize * 11) % 500;
+            let items: Vec<(usize, usize)> = addresses(seed, n, spread)
+                .into_iter()
+                .enumerate()
+                .map(|(k, a)| (a, k))
+                .collect();
+            let listed = addresses(seed + 1000, m, spread);
+            let by_scan: Vec<(usize, usize)> = items
+                .iter()
+                .filter(|i| !listed.iter().any(|&l| l == i.0))
+                .copied()
+                .collect();
+            let by_set = not_among(items.iter().copied(), listed.iter().copied(), |i| i.0);
+            assert_eq!(by_set, by_scan, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn should_push_the_same_dirty_and_transitions_when_deduplicating_by_set() {
+        for seed in 1..200u64 {
+            let spread = 1 + (seed as usize * 7) % 300;
+            let start = addresses(seed, (seed as usize * 3) % 50, spread);
+            let comes = addresses(seed + 500, (seed as usize * 13) % 400, spread);
+            // The scan as `card_take` did it.
+            let mut by_scan = start.clone();
+            for &a in &comes {
+                if !by_scan.contains(&a) {
+                    by_scan.push(a);
+                }
+            }
+            // The set, made lazily from what is there.
+            let mut by_set = start.clone();
+            let mut set: Option<AddressSet> = None;
+            for &a in &comes {
+                if set
+                    .get_or_insert_with(|| by_set.iter().copied().collect())
+                    .insert(a)
+                {
+                    by_set.push(a);
+                }
+            }
+            assert_eq!(by_set, by_scan, "seed {seed}");
+            // Whole membership, as `card_record` asks it.
+            let whole: AddressSet = comes.iter().copied().collect();
+            for &a in &by_scan {
+                assert_eq!(whole.contains(&a), comes.contains(&a));
+            }
+        }
+    }
+}
+
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
 /// hashed, and compare passes after the lists.
@@ -5571,7 +5676,14 @@ fn relay_worker() {
         ));
     };
     let mut fetch: Option<RelayFetch> = None;
+    // `VICTORY_READBACK_DIRECT`: fetches ahead (`readback`), the queue made
+    // when first wanted; the last flight looked at for them.
+    let mut ahead: Option<readback::Prefetcher> = None;
+    let mut ahead_made = false;
+    let mut ahead_last = 0u64;
     loop {
+        let direct = readback::on();
+        let mut specs = Vec::new();
         let next = {
             let mut line = line();
             loop {
@@ -5590,6 +5702,10 @@ fn relay_worker() {
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
                 let n = landable(&fences, completed);
+                if direct {
+                    // The flights not landed now, to fetch ahead.
+                    specs = readback::wanted(&line.line[n..], completed, &mut ahead_last);
+                }
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
@@ -5610,8 +5726,17 @@ fn relay_worker() {
                 break Ok(items);
             }
         };
+        if !specs.is_empty() {
+            if !ahead_made {
+                ahead_made = true;
+                ahead = readback::Prefetcher::new(host);
+            }
+            if let Some(ahead) = ahead.as_mut() {
+                ahead.issue(host, specs);
+            }
+        }
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => host.relay_land(items, &mut fetch, ahead.as_mut()),
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
@@ -5843,6 +5968,7 @@ fn late_line(frames: f64) {
                 t[3] / 1000.0,
             );
         }
+        readback::log(frames);
         let t: Vec<f64> = torn::STATS
             .iter()
             .map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames)
@@ -5896,6 +6022,7 @@ mod menu;
 mod pace;
 mod panel;
 mod place;
+mod readback;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 
@@ -6580,12 +6707,20 @@ impl Host {
             declared
         };
         // (Of a copy with a declared range here, that says it.)
-        let looked: Vec<crate::picked::Range> = picked
-            .looked
-            .iter()
-            .filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0)))
-            .cloned()
-            .collect();
+        let looked: Vec<crate::picked::Range> = if card_sets() {
+            not_among(
+                picked.looked.iter().cloned(),
+                declared.iter().map(|(s, _)| Arc::as_ptr(s) as usize),
+                |l| Arc::as_ptr(&l.0) as usize,
+            )
+        } else {
+            picked
+                .looked
+                .iter()
+                .filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0)))
+                .cloned()
+                .collect()
+        };
         let sent_as = match order {
             Some(order) => {
                 *order += 1;
@@ -6606,6 +6741,9 @@ impl Host {
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+        // (`card_sets`: the copies `dirty` holds, by address, made at the
+        // first copy declared for the first time.)
+        let mut in_dirty: Option<AddressSet> = None;
         for shadow in declared
             .iter()
             .map(|d| &d.0)
@@ -6619,7 +6757,16 @@ impl Host {
                 Some(before)
             }) {
                 whole.push(shadow.clone());
-                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                let absent = if card_sets() {
+                    in_dirty
+                        .get_or_insert_with(|| {
+                            dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect()
+                        })
+                        .insert(Arc::as_ptr(shadow) as usize)
+                } else {
+                    !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow))
+                };
+                if absent {
                     dirty.push((shadow.clone(), Arc::new(Vec::new())));
                 }
             }
@@ -6732,6 +6879,8 @@ impl Host {
                     // card do them one after the other.
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
+                    let mut transitioned_set = AddressSet::default();
+                    let sets = card_sets();
                     if let Some(own) = &own {
                         own.record(
                             self,
@@ -6765,8 +6914,15 @@ impl Host {
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
-                            if !transitioned.contains(&raw) {
+                            let first = if sets {
+                                transitioned_set.insert(raw as usize)
+                            } else if transitioned.contains(&raw) {
+                                false
+                            } else {
                                 transitioned.push(raw);
+                                true
+                            };
+                            if first {
                                 sent.push(transition(
                                     &shadow.buffer,
                                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -6784,6 +6940,8 @@ impl Host {
                         3,
                         shared.differs.0.GetGPUVirtualAddress(),
                     );
+                    let whole_set: Option<AddressSet> = (sets && !whole.is_empty())
+                        .then(|| whole.iter().map(|s| Arc::as_ptr(s) as usize).collect());
                     for (shadow, ranges) in &dirty {
                         let (Some(before), size) = (before_of(shadow), shadow.card_hash_size())
                         else {
@@ -6801,16 +6959,19 @@ impl Host {
                         );
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         let joins = rehash_runs() || own.is_some();
-                        let runs: Vec<crate::shadow::CardSpan> =
-                            if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                                vec![shadow.card_run(0, usize::MAX)]
-                            } else if joins {
-                                // (In order: the next of the same piece, of the
-                                // tens of thousands there are, says nothing.)
-                                shadow.card_runs_joined(ranges)
-                            } else {
-                                ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
-                            };
+                        let is_whole = match &whole_set {
+                            Some(set) => set.contains(&(Arc::as_ptr(shadow) as usize)),
+                            None => whole.iter().any(|s| Arc::ptr_eq(s, shadow)),
+                        };
+                        let runs: Vec<crate::shadow::CardSpan> = if is_whole {
+                            vec![shadow.card_run(0, usize::MAX)]
+                        } else if joins {
+                            // (In order: the next of the same piece, of the
+                            // tens of thousands there are, says nothing.)
+                            shadow.card_runs_joined(ranges)
+                        } else {
+                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
+                        };
                         // The same pieces in fewer passes (`rehash_runs`).
                         let runs = if joins {
                             crate::shadow::joined_piece_runs(runs)
@@ -7112,6 +7273,7 @@ impl Host {
         &self,
         plans: &[(&CardPlan, u64)],
         fetch: &mut Option<RelayFetch>,
+        ahead: Option<&mut readback::Prefetcher>,
         meanwhile: &mut dyn FnMut(),
     ) {
         use crate::land;
@@ -7264,6 +7426,22 @@ impl Host {
             };
             crate::shadow::relay_fetched(after);
             return;
+        }
+        // `VICTORY_READBACK_DIRECT`: the pieces may be down already.
+        if let Some(ahead) = ahead
+            && check.is_none()
+            && fetch.as_ref().is_some_and(|f| f.queue.is_some())
+            && readback::on()
+        {
+            match ahead.pick(plans, &pieces) {
+                Some(picked) => {
+                    self.relay_land_ahead(ahead, picked, fetch, behind, meanwhile);
+                    return;
+                }
+                None => {
+                    readback::STATS[3].fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         let Some(f) = fetch.as_mut() else {
             fail(format_args!(
@@ -7425,6 +7603,93 @@ impl Host {
         crate::shadow::relay_fetched(after);
     }
 
+    /// [`Host::relay_card_back`] with `VICTORY_READBACK_DIRECT`, for a landing
+    /// whose pieces were all fetched ahead (`readback`): waits for those
+    /// fetches if they have not run, then merges as the fetch's merge does,
+    /// each part told the sends of its own flight. `behind`: as there.
+    fn relay_land_ahead(
+        &self,
+        ahead: &readback::Prefetcher,
+        picked: readback::Picked,
+        fetch: &mut Option<RelayFetch>,
+        behind: u64,
+        meanwhile: &mut dyn FnMut(),
+    ) {
+        use crate::land;
+        let parts = picked.parts;
+        let us = ahead.wait(picked.value, meanwhile);
+        readback::STATS[2].fetch_add(1, Ordering::Relaxed);
+        RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
+        {
+            use crate::shadow::CARD_STATS;
+            CARD_STATS[3].fetch_add(parts.len() as u64, Ordering::Relaxed);
+            CARD_STATS[4].fetch_add(
+                parts.iter().map(|p| (p.2 - p.1) as u64).sum(),
+                Ordering::Relaxed,
+            );
+            if us > 0 {
+                CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
+                CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
+            }
+        }
+        let merging = std::time::Instant::now();
+        let _merging = crate::timeline::span("landing: merging pieces fetched ahead");
+        let mut written = 0;
+        if land::on() {
+            let titles: Vec<(usize, usize)> = parts
+                .iter()
+                .map(|(shadow, lo, hi, ..)| (shadow.span().0 as usize + lo, hi - lo))
+                .collect();
+            let jobs = land::jobs(&titles);
+            let put = std::sync::atomic::AtomicU64::new(0);
+            land::each(jobs.len(), &|j| {
+                let working = std::time::Instant::now();
+                let mut notes = land::Notes::default();
+                for run in parts[jobs[j].clone()]
+                    .chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0) && a.4 == b.4)
+                {
+                    let addressed: Vec<(usize, usize, usize)> = run
+                        .iter()
+                        .map(|(_, lo, hi, address, _)| (*lo, *hi, *address))
+                        .collect();
+                    // SAFETY: each address holds its part's bytes, fetched
+                    // ahead and run (waited for above); the fetch's buffer
+                    // is not used again before its flight has landed.
+                    put.fetch_add(
+                        unsafe { run[0].0.land_card(&addressed, run[0].4, &mut notes) },
+                        Ordering::Relaxed,
+                    );
+                }
+                notes.flush();
+                land::spent(land::stat::CARD_ALL, working);
+            });
+            land::count(land::stat::JOBS, jobs.len() as u64);
+            written = put.into_inner();
+        } else {
+            let mut title = Vec::new();
+            for (shadow, lo, hi, address, after) in &parts {
+                // SAFETY: as above.
+                let gpu = unsafe { std::slice::from_raw_parts(*address as *const u8, hi - lo) };
+                let merged = shadow.card_merge_relay(*lo, gpu, *after, &mut title);
+                shadow.walls_merged(gpu.len(), merged);
+                written += merged as u64;
+            }
+        }
+        land::spent(land::stat::CARD, merging);
+        COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
+        if let Some(f) = fetch.as_mut() {
+            // As a fetch on the copy queue: of no flight not landed.
+            f.had.fetched(
+                0,
+                parts.iter().map(|(shadow, lo, hi, ..)| {
+                    (shadow.id(), shadow.span().0 as usize + lo, hi - lo)
+                }),
+            );
+        }
+        // Sends up to `behind` are of no use to any later merge.
+        crate::shadow::relay_fetched(behind);
+    }
+
     /// [`relay`], on the thread that lands flights: `items` are the first
     /// things of the line, flights the card has run and what follows them.
     /// What their shaders wrote goes into title memory (copies in the
@@ -7433,7 +7698,12 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(
+        &self,
+        items: Vec<Late>,
+        fetch: &mut Option<RelayFetch>,
+        mut ahead: Option<&mut readback::Prefetcher>,
+    ) {
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
@@ -7480,7 +7750,7 @@ impl Host {
                 }
                 let mut hand_back = relay_hand_back(&back);
                 stage.next("landing: copies in the card's memory");
-                self.relay_card_back(&plans, fetch, &mut || {
+                self.relay_card_back(&plans, fetch, ahead.as_deref_mut(), &mut || {
                     if crate::land::on() {
                         let _looking = crate::timeline::span(
                             "landing: looking through copies, beside the fetch",
@@ -7488,6 +7758,12 @@ impl Host {
                         hand_back.look(crate::land::stat::SCAN_BESIDE);
                     }
                 });
+                // Fetches ahead of the flights landed go once they have run.
+                if let Some(ahead) = ahead.as_deref_mut()
+                    && let Some(last) = flights.iter().map(|f| f.fence).max()
+                {
+                    ahead.retire(last);
+                }
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
                 stage.next("landing: ranges done with");
@@ -13303,6 +13579,7 @@ impl Meter {
                      (VICTORY_EXACT_NO_WAIT=0: all wait)"
                 );
             }
+            crate::coming::line(frames);
         }
         {
             let [copies, joined] =
@@ -13351,6 +13628,11 @@ impl Meter {
             {
                 let [queued, due, away, partly, oldest, again] = [0, 1, 2, 3, 4, 5]
                     .map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
+                let [retry_due, fresh_due] =
+                    [6, 7].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    "texture queue due classes: {retry_due} retry after a prior look, {fresh_due} first look"
+                );
                 let [same, parts, tails] =
                     [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
                 tracing::info!(

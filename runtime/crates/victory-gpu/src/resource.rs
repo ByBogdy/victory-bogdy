@@ -1341,6 +1341,10 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// First complete mip while a placed texture is only partly mapped, per
+    /// first level of its views ([`set_clamp`], four bits each). Zero means
+    /// those views use their own first level.
+    partly: std::sync::atomic::AtomicU64,
     /// When [`slot_evict`] last let its host copy go with its slots
     /// (`crate::host::moment`; 0: not since it came back), and when a copy
     /// made after that came back: not taken so again for [`PROTECT_MS`].
@@ -1457,6 +1461,143 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
             Some(layout.bytes_from(read_from(layout, first)).min(whole))
         })
     })
+}
+
+/// Show the first complete level of a partly mapped placed texture. Foxhound
+/// 8c21d069 via SlaktarnVI cd1f42f (GPL-3.0-or-later); opt-in for beta21.
+#[cfg(windows)]
+pub(crate) fn partly_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARTLY_CLAMP").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+pub(crate) fn first_whole_level(desc: &[u32; 14], first: u32, mapped: u64) -> u32 {
+    let levels = (desc[7] >> 16).clamp(1, 16);
+    first_whole_of(first, levels, mapped, |level| {
+        placed_bytes_from(desc, level)
+    })
+}
+
+fn first_whole_of(
+    first: u32,
+    levels: u32,
+    mapped: u64,
+    bytes_from: impl Fn(u32) -> Option<u64>,
+) -> u32 {
+    let Some(all) = bytes_from(first) else {
+        return first;
+    };
+    if mapped >= all || first + 1 >= levels {
+        return first;
+    }
+    if bytes_from(first + 1).is_none_or(|next| next >= all) {
+        return first;
+    }
+    (first + 1..levels)
+        .find(|&level| bytes_from(level).is_some_and(|bytes| bytes <= mapped))
+        .unwrap_or(levels - 1)
+}
+
+#[cfg(test)]
+mod partly_levels {
+    use super::first_whole_of;
+
+    fn bytes(level: u32) -> Option<u64> {
+        [85u64 << 10, 21 << 10, 5 << 10, 1 << 10, 1 << 10]
+            .get(level as usize)
+            .copied()
+    }
+
+    #[test]
+    fn an_incomplete_texture_uses_the_first_complete_mip() {
+        assert_eq!(first_whole_of(0, 5, 85 << 10, bytes), 0);
+        assert_eq!(first_whole_of(0, 5, 64 << 10, bytes), 1);
+        assert_eq!(first_whole_of(0, 5, 6 << 10, bytes), 2);
+        assert_eq!(first_whole_of(0, 5, 512, bytes), 4);
+        assert_eq!(first_whole_of(1, 5, 20 << 10, bytes), 2);
+        assert_eq!(first_whole_of(0, 1, 0, bytes), 0);
+        assert_eq!(first_whole_of(0, 5, 0, |_| None), 0);
+    }
+}
+
+/// The clamps of one texture's views, one per first level of a view: four
+/// bits each at `4 * first` (16 levels at most), the first complete level
+/// for views that start there, 0 for none. One clamp for the whole texture
+/// was swapped back and forth by views of it with different first levels
+/// (N -> 0 -> N), and each swap flipped a slot and made its view again.
+fn set_clamp(cell: &std::sync::atomic::AtomicU64, first: u32, level: u32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let first = first.min(15);
+    // A level at or before the view's own first one clamps nothing: none.
+    let level = if level <= first { 0 } else { level.min(15) };
+    let shift = 4 * first;
+    let mut now = cell.load(Relaxed);
+    loop {
+        if (now >> shift) & 0xf == u64::from(level) {
+            return false;
+        }
+        let next = (now & !(0xf << shift)) | u64::from(level) << shift;
+        match cell.compare_exchange_weak(now, next, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(seen) => now = seen,
+        }
+    }
+}
+
+fn clamp_of(cell: &std::sync::atomic::AtomicU64, first: u32) -> u32 {
+    ((cell.load(std::sync::atomic::Ordering::Relaxed) >> (4 * first.min(15))) & 0xf) as u32
+}
+
+/// Sets the first complete level for this texture's views that start at
+/// `first`; whether that changed (their slots must be made again).
+#[cfg(windows)]
+pub(crate) fn show_whole_from(this: This, first: u32, level: u32) -> bool {
+    !this.is_null() && set_clamp(&resource(this).host.partly, first, level)
+}
+
+/// The first complete level for this texture's views that start at
+/// `first` (0: their own first level).
+#[cfg(windows)]
+pub(crate) fn shown_whole_from(this: This, first: u32) -> u32 {
+    if this.is_null() {
+        0
+    } else {
+        clamp_of(&resource(this).host.partly, first)
+    }
+}
+
+#[cfg(test)]
+mod partly_clamps {
+    use super::{clamp_of, set_clamp};
+    use std::sync::atomic::AtomicU64;
+
+    /// Two views of one texture, from levels 0 and 2, looked at in turn
+    /// with the same memory: each clamp is set once and never flips.
+    #[test]
+    fn two_views_with_different_first_levels_do_not_flip() {
+        let cell = AtomicU64::new(0);
+        assert!(set_clamp(&cell, 0, 3));
+        assert!(set_clamp(&cell, 2, 4));
+        for _ in 0..10 {
+            assert!(!set_clamp(&cell, 0, 3));
+            assert!(!set_clamp(&cell, 2, 4));
+        }
+        assert_eq!((clamp_of(&cell, 0), clamp_of(&cell, 2)), (3, 4));
+        // A view whole from its first level next to one still clamped.
+        assert!(set_clamp(&cell, 2, 0));
+        assert!(!set_clamp(&cell, 0, 3));
+        assert_eq!((clamp_of(&cell, 0), clamp_of(&cell, 2)), (3, 0));
+        // A clamp at the view's own first level is none: no flip.
+        assert!(!set_clamp(&cell, 2, 2));
+        assert!(!set_clamp(&cell, 5, 1));
+        assert_eq!(clamp_of(&cell, 5), 0);
+        // More memory mapped: the clamp moves, once.
+        assert!(set_clamp(&cell, 0, 1));
+        assert!(!set_clamp(&cell, 0, 1));
+        assert_eq!(clamp_of(&cell, 0), 1);
+        assert_eq!(clamp_of(&cell, 15), 0);
+    }
 }
 
 /// Host copies replaced by ones with more levels, for as long as a thread
@@ -4275,6 +4416,20 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// A texture's width and height (`None` for buffers). From ReVIctory
+/// `cac3d3c7` (`VICTORY_OCCLUSION_FAR`).
+pub(crate) fn texture_size(this: This) -> Option<(u64, u32)> {
+    let (_, d) = texture_memory(this)?;
+    Some((d.width, d.height))
+}
+
+/// [`texture_size`] of a texture placed with the description `desc`.
+pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<(u64, u32)> {
+    // SAFETY: 56 bytes in the description's layout (as `placed_bytes`).
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    (d.dimension != BUFFER).then_some((d.width, d.height))
+}
+
 /// Whether resource `this` lies in memory the title mapped itself (made at
 /// an address): the only resource memory that can be unmapped while the
 /// resource lives. A committed resource's memory and a heap's are ours,
@@ -4348,6 +4503,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            partly: std::sync::atomic::AtomicU64::new(0),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             small: std::sync::atomic::AtomicU32::new(0),

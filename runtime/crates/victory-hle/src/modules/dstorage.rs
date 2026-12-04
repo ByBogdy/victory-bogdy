@@ -35,6 +35,8 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
+mod decoded;
+
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
@@ -150,7 +152,11 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let number = decoded::file_number(&kept);
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { files, number },
+    );
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -281,6 +287,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// The path's number, for the decoded cache's keys (`decoded`).
+    number: u64,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -596,6 +604,10 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// The order reads start in ([`order_oldest`]).
+    oldest: bool,
+    /// Workers waiting on `work` (counted under this lock, [`wake`]).
+    idle: usize,
 }
 
 /// A queue's requests in the scheduler.
@@ -654,6 +666,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    oldest: order_oldest(),
+                    idle: 0,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -701,7 +715,13 @@ fn scheduler() -> Option<&'static Scheduler> {
         tracing::info!(
             workers = started,
             priority,
-            "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)"
+            wake = if wake_one() { "one per read" } else { "all" },
+            order = if order_oldest() {
+                "oldest batch first, its costliest reads first"
+            } else {
+                "fair between queues"
+            },
+            "dstorage: workers (VICTORY_DSTORAGE_WORKERS, _PRIORITY, _WAKE_ONE, _ORDER)"
         );
     });
     Some(scheduler)
@@ -843,19 +863,106 @@ pub(crate) mod stream_log {
     }
 }
 
+/// `VICTORY_DSTORAGE_WAKE_ONE=1`: a submit wakes one idle worker per read it
+/// adds (at most as many as wait), instead of every worker (off: all, as
+/// before). With one worker per processor (12 here) every submit, a few
+/// times a frame and often of a few reads, woke all of them to find the
+/// reads taken and sleep again, through the lock the title's enqueues take;
+/// ReVIctory's profile put 8.4 s of its workers' 44.7 s there. No read is
+/// left waiting: the count of idle workers and the notifies are under the
+/// scheduler's lock, a woken worker that finds nothing sleeps again, and
+/// every busy worker looks for the next read before it sleeps. (Adapted
+/// from ReTerryDavis/ReVIctory `f49e421`, zeex64, GPL-3.0.)
+fn wake_one() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_WAKE_ONE").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_DSTORAGE_ORDER=oldest`: within one priority, the workers start
+/// the oldest submitted batch first, and in each batch its costliest reads
+/// first ([`cost`]), instead of the queue that started the fewest bytes
+/// (off or `fair`: as before). The title retires its batch ring in order and
+/// stops at the first batch not done, so a later batch done early is not
+/// seen; sharing the workers fairly made every batch in flight finish late.
+/// Reads keep their numbers: status entries and the first failure they
+/// report are as before. The round robin between priorities stays.
+/// (Adapted from ReTerryDavis/ReVIctory `f49e421`, zeex64, GPL-3.0.)
+fn order_oldest() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DSTORAGE_ORDER").is_ok_and(|v| v.trim() == "oldest"))
+}
+
+/// Wakes workers for `reads` reads just added; the caller holds the lock
+/// (`lanes`) the workers count themselves idle under ([`wake_one`]).
+fn wake(scheduler: &Scheduler, lanes: &Lanes, reads: usize) {
+    wake_with(scheduler, lanes, reads, wake_one());
+}
+
+fn wake_with(scheduler: &Scheduler, lanes: &Lanes, reads: usize, one: bool) {
+    if !one {
+        scheduler.work.notify_all();
+        return;
+    }
+    for _ in 0..reads.min(lanes.idle) {
+        scheduler.work.notify_one();
+    }
+}
+
+/// What a read is thought to cost a worker, in nanoseconds, for the order of
+/// a batch's reads ([`order_oldest`]): its read (about 2 ns a byte) and its
+/// decoding at one thread's rates on the title's streams as ReVIctory
+/// measured them (zlib 860 MB/s out; BCPack BC1/BC4 244, BC3/BC5 224, BC7
+/// and BC6 135-141 MB/s out). The few multi-megabyte BC7 levels keep a batch
+/// running longest: started first, its other reads run beside them.
+fn cost(request: &Request) -> u64 {
+    let options = request.options;
+    let read = if options & MEMORY_SOURCE != 0 {
+        0
+    } else {
+        2 * u64::from(request.source_size) + 50_000
+    };
+    // Picoseconds a byte out.
+    let per_byte = match ((options & BCPACK) >> 1, options & ZLIB != 0) {
+        (0, true) => 1_200,
+        (0, false) => 0,
+        (bc, zlib) => {
+            let bc = match bc {
+                1 | 4 => 4_100,
+                3 | 5 => 4_500,
+                _ => 7_400,
+            };
+            bc + if zlib { 800 } else { 0 }
+        }
+    };
+    read + u64::from(request.destination_size) * per_byte / 1000
+}
+
+/// The next read to run, waiting (counted idle, [`wake`]) while there is none.
+fn next_job<'a>(
+    scheduler: &'a Scheduler,
+    mut lanes: MutexGuard<'a, Lanes>,
+) -> (MutexGuard<'a, Lanes>, Job) {
+    loop {
+        if let Some(job) = lanes.start() {
+            return (lanes, job);
+        }
+        lanes.idle += 1;
+        lanes = scheduler
+            .work
+            .wait(lanes)
+            .unwrap_or_else(|e| e.into_inner());
+        lanes.idle -= 1;
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     // A helper (`VICTORY_CCD_SPLIT`; nothing asked unless set).
     super::processors::keep_helper_apart("dstorage worker");
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
-            lanes = scheduler
-                .work
-                .wait(lanes)
-                .unwrap_or_else(|e| e.into_inner());
-            continue;
-        };
+        let job;
+        (lanes, job) = next_job(scheduler, lanes);
         drop(lanes);
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
@@ -918,9 +1025,20 @@ impl Lanes {
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        // ([`order_oldest`]: a lane's first read is of its oldest batch,
+        // whose reads all lie between that batch's submit and the next, so
+        // the first reads' numbers order the lanes' oldest batches.)
+        let oldest = self.oldest;
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+            .filter_map(|(&id, l)| {
+                let first = l.reads.front()?.0;
+                Some(if oldest {
+                    (first, 0, id)
+                } else {
+                    (l.clock, first, id)
+                })
+            })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
@@ -959,10 +1077,14 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers; `early` when the
-    /// title has not asked for it ([`queue`]).
-    fn submit(&mut self, id: u64, early: bool) {
+    /// title has not asked for it ([`queue`]). Returns the reads it added.
+    ///
+    /// With [`order_oldest`] the reads between two status entries (a batch)
+    /// start costliest first; they keep their numbers, and the lane's reads
+    /// stay grouped by batch, batches in order.
+    fn submit(&mut self, id: u64, early: bool) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -974,12 +1096,22 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
+        let oldest = self.oldest;
+        let before = lane.reads.len();
+        // Where the reads of the batch being added start in `reads`.
+        let mut batch = before;
+        let costliest_first = |reads: &mut VecDeque<(u64, Read)>, from: usize| {
+            if oldest && reads.len() - from > 1 {
+                reads.make_contiguous()[from..]
+                    .sort_by_key(|(_, r)| std::cmp::Reverse(cost(&r.request)));
+            }
+        };
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -988,10 +1120,17 @@ impl Lanes {
                     read.note.submitted(&read.request, early);
                     lane.reads.push_back((seq, read));
                 }
-                Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Status(status) => {
+                    costliest_first(&mut lane.reads, batch);
+                    batch = lane.reads.len();
+                    lane.statuses.push_back((seq, status));
+                }
             }
         }
+        costliest_first(&mut lane.reads, batch);
+        let added = lane.reads.len() - before;
         lane.flush();
+        added
     }
 }
 
@@ -1438,8 +1577,8 @@ fn queue(this: QueueRef, command: Command) {
                 commands = lane.unsubmitted.len(),
                 "dstorage: a queue full of commands that are not submitted submits itself"
             );
-            lanes.submit(id, true);
-            scheduler.work.notify_all();
+            let added = lanes.submit(id, true);
+            wake(scheduler, &lanes, added);
             continue;
         }
         lanes = scheduler
@@ -1452,8 +1591,8 @@ fn queue(this: QueueRef, command: Command) {
     };
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
-        lanes.submit(id, true);
-        scheduler.work.notify_all();
+        let added = lanes.submit(id, true);
+        wake(scheduler, &lanes, added);
     }
 }
 
@@ -1470,8 +1609,8 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
-    lanes.submit(id, false);
-    scheduler.work.notify_all();
+    let added = lanes.submit(id, false);
+    wake(scheduler, &lanes, added);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1484,6 +1623,13 @@ extern "system" fn close(this: QueueRef) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    execute_in(request, decoded::global())
+}
+
+/// [`execute`], with the decoded cache if there is one (`decoded`): a
+/// compressed request from a file whose result is kept gets a copy of it,
+/// the same bytes its reading and decoding gave before.
+fn execute_in(request: &Request, cache: Option<&decoded::Cache>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1515,6 +1661,32 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    // (Not from title memory: its bytes can change under the same address.)
+    let cache = cache.filter(|_| options & MEMORY_SOURCE == 0);
+    let key = cache.map(|_| decoded::Key {
+        // SAFETY: a file object we created; the title keeps it open.
+        file: unsafe { &*request.source.cast::<Instance<File>>() }
+            .state
+            .number,
+        offset: request.offset,
+        source_size: request.source_size,
+        intermediate_size: request.intermediate_size,
+        destination_size: request.destination_size,
+        codec: options & (ZLIB | BCPACK),
+    });
+    let mut keep = false;
+    if let (Some(cache), Some(key)) = (cache, &key) {
+        match cache.get(key) {
+            Ok(bytes) => {
+                return into_destination(request, size, |out| {
+                    let n = bytes.len().min(out.len());
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                });
+            }
+            Err(again) => keep = again,
+        }
+    }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
@@ -1530,12 +1702,32 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    let mut captured: Option<std::sync::Arc<[u8]>> = None;
+    into_destination(request, size, |out| {
+        let filled = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        };
+        // Only results that fill their destination: a zlib stream that ends
+        // short leaves the rest of it as the inflater left it (it may write
+        // there past what it gives, test below), which a copy would not.
+        // BCPack writes whole blocks: a destination not a multiple of 16
+        // keeps its tail, so it is not kept either.
+        if let Ok(n) = filled
+            && n == out.len()
+            && (bc == 0 || n % 16 == 0)
+            && keep
+            && captured.is_none()
+        {
+            captured = Some(std::sync::Arc::from(&out[..n]));
+        }
+        filled
     })?;
+    if let (Some(cache), Some(key), Some(bytes)) = (cache, key, captured) {
+        cache.keep_shared(key, bytes);
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1766,6 +1958,11 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // From ReVIctory cac3d3c7: the title memory written is marked while the
+    // write is under way, so a texture upload does not read it half-written
+    // (`VICTORY_COMING_WAITS=1`; nothing is looked up with it off).
+    let _coming = victory_gpu::coming_waits()
+        .then(|| victory_gpu::title_memory_coming(&super::xmem::shown_at(pages, offset, len)));
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
@@ -2404,7 +2601,200 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
+            oldest: false,
+            idle: 0,
         }
+    }
+
+    fn status_in(l: &mut Lanes, id: u64, array: *mut Instance<StatusArray>, index: u32) {
+        add_ref_instance(array);
+        // SAFETY: an array we created.
+        let entries = unsafe { &(*array).state.entries };
+        entries[index as usize].store(E_PENDING, Ordering::Release);
+        let status = Status {
+            array,
+            index,
+            enqueued: 0,
+        };
+        l.lanes
+            .get_mut(&id)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Status(status));
+    }
+
+    /// With the oldest batch first, the round robin between priorities stays.
+    #[test]
+    fn should_keep_the_priorities_round_robin_when_oldest_first() {
+        let mut l = lanes(STAGING);
+        l.oldest = true;
+        l.lanes.insert(0, Lane::new(0, 4096));
+        l.lanes.insert(1, Lane::new(1, 4096));
+        l.lanes.insert(2, Lane::new(2, 4096));
+        for _ in 0..400 {
+            for id in 0..3 {
+                read(&mut l, id, 0, 4096);
+            }
+        }
+        (0..3).for_each(|id| {
+            l.submit(id, false);
+        });
+        let mut started = [0u32; 3];
+        for _ in 0..330 {
+            let job = l.start().unwrap();
+            started[job.lane as usize] += 1;
+            l.finish(&job, Ok(()));
+        }
+        assert_eq!(started, [30, 300, 0]);
+    }
+
+    /// Batches, one per queue, start in the order they were submitted
+    /// whatever the bytes each queue started before; shared fairly, not.
+    #[test]
+    fn should_start_the_oldest_batch_first_when_ordered_oldest() {
+        for oldest in [false, true] {
+            let mut l = lanes(STAGING);
+            l.oldest = oldest;
+            let array = status_array(3).cast::<Instance<StatusArray>>();
+            for id in 0..3 {
+                l.lanes.insert(id, Lane::new(2, 4096));
+            }
+            l.lanes.get_mut(&2).unwrap().clock = 1 << 30;
+            for (index, id) in [2, 0, 1].into_iter().enumerate() {
+                for _ in 0..4 {
+                    read(&mut l, id, 0, 4096);
+                }
+                status_in(&mut l, id, array, index as u32);
+                l.submit(id, false);
+            }
+            let order: Vec<u64> = (0..12)
+                .map(|_| {
+                    let job = l.start().unwrap();
+                    l.finish(&job, Ok(()));
+                    job.lane
+                })
+                .collect();
+            if oldest {
+                assert_eq!(order, [2, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1, 1]);
+            } else {
+                assert_ne!(order[..4], [2, 2, 2, 2], "{order:?}");
+            }
+            // SAFETY: an array we created.
+            assert!(
+                unsafe { &(*array).state.entries }
+                    .iter()
+                    .all(|e| e.load(Ordering::Acquire) == S_OK)
+            );
+        }
+    }
+
+    /// Within a batch the costliest reads start first; the status entry
+    /// still waits for all of them and reports the first failure in the
+    /// queue's order.
+    #[test]
+    fn should_report_the_first_failure_in_queue_order_when_costliest_first() {
+        let mut l = lanes(1 << 30);
+        l.oldest = true;
+        l.lanes.insert(0, Lane::new(2, 4096));
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        let bc7 = 7 << 1;
+        // 0: zlib 64 KiB, 1: BC7 4 MiB, 2: raw 16 KiB, 3: BC1 256 KiB, status 4.
+        read(&mut l, 0, ZLIB, 64 << 10);
+        read(&mut l, 0, bc7, 4 << 20);
+        read(&mut l, 0, 0, 16 << 10);
+        read(&mut l, 0, 1 << 1, 256 << 10);
+        status_in(&mut l, 0, array, 0);
+        // Next batch: an 8 MiB zlib read (5), status 6.
+        read(&mut l, 0, ZLIB, 8 << 20);
+        status_in(&mut l, 0, array, 1);
+        assert_eq!(l.submit(0, false), 5);
+        let jobs: Vec<Job> = (0..5).map(|_| l.start().unwrap()).collect();
+        let seqs: Vec<u64> = jobs.iter().map(|j| j.seq).collect();
+        assert_eq!(seqs, [1, 3, 0, 2, 5]);
+        let results = || (result(array.cast(), 0), result(array.cast(), 1));
+        l.finish(&jobs[3], Err(E_INVALIDARG));
+        l.finish(&jobs[0], Ok(()));
+        l.finish(&jobs[4], Ok(()));
+        assert_eq!(results(), (E_PENDING, E_PENDING));
+        l.finish(&jobs[2], Err(INVALID_DATA));
+        assert_eq!(results(), (E_PENDING, E_PENDING));
+        l.finish(&jobs[1], Ok(()));
+        assert_eq!(results(), (INVALID_DATA, S_OK));
+    }
+
+    /// Workers woken one per read, many submitters at once: no read is left
+    /// waiting (a lost wake-up would hang this test).
+    #[test]
+    fn should_run_every_read_when_waking_one_worker_per_read() {
+        let scheduler: &'static Scheduler = Box::leak(Box::new(Scheduler {
+            lanes: Mutex::new(lanes(STAGING)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        }));
+        const SUBMITTERS: u64 = 6;
+        const BATCHES: usize = 300;
+        {
+            let mut l = scheduler.lock();
+            for id in 0..SUBMITTERS {
+                l.lanes.insert(id, Lane::new(1, 4096));
+            }
+        }
+        let done = &*Box::leak(Box::new(AtomicU64::new(0)));
+        for _ in 0..12 {
+            std::thread::spawn(move || {
+                let mut lanes = scheduler.lock();
+                loop {
+                    let job;
+                    (lanes, job) = next_job(scheduler, lanes);
+                    drop(lanes);
+                    if job.seq % 7 == 0 {
+                        std::thread::yield_now();
+                    }
+                    done.fetch_add(1, Ordering::Relaxed);
+                    lanes = scheduler.lock();
+                    lanes.finish(&job, Ok(()));
+                    if std::mem::take(&mut lanes.starved) {
+                        scheduler.work.notify_all();
+                    }
+                    scheduler.finished.notify_all();
+                }
+            });
+        }
+        let total = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..SUBMITTERS)
+                .map(|id| {
+                    s.spawn(move || {
+                        let mut reads = 0u64;
+                        for b in 0..BATCHES {
+                            let n = 1 + (b + id as usize) % 5;
+                            let mut lanes = scheduler.lock();
+                            for _ in 0..n {
+                                read(&mut lanes, id, 0, 4096);
+                            }
+                            let added = lanes.submit(id, false);
+                            wake_with(scheduler, &lanes, added, true);
+                            // Wait for this lane to drain, as a title waits.
+                            while lanes
+                                .lanes
+                                .get(&id)
+                                .is_some_and(|l| !l.reads.is_empty() || !l.running.is_empty())
+                            {
+                                let (guard, timeout) = scheduler
+                                    .finished
+                                    .wait_timeout(lanes, std::time::Duration::from_secs(10))
+                                    .unwrap();
+                                lanes = guard;
+                                assert!(!timeout.timed_out(), "a read was left waiting");
+                            }
+                            reads += n as u64;
+                        }
+                        reads
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum::<u64>()
+        });
+        assert_eq!(done.load(Ordering::Relaxed), total);
     }
 
     fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
@@ -2427,7 +2817,9 @@ mod tests {
                 read(&mut l, id, 0, 4096);
             }
         }
-        (0..3).for_each(|id| l.submit(id, false));
+        (0..3).for_each(|id| {
+            l.submit(id, false);
+        });
         let mut started = [0u32; 3];
         for _ in 0..330 {
             let job = l.start().unwrap();
@@ -2572,6 +2964,71 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    /// With the decoded cache, every request delivers the bytes it delivers
+    /// without it: zlib (also a stream shorter than its destination, whose
+    /// tail stays as it was), BCPack; from the second request on the result
+    /// is kept, and title-memory sources never are.
+    #[test]
+    fn should_deliver_the_same_bytes_when_decoded_pieces_are_cached() {
+        with_test_tables();
+        let plain = pattern(300_000);
+        let packed = compress_zlib(&plain);
+        let mut contents = pattern(100);
+        contents.extend_from_slice(&BC4_STREAM);
+        let zlib_at = contents.len() as u64;
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+        let cache = decoded::Cache::new(64 << 20, || 0);
+        let run = |r: Request, cache: Option<&decoded::Cache>, len: usize| {
+            let mut out = vec![0xeeu8; len];
+            let mut r = r;
+            r.destination = out.as_mut_ptr().cast();
+            assert_eq!(execute_in(&r, cache), Ok(()));
+            out
+        };
+        let null = std::ptr::null_mut();
+        let cases = [
+            (
+                request(ZLIB, null, plain.len(), file, zlib_at, packed.len()),
+                plain.len(),
+            ),
+            // A destination larger than the stream gives.
+            (
+                request(ZLIB, null, plain.len() + 50, file, zlib_at, packed.len()),
+                plain.len() + 50,
+            ),
+            (request(4 << 1, null, 16, file, 100, 88), 16),
+        ];
+        for (k, (r, len)) in cases.into_iter().enumerate() {
+            let plain_run = run(r, None, len);
+            for i in 0..4 {
+                let got = run(r, Some(&cache), len);
+                let first = got.iter().zip(&plain_run).position(|(a, b)| a != b);
+                assert!(
+                    first.is_none(),
+                    "case {k} run {i}: first difference at {first:?} of {len}"
+                );
+            }
+            // (The short stream is never kept.)
+            assert_eq!(cache.held().2, [1, 1, 2][k], "kept from the second request");
+        }
+        assert_eq!(run(cases[2].0, Some(&cache), 16), bc4_blocks());
+        // From title memory: never kept.
+        let mut memory = request(
+            ZLIB | MEMORY_SOURCE,
+            null,
+            plain.len(),
+            packed.as_ptr().cast(),
+            0,
+            packed.len(),
+        );
+        memory.source = packed.as_ptr().cast();
+        for _ in 0..3 {
+            assert_eq!(run(memory, Some(&cache), plain.len()), plain);
+        }
+        assert_eq!(cache.held().2, 2);
     }
 
     #[test]

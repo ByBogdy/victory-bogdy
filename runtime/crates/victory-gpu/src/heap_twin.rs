@@ -350,7 +350,17 @@ fn ahead() {
         let _ = std::thread::Builder::new()
             .name("victory-heap-twin".into())
             .spawn(|| {
+                let every = ahead_every();
+                let mut last: Option<std::time::Instant> = None;
                 loop {
+                    // (`VICTORY_TWIN_AHEAD_MS`: not sooner than that after
+                    // the last one began.)
+                    if let (Some(every), Some(last)) = (every, last) {
+                        let since = last.elapsed();
+                        if since < every {
+                            std::thread::sleep(every - since);
+                        }
+                    }
                     {
                         let mut g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
                         while SEQ.load(SeqCst) <= SYNCED.load(SeqCst) {
@@ -362,6 +372,7 @@ fn ahead() {
                         }
                     }
                     let started = std::time::Instant::now();
+                    last = Some(started);
                     let all = {
                         let _one = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                         sync_all(false, serial_piece())
@@ -376,6 +387,35 @@ fn ahead() {
                 }
             });
     });
+}
+
+/// `VICTORY_TWIN_AHEAD_MS=<ms>` (off by default; 0.5 to 50): the thread ahead
+/// ([`ahead`]) begins a sync no sooner than that after its last one began.
+///
+/// Why: in run 20261204-190533 (b21j) it made 6.2 syncs a frame, 13 ms of
+/// its time, each asking the kernel about the whole heap (~2 ms, the walk of
+/// some 44,000 page entries whatever was written), and the other askings of
+/// the process wait for the kernel meanwhile. Our submissions run a dozen of
+/// the title's behind, so a sync a few milliseconds older still covers
+/// most of them. What a sync covers is decided as before ([`covered`]): a
+/// submission it does not cover syncs for itself, on the submitting thread
+/// (the line's "syncs": watch them rise against "left out"). Own code.
+fn ahead_every() -> Option<std::time::Duration> {
+    let every = parse_ahead_ms(std::env::var("VICTORY_TWIN_AHEAD_MS").ok().as_deref());
+    if let Some(every) = every {
+        tracing::info!(
+            ms = every.as_secs_f64() * 1000.0,
+            "the heap twin's syncs ahead begin no sooner than this after the last (VICTORY_TWIN_AHEAD_MS)"
+        );
+    }
+    every
+}
+
+/// [`ahead_every`] from the switch's text: `None` unset, unreadable or 0.
+fn parse_ahead_ms(text: Option<&str>) -> Option<std::time::Duration> {
+    let ms = text?.trim().parse::<f64>().ok()?;
+    (ms.is_finite() && ms > 0.0)
+        .then(|| std::time::Duration::from_secs_f64(ms.clamp(0.5, 50.0) / 1000.0))
 }
 
 /// The chunks of a twin from `start` with `chunks` of them that hold
@@ -685,6 +725,18 @@ mod tests {
         assert!(!can_join(&epochs));
         epochs[PIECE] = 0;
         assert!(!can_join(&epochs));
+    }
+
+    #[test]
+    fn the_ahead_interval_is_off_unless_set_and_clamped() {
+        assert_eq!(parse_ahead_ms(None), None);
+        assert_eq!(parse_ahead_ms(Some("x")), None);
+        assert_eq!(parse_ahead_ms(Some("0")), None);
+        assert_eq!(parse_ahead_ms(Some("-3")), None);
+        let us = |t: &str| parse_ahead_ms(Some(t)).map(|d| (d.as_secs_f64() * 1e6).round() as u64);
+        assert_eq!(us(" 4 "), Some(4_000));
+        assert_eq!(us("0.1"), Some(500));
+        assert_eq!(us("900"), Some(50_000));
     }
 
     #[test]

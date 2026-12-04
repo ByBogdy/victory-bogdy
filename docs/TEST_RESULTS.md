@@ -1,5 +1,26 @@
 # Verified test record
 
+## 2026-12-04 — beta.21 release source (`b21m` defaults)
+
+- `scripts/tests/PLAY_AMD.Tests.ps1`: 53 synthetic cases passed; the run without a set equals `-Experiment b21m`, and `b20i` and `b21a`-`b21d` stay without the beta.21 defaults. `cargo fmt --check` clean on both workspaces; `scripts/VALIDATE_SOURCE.ps1` passed from a clean tree.
+- Gameplay, test PC (Ryzen 5 3600X + RX 9060 XT 16 GB), Series S + FSR quality + frame generation 2X, same route, about 3 minutes each, medians of 5-second log lines in real frames: `b21m` 19.8 FPS against `b20i` 18.4; 2,000-4,000 draws 20.4 against about 18.5; 4,000-6,000 draws 19.2 against 16.3; CPU preparation 23.9 ms a frame against about 30. 0 errors in the `b21m` runs. Short runs on one PC: an indication, not a strict benchmark. Long sessions, other PCs and the generic build in game are not verified. See [audit 025](reports/AUDIT_025_BETA21_SOURCE.md).
+
+## 2026-12-04 — beta.21 E launcher-only trial prepared
+
+- `scripts/tests/PLAY_AMD.Tests.ps1`: 53 synthetic cases passed. `-InspectOnly` confirmed `b21d` has D's 24-ms texture-pass cap and partial-mip clamp with explicit FSR mip bias −1. It points to the same application SHA-256 as C/D. No E gameplay, sharpness or FPS result exists yet; first-run pipeline compilation may affect frame time because sampler bias changes static samplers.
+
+## 2026-12-04 — beta.21 C diagnostic gameplay and `b21c` launcher trial
+
+- `6c31dd3` passed full `scripts/VALIDATE_SOURCE.ps1`; optimized `znver2` application SHA-256 `d878ee6c4da37d0a76e266307baf700cd9e0ab825093d886bd15a19f2be22d74`. Local C used `b21b`, portable profile, 85% texture room, 3072 MiB reserve, saved F1 picture and frame generation. It ended normally and the private runtime log has no ERROR, panic or device-removed lines; visual result and matched-route FPS comparison have not been recorded.
+- C queue telemetry: 54 snapshots, 46 nonempty; first-look due exceeded retry due in 45/46; first-look peak 12,062, median 783.5 over active samples; retry peak 1,310, median 8.5. Snapshot sums are not unique texture counts. The cumulative card-room holds reached 8,010 early and did not rise later, while first-look peaks persisted. These observations prioritize first-load throughput over retry ordering, without proving causality for visible black surfaces.
+- `scripts/tests/PLAY_AMD.Tests.ps1` passed 53 synthetic launcher cases after adding opt-in `b21c`. It changes only `VICTORY_TEXSPK_PASS_MS` 16 to 24 on B's switches. In a short D gameplay run the tester reported noticeably better texture loading, some remaining blur, no black textures seen and FPS feeling good. D exited 0 with no ERROR/panic/device-removed lines. Queue snapshots: 33 total, 26 nonempty, 24/26 with first-look due above retry due; first-look peak 4,491 and active-snapshot median 638.5. C had a higher peak, but startup and routes differ, so this is not a controlled queue improvement measure.
+- Draw-binned five-second frame-line medians: C, 2,000–3,999 draws 53.7 ms/18.6 real FPS (12 samples), 4,000–5,999 draws 70.7 ms/14.1 FPS (11), 6,000–7,999 draws 81.5 ms/12.3 FPS (8); D, 2,000–3,999 draws 56.1 ms/17.8 FPS (6), 4,000–5,999 draws 63.1 ms/15.8 FPS (12), 6,000–7,999 draws 64.0 ms/15.6 FPS (1). Scenes and duration differ; neither a measured FPS gain nor a clear regression can be claimed from these bins. D's last texture census found 0 host copies below the levels requested by the title's views, while 6,600 title views were below their own top level by 2.24 mips on average; this points to title streaming/selection as a lead for remaining blur, not proof of the specific visible cause.
+
+## 2026-12-03 — beta.21 source candidate (local `perf/amd-beta21`)
+
+- `cargo check --offline --locked -p victory-gpu -p victory-hle -j 4` passed. Focused library tests: gpu menu 10 passed/1 ignored, partial mip 1 passed, HLE GameInput 26 passed/1 ignored, guard watch 62 passed. These checks cover source logic only; no beta.21 game session or FPS comparison exists yet.
+- After the first source commit, `scripts/VALIDATE_SOURCE.ps1` passed with a clean tree. The subsequent selectable A/B/X/Y assignments passed 27 GameInput tests (1 ignored) and the F1 menu's 10 tests (1 ignored); full validation is due again after that change is committed.
+
 ## 2026-12-03 — beta.20 source and sessions
 
 - The gpu, hle and formats library tests and 51 launcher-script cases pass; nine test sets played on the test PC, 0 ERROR lines in the default set's sessions; details in [audit 024](reports/AUDIT_024_BETA20_SOURCE.md).

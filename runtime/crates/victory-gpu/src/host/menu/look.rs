@@ -16,6 +16,21 @@ const ROW: i32 = 15;
 const GAP: i32 = 7;
 const FOOTER: i32 = 70;
 
+/// Row at a point in the graphical menu, in unscaled panel coordinates.
+pub(super) fn row_at(y: i32, settings: usize, rows: usize) -> Option<usize> {
+    let mut top = HEADER;
+    for row in 0..rows {
+        if row == settings {
+            top += GAP;
+        }
+        if y >= top && y < top + ROW {
+            return Some(row);
+        }
+        top += ROW;
+    }
+    None
+}
+
 /// The panel's height for so many settings and actions.
 pub(super) const fn height(rows: usize) -> u32 {
     (HEADER + ROW * rows as i32 + 2 * GAP + FOOTER) as u32

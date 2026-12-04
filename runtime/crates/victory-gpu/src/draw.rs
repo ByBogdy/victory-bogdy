@@ -505,6 +505,14 @@ fn windows() -> bool {
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
 /// time) are not held up by waits of ours. Off: whether the title has ways
 /// to wait that do not pass through its lists' methods is not known.
+/// The widest table (in slots) copied when recorded for its unordered
+/// access views (`VICTORY_SNAPSHOT_UAV_TABLES`; ReVIctory cac3d3c7).
+const UAV_SNAPSHOT_MOST: u32 = 256;
+
+/// Tables copied when recorded for their unordered access views, since the
+/// start.
+static UAV_SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+
 fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(
@@ -1366,7 +1374,7 @@ fn tabled_levels() -> bool {
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
 /// uploaded in part, the frames the oldest due one has waited, and those
 /// uploaded whole that wait for a look again.
-pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Since the start: looks at a slot uploaded in part that found no more of
 /// its memory mapped; uploads of textures not all mapped; and of those,
 /// the ones whose first page was not there (asked by the first page alone,
@@ -4107,6 +4115,7 @@ impl State {
                 }
             }
             let mut partly = None;
+            let mut shown_changed = false;
             let mut there = None;
             // The view the slot holds now, read once for the looks below.
             // (With its record's key: a flip of this upload belongs to that
@@ -4143,6 +4152,19 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                }
+                if crate::resource::partly_clamp() {
+                    let complete = partly.map_or(0, |bytes| {
+                        crate::resource::first_whole_level(resource, first, bytes)
+                    });
+                    let texture = if complete > 0 {
+                        crate::resource::texture_at(address, resource)
+                    } else {
+                        crate::resource::texture_at_made(address, resource)
+                    };
+                    if let Some(texture) = texture {
+                        shown_changed = crate::resource::show_whole_from(texture, first, complete);
+                    }
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -4501,7 +4523,9 @@ impl State {
                 }
                 sync.publish.push((index, handle, key));
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
+            if (shows_other || shown_changed)
+                && let Some(handle) = heap.handle(index)
+            {
                 shown(2, || host.texture_slot_flip(list, index, handle, held_key));
             }
             if late && let Some(handle) = heap.handle(index) {
@@ -6250,7 +6274,31 @@ impl State {
                         self.roots_ref(compute).get(usize::from(slot)),
                         Some(&Root::Table(table)) if cbvs_direct(group, table)
                     ));
+            // A table with unordered access views, copied now rather than
+            // read from the title's slots when the card runs the list
+            // (`VICTORY_SNAPSHOT_UAV_TABLES=1`, live; off. From
+            // ReTerryDavis/ReVIctory cac3d3c7, after VIda): lists run frames
+            // after they are recorded, and the title writes its slots anew
+            // for its next frame meanwhile; a culling pass then wrote its
+            // results into the next frame's buffer, or into a null view, and
+            // what it culled for was drawn from an empty list (trees, terrain
+            // pieces and shadows gone for a frame). Not for tables picked by
+            // index (they can be wide).
+            let uav_snapshot = group.has_uav
+                && group.indexed.is_empty()
+                && group.max_dword / 8 < UAV_SNAPSHOT_MOST
+                && crate::live::SNAPSHOT_UAV_TABLES.get();
+            if uav_snapshot {
+                let n = UAV_SNAPSHOTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n == 1 << 20 {
+                    tracing::info!(
+                        times = n,
+                        "tables with unordered access views copied when recorded (VICTORY_SNAPSHOT_UAV_TABLES)"
+                    );
+                }
+            }
             let needs_snapshot = cbvs_fresh
+                || uav_snapshot
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()

@@ -196,10 +196,16 @@ struct MouseCapture {
 }
 static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
+static MOUSE_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static MOUSE_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+const WM_MOUSE_MENU_CAPTURE: u32 = wm::WM_APP + 0x3B7;
 
 fn capture_mouse(hwnd: HWND, active: bool) {
     if !enabled("VICTORY_MOUSE_CAPTURE") {
         return;
+    }
+    if active {
+        MOUSE_WINDOW.store(hwnd as usize, Ordering::Relaxed);
     }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
@@ -207,7 +213,10 @@ fn capture_mouse(hwnd: HWND, active: bool) {
         if active && !wm::GetParent(hwnd).is_null() {
             return;
         }
-        let active = active && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
+        let active = active
+            && !victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+            && wm::GetForegroundWindow() == hwnd
+            && wm::IsIconic(hwnd) == 0;
         if !active {
             if state.window == hwnd as usize {
                 wm::ClipCursor(std::ptr::null());
@@ -253,6 +262,18 @@ fn capture_mouse(hwnd: HWND, active: bool) {
 
 pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
     if !enabled("VICTORY_MOUSE_CAPTURE") {
+        return None;
+    }
+    let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+    if MOUSE_MENU_OPEN.swap(menu_open, Ordering::Relaxed) != menu_open {
+        let window = MOUSE_WINDOW.load(Ordering::Relaxed) as HWND;
+        if !window.is_null() {
+            // SAFETY: ask the window's own thread to release or regain its
+            // clip and cursor count when F1 opens or closes.
+            unsafe { wm::PostMessageW(window, WM_MOUSE_MENU_CAPTURE, 0, 0) };
+        }
+    }
+    if menu_open {
         return None;
     }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
@@ -472,6 +493,15 @@ extern "system" fn window_proc(
         wm::WM_ACTIVATE => capture_mouse(hwnd, wparam & 0xffff != wm::WA_INACTIVE as usize),
         wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => capture_mouse(hwnd, true),
         _ => {}
+    }
+    if message == WM_MOUSE_MENU_CAPTURE {
+        capture_mouse(hwnd, true);
+        return 0;
+    }
+    if message == wm::WM_NCDESTROY {
+        MOUSE_WINDOW
+            .compare_exchange(hwnd as usize, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .ok();
     }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.

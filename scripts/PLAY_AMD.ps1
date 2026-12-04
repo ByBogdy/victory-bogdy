@@ -39,7 +39,7 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
         'pipe-nowait','pipe-nowait-100','fsr-auto','fsr-newest','fsr-cadence-raw','pipe-wait','fsr-3','pipe-nowait-all',
         'tex-bias','tex-sharp','tex-aniso','tex-cold','held-ab','held-copy-off','rt-lite-b16','rtoff-skip','pace-free','fg-bars','hang-safe','packed-off','sections64','map-aside','mem-d','b16-tex',
         'compact','stencil','ldsneg','e-off','copyfit-off','askgap512','refresh-adaptive','detile-bands','texture-extras','mesh-link','rt-lite-bound','map-aside-split','split-6core-off','mem-peel','batch-trust','batch-trust-fenced','rt-lite-ambcap','mesh-old','guardrest-ab','guardrest500','askfirst','askfirst-ab','offline','composer','fssm','loopguard-off',
-        'shader-legacy','brdf-old','uav-order-off','tex-off','b16-best','b16-normal','fg-nosnap','fg-min28','b17-tex','b17-light','b17-best','b18-cpu','b18-tex','b18-bar','b18b','b18c','b18d','b18e','b18f','b18g','b18h','b18i','b18j','b18k','b18l','b18m','b18n','b17-off','b18-off','lod-full','b19a','b19b','b19c','b19d','b19e','b20a','b20b','b20c','b20d','b20e','b20f','b20h','b20i')][string]$Experiment='none')
+        'shader-legacy','brdf-old','uav-order-off','tex-off','b16-best','b16-normal','fg-nosnap','fg-min28','b17-tex','b17-light','b17-best','b18-cpu','b18-tex','b18-bar','b18b','b18c','b18d','b18e','b18f','b18g','b18h','b18i','b18j','b18k','b18l','b18m','b18n','b17-off','b18-off','lod-full','b19a','b19b','b19c','b19d','b19e','b20a','b20b','b20c','b20d','b20e','b20f','b20h','b20i','b21a','b21b','b21c','b21d','b21e','b21f','b21g','b21h','b21i','b21j','b21k','b21l','b21m')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # Named comparison sets; nothing else from the caller's environment reaches the runtime.
@@ -78,6 +78,13 @@ function Get-RunSwitches([string]$Name) {
         # once per run, decoder history kept, 16 ms a frame for the texture passes). The beta.20 sets name their own.
         if ($Name -notlike 'b19*' -and $Name -notlike 'b20*' -and !$chosen.Contains('VICTORY_RT_NATIVE')) {
             $best = Get-ExperimentSwitches 'b20i'
+            foreach ($key in $best.Keys) { if (!$chosen.Contains($key)) { $run[$key] = $best[$key] } }
+        }
+        # Beta.21 defaults (the operator's played 'b21m': direct copy-back, DirectStorage wake-one/oldest/decoded cache,
+        # audio async, write-watch asking cuts, safe diff send, 4 KiB own-write notes, 24 ms a frame for the texture
+        # passes, mouse camera). The beta.20 and beta.21 sets name their own.
+        if ($Name -notlike 'b19*' -and $Name -notlike 'b20*' -and $Name -notlike 'b21*' -and !$chosen.Contains('VICTORY_RT_NATIVE')) {
+            $best = Get-ExperimentSwitches 'b21m'
             foreach ($key in $best.Keys) { if (!$chosen.Contains($key)) { $run[$key] = $best[$key] } }
         }
     }
@@ -230,6 +237,33 @@ function Get-ExperimentSwitches([string]$Name) {
         # b20c (the user's best textures) with 16 ms a frame for the texture passes instead of 8 (b20i): textures came in
         # late in front in beta.19 too.
         'b20i' { return [ordered]@{ VICTORY_TWIN_JOIN = '1'; VICTORY_BC_HISTORY_REUSE = '1'; VICTORY_TEXSPK_PASS_MS = '16' } }
+        # beta21 A/B: same beta20 baseline; B shows the first complete level of partly mapped textures.
+        'b21a' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1' } }
+        'b21b' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1' } }
+        # The same executable and picture as b21b, with 24 ms instead of 16 for a frame's
+        # combined texture passes. Isolate whether first-look backlog clears sooner or hurts FPS.
+        'b21c' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24' } }
+        # D with a one-level FSR sampling bias to test remaining blur; the runtime
+        # refuses levels that the title's view does not expose. Visual/FPS trial only.
+        'b21d' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24'; VICTORY_FSR_MIP_BIAS = '-1' } }
+        # D plus title windows in CPU-mapped card memory (Resizable BAR; VIctory-lap 8e3293c6 measured 1024 MB on a 12 GB card).
+        'b21e' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24'; VICTORY_WINDOWS_BAR_MB = '1024' } }
+        # D's set plus every beta21 G port (no BAR windows: F's 1 GB took texture room, 187 vs 20 no-room lines): audio off the title's threads (ReVIctory 71de60b2/04d9ff39), one-at-a-time helpers raised (own), DirectStorage write guard, anti-flicker culling guards (ReVIctory cac3d3c7), copy filter (own).
+        'b21f' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24'; VICTORY_APU_ASYNC = '1'; VICTORY_DSP_ASYNC = '1'; VICTORY_HELPER_PRIORITY_ONES = '1'; VICTORY_COMING_WAITS = '1'; VICTORY_OCCLUSION_FAR = '1'; VICTORY_PLACED_BY_VIEW = '1'; VICTORY_SNAPSHOT_UAV_TABLES = '1'; VICTORY_COPY_FILTER = '1' } }
+        # G without the two CPU suspects of the first G run (copies +3 ms/frame): no COPY_FILTER, no SNAPSHOT_UAV_TABLES.
+        'b21g' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24'; VICTORY_APU_ASYNC = '1'; VICTORY_DSP_ASYNC = '1'; VICTORY_HELPER_PRIORITY_ONES = '1'; VICTORY_COMING_WAITS = '1'; VICTORY_OCCLUSION_FAR = '1'; VICTORY_PLACED_BY_VIEW = '1' } }
+        # G2 without HELPER_PRIORITY_ONES: it lowers the copy pool (shadow::wide) to normal; G2 copies were ~4 ms/frame above beta20 I.
+        'b21h' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24'; VICTORY_APU_ASYNC = '1'; VICTORY_DSP_ASYNC = '1'; VICTORY_COMING_WAITS = '1'; VICTORY_OCCLUSION_FAR = '1'; VICTORY_PLACED_BY_VIEW = '1' } }
+        # beta21 I: D's texture fixes + tuned audio + readback ahead of the relay + DirectStorage wake-one/oldest/decoded cache (no COMING_WAITS, no PLACED_BY_VIEW: WHY-SLOWER.md).
+        'b21i' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24'; VICTORY_APU_ASYNC = '1'; VICTORY_DSP_ASYNC = '1'; VICTORY_OCCLUSION_FAR = '1'; VICTORY_READBACK_DIRECT = '1'; VICTORY_DSTORAGE_WAKE_ONE = '1'; VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_DECODED_CACHE = '1' } }
+        # beta21 J: I plus 4 KiB guard pages (own code, idea from foxhound #532).
+        'b21j' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24'; VICTORY_APU_ASYNC = '1'; VICTORY_DSP_ASYNC = '1'; VICTORY_OCCLUSION_FAR = '1'; VICTORY_READBACK_DIRECT = '1'; VICTORY_DSTORAGE_WAKE_ONE = '1'; VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_DECODED_CACHE = '1'; VICTORY_GUARD_PAGES = '1' } }
+        # beta21 K: I plus content-compared sends to card copies (existing SAFE_DIFF_SEND) and 4 KiB notes of our own writes (GUARD2.md).
+        'b21k' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24'; VICTORY_APU_ASYNC = '1'; VICTORY_DSP_ASYNC = '1'; VICTORY_OCCLUSION_FAR = '1'; VICTORY_READBACK_DIRECT = '1'; VICTORY_DSTORAGE_WAKE_ONE = '1'; VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_DECODED_CACHE = '1'; VICTORY_SAFE_DIFF_SEND = '1'; VICTORY_NOTE_PARTS = '1' } }
+        # beta21 L: I plus write-watch asking cuts (ASK.md): hold only asked runs, lock-free nothing_new mirror, heap twin ahead no sooner than 6 ms.
+        'b21l' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24'; VICTORY_APU_ASYNC = '1'; VICTORY_DSP_ASYNC = '1'; VICTORY_OCCLUSION_FAR = '1'; VICTORY_READBACK_DIRECT = '1'; VICTORY_DSTORAGE_WAKE_ONE = '1'; VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_DECODED_CACHE = '1'; VICTORY_ASK_HOLD_RUNS = '1'; VICTORY_JOURNAL_MIRROR = '1'; VICTORY_TWIN_AHEAD_MS = '6' } }
+        # beta21 M: L plus K's content-compared sends and 4 KiB own-write notes.
+        'b21m' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24'; VICTORY_APU_ASYNC = '1'; VICTORY_DSP_ASYNC = '1'; VICTORY_OCCLUSION_FAR = '1'; VICTORY_READBACK_DIRECT = '1'; VICTORY_DSTORAGE_WAKE_ONE = '1'; VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_DECODED_CACHE = '1'; VICTORY_ASK_HOLD_RUNS = '1'; VICTORY_JOURNAL_MIRROR = '1'; VICTORY_TWIN_AHEAD_MS = '6'; VICTORY_SAFE_DIFF_SEND = '1'; VICTORY_NOTE_PARTS = '1' } }
         'b20b' { return [ordered]@{ VICTORY_QUIET_WAITS = '1'; VICTORY_TWIN_JOIN = '1'; VICTORY_BC_HISTORY_REUSE = '1' } }
         'b19e' { return [ordered]@{ VICTORY_TEXTURE_LOOK_BACKOFF = '1'; VICTORY_INDEX_HEAP_SPANS = '1'; VICTORY_LAZY_BACKS = '1'; VICTORY_LIST_POOL_MOST = '192'; VICTORY_HEAP_TWIN = '1'; VICTORY_CBV_ALIGN = '1' } }
         # The beta.18 defaults with the title's own world detail distance (they draw less of it: 0.5).
@@ -328,6 +362,11 @@ $menuAllowed = [ordered]@{
     VICTORY_MENU_FRAMEGEN = @('0','2')
     VICTORY_FPS_LINE = @('0','1'); VICTORY_PANEL = @('0','1')
     VICTORY_FULLSCREEN = @('','1'); VICTORY_MOUSE_CAPTURE = @('','1'); VICTORY_IME_ENGLISH = @('','1')
+    VICTORY_MOUSE_SENSITIVITY = @('0.5','1','1.5','2','3'); VICTORY_MOUSE_INVERT_Y = @('0','1')
+    VICTORY_KEY_A = @('','32','69','70'); VICTORY_KEY_B = @('','27','71','81')
+    VICTORY_KEY_X = @('','82','69','70'); VICTORY_KEY_Y = @('','84','81','71')
+    VICTORY_PAD_A = @('','B','X','Y'); VICTORY_PAD_B = @('','A','X','Y')
+    VICTORY_PAD_X = @('','A','B','Y'); VICTORY_PAD_Y = @('','A','B','X')
     VICTORY_DISCORD_PRESENCE = @('','0')
     VICTORY_ANISOTROPY = @('','16','title')
 }

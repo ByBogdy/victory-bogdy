@@ -235,7 +235,11 @@ impl Job {
             Some(then) => then.push(Box::new(f)),
             None => {
                 drop(then);
-                f();
+                // Not after an aborted copy ([`abort_jobs`]): its slots are
+                // looked at again instead.
+                if self.copy.ahead.load(std::sync::atomic::Ordering::Acquire) == DONE {
+                    f();
+                }
             }
         }
     }
@@ -492,10 +496,19 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            match self.copy(&jobs, value) {
+                Ok(()) => finish(jobs),
+                Err(e) => {
+                    tracing::warn!(error = %e, textures = jobs.len(), "uploads ahead did not run");
+                    // From ReVIctory 2b910e05: not shown as uploaded
+                    // (VICTORY_AHEAD_ABORT_FAILED, on; `0`: as before).
+                    if abort_failed() {
+                        abort_jobs(jobs);
+                    } else {
+                        finish(jobs);
+                    }
+                }
             }
-            finish(jobs);
         }
     }
 
@@ -577,13 +590,44 @@ impl Job {
     }
 }
 
+/// Whether a batch whose copy failed is dropped rather than shown as
+/// uploaded (`VICTORY_AHEAD_ABORT_FAILED`; on, as ReVIctory 2b910e05 has it;
+/// `0`: shown as before, with whatever the texture held). Only with
+/// `VICTORY_UPLOAD_AHEAD=1`.
+fn abort_failed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AHEAD_ABORT_FAILED").is_none_or(|v| v != "0"))
+}
+
+/// Drops jobs whose copy did not run without showing their textures as
+/// uploaded: their slots are looked at again and the texture goes into a
+/// list as any other. From ReTerryDavis/ReVIctory 2b910e05 (GPL-3.0).
+fn abort_jobs(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        job.copy.ahead.store(NONE, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        crate::descriptor::host::read_short(job.staging.memory as u64);
+    }
+    {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+        LANDED.notify_all();
+    }
+    for job in jobs {
+        drop(job.then.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+}
+
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        job.copy
+            .ahead
+            .store(DONE, std::sync::atomic::Ordering::Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     for job in &jobs {

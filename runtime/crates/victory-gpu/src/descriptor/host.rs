@@ -649,6 +649,187 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     }
 }
 
+/// The title's CPU occlusion image (`CS_InitDepthPyramidWithCpuOcclusion3x3`
+/// reads it: 128x72 R32_FLOAT, linear depths about 1 to 2,300): a view of
+/// it that would be the gray stand-in (0.5) or null (0) while its texture
+/// waits reads an occluder nearer than anything, and the GPU's occlusion
+/// culling then drops most of the scene for that frame (trees, buildings,
+/// vehicles gone for a blink). With `VICTORY_OCCLUSION_FAR=1` (live; off) it
+/// gets a texture of a depth farther than anything instead: no CPU occluders
+/// for that frame. From ReTerryDavis/ReVIctory cac3d3c7 (GPL-3.0), after
+/// Zelbrad/VIda 471c423; one texel per image texel, so that a read by texel
+/// index finds the far depth everywhere as a sampled read does.
+const OCCLUSION_SIZE: (u64, u32) = (128, 72);
+const OCCLUSION_FAR_DEPTH: f32 = 1.0e6;
+
+/// Views of the occlusion image made while its texture waited, since the
+/// start: given the far stand-in, left as before.
+static OCCLUSION_NULLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn note_occlusion_null(far: bool) {
+    let n = OCCLUSION_NULLS[usize::from(!far)].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            far = OCCLUSION_NULLS[0].load(Ordering::Relaxed),
+            other = OCCLUSION_NULLS[1].load(Ordering::Relaxed),
+            "views of the CPU occlusion image made while its texture was not there: given a far depth, left as before (VICTORY_OCCLUSION_FAR)"
+        );
+    }
+}
+
+/// Whether `view` (of host DXGI `format`, view `dimension`) is of the
+/// occlusion image: 2D, R32_FLOAT, 128x72.
+fn is_occlusion_image(view: &View, format: u32, dimension: u32) -> bool {
+    const TEXTURE2D: u32 = 4;
+    if dimension != TEXTURE2D || DXGI_FORMAT(format as i32) != DXGI_FORMAT_R32_FLOAT {
+        return false;
+    }
+    let size = match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => {
+            crate::resource::placed_size(resource)
+        }
+        View::Shader(resource, _) if *resource != 0 => {
+            crate::resource::texture_size(*resource as crate::object::This)
+        }
+        _ => None,
+    };
+    size == Some(OCCLUSION_SIZE)
+}
+
+/// The R32_FLOAT texture of [`OCCLUSION_FAR_DEPTH`], of [`OCCLUSION_SIZE`];
+/// made at its first use.
+fn far_occlusion() -> Option<&'static ID3D12Resource> {
+    static FAR_OCCLUSION: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    FAR_OCCLUSION.get_or_init(make_far_occlusion).as_ref()
+}
+
+fn make_far_occlusion() -> Option<ID3D12Resource> {
+    let host = host()?;
+    let device = &host.device;
+    let (width, height) = (OCCLUSION_SIZE.0 as u32, OCCLUSION_SIZE.1);
+    // (A row of 128 texels is 512 bytes, a multiple of the 256 a row's
+    // pitch has to be.)
+    let pitch = 4 * width;
+    let (from, data) = host.upload_buffer(u64::from(pitch) * u64::from(height))?;
+    // SAFETY: the buffer's mapping, of `pitch * height` bytes; plain creation
+    // and recording, waited for before it returns (as `make_neutral`).
+    unsafe {
+        let far = OCCLUSION_FAR_DEPTH.to_le_bytes();
+        for texel in 0..(width * height) as usize {
+            std::ptr::copy_nonoverlapping(far.as_ptr(), data.add(4 * texel), 4);
+        }
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(width),
+                    Height: height,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+        let made = made?;
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
+            .ok()?;
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
+            .ok()?;
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&made),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&from),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R32_FLOAT,
+                        Width: width,
+                        Height: height,
+                        Depth: 1,
+                        RowPitch: pitch,
+                    },
+                },
+            },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+        list.Close().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
+        queue.Signal(&fence, 1).ok()?;
+        // (Without an event: this waits.)
+        fence
+            .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+            .ok()?;
+        Some(made)
+    }
+}
+
+/// The far stand-in's view at `at` for a view of the occlusion image
+/// ([`OCCLUSION_SIZE`]), with `VICTORY_OCCLUSION_FAR=1`; `None`: not that
+/// image, or the switch off (the view is made as before).
+fn occlusion_far_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if !crate::live::OCCLUSION_FAR.get() {
+        return None;
+    }
+    let (format, dimension) = match view {
+        View::Shader(_, Some(desc)) => (desc[0], desc[1]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => (desc[0], desc[1]),
+        _ => return None,
+    };
+    if !is_occlusion_image(view, crate::resource::pc_format(format), dimension) {
+        return None;
+    }
+    let far = far_occlusion().zip(host());
+    note_occlusion_null(far.is_some());
+    let (texture, host) = far?;
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_FLOAT,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: a slot of our heap, a live texture.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(texture, Some(&desc), at)
+    };
+    Some(texture.clone())
+}
+
 /// The view dimension (D3D12_SRV_DIMENSION) to stand-in kind, and the view's
 /// description of it; `None`: a null view ([`neutral_for`]). 1D, 3D and
 /// cube kinds only when `all`.
@@ -763,6 +944,10 @@ fn gone_neutral() -> bool {
 /// [`neutral_all_kinds`] also a 1D, 3D or cube texture's, of a stand-in of
 /// that kind); else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    // The CPU occlusion image: far, not gray or 0 ([`OCCLUSION_SIZE`]).
+    if let Some(far) = occlusion_far_for(view, at) {
+        return Some(far);
+    }
     let dimension = match view {
         View::Shader(_, Some(desc)) => desc[1],
         View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
@@ -1940,12 +2125,12 @@ impl TextureQueue {
     /// slots in the first gameplay area kept it 1-5 ms a pass, and the
     /// title's recording threads, whose every descriptor copy notes its slot
     /// here, waited that long behind it (run timeline, 2026-11-26).
-    fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
+    fn due_and_census(&self, frame: u64) -> (Due, [u64; 8]) {
         let mut due = Due::default();
         // Parked entries are in the queue and wait for a look again; none is
         // due before [`TextureQueue::unpark`] gives it back.
         let parked = self.parked.by_slot.len() as u64;
-        let mut c = [self.slots.len() as u64 + parked, 0, 0, 0, 0, parked];
+        let mut c = [self.slots.len() as u64 + parked, 0, 0, 0, 0, parked, 0, 0];
         for (&index, w) in self.slots.iter() {
             let again = w.checked.2 != 0;
             if w.mapped > 0 {
@@ -1961,6 +2146,7 @@ impl TextureQueue {
                     c[4] = c[4].max(frame.saturating_sub(w.written));
                 }
                 if w.looks > 0 || w.mapped > 0 || w.soon {
+                    c[6] += 1;
                     // (Besides the ones that came back, only these can wait for a look again: `recheck`
                     // leaves a look, `partly` some bytes mapped.)
                     due.again.push((
@@ -1970,6 +2156,7 @@ impl TextureQueue {
                         Some(w.checked).filter(|c| c.2 != 0),
                     ));
                 } else {
+                    c[7] += 1;
                     due.fresh.push((w.written, index, w.write));
                 }
             }
@@ -2645,9 +2832,9 @@ impl TextureQueue {
     /// coolfox-20261126-223059 17:02:04, where 1,700 looks in all had found
     /// memory not there.)
     #[cfg(test)]
-    fn census(&self, frame: u64) -> [u64; 6] {
+    fn census(&self, frame: u64) -> [u64; 8] {
         let parked = self.parked.by_slot.len() as u64;
-        let mut c = [self.slots.len() as u64 + parked, 0, 0, 0, 0, parked];
+        let mut c = [self.slots.len() as u64 + parked, 0, 0, 0, 0, parked, 0, 0];
         for w in self.slots.values() {
             let again = w.checked.2 != 0;
             if w.mapped > 0 {
@@ -2661,6 +2848,11 @@ impl TextureQueue {
                 c[1] += 1;
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(w.written));
+                }
+                if w.looks > 0 || w.mapped > 0 || w.soon {
+                    c[6] += 1;
+                } else {
+                    c[7] += 1;
                 }
             }
         }
@@ -3744,7 +3936,7 @@ impl HostHeap {
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
     #[cfg(test)]
-    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 6]) {
+    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 8]) {
         let mut queue = self.queue(super::queue_site::DUE);
         queue.unpark(frame);
         let (due, census) = queue.due_and_census(frame);
@@ -3762,7 +3954,7 @@ impl HostHeap {
         &self,
         frame: u64,
         max: usize,
-    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 8]) {
         let mut queue = self.queue(super::queue_site::DUE);
         queue.unpark(frame);
         let (due, census) = queue.due_and_census(frame);
@@ -6316,12 +6508,60 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
             let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
             Some((data as u64, len))
         }
-        View::Placed(_, resource, desc) if resource[0] == 1 => Some((
-            u64::from(desc[10]) | u64::from(desc[11]) << 32,
-            u64::from(resource[4]) | u64::from(resource[5]) << 32,
-        )),
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            Some((
+                u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                if width == 0 {
+                    placed_width(view)
+                } else {
+                    width
+                },
+            ))
+        }
         _ => None,
     }
+}
+
+/// The bytes of a buffer the title placed whose resource description has no
+/// width (0), by its view: up to the end of the elements the view shows; 0
+/// where the view shows none either, or with `VICTORY_PLACED_BY_VIEW` off
+/// (unset: off; ReVIctory cac3d3c7: on). From ReTerryDavis/ReVIctory
+/// cac3d3c7 (GPL-3.0), after Zelbrad/VIda 471c423 and MTrv0's VIctory-AMD-UM.
+///
+/// The title's culling programs for props and trees (`CS_Prop_BatchCull`,
+/// `CS_Tree_BatchCull`, `CS_Tree_BatchCull_ImposterOnly`) store the records
+/// of what they let through into such a view, and count them into two others
+/// that do have a width. Made null, the records were lost and the counts
+/// were not: props, plants and trees were there or not by where the camera
+/// pointed.
+fn placed_width(view: &View) -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let on =
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_BY_VIEW").is_some_and(|v| v == "1"));
+    if !on {
+        return 0;
+    }
+    let View::Placed(unordered, _, desc) = view else {
+        return 0;
+    };
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let width = buffer_range(view)
+        .filter(|&(start, bytes)| bytes != 0 && start >= base)
+        .map_or(0, |(start, bytes)| start - base + bytes);
+    let seen = SEEN[usize::from(width != 0)].fetch_add(1, Ordering::Relaxed) + 1;
+    if seen.is_power_of_two() {
+        tracing::info!(
+            unordered,
+            address = format_args!("{base:#x}"),
+            width,
+            without_elements = SEEN[0].load(Ordering::Relaxed),
+            with_elements = SEEN[1].load(Ordering::Relaxed),
+            "placed buffer views whose description has no width, made by the view's range (VICTORY_PLACED_BY_VIEW)"
+        );
+    }
+    width
 }
 
 /// Whether a buffer view is brought up to date in the host copy its slot
@@ -7079,6 +7319,11 @@ fn make_twinned(
                         }
                     }
                 }
+                // The title's view's first level (its words, before they
+                // become the host's description).
+                let own_first = desc
+                    .as_ref()
+                    .map_or(0, |words| crate::resource::first_mip(words));
                 let mut desc = desc.as_ref().map(srv_desc);
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
@@ -7088,9 +7333,12 @@ fn make_twinned(
                 // and has memory, if the title's view starts before it (a
                 // level without memory reads zeros: a black texture). The
                 // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
-                    && first > 0
-                {
+                // (`VICTORY_PARTLY_CLAMP`: the clamp of the views of this
+                // texture that start where this one does.)
+                let first = crate::resource::first_shown(resource)
+                    .unwrap_or(0)
+                    .max(crate::resource::shown_whole_from(resource, own_first));
+                if first > 0 {
                     // SAFETY: a live resource.
                     let own = unsafe { texture.GetDesc() };
                     // The texture's own view (the title gave none): all of it.
@@ -7110,7 +7358,7 @@ fn make_twinned(
                     crate::tiles::show_from(
                         desc.get_or_insert(whole),
                         first,
-                        u32::from(own.MipLevels),
+                        u32::from(own.MipLevels) + copy.base,
                     );
                 }
                 if copy.base > 0
@@ -7259,6 +7507,9 @@ fn make_twinned(
             let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            // A description without a width whose view has elements: the
+            // view's own range is the buffer ([`placed_width`]).
+            let len = if len == 0 { placed_width(view) } else { len };
             // An empty title buffer: nothing to view, and no host copy to
             // look for (#70: such views were in flight at device removals).
             if len == 0 {
@@ -8760,7 +9011,7 @@ mod tests {
         // newest, oldest, newest, oldest, and so on
         assert_eq!(order, [5, 10, 17, 11, 16, 12, 15, 13, 14]);
         assert_eq!(q.due(9, 2).len(), 2);
-        assert_eq!(q.census(9), [9, 9, 0, 0, 8, 0]);
+        assert_eq!(q.census(9), [9, 9, 0, 0, 8, 0, 0, 9]);
         // Slot 17's memory is not mapped: again next frame, then in 2, 4, 4.
         let write = |q: &TextureQueue, index: u32| {
             q.due(u64::MAX, 100)
@@ -8778,6 +9029,11 @@ mod tests {
             // Due again, and ahead of every slot never looked at.
             assert_eq!(q.due(frame, 100)[0].0, 17);
         }
+        assert_eq!(
+            &q.census(frame)[6..8],
+            &[1, 8],
+            "retry and first-look counts"
+        );
         assert_eq!(q.census(9)[2], 1);
         // The census made with the slots due is the census.
         for at in [0, 9, frame, u64::MAX] {
