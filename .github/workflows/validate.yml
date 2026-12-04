@@ -27,7 +27,7 @@ jobs:
         env:
           WEBHOOK: ${{ secrets.BOGDY_DISCORD_WEBHOOK }}
         run: |
-          if ([string]::IsNullOrEmpty($env:WEBHOOK)) { exit 0 }
+          if ([string]::IsNullOrEmpty($env:WEBHOOK)) { throw 'Discord notification webhook is missing.' }
           $sha = '${{ github.sha }}'.Substring(0,7)
           $link = 'https://github.com/${{ github.repository }}/commit/${{ github.sha }}'
           $messages = @()
@@ -45,6 +45,8 @@ jobs:
             if ($message.Length -gt 2000) { throw 'Public update exceeds the Discord message limit.' }
             $body = @{content=$message; allowed_mentions=@{parse=@()}} | ConvertTo-Json -Depth 4
             try {
-              $null = Invoke-RestMethod -Uri ($env:WEBHOOK + '?wait=true') -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 20
+              $receipt = Invoke-RestMethod -Uri ($env:WEBHOOK + '?wait=true') -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 20
             } catch { Write-Error 'Discord notification failed; credential and response suppressed.'; exit 1 }
+            if ($receipt.id -notmatch '^\d+$' -or $receipt.channel_id -notmatch '^\d+$') { throw 'Missing Discord message receipt.' }
+            Write-Output "Discord receipt: channel=$($receipt.channel_id) message=$($receipt.id)"
           }
