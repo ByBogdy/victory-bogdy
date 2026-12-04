@@ -11,12 +11,11 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 | Descarga | Cuándo elegirla |
 | --- | --- |
 | [VIctory Bogdy Launcher 0.2.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.2.0) | Recomendado para la primera instalación. Verifica las descargas, instala cada beta por separado y recuerda tus ajustes. Nuevo: jugar en el móvil (experimental). |
-| [**Recomendada** · Beta 19 · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-znver2.zip) | La versión más probada y la que mejor va de momento. Para instalar a mano en un procesador AMD moderno. |
-| [**Recomendada** · Beta 19 · ZIP · **Intel** y AMD antiguos](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.19/victory-bogdy-v0.2.0-beta.19-windows-x64-generic.zip) | La versión más probada, para un procesador Intel o AMD antiguo. |
-| [Última · Beta 20 · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.20/victory-bogdy-v0.2.0-beta.20-windows-x64-znver2.zip) | Para instalar a mano en un procesador AMD moderno (`znver2`). Incluye el ejecutable, los scripts de inicio y el manifiesto. |
-| [Última · Beta 20 · ZIP · **Intel** y AMD antiguos](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.20/victory-bogdy-v0.2.0-beta.20-windows-x64-generic.zip) | Para instalar a mano en un procesador Intel o un AMD más antiguo (`generic`). Aún no se ha jugado ni probado en un Intel. Cuenta el procesador, no la gráfica; el lanzador 0.2.0 elige solo. |
+| [**Recomendada** · Beta 21 · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.21/victory-bogdy-v0.2.0-beta.21-windows-x64-znver2.zip) | Para instalar a mano en AMD Zen 2 o posterior. Incluye el ejecutable, los scripts de inicio y el manifiesto. |
+| [**Recomendada** · Beta 21 · ZIP · **Intel** y AMD antiguos](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.21/victory-bogdy-v0.2.0-beta.21-windows-x64-generic.zip) | El lanzador 0.2.0 elige según el procesador. La variante genérica tiene pruebas de arranque sin juego. |
+| [Beta 20](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.20) · [Beta 19](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.19) | Versiones anteriores para comparar o volver atrás. |
 
-El lanzador y el entorno de ejecución se versionan por separado. La beta 20 se compiló a partir de [`17e70b5`](https://github.com/ByBogdy/victory-bogdy/commit/17e70b5). Las descargas oficiales se publican en este repositorio. [Notas de la beta](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.19) · [Todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases)
+El lanzador y el entorno de ejecución se versionan por separado. La beta 21 se compiló a partir de [07ff61a](https://github.com/ByBogdy/victory-bogdy/commit/07ff61a). [Notas de la beta](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.21) · [Todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases)
 
 ## Antes de empezar
 
@@ -27,9 +26,9 @@ El lanzador y el entorno de ejecución se versionan por separado. La beta 20 se 
 ### Primer inicio con el lanzador
 
 1. Abre `VIctory-Bogdy-Launcher.exe`. En **Ajustes**, selecciona la carpeta que contiene `game_scarlett_master.exe` y el archivo de tablas BCPack.
-2. En **Versiones → Betas**, instala la beta 20. El lanzador contrasta el SHA-256 del ZIP con el publicado en GitHub y comprueba el ejecutable extraído con `build-info.json`.
+2. En **Versiones → Betas**, instala la beta 21. El lanzador contrasta el SHA-256 del ZIP con el publicado en GitHub y comprueba el ejecutable extraído con `build-info.json`.
 3. Abre **Mi PC** para revisar el modo de imagen, la calidad de FSR y los ajustes de texturas que recomienda para tu equipo. Pulsa **Aplicar** si quieres usarlos.
-4. En **Jugar**, selecciona la beta 20 y deja que termine la preparación inicial de shaders y pipelines. El lanzador registra la preparación de cada versión y modo.
+4. En **Jugar**, selecciona la beta 21 y deja que termine la preparación inicial de shaders y pipelines. El lanzador registra la preparación de cada versión y modo.
 5. Durante la partida, pulsa **F1** para ajustar la imagen o la generación de fotogramas. Guarda la partida antes de elegir **Guardar y reiniciar**. Al salir, abre **Rendimiento** para comparar sesiones o volver a una beta anterior.
 
 ### Instalación manual con el ZIP
@@ -44,19 +43,21 @@ $env:VICTORY_BCPACK_TABLES = 'D:\BCPack\bcpack-tables.bin'
 
 Cuando se te pida, indica la carpeta del juego. La variable de entorno se aplica a esa sesión de terminal. Para una salida de 2560×1440 con la escena a 1920×1080, puedes iniciar `PLAY_AMD_1440P.cmd`. Si abres `victory-amd.exe` por sí solo, verás la ayuda de la línea de comandos.
 
-Para verificar a mano el ZIP de la beta 20, ejecuta este comando en la carpeta de descargas y compara el resultado con el SHA-256 publicado.
+Para verificar a mano el ZIP de la beta 21, ejecuta este comando en la carpeta de descargas y compara el resultado con el SHA-256 publicado.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v0.2.0-beta.20-windows-x64-znver2.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v0.2.0-beta.21-windows-x64-znver2.zip -Algorithm SHA256
 ```
 
-AMD (`znver2`): `afbe5767792e6171790ae594db9addb838b0e44c7d137a1db29be446d44d169a`
+AMD (`znver2`): `ca2564f7f9882a1b77a9b8d579424dabdb569c4849ecef08bb2da72cfc8e22c8`
 
-Intel y AMD antiguos (`generic`): `57547ba606c94866ddd03234d68d16c9e0b0e7129095ab733051ff6b7a7bc032`
+Intel y AMD antiguos (`generic`): `009847602c7fdbc6a963b7c45f759d8b41145611caeb5086d5bea8973f84a8bc`
 
 ## Rendimiento en el equipo de pruebas
 
 Componentes y ajustes de Windows y AMD Adrenalin del equipo de pruebas: **[PC de pruebas](docs/TEST_PC.es.md)**.
+
+**Beta 21** (Series S, FSR Calidad y generación 2×, mismo recorrido, unos tres minutos por prueba): 19,8 FPS reales de mediana frente a 18,4 de la beta 20. Entre 4.000 y 6.000 llamadas de dibujo, 19,2 frente a 16,3. La prueba de confirmación de la compilación publicada registró 20,7 FPS reales de mediana y cero errores. Pruebas cortas en un PC.
 
 **Beta 20** (mismo equipo, sin generación de fotogramas, build de prueba con los mismos ajustes y el mismo ajuste): 23,1 / 17,1 FPS base con 2.500 / 4.000 dibujos por fotograma en una sesión de unos 3,5 minutos que no pasó de 4.700 dibujos (8.000 sin medir). Recorridos distintos y un solo PC: es una orientación.
 
@@ -74,16 +75,13 @@ El mantenedor probó el ejecutable publicado de la beta 16 con un Ryzen 5 3600X,
 
 La escena y los ajustes influyen en cada sesión. Queda por verificar la estabilidad en partidas largas, el guardado y la carga de partidas, y alcanzar 30 FPS reales sostenidos.
 
-## Novedades de beta.20
+## Novedades de beta.21
 
-- **Texturas a tiempo (por defecto):** se dedica más tiempo por fotograma a subir texturas. En las pruebas ya no aparecieron las texturas negras que en la beta.19 se generaban delante.
-- **Dos piezas de Darner (por defecto):** memoria de gráficos y descompresión de texturas más eficientes ([créditos](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/PROVENANCE.md)).
-- **Menú F1 con ratón:** clic izquierdo = Enter, clic derecho = bajar (aún sin probar en partida).
-- Aún puede parpadear alguna textura. Deja el espacio para texturas en 80-85 %; por encima de 90 % puede llenar una gráfica de 16 GB.
-- **La beta 19 pasa a ser la versión recomendada** (marcada como *Release* en el launcher) para quien prefiera la última versión bien probada. Sesiones largas, gráficas de 8 GB, NVIDIA e Intel: sin verificar.
-- ¿Va peor en tu PC? `-Experiment b19d` usa los valores de la beta.19. [Notas](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.20) · [auditoría 024](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_024_BETA20_SOURCE.md)
+- **Versión recomendada** en el lanzador. Reduce el trabajo de CPU por fotograma y adelanta las lecturas desde la GPU.
+- **Texturas y controles.** Las pasadas de texturas disponen de 24 ms por fotograma. El ratón controla la cámara y el menú F1 admite clics, sensibilidad e inversión vertical.
+- Algunas texturas todavía pueden parpadear o cargar tarde. Con la opción -Experiment b20i se recupera el ajuste de la beta.20. [Notas de la beta.21](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.21) · [Auditoría 025](https://github.com/ByBogdy/victory-bogdy/blob/07ff61aed1f34a7ccc830a04a549f6dd047c3927/docs/reports/AUDIT_025_BETA21_SOURCE.md).
 
-Betas anteriores y resultados medidos: **[historial](docs/HISTORY.es.md)**.
+Versiones anteriores y resultados medidos en el [historial](docs/HISTORY.md).
 
 ## Diagnóstico y comunicación de incidencias
 
