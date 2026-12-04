@@ -320,7 +320,7 @@ impl Pool {
 
     fn help(&self) {
         // (The thread that calls `each` waits for this one's share.)
-        let mut priority = crate::cores::Priority::new();
+        let mut priority = crate::cores::Priority::many();
         let mut seen = 0u64;
         loop {
             // Joins a batch not joined yet that has numbers left.

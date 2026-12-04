@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.0-beta.21 — 2026-12-04
+
+- **Defaults:** the tester's set `b21m` over the beta.20 defaults: direct copy-back fetched ahead, write-watch asking cuts (journal mirror after foxhound PR #527, own code), safe diff sends and 4 KiB own-write notes, DirectStorage wake-one/oldest-first (after ReVIctory `f49e421`) and a decoded cache, audio off the title's threads (after ReVIctory `71de60b2`, `04d9ff39`), 24 ms a frame for texture passes, partly mapped textures clamped to their first complete level (after foxhound), far-depth occlusion stand-in (after ReVIctory `cac3d3c7`), mouse camera with F1 row clicks, camera speed, Y inversion and A/B/X/Y assignments. `-Experiment b20i` starts with the beta.20 defaults.
+- **Measured (one PC, Series S + FSR quality + frame generation 2X, short runs):** real FPS median 19.8 against beta.20's 18.4; 19.2 against 16.3 at 4,000-6,000 draws; CPU preparation about 24 ms a frame against about 30.
+- **Recommended:** beta.21 replaces beta.19 as the recommended release.
+- **Off:** `VICTORY_GUARD_PAGES`, `VICTORY_COMING_WAITS`, `VICTORY_PLACED_BY_VIEW`, `VICTORY_HELPER_PRIORITY_ONES`, `VICTORY_COPY_FILTER`, `VICTORY_TITLE_PRIORITY_MOST`, `VICTORY_WINDOW_LOOSE_READ`, `VICTORY_WINDOWS_BAR_MB`.
+- **Known:** some textures may still flicker or load late; the F1 FPS limiter is planned for beta.22. See [audit 025](docs/reports/AUDIT_025_BETA21_SOURCE.md).
+
 ## v0.2.0-beta.20 — 2026-12-03
 
 - **Defaults:** the tester's set `b20i` over the beta.19 defaults: 16 ms a frame for texture passes (no black textures in front in the tester's sessions), the heap twin joined and the decoder history kept (both after Darner). `-Experiment b19d` starts with the beta.19 defaults.

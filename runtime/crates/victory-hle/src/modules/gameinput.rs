@@ -99,6 +99,73 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
+/// F1's face-button assignments. Read at process start; a saved change takes
+/// effect after restart, like the menu's other input choices.
+struct FaceBindings {
+    keys: [u8; 4],
+    pad: [u32; 4],
+}
+
+fn face_bindings() -> &'static FaceBindings {
+    static BINDINGS: LazyLock<FaceBindings> = LazyLock::new(|| {
+        let key = |name, default| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse::<u8>().ok())
+                .filter(|value| (8..=254).contains(value))
+                .unwrap_or(default)
+        };
+        let pad = |name, default| match std::env::var(name).as_deref() {
+            Ok("A") => A,
+            Ok("B") => B,
+            Ok("X") => X,
+            Ok("Y") => Y,
+            _ => default,
+        };
+        FaceBindings {
+            keys: [
+                key("VICTORY_KEY_A", 0x0D),
+                key("VICTORY_KEY_B", 0x08),
+                key("VICTORY_KEY_X", b'X'),
+                key("VICTORY_KEY_Y", b'Y'),
+            ],
+            pad: [
+                pad("VICTORY_PAD_A", A),
+                pad("VICTORY_PAD_B", B),
+                pad("VICTORY_PAD_X", X),
+                pad("VICTORY_PAD_Y", Y),
+            ],
+        }
+    });
+    &BINDINGS
+}
+
+fn remap_face_buttons(buttons: u32, targets: [u32; 4]) -> u32 {
+    let mut mapped = buttons & !(A | B | X | Y);
+    for (source, target) in [A, B, X, Y].into_iter().zip(targets) {
+        if buttons & source != 0 {
+            mapped |= target;
+        }
+    }
+    mapped
+}
+
+fn fallback_button(vk: u8) -> Option<u32> {
+    let face = face_bindings();
+    let assigned = face.keys.iter().enumerate().fold(0, |all, (index, key)| {
+        if *key == vk {
+            all | [A, B, X, Y][index]
+        } else {
+            all
+        }
+    });
+    let other = FALLBACK_BUTTONS
+        .iter()
+        .find(|(key, button)| *key == vk && ![A, B, X, Y].contains(button))
+        .map_or(0, |(_, button)| *button);
+    (assigned | other != 0).then_some(assigned | other)
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -161,6 +228,9 @@ trait Source: Send {
     fn mouse(&mut self) -> Option<MouseState> {
         None
     }
+    fn camera(&self) -> (f32, f32) {
+        (0.0, 0.0)
+    }
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
@@ -169,7 +239,7 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn fallback(keys: &[KeyState], camera: (f32, f32)) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -178,17 +248,47 @@ fn fallback(keys: &[KeyState]) -> PadState {
         }
     };
     PadState {
-        buttons: FALLBACK_BUTTONS
+        buttons: keys
             .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
+            .filter_map(|key| fallback_button(key.virtual_key))
+            .fold(0, |all, bit| all | bit),
         left_trigger: on(b'Z'),
         right_trigger: on(b'C'),
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        right_x: further_stick(on(b'L') - on(b'J'), camera.0),
+        right_y: further_stick(on(b'I') - on(b'K'), camera.1),
     }
+}
+
+fn further_stick(key: f32, mouse: f32) -> f32 {
+    if mouse.abs() > key.abs() { mouse } else { key }
+}
+
+/// A captured mouse moves the virtual pad's right stick. The title applies
+/// its own stick response and dead zone, so a nonzero movement starts above
+/// that zone. Adapted from foxhound's mouse camera controls (GPL-3.0-or-later).
+fn mouse_stick((dx, dy): (i64, i64), elapsed: Duration) -> (f32, f32) {
+    let seconds = elapsed.as_secs_f32().max(0.001);
+    let sensitivity = std::env::var("VICTORY_MOUSE_SENSITIVITY")
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite() && (0.25..=4.0).contains(value))
+        .unwrap_or(1.0);
+    let (vx, vy) = (
+        dx as f32 * sensitivity / seconds,
+        dy as f32 * sensitivity / seconds,
+    );
+    let speed = vx.hypot(vy);
+    if speed < 1.0 {
+        return (0.0, 0.0);
+    }
+    let strength = 0.2 + 0.8 * (speed / 1200.0).min(1.0);
+    let invert = std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1");
+    (
+        strength * vx / speed,
+        if invert { 1.0 } else { -1.0 } * strength * vy / speed,
+    )
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -489,14 +589,16 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, camera) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse())
+            let keys = source.keys();
+            let mouse = source.mouse();
+            (pads, keys, mouse, source.camera())
         };
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse);
+            .poll(&self.devices, self.one_pad, pads, keys, mouse, camera);
         self.deliver(events);
     }
 
@@ -543,12 +645,16 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
+        camera: (f32, f32),
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads
+                .into_iter()
+                .flatten()
+                .fold(fallback(&keys, camera), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -557,7 +663,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys, camera)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1256,6 +1362,8 @@ mod host {
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
         mouse: MouseState,
+        camera: (f32, f32),
+        mouse_at: Option<Instant>,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
@@ -1279,9 +1387,23 @@ mod host {
 
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
-            let delta = crate::modules::lifecycle::captured_mouse_delta()?;
+            let Some(delta) = crate::modules::lifecycle::captured_mouse_delta() else {
+                self.camera = (0.0, 0.0);
+                self.mouse_at = None;
+                return None;
+            };
             let menu_open =
                 victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let now = Instant::now();
+            self.camera = if menu_open {
+                (0.0, 0.0)
+            } else {
+                mouse_stick(
+                    delta,
+                    self.mouse_at.map_or(POLL, |at| now.duration_since(at)),
+                )
+            };
+            self.mouse_at = Some(now);
             let buttons = if menu_open {
                 0
             } else {
@@ -1300,6 +1422,9 @@ mod host {
                 menu_open,
             ))
         }
+        fn camera(&self) -> (f32, f32) {
+            self.camera
+        }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             // XInput first; HID PlayStation pads (PS4 and PS5) take the slots XInput leaves free
             // (`VICTORY_DUALSENSE`: 0 off, 1 both).
@@ -1314,15 +1439,14 @@ mod host {
             }
             #[allow(unused_mut)]
             let mut pad = self.pads[slot]?;
+            pad.buttons = remap_face_buttons(pad.buttons, face_bindings().pad);
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
             if slot == 0 {
                 for vk in scripted() {
-                    if let Some(&(_, button)) =
-                        super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
-                    {
+                    if let Some(button) = fallback_button(vk) {
                         pad.buttons |= button;
                     }
                 }
@@ -1821,6 +1945,25 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn captured_mouse_moves_the_camera_stick_without_changing_keys() {
+        let right = mouse_stick((12, 0), Duration::from_millis(8));
+        let up = mouse_stick((0, -12), Duration::from_millis(8));
+        assert!(right.0 > 0.9 && right.1 == 0.0);
+        assert!(up.1 > 0.9 && up.0 == 0.0);
+        assert_eq!(mouse_stick((0, 0), Duration::from_millis(8)), (0.0, 0.0));
+        let pad = fallback(&[], right);
+        assert_eq!((pad.right_x, pad.right_y), right);
+        assert_eq!((pad.left_x, pad.left_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn gamepad_face_assignments_preserve_other_buttons_and_allow_swaps() {
+        assert_eq!(remap_face_buttons(A | B | MENU, [B, A, X, Y]), A | B | MENU);
+        assert_eq!(remap_face_buttons(A | MENU, [Y, B, X, A]), Y | MENU);
+        assert_eq!(remap_face_buttons(X | Y, [A, B, A, A]), A);
     }
 
     #[test]

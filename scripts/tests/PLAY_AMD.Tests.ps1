@@ -330,11 +330,32 @@ exit 0
             $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
             Assert ($over.VICTORY_MIMALLOC -eq '1' -and !$over.PSObject.Properties['VICTORY_HEAP_TWIN']) "-Experiment $set is not the comparison set it was."
         }
-        # The beta.20 defaults ('b20i') come with no set named; the beta.19 comparison sets stay without them.
-        $dir=Join-Path $scratch 'b20-default'
+        # The beta.21 defaults ('b21m', over b20i and beta.19) come with no set named and equal -Experiment b21m.
+        $dir=Join-Path $scratch 'b21-default'
         & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings | Out-Null
         $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
-        Assert ($over.VICTORY_TEXSPK_PASS_MS -eq '16' -and $over.VICTORY_TWIN_JOIN -eq '1' -and $over.VICTORY_BC_HISTORY_REUSE -eq '1' -and $over.VICTORY_HEAP_TWIN -eq '1' -and !$over.PSObject.Properties['VICTORY_QUIET_WAITS']) 'The beta.20 defaults are not b20i over beta.19.'
+        Assert ($over.VICTORY_TEXSPK_PASS_MS -eq '24' -and $over.VICTORY_TWIN_JOIN -eq '1' -and $over.VICTORY_BC_HISTORY_REUSE -eq '1' -and $over.VICTORY_HEAP_TWIN -eq '1' -and !$over.PSObject.Properties['VICTORY_QUIET_WAITS']) 'The beta.21 defaults lost the b20i/beta.19 base or the 24 ms texture cap.'
+        Assert ($over.VICTORY_READBACK_DIRECT -eq '1' -and $over.VICTORY_DSTORAGE_ORDER -eq 'oldest' -and $over.VICTORY_ASK_HOLD_RUNS -eq '1' -and $over.VICTORY_TWIN_AHEAD_MS -eq '6' -and $over.VICTORY_SAFE_DIFF_SEND -eq '1' -and $over.VICTORY_NOTE_PARTS -eq '1' -and $over.VICTORY_MOUSE_CAPTURE -eq '1' -and !$over.PSObject.Properties['VICTORY_GUARD_PAGES']) 'The beta.21 defaults are not b21m.'
+        $dirM=Join-Path $scratch 'b21-m'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dirM -SkipPreparation -SettingsFile $noSettings -Experiment b21m | Out-Null
+        $overM=(Get-ChildItem -LiteralPath $dirM -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+        $pairs={ param($o) (@($o.PSObject.Properties | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ';') }
+        Assert ((& $pairs $over) -eq (& $pairs $overM)) 'The beta.21 defaults differ from -Experiment b21m.'
+        # The beta.20 comparison set stays beta.20 I, without the beta.21 defaults.
+        $dir=Join-Path $scratch 'b20-b20i'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment b20i | Out-Null
+        $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+        Assert ($over.VICTORY_TEXSPK_PASS_MS -eq '16' -and $over.VICTORY_TWIN_JOIN -eq '1' -and !$over.PSObject.Properties['VICTORY_READBACK_DIRECT'] -and !$over.PSObject.Properties['VICTORY_MOUSE_CAPTURE']) '-Experiment b20i got the beta.21 defaults.'
+        foreach($set in 'b21a','b21b','b21c','b21d') {
+            $dir=Join-Path $scratch ('beta21-'+$set)
+            & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment $set | Out-Null
+            $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+            $expectedCap = $(if ($set -in 'b21c','b21d') { '24' } else { '16' })
+            Assert ($over.VICTORY_TEXSPK_PASS_MS -eq $expectedCap -and $over.VICTORY_TWIN_JOIN -eq '1' -and $over.VICTORY_MOUSE_CAPTURE -eq '1' -and $over.VICTORY_MOUSE_WARP -eq '1') "The beta.21 $set baseline, texture cap or mouse camera switches are missing."
+            Assert ((($set -ne 'b21a') -and $over.VICTORY_PARTLY_CLAMP -eq '1') -or (($set -eq 'b21a') -and !$over.PSObject.Properties['VICTORY_PARTLY_CLAMP'])) "The beta.21 $set texture A/B switch differs."
+            Assert ((($set -eq 'b21d') -and $over.VICTORY_FSR_MIP_BIAS -eq '-1') -or (($set -ne 'b21d') -and !$over.PSObject.Properties['VICTORY_FSR_MIP_BIAS'])) "The beta.21 $set FSR mip bias differs."
+            Assert (!$over.PSObject.Properties['VICTORY_READBACK_DIRECT']) "The beta.21 comparison set $set got the beta.21 defaults."
+        }
         $dir=Join-Path $scratch 'b20-b19c'
         & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment b19c | Out-Null
         $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
@@ -383,7 +404,7 @@ exit 0
     $prep=Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json
     Assert ($prep.B16 -eq ',1,1,1,500,1' -and $prep.RtNative -eq '1') 'PREPARE_AMD overrode a named switch or skipped VICTORY_BVH_SKIP wrongly.'
     Remove-Item -LiteralPath $prepared
-    Write-Output 'LAUNCHER_TESTS: 51 cases passed; synthetic runtime only, no title or DLL execution.'
+    Write-Output 'LAUNCHER_TESTS: 53 cases passed; synthetic runtime only, no title or DLL execution.'
 } finally {
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
     $resolved=[IO.Path]::GetFullPath($scratch)

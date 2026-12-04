@@ -158,6 +158,10 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With [`copy_filter`], of a copy in card memory the CPU maps: a hash
+    /// per [`FILTER_BLOCK`] bytes of what a refresh last wrote there (0: not
+    /// known); empty until the first filtered refresh.
+    filter: Mutex<Vec<u64>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2134,7 +2138,7 @@ fn workers() -> &'static Workers {
                 .name(format!("victory-wide-{i}"))
                 .spawn(move || {
                     crate::cores::keep_helper_on_fast_cores("victory-wide");
-                    let mut priority = crate::cores::Priority::new();
+                    let mut priority = crate::cores::Priority::many();
                     let workers = WORKERS.get().expect("made above");
                     loop {
                         priority.keep();
@@ -3173,6 +3177,85 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 fn wc_bar() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
+}
+
+/// Bytes a hash of [`copy_filter`] stands for.
+const FILTER_BLOCK: usize = 256;
+
+/// Whether refreshes of copies in card memory the CPU maps (no CPU's side:
+/// [`wc_bar`], `VICTORY_WINDOWS_BAR_MB`) write only the [`FILTER_BLOCK`]s
+/// whose bytes changed since the refresh that last wrote them, by a hash of
+/// each kept beside the copy (`VICTORY_COPY_FILTER=1`; off). Writes through
+/// the bus are what such a refresh costs; reading title memory into cached
+/// memory and hashing it costs less. The idea is from VIctory-lap
+/// `0388407a` (its commit message; this code is our own).
+///
+/// What it rests on: nothing else writes the copy without saying so
+/// ([`Shadow::changed`] forgets the hashes of what it names), and no shader
+/// was declared to write it ([`Shadow::filtered`]).
+fn copy_filter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_FILTER").is_some_and(|v| v == "1"))
+}
+
+/// Since the start ([`copy_filter`]): bytes refreshed, and of them written.
+pub(crate) static COPY_FILTER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A 64-bit hash of a block's bytes, never 0 (0 is "not known").
+fn block_hash(bytes: &[u8]) -> u64 {
+    const K: [u64; 3] = [
+        0xa076_1d64_78bd_642f,
+        0xe703_7ed1_a0b4_28db,
+        0x8ebc_6af0_9c88_c6e3,
+    ];
+    let mum = |a: u64, b: u64| {
+        let r = u128::from(a) * u128::from(b);
+        (r as u64) ^ ((r >> 64) as u64)
+    };
+    let word = |s: &[u8]| {
+        let mut w = [0u8; 8];
+        w[..s.len()].copy_from_slice(s);
+        u64::from_le_bytes(w)
+    };
+    let mut h = K[2] ^ bytes.len() as u64;
+    for pair in bytes.chunks(16) {
+        let (a, b) = pair.split_at(pair.len().min(8));
+        h = mum(word(a) ^ K[0] ^ h, word(b) ^ K[1]);
+    }
+    mum(h ^ K[0], K[1] ^ bytes.len() as u64) | 1
+}
+
+/// Writes `src` into `dst` (both from copy offset `offset` on) block by
+/// block: a whole [`FILTER_BLOCK`] whose hash `table` holds is left as it
+/// is; any other is written and its hash noted (a block covered in part is
+/// written and forgotten). Returns the bytes written.
+fn filtered_put(src: &[u8], dst: &mut [u8], offset: usize, table: &mut [u64]) -> usize {
+    debug_assert_eq!(src.len(), dst.len());
+    let mut written = 0;
+    let mut at = 0;
+    while at < src.len() {
+        let block = (offset + at) / FILTER_BLOCK;
+        let next = ((block + 1) * FILTER_BLOCK - offset).min(src.len());
+        let whole = (offset + at).is_multiple_of(FILTER_BLOCK) && next - at == FILTER_BLOCK;
+        let bytes = &src[at..next];
+        let slot = table.get_mut(block);
+        if whole && let Some(slot) = slot {
+            let hash = block_hash(bytes);
+            if *slot != hash {
+                dst[at..next].copy_from_slice(bytes);
+                written += next - at;
+                *slot = hash;
+            }
+        } else {
+            dst[at..next].copy_from_slice(bytes);
+            written += next - at;
+            if let Some(slot) = slot {
+                *slot = 0;
+            }
+        }
+        at = next;
+    }
+    written
 }
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
@@ -4490,6 +4573,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            filter: Mutex::new(Vec::new()),
         }
     }
 
@@ -5138,6 +5222,12 @@ impl Shadow {
     /// The copy's bytes at offsets `[from, to)` change: a kept snapshot is
     /// not current there any more.
     fn changed(&self, from: usize, to: usize) {
+        self.filter_forget(from, to);
+        self.snapshot_changed(from, to);
+    }
+
+    /// [`Shadow::changed`] for a kept snapshot alone.
+    fn snapshot_changed(&self, from: usize, to: usize) {
         if !keeps() || from >= to {
             return;
         }
@@ -6001,6 +6091,13 @@ impl Shadow {
                 );
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+        } else if from < to && self.filtered() {
+            // `VICTORY_COPY_FILTER=1`: only the blocks that changed are
+            // written through the bus; the table stays right for them.
+            self.copy_filtered(from - start, to - start);
+            self.snapshot_changed(from - start, to - start);
+            self.card_changed(from - start, to - start);
+            return to - from;
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
@@ -6008,6 +6105,66 @@ impl Shadow {
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// Whether a refresh of this copy goes through [`copy_filter`]: one in
+    /// card memory the CPU maps (no CPU's side to compare with), that no
+    /// shader was ever declared to write (what a shader wrote there would
+    /// not be put back by a refresh whose title bytes did not change).
+    fn filtered(&self) -> bool {
+        copy_filter()
+            && self.mapped
+            && self.card.is_none()
+            && self.place.is_none()
+            && !self.written.load(Ordering::Acquire)
+            && !self.has_pending.load(Ordering::Acquire)
+    }
+
+    /// The copy's bytes at offsets `[from, to)` were written some other way:
+    /// their blocks' hashes are not known any more ([`copy_filter`]).
+    fn filter_forget(&self, from: usize, to: usize) {
+        if !copy_filter() || from >= to {
+            return;
+        }
+        let mut table = self.filter.lock().unwrap_or_else(|e| e.into_inner());
+        let end = to.div_ceil(FILTER_BLOCK).min(table.len());
+        for hash in table.iter_mut().take(end).skip(from / FILTER_BLOCK) {
+            *hash = 0;
+        }
+    }
+
+    /// Title memory at copy offsets `[from, to)` into the copy, block by
+    /// block, those whose hash did not change left as they are
+    /// ([`copy_filter`]).
+    fn copy_filtered(&self, from: usize, to: usize) {
+        thread_local! {
+            /// What was read of title memory, in cached memory.
+            static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        READ.with_borrow_mut(|read| {
+            read.clear();
+            read.resize(to - from, 0);
+            // (Pages that are not there read as zeros, as `copy` has them.)
+            crate::host::copy_mapped(
+                read.as_mut_ptr(),
+                (start + from) as *const u8,
+                to - from,
+                false,
+            );
+            let mut table = self.filter.lock().unwrap_or_else(|e| e.into_inner());
+            let blocks = (self.len as usize).div_ceil(FILTER_BLOCK);
+            if table.len() != blocks {
+                table.clear();
+                table.resize(blocks, 0);
+            }
+            // SAFETY: the copy's mapping holds `len` bytes, `[from, to)` inside
+            // it; it is only written here, never read.
+            let dst = unsafe { std::slice::from_raw_parts_mut(self.data.add(from), to - from) };
+            let written = filtered_put(read, dst, from, &mut table);
+            COPY_FILTER[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+            COPY_FILTER[1].fetch_add(written as u64, Ordering::Relaxed);
+        });
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -7529,6 +7686,18 @@ fn by_address_as(start: u64, len: u64, arena: bool) -> Option<Arc<Shadow>> {
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> =
     std::sync::RwLock::new(BTreeMap::new());
 
+/// Whether an ask with tails or a finer grid ([`fine`]) looks its window up
+/// under the windows' read lock first, and takes the write lock only to make
+/// a window that is not there (`VICTORY_WINDOW_LOOSE_READ=1`; off unless
+/// asked for). Without it every such ask takes the write lock to choose,
+/// and the recording threads queue there. Idea (no code) read in
+/// readmet3xt-lab/foxhound c9d1c41 (after VIctory-SandBar d0132b24, which
+/// measured ~66 ms a frame of waits there turning the camera, 5 ms read
+/// locked); written here.
+fn loose_read() -> bool {
+    crate::asked_for!("VICTORY_WINDOW_LOOSE_READ")
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -7549,31 +7718,39 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    // The window the ask takes, of the windows there are.
+    let choose = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
+        if unsized_ask && tails() {
+            let there = map
+                .range((cell, 0)..=(address, u64::MAX))
+                .map(|(key, _)| *key);
+            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+        } else if any && fine() && !unsized_ask {
+            // The windows that begin in the ask's cell at or below the ask
+            // (one that begins in a cell below and reaches this far is
+            // passed over: the ask then makes its own).
+            let there = map
+                .range((cell, 0)..=(address, u64::MAX))
+                .map(|(key, _)| *key);
+            holder(there, address, end).unwrap_or(named)
+        } else {
+            named
+        }
+    };
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    // With tails or a finer grid the choice is made under the read lock too
+    // (`VICTORY_WINDOW_LOOSE_READ=1`): the map cannot change while it is
+    // held, so what it finds is what the write lock would find.
+    let simple = !(unsized_ask && tails()) && !(any && fine() && !unsized_ask);
+    if simple || loose_read() {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        if let Some(shadow) = map.get(&choose(&map)) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map
-            .range((cell, 0)..=(address, u64::MAX))
-            .map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map
-            .range((cell, 0)..=(address, u64::MAX))
-            .map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
-    };
+    let (start, len) = choose(&map);
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
@@ -8285,5 +8462,76 @@ mod range_memo_tests {
         for i in 0..10_000usize {
             assert!(Ranges::place(i * 0x340, i * 0x340 + 0x77) < Ranges::MEMO);
         }
+    }
+}
+
+#[cfg(test)]
+mod copy_filter_tests {
+    use super::{FILTER_BLOCK, block_hash, filtered_put};
+
+    /// A small deterministic generator (no extra crates).
+    fn next(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    fn should_leave_destination_byte_identical_when_filter_on() {
+        const LEN: usize = 64 * FILTER_BLOCK + 77;
+        let mut title = vec![0u8; LEN];
+        let mut filtered = vec![0xAAu8; LEN];
+        let mut plain = vec![0xAAu8; LEN];
+        let mut table = vec![0u64; LEN.div_ceil(FILTER_BLOCK)];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut skipped_any = false;
+        for round in 0..200 {
+            // The title changes a few bytes here and there, sometimes back
+            // to what they were.
+            for _ in 0..(next(&mut state) % 8) {
+                let at = (next(&mut state) as usize) % LEN;
+                title[at] = if round % 5 == 0 {
+                    0
+                } else {
+                    next(&mut state) as u8
+                };
+            }
+            // A refresh of a range, aligned or not.
+            let a = (next(&mut state) as usize) % LEN;
+            let b = (next(&mut state) as usize) % LEN;
+            let (from, to) = if round % 3 == 0 {
+                (0, LEN)
+            } else {
+                (a.min(b), a.max(b) + 1)
+            };
+            plain[from..to].copy_from_slice(&title[from..to]);
+            let written = filtered_put(&title[from..to], &mut filtered[from..to], from, &mut table);
+            skipped_any |= written < to - from;
+            assert_eq!(filtered[from..to], plain[from..to], "round {round}");
+        }
+        assert_eq!(filtered, plain);
+        assert!(skipped_any, "the filter left unchanged blocks alone");
+    }
+
+    #[test]
+    fn should_write_only_changed_blocks_on_a_second_refresh() {
+        let mut title = vec![7u8; 8 * FILTER_BLOCK];
+        let mut dst = vec![0u8; title.len()];
+        let mut table = vec![0u64; 8];
+        assert_eq!(filtered_put(&title, &mut dst, 0, &mut table), title.len());
+        title[3 * FILTER_BLOCK + 5] = 9;
+        assert_eq!(filtered_put(&title, &mut dst, 0, &mut table), FILTER_BLOCK);
+        assert_eq!(dst, title);
+    }
+
+    #[test]
+    fn should_never_hash_to_zero() {
+        assert_ne!(block_hash(&[0u8; FILTER_BLOCK]), 0);
+        assert_ne!(block_hash(&[]), 0);
+        assert_ne!(
+            block_hash(&[0u8; FILTER_BLOCK]),
+            block_hash(&[1u8; FILTER_BLOCK])
+        );
     }
 }

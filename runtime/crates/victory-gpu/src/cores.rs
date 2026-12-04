@@ -495,15 +495,50 @@ fn helpers_raised() -> bool {
     crate::toggled!("VICTORY_HELPER_PRIORITY")
 }
 
+/// `VICTORY_HELPER_PRIORITY_ONES=1` (off by default; `VICTORY_AB` can flip
+/// it while the title runs): of the helpers [`helpers_raised`] lifts, only
+/// the few a frame waits for one at a time stay above normal (the heaps'
+/// records, the pass over the heap's views); the many that share out one
+/// submission's work (`shadow::wide`, the pools of `land`) run at normal,
+/// level with the threads that translate lists. Idea read in VIctory-lap
+/// `97f9058b` (its own A/B: frame median -0.59 ms in a heavy scene); written
+/// here. The sending, relaying and submitting threads set their own
+/// priority and are not touched.
+fn only_ones_raised() -> bool {
+    crate::asked_for!("VICTORY_HELPER_PRIORITY_ONES")
+}
+
+/// Whether a helper runs above normal: helpers raised, unless it is one of
+/// many and only the ones are.
+fn raised(helpers: bool, many: bool, only_ones: bool) -> bool {
+    helpers && !(many && only_ones)
+}
+
 /// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before
 /// each piece of work; it asks the system only when the switch has changed.
 pub(crate) struct Priority {
     applied: Option<bool>,
+    /// One of many threads sharing a submission's work ([`only_ones_raised`]).
+    many: bool,
 }
 
 impl Priority {
+    /// For a thread a frame waits for one at a time.
     pub(crate) fn new() -> Self {
-        let mut priority = Self { applied: None };
+        let mut priority = Self {
+            applied: None,
+            many: false,
+        };
+        priority.keep();
+        priority
+    }
+
+    /// For one of many threads that share out a submission's work.
+    pub(crate) fn many() -> Self {
+        let mut priority = Self {
+            applied: None,
+            many: true,
+        };
         priority.keep();
         priority
     }
@@ -513,7 +548,7 @@ impl Priority {
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
             THREAD_PRIORITY_NORMAL,
         };
-        let on = helpers_raised();
+        let on = raised(helpers_raised(), self.many, only_ones_raised());
         if self.applied == Some(on) {
             return;
         }
@@ -531,6 +566,19 @@ impl Priority {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_many_go_level_when_only_the_ones_are_raised() {
+        // Switch off: every helper as before.
+        assert!(raised(true, false, false));
+        assert!(raised(true, true, false));
+        // Switch on: the many at normal, the ones still above.
+        assert!(raised(true, false, true));
+        assert!(!raised(true, true, true));
+        // Helpers not raised: none, whatever the switch.
+        assert!(!raised(false, false, true));
+        assert!(!raised(false, true, false));
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {

@@ -26,11 +26,15 @@ use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN,
     VK_RIGHT, VK_UP,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+};
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
@@ -42,6 +46,8 @@ const COLUMNS: u32 = 60;
 /// blank, what the line picked does (`ABOUT`, else blank), a note and the
 /// repository's link.
 const ROWS: usize = ITEMS.len() + ACTIONS.len();
+const MOUSE_CLICK: u16 = u16::MAX;
+static MENU_GEOMETRY: Mutex<Option<(u32, u32, u32, bool)>> = Mutex::new(None);
 const LINES: u32 = ROWS as u32 + 9;
 /// The picture setting, and what is said of it while it is picked.
 const PICTURE: &str = "VICTORY_MENU_PICTURE";
@@ -92,6 +98,18 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MOUSE_SENSITIVITY", label: "MOUSE CAMERA SPEED", values: &[("0.5", "LOW"), ("1", "NORMAL"), ("1.5", "HIGH"), ("2", "VERY HIGH"), ("3", "FASTEST")], live: false },
+    Item { var: "VICTORY_MOUSE_INVERT_Y", label: "INVERT MOUSE CAMERA Y", values: &[("0", "OFF"), ("1", "ON")], live: false },
+    // Assignments take effect after restart. Each source button can choose a
+    // logical face button; duplicate targets are allowed on purpose.
+    Item { var: "VICTORY_KEY_A", label: "KEYBOARD: A / CONFIRM", values: &[("", "ENTER (DEFAULT)"), ("32", "SPACE"), ("69", "E"), ("70", "F")], live: false },
+    Item { var: "VICTORY_KEY_B", label: "KEYBOARD: B / BACK", values: &[("", "BACKSPACE (DEFAULT)"), ("27", "ESC"), ("71", "G"), ("81", "Q")], live: false },
+    Item { var: "VICTORY_KEY_X", label: "KEYBOARD: X", values: &[("", "X (DEFAULT)"), ("82", "R"), ("69", "E"), ("70", "F")], live: false },
+    Item { var: "VICTORY_KEY_Y", label: "KEYBOARD: Y", values: &[("", "Y (DEFAULT)"), ("84", "T"), ("81", "Q"), ("71", "G")], live: false },
+    Item { var: "VICTORY_PAD_A", label: "GAMEPAD: A BUTTON", values: &[("", "A (DEFAULT)"), ("B", "B"), ("X", "X"), ("Y", "Y")], live: false },
+    Item { var: "VICTORY_PAD_B", label: "GAMEPAD: B BUTTON", values: &[("", "B (DEFAULT)"), ("A", "A"), ("X", "X"), ("Y", "Y")], live: false },
+    Item { var: "VICTORY_PAD_X", label: "GAMEPAD: X BUTTON", values: &[("", "X (DEFAULT)"), ("A", "A"), ("B", "B"), ("Y", "Y")], live: false },
+    Item { var: "VICTORY_PAD_Y", label: "GAMEPAD: Y BUTTON", values: &[("", "Y (DEFAULT)"), ("A", "A"), ("B", "B"), ("X", "X")], live: false },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: "VICTORY_DISCORD_PRESENCE", label: "DISCORD RICH PRESENCE", values: &[("", "ON"), ("0", "OFF")], live: false },
 ];
@@ -333,10 +351,58 @@ fn keys() -> &'static Mutex<Vec<u16>> {
 /// The menu key a mouse button stands for: the left one Enter, the right one Down.
 fn mouse_key(vk: u16) -> Option<u16> {
     match vk {
-        VK_LBUTTON => Some(VK_RETURN),
+        VK_LBUTTON => Some(MOUSE_CLICK),
         VK_RBUTTON => Some(VK_DOWN),
         _ => None,
     }
+}
+
+/// Row under a click in client coordinates. The menu is centred in the
+/// output, and the first three text lines are its heading and help.
+fn row_at(
+    (width, height, scale, graphical): (u32, u32, u32, bool),
+    (x, y): (i32, i32),
+    selected: usize,
+) -> Option<usize> {
+    let (w, h) = size(scale);
+    let (left, top) = (
+        (width.saturating_sub(w)) / 2,
+        (height.saturating_sub(h)) / 2,
+    );
+    let (x, y) = (u32::try_from(x).ok()?, u32::try_from(y).ok()?);
+    if x < left || x >= left + w || y < top || y >= top + h {
+        return None;
+    }
+    let panel_y = (y - top) / scale;
+    let visible = if graphical {
+        return look::row_at(panel_y as i32, ITEMS.len(), ROWS);
+    } else {
+        usize::try_from(panel_y / CELL.1).ok()?.checked_sub(3)?
+    };
+    if visible >= ROWS {
+        return None;
+    }
+    let total = ITEMS.len() + ACTIONS.len();
+    let first = selected
+        .saturating_sub(ROWS / 2)
+        .min(total.saturating_sub(ROWS));
+    (first + visible < total).then_some(first + visible)
+}
+
+fn clicked_row(selected: usize) -> Option<usize> {
+    let geometry = (*MENU_GEOMETRY.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let mut point = POINT::default();
+    // SAFETY: plain cursor queries for our foreground window.
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_null()
+            || GetCursorPos(&mut point) == 0
+            || ScreenToClient(window, &mut point) == 0
+        {
+            return None;
+        }
+    }
+    row_at(geometry, (point.x, point.y), selected)
 }
 
 /// The box's size in pixels: the panel's, which the pixel letters have room in too.
@@ -813,7 +879,7 @@ impl Menu {
             return;
         }
         let total = ITEMS.len() + ACTIONS.len();
-        for vk in pressed {
+        for mut vk in pressed {
             let open = Self::open();
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
                 crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
@@ -827,6 +893,13 @@ impl Menu {
             }
             if !open {
                 continue;
+            }
+            if vk == MOUSE_CLICK {
+                let Some(row) = clicked_row(self.at) else {
+                    continue;
+                };
+                self.at = row;
+                vk = VK_RETURN;
             }
             // Only an Enter right after the first one closes and restarts the game.
             let confirmed = self.note == CONFIRM_RESTART;
@@ -913,6 +986,16 @@ impl Menu {
         } else {
             None
         };
+        let graphical = if lines.is_some() {
+            page.is_some()
+        } else {
+            MENU_GEOMETRY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|g| g.3)
+        };
+        *MENU_GEOMETRY.lock().unwrap_or_else(|e| e.into_inner()) =
+            open.then_some((width, height, scale, graphical));
         let Some(buffers) = &mut self.buffers else {
             return;
         };
@@ -1198,11 +1281,47 @@ mod tests {
     /// file the menu saves: every one the menu can write must be among them.
     #[test]
     fn mouse_buttons_stand_for_enter_and_down() {
-        assert_eq!(mouse_key(VK_LBUTTON), Some(VK_RETURN));
+        assert_eq!(mouse_key(VK_LBUTTON), Some(MOUSE_CLICK));
         assert_eq!(mouse_key(VK_RBUTTON), Some(VK_DOWN));
         assert_eq!(mouse_key(VK_F1), None);
         assert!(
             "UP/DOWN/RCLICK PICK  LEFT/RIGHT CHANGE  ENTER/CLICK DOES IT".len() <= COLUMNS as usize
+        );
+    }
+
+    #[test]
+    fn mouse_click_selects_the_visible_menu_row() {
+        let geometry = (1920, 1080, 2, false);
+        let (w, h) = size(2);
+        let left = (geometry.0 - w) / 2;
+        let top = (geometry.1 - h) / 2;
+        assert_eq!(
+            row_at(
+                geometry,
+                ((left + 20) as i32, (top + (3 * CELL.1 + 4) * 2) as i32),
+                0
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            row_at(
+                geometry,
+                ((left + 20) as i32, (top + (4 * CELL.1 + 4) * 2) as i32),
+                0
+            ),
+            Some(1)
+        );
+        assert_eq!(row_at(geometry, (0, 0), 0), None);
+        let graphical = (1920, 1080, 2, true);
+        let left = (graphical.0 - w) / 2;
+        let top = (graphical.1 - h) / 2;
+        assert_eq!(
+            row_at(graphical, ((left + 20) as i32, (top + 41 * 2) as i32), 0),
+            Some(0)
+        );
+        assert_eq!(
+            row_at(graphical, ((left + 20) as i32, (top + 56 * 2) as i32), 0),
+            Some(1)
         );
     }
 

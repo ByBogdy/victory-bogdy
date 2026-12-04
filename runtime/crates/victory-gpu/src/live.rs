@@ -208,6 +208,17 @@ pub(crate) static REFLECT_SKYLIT: LiveBool = LiveBool::new(|| {
 /// unset: the whole view's median; ReVIctory: on unless `0` or `off`).
 pub(crate) static AMBIENT_LOCAL_GATE: LiveBool =
     LiveBool::new(|| asked("VICTORY_AMBIENT_LOCAL_GATE"));
+/// A view of the title's CPU occlusion image that would be a stand-in or null
+/// while its texture waits shows a far depth instead (`crate::descriptor::host`
+/// `neutral_for`; `VICTORY_OCCLUSION_FAR=1`; unset: off, ReVIctory cac3d3c7:
+/// on; from VIda: most of the scene gone for a frame).
+pub(crate) static OCCLUSION_FAR: LiveBool = LiveBool::new(|| asked("VICTORY_OCCLUSION_FAR"));
+/// Tables with unordered access views are copied when the draw or dispatch
+/// is recorded, not read from the title's slots when the card runs it
+/// (`crate::draw` `State::tables`; `VICTORY_SNAPSHOT_UAV_TABLES=1`; unset:
+/// off, ReVIctory cac3d3c7: on; from VIda: trees vanishing for a frame).
+pub(crate) static SNAPSHOT_UAV_TABLES: LiveBool =
+    LiveBool::new(|| asked("VICTORY_SNAPSHOT_UAV_TABLES"));
 
 fn shade_set() -> [f32; 2] {
     // With real camera distances (near 0.05 m in play instead of the old fixed

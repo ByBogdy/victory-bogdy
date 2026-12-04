@@ -1,5 +1,21 @@
 # Project status
 
+## v0.2.0-beta.21 — 2026-12-04
+
+The defaults are the tester's set `b21m` over the beta.20 defaults: direct copy-back, write-watch asking cuts, safe diff sends and 4 KiB own-write notes, DirectStorage wake-one/oldest-first with a decoded cache, audio off the title's threads, 24 ms a frame for texture passes, the partial-texture clamp, the far-depth occlusion stand-in and the mouse camera. On the test PC (Ryzen 5 3600X + RX 9060 XT 16 GB, Series S + FSR quality + frame generation 2X, same route, short runs of about 3 minutes) the real FPS median was 19.8 against beta.20's 18.4, 19.2 against 16.3 at 4,000-6,000 draws, and CPU preparation about 24 ms a frame against about 30, with 0 errors. Beta.21 becomes the recommended release in place of beta.19. Open: some textures may still flicker or load late; the F1 FPS limiter is planned for beta.22; `VICTORY_GUARD_PAGES` stays off. Details in [audit 025](reports/AUDIT_025_BETA21_SOURCE.md). The beta.21 sections below are the history of the test sets.
+
+## Beta.21 E isolated sharpness trial — 2026-12-04
+
+Opt-in `b21d` keeps D's exact executable and texture-pass cap, changing only `VICTORY_FSR_MIP_BIAS` from its upscaled-scene default −0.5 to −1. The purpose is to test whether loaded levels can look sharper; it cannot force the title to stream higher mip levels. Launcher tests and `-InspectOnly` pass, gameplay/visual/FPS untested. D remains the local visual reference. The 4-KiB guard-page FPS lead in foxhound is a much larger write-watch change and is not included in E.
+
+## Beta.21 C diagnostic session and D texture budget trial — 2026-12-04
+
+Clean source `6c31dd3` passed full validation and produced an optimized application (SHA-256 `d878ee6c4da37d0a76e266307baf700cd9e0ab825093d886bd15a19f2be22d74`). A local C session used the same `b21b` settings as B, adding only queue telemetry. In 46 nonempty five-second queue samples, 45 had more due first-look slots than due retries; the first-look peak was 12,062. The card-room counter reached 8,010 held slots early, then stayed flat while first-look backlog continued. These are queue snapshots and cumulative counters, not a visual fix or FPS gain. Opt-in `b21c` changes only the combined texture-pass frame cap from 16 to 24 ms on top of B/C. In a short D session, the tester reported noticeably better texture loading, some blurry textures, no black textures seen and FPS feeling good. D ended with exit code 0 and no ERROR/panic/device-removed lines. Draw-binned log medians vary by load and route; no controlled FPS gain is established. Keep the existing public default until a matched route and remaining blur are reviewed.
+
+## Beta.21 AMD source candidate — 2026-12-03
+
+Local branch `perf/amd-beta21` carries the beta.20 baseline plus a bounded remap guard and experimental partial-texture mip clamp (`b21b`; `b21a` leaves the clamp off). Captured mouse motion now feeds the virtual camera stick; F1 releases the pointer and accepts row clicks, with camera speed and Y inversion choices. F1 also offers selectable assignments for the keyboard and controller A/B/X/Y buttons, saved for the next start; other controls keep their current layout. Source checks pass; no beta.21 application has yet been built or played, so texture, interior and FPS gains are unverified. The interior comparison and broader binding capture are still in progress. See the private beta.21 plan and `docs/PROVENANCE.md`.
+
 ## Beta.20 AMD — 2026-12-03
 
 Texture passes get 16 ms a frame and two Darner pieces are on by default (set `b20i`). The tester saw no black textures in front, which beta.19 still showed, and played it for about 3.5 minutes with 0 errors: 23.1 / 17.1 FPS at 2,500 / 4,000 draws (41 lines). Some flicker remains. The F1 menu answers the mouse.

@@ -27,6 +27,9 @@ mod book;
 pub mod branding;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+// From ReTerryDavis/ReVIctory cac3d3c7: DirectStorage writes in flight
+// (VICTORY_COMING_WAITS).
+mod coming;
 #[cfg(windows)]
 mod compose;
 pub mod console;
@@ -177,6 +180,7 @@ pub fn cbv_align_asked() -> bool {
 pub fn title_heap_private(at: usize, len: usize) {
     heap_twin::heap_private(at, len);
 }
+pub use coming::{Coming, coming_waits, title_memory_coming};
 #[cfg(windows)]
 pub use inplace::{
     title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view,
