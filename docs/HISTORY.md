@@ -75,3 +75,5 @@ Results from the maintainer's sessions on one PC. Scenes differ between versions
 | beta.17 | Lit interiors, sharper textures, no motion blur | interior 18.8–19.9 (2,000–2,700 draws); no FPS gain demonstrated (Series S + FSR + FG) |
 | beta.18 | Better textures, new F1 and F3, without the changes beta.17 brought from closed projects | 18.8 / 16.7 / 12.8 at 2,500 / 4,000 / 8,000 draws, no frame generation; an indication (Series S + FSR) |
 | **beta.19** | **Graphics heap twin (Darner), longroad pieces; ray tracing on the beta.18 values** | 22.3 / 18.5 / 12.7 at 2,500 / 4,000 / 8,000 draws, about 9 minutes, no frame generation; a short session 18.3 / 16.3 / 12.6; an indication (Series S + FSR) |
+| beta.20 | More time for texture uploads, Darner memory and decoder changes | 23.1 / 17.1 real FPS at 2,500 / 4,000 draws, no frame generation, about 3.5 minutes |
+| **beta.21** | **Direct readback, less CPU work, mouse camera and F1 controls** | 19.8 against 18.4 real FPS for beta.20 on the same short route (Series S + FSR Quality + FG 2×). Signed build confirmation: 20.7 median, zero logged errors |

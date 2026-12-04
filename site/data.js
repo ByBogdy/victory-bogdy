@@ -35,6 +35,7 @@ const TIMELINE = [
   { d: '2026-12-02', es: ['Beta 17, launchers 0.1.6 y 0.1.7', 'Interiores con luz, gestor de partidas en el launcher y primera compilación genérica para Intel y AMD anteriores.'], en: ['Beta 17, launchers 0.1.6 and 0.1.7', 'Lit interiors, a save manager in the launcher and the first generic build for Intel and older AMD.'] },
   { d: '2026-12-03', es: ['Beta 20', 'Texturas a tiempo: sin las texturas negras que se generaban delante, dos piezas de Darner y menú F1 con ratón. La beta 19 pasa a ser la versión recomendada.'], en: ['Beta 20', 'Textures in time: no more black textures generating in front, two Darner pieces and an F1 menu that answers the mouse. Beta 19 becomes the recommended release.'] },
   { d: '2026-12-03', es: ['Betas 18 y 19, launchers 0.1.8 y 0.2.0', 'Beta 18: mejores texturas y menús F1 y F3 nuevos. Beta 19: copia gemela del montón de gráficos, menos trabajo de CPU por fotograma. El launcher se actualiza con un clic y, en la 0.2.0, se puede jugar en el móvil (experimental).'], en: ['Betas 18 and 19, launchers 0.1.8 and 0.2.0', 'Beta 18: better textures and new F1 and F3 menus. Beta 19: a graphics heap twin, less CPU work per frame. The launcher updates itself in one click and, in 0.2.0, you can play on your phone (experimental).'] },
+  { d: '2026-12-04', es: ['Beta 21, versión recomendada', 'Menos CPU por fotograma: 19,8 FPS reales de mediana frente a 18,4 de la beta 20 (19,2 frente a 16,3 en escenas cargadas; 20,7 en la prueba de confirmación), audio y DirectStorage fuera de los hilos del juego y cámara con ratón. Un PC y pruebas cortas.'], en: ['Beta 21, recommended release', 'Less CPU per frame: 19.8 real FPS median against 18.4 in beta 20 (19.2 against 16.3 in busy scenes; 20.7 in the confirmation run), audio and DirectStorage off the game threads and a mouse camera. One PC and short runs.'] },
 ];
 const FEATURES = [
   [['Pensado para AMD', 'Traducción de shaders y compilación znver2 para Ryzen (Zen 2 o posterior) y Radeon; hay otra compilación genérica.'], ['Made for AMD', 'Shader translation and a znver2 build for Ryzen (Zen 2 or newer) and Radeon; there is a generic build too.']],
@@ -86,8 +87,8 @@ const PC_SETUP = [
   [['Sin comprobar', 'Not checked'], ['Anti-Lag, Image Sharpening, FreeSync, AFMF, HYPR-RX, V-Sync y Smart Access Memory', 'Anti-Lag, Image Sharpening, FreeSync, AFMF, HYPR-RX, V-Sync and Smart Access Memory']],
   [['En el port', 'In the port'], ['Series S + AMD FSR Calidad, generación 2X, texturas al 80 %', 'Series S + AMD FSR Quality, 2X frame generation, texture room 80 %']],
 ];
-// The recommended version on the downloads list: the most tried one, until a newer one runs better.
-const RECOMMENDED = 'v0.2.0-beta.19';
+// The recommended version on the downloads list: the one that runs best, until a newer one runs better.
+const RECOMMENDED = 'v0.2.0-beta.21';
 const FAQ = [
   [['¿Incluye el juego?', 'No. El proyecto no incluye ni enlaza archivos del juego, tablas BCPack ni SDK de consola. Tienes que aportar tu copia autorizada.'], ['Does it include the game?', 'No. The project neither includes nor links game files, BCPack tables or console SDKs. You supply your authorized copy.']],
   [['¿Qué ZIP elijo: znver2 o generic?', 'znver2 es para AMD Zen 2 o posterior. generic es para Intel y AMD anteriores, incluidos el Ryzen 3 3200G y el Ryzen 5 3400G, que son Zen+. El genérico aún no se ha probado jugando.'], ['Which ZIP: znver2 or generic?', 'znver2 is for AMD Zen 2 or newer. generic is for Intel and older AMD, including the Ryzen 3 3200G and Ryzen 5 3400G, which are Zen+. The generic one has not been played yet.']],
