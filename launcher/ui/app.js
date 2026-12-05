@@ -208,6 +208,7 @@ const ERRORS_ES = [
   ['the name of the copy is not valid', 'el nombre de la copia no es válido'],
   ['the copy failed, nothing was changed', 'la copia falló, no se cambió nada'],
   ['close the game first', 'cierra antes el juego y la preparación'],
+  ['the game is already running', 'el juego ya está abierto: ciérralo antes de arrancarlo otra vez'],
   ['no newer launcher', 'no hay un launcher más nuevo'],
   ["the download does not match GitHub's SHA-256: nothing was changed", 'la descarga no coincide con el SHA-256 de GitHub: no se cambió nada'],
   ['unexpected download', 'la descarga no es la esperada: no se cambió nada'],
@@ -224,7 +225,7 @@ function applyLang() {
   $$('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
   $$('[data-i18n-ph]').forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
   $$('.lang button').forEach((b) => b.classList.toggle('active', b.dataset.lang === lang));
-  renderChecks(); renderReleases(); renderProfiles(); renderAnalysis(); renderPerf(); renderSaves(); renderCache();
+  renderChecks(); renderReleases(); renderProfiles(); renderAnalysis(); renderPerf(); renderSaves(); renderCache(); renderPreplay(); renderSizes();
 }
 
 function toast(msg, kind = '') {
@@ -354,7 +355,7 @@ let refreshing = false;
 async function refreshState() {
   if (refreshing || !state) return;
   refreshing = true;
-  try { state = await invoke('get_state'); renderSettings(); renderChecks(); loadCache(); }
+  try { state = await invoke('get_state'); renderSettings(); renderChecks(); loadCache(); loadPreplay(); }
   catch { /* the next focus tries again */ }
   finally { refreshing = false; }
 }
@@ -471,7 +472,7 @@ function wire() {
   $('#btn-refresh').onclick = loadReleases;
   $('#play-picture').onchange = (e) => saveSettings({ VICTORY_MENU_PICTURE: e.target.value });
   $$('select[data-key], input[type=checkbox][data-key]').forEach((el) => { el.onchange = () => saveSettings({ [el.dataset.key]: valueOf(el) }); });
-  $('#play-version').onchange = async (e) => { await saveConfig({ selected: e.target.value }); loadExperiments(); loadCache(); };
+  $('#play-version').onchange = async (e) => { await saveConfig({ selected: e.target.value }); loadExperiments(); loadCache(); loadPreplay(); };
   window.addEventListener('focus', refreshState);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshState(); });
   $('#experiment').onchange = (e) => saveConfig({ experiment: e.target.value });
@@ -524,6 +525,9 @@ function wire() {
   $('#clean-scan').onclick = scanClean;
   $('#clean-delete').onclick = deleteClean;
   $('#fps-close').onclick = () => $('#fps-dialog').close();
+  $('#btn-last-run').onclick = () => showLastRun();
+  $('#btn-last-run2').onclick = () => showLastRun();
+  $('#size-scan').onclick = scanSizes;
 }
 
 // ---- 0.1.5 ----
@@ -599,6 +603,8 @@ async function startGame(tag, skip = false) {
   try {
     // The file as it is now (the F1 menu may have saved since this page was drawn): nothing is written here.
     await refreshState();
+    // The checks before a start: all warnings (shown above the button), except a game already running.
+    if ((await loadPreplay()).some((c) => c.level === 'block')) { toast(t('pp.running.block'), 'err'); return; }
     for (const why of await invoke('preflight', { tag })) if (!(await settle(tag, why))) return;
     let prepared = skip;
     if (!skip && !(await invoke('prepare_status', { tag })).prepared) {
@@ -669,16 +675,8 @@ $('#saves-keep').onclick = () => { changeSaves('keep', $('#saves-name').value.tr
 
 T.event.listen('game-closed', ({ payload }) => {
   lastSession = payload;
-  const body = $('#fps-body'); body.replaceChildren();
-  const s = payload.summary;
-  if (!s.windows) body.append(el('div', 'muted', t('fps.nodata')));
-  else {
-    const dl = el('dl', 'facts');
-    for (const [k, v] of [['fps.light', fps(s.light_fps)], ['fps.world', fps(s.world_fps)], ['fps.all', fps(s.all_fps)],
-      ['fps.long', s.long_frames], ['fps.errors', s.errors], ['fps.minutes', s.minutes]]) dl.append(el('dt', '', t(k)), el('dd', '', String(v)));
-    body.append(el('div', '', `${payload.tag} · ${payload.mode}`), dl);
-  }
-  try { $('#fps-dialog').showModal(); } catch { /* already open */ }
+  // The last run's screen, read from the runtime's own log (and the run before it, to compare).
+  showLastRun(payload);
   loadPerf();
   // What the F1 menu saved in that game, and the pipelines it recorded.
   refreshState();
@@ -714,6 +712,7 @@ function renderAnalysis() {
     ['f.rebar', yn(p.rebar)], ['f.hags', yn(p.hags)], ['f.gamemode', yn(p.game_mode)], ['f.disk', p.free_disk_gb == null ? t('unknown') : `${p.free_disk_gb} GB`],
     ['f.win', p.windows_build || t('unknown')]]) facts.append(el('dt', '', t(k)), el('dd', '', v));
   const rec = $('#pc-rec'); rec.replaceChildren();
+  const tier = $('#pc-tier'); tier.hidden = false; tier.textContent = fill(t(`tier.${analysis.recommendation.tier}`), vars);
   for (const pick of analysis.recommendation.picks) {
     const d = el('div', 'item'); d.append(el('b', '', `${t(`item.${pick.item}`)}: ${pickValue(pick.item, pick.value)}`), el('p', '', fill(t(pick.why), vars)));
     rec.append(d);
@@ -731,11 +730,10 @@ function renderAnalysis() {
 
 async function applyRecommendation() {
   if (!analysis) return;
-  const r = analysis.recommendation;
   try {
-    state = await invoke('save_settings', { settings: { VICTORY_MENU_PICTURE: r.picture, VICTORY_MENU_FSR_QUALITY: r.fsr_quality, VICTORY_MENU_FRAMEGEN: r.framegen } });
-    await saveConfig({ texture_room: r.texture_room });
-    renderSettings(); toast(t('pc.applied'), 'ok');
+    // One click: the preset's F1 menu keys the chosen version takes, and the texture room; nothing else.
+    state = await invoke('apply_recommendation');
+    renderSettings(); renderChecks(); toast(t('pc.applied'), 'ok');
   } catch (e) { toast(String(e), 'err'); }
 }
 
@@ -806,8 +804,8 @@ async function scanClean() {
     const row = el('label', 'pickrow'); const box = el('input'); box.type = 'checkbox'; box.value = it.id;
     // Unfinished downloads and old logs ticked; versions only when the player ticks them.
     box.checked = it.kind !== 'version';
-    const name = it.kind === 'logs' ? `${it.label} ${t('kind.logs')}` : `${t(`kind.${it.kind}`)}: ${it.label}`;
-    row.append(box, document.createTextNode(`${name} · ${mb(it.bytes)}`)); list.append(row);
+    const name = it.kind === 'logs' || it.kind === 'marks' ? `${it.label} ${t(`kind.${it.kind}`)}` : `${t(`kind.${it.kind}`)}: ${it.label}`;
+    row.append(box, document.createTextNode(it.kind === 'marks' ? name : `${name} · ${mb(it.bytes)}`)); list.append(row);
   }
   $('#clean-delete').disabled = !items.length;
 }
@@ -816,7 +814,7 @@ async function deleteClean() {
   const ids = $$('#clean-list input:checked').map((b) => b.value);
   if (!ids.length || !confirm(t('clean.ask'))) return;
   try { const freed = await invoke('cleanup_delete', { ids }); toast(t('clean.freed') + mb(freed), 'ok'); state = await invoke('get_state'); renderChecks(); }
-  catch (e) { toast(String(e), 'err'); }
+  catch (e) { toast(errText(e), 'err'); }
   scanClean();
 }
 
@@ -843,6 +841,7 @@ async function findTables(loud) {
   loadExperiments();
   loadReleases();
   loadCache();
+  loadPreplay();
 })();
 
 // Launcher 0.2.0: play from the phone (Sunshine + Moonlight).
@@ -1013,4 +1012,188 @@ function renderCache() {
   if (!p.pipelines_known) notes.unshift(t('cache.nopipes'));
   else if (c.mode && !c.prepared) notes.unshift(t('cache.new'));
   box.append(el('p', 'muted small', notes.join(' ')));
+}
+// Launcher 0.3.0: the checks before PLAY, the last run's FPS screen, the preset by VRAM and RAM, sizes of the caches.
+Object.assign(STRINGS.es, {
+  'pp.title': 'Antes de jugar', 'pp.allok': 'Todo listo para jugar.',
+  'pp.running': 'El juego no está abierto', 'pp.running.block': 'El juego (o una preparación) ya está abierto: ciérralo antes de arrancarlo otra vez.',
+  'pp.folder': 'Carpeta del juego', 'pp.folder.warn': 'La carpeta del juego ya no tiene game_scarlett_master.exe: elígela otra vez en Ajustes.',
+  'pp.disk': 'Espacio libre en el disco de las cachés: {n} GB', 'pp.disk.warn': 'Quedan {n} GB libres en el disco de las cachés (menos de 10): la preparación de shaders y la memoria virtual de Windows necesitan sitio. Libera espacio.',
+  'pp.ram': 'Memoria RAM libre: {n} GB', 'pp.ram.warn': 'Solo hay {n} GB de RAM libres (menos de 6): el juego reserva entre 9 y 12 GB. Cierra el navegador y otros programas antes de jugar.',
+  'pp.commit': 'Memoria que Windows aún puede reservar: {n} GB', 'pp.commit.warn': 'Windows solo puede reservar {n} GB más (menos de 8) y el juego reserva entre 9 y 12 GB: puede cerrarse por falta de memoria. Cierra programas o deja que Windows gestione el archivo de paginación.',
+  'pp.prepared': 'Versión preparada', 'pp.prepared.info': 'Esta versión aún no está preparada en este modo: el arranque prepara primero los shaders y tarda unos minutos (se hace una vez y se guarda).',
+  'pp.driver': 'Driver de la gráfica', 'pp.driver.warn': 'Windows no encuentra una gráfica con su driver (solo el adaptador básico): instala el driver de tu gráfica (AMD Software: Adrenalin Edition, o el de NVIDIA o Intel).',
+  'pp.unknown': 'no se pudo comprobar',
+  'last.button': 'Última partida: FPS', 'last.title': 'Última partida', 'last.loading': 'Leyendo el registro de la partida…',
+  'last.none': 'Todavía no hay ningún registro de partida: juega y, al cerrar el juego, aparece aquí.',
+  'last.when': 'Terminó', 'last.length': 'Duración', 'last.min': ' min', 'last.setup': 'Imagen y modo',
+  'last.all': 'FPS reales (mediana de todo lo jugado)', 'last.world': 'En el mundo abierto', 'last.light': 'En escenas ligeras (cinemáticas, interiores)',
+  'last.low': 'Momentos lentos (9 de cada 10 ventanas van por encima)', 'last.long': 'Fotogramas de más de 100 ms (tirones)', 'last.errors': 'Líneas de ERROR en el registro', 'last.warnings': 'Avisos (WARN)',
+  'last.share': '{n} % del tiempo', 'last.breakdown': 'Desglose', 'last.compare': 'Comparada con la partida anterior ({when})',
+  'last.better': 'Mejor que la anterior', 'last.worse': 'Peor que la anterior', 'last.same': 'Igual que la anterior (menos de un 3 % de diferencia)',
+  'last.noprev': 'No hay una partida anterior jugada con la que comparar.',
+  'last.differs': 'Ojo: la partida anterior usó otra imagen u otro modo ({what}), así que la comparación no es justa.',
+  'last.live': 'El juego está abierto: estas cifras son de la partida en curso y pueden estar incompletas.',
+  'last.real': 'FPS reales: los que dibuja el juego. La generación de fotogramas muestra el doble en pantalla.',
+  'last.before': 'antes {v}',
+  'tier.16': 'Perfil recomendado: gráfica de 16 GB o más ({vram} GB). Es la clase del PC de pruebas: los ajustes por defecto.',
+  'tier.12': 'Perfil recomendado: gráfica de 12 GB ({vram} GB). La misma imagen que por defecto; el ray tracing, solo si te sobra rendimiento.',
+  'tier.8': 'Perfil recomendado: gráfica de 8 GB ({vram} GB). La misma imagen, con más VRAM libre para que no haya tirones.',
+  'tier.low': 'Perfil recomendado: gráfica de menos de 8 GB ({vram} GB). FSR más ligero y menos espacio para texturas; no es el tamaño para el que está hecho el port.',
+  'pc.apply': 'Aplicar este perfil',
+  'pc.unmeasured': 'Es una recomendación, no una medida: el port solo se ha probado en un Ryzen 5 3600X con RX 9060 XT de 16 GB y 48 GB de RAM. En otras gráficas no hay cifras todavía; si algo va peor, vuelve a «Recomendado» en Ajustes. Solo cambia la imagen, FSR, generación de fotogramas, filtrado y el espacio para texturas.',
+  'note.ram.16': 'Tienes {ram} GB de RAM: el juego reserva entre 9 y 12 GB. Con 16 GB o menos cierra el navegador y otros programas antes de jugar, y deja que Windows gestione el archivo de paginación; puede haber tirones y cierres.',
+  'note.ram.32': 'Tienes {ram} GB de RAM: suficiente, pero el juego reserva entre 9 y 12 GB. Si tienes el navegador con muchas pestañas u otros programas grandes, ciérralos. (El PC de pruebas tiene 48 GB.)',
+  'note.try.x': 'Tienes {cores} núcleos y {vram} GB de VRAM, más que el PC de pruebas: puedes probar la imagen «1440p (escena 1080p) + AMD FSR» en Jugar. No está medido en tu PC; si va peor, vuelve a Series S + FSR.',
+  'why.room.full': '80 % de la VRAM para texturas, el valor por defecto (medido con 16 GB).',
+  'clean.note': 'Solo lo que se puede borrar con seguridad: versiones no elegidas, descargas a medias, registros de más de 30 días y marcas de preparación de versiones que ya no están. Nunca las partidas guardadas, los ajustes ni las cachés de shaders. No se puede borrar con el juego abierto.',
+  'kind.marks': 'marcas de preparación de versiones que ya no están instaladas',
+  'size.title': 'Cuánto ocupa cada cosa', 'size.scan': 'Medir', 'size.measuring': 'Midiendo… (con muchos shaders tarda un poco)',
+  'size.note': 'Las cachés de shaders y pipelines son comunes a todas las versiones y no llevan el nombre de la versión: el launcher no puede saber con certeza cuáles son de una versión que ya no tienes, así que las muestra y no las borra.',
+  'size.shaders': 'Shaders traducidos', 'size.pipelines': 'Pipelines', 'size.images': 'Programa del juego preparado', 'size.logs': 'Registros', 'size.versions': 'Versiones instaladas',
+  'size.saves': 'Partidas guardadas', 'size.copies': 'Copias de partidas',
+  'size.shared': 'se conserva', 'size.list': 'ver la lista de arriba', 'size.never': 'nunca se borra', 'size.files': '{n} archivos', 'size.total': 'Total',
+});
+Object.assign(STRINGS.en, {
+  'pp.title': 'Before you play', 'pp.allok': 'Everything is ready to play.',
+  'pp.running': 'The game is not open', 'pp.running.block': 'The game (or a preparation) is already running: close it before starting it again.',
+  'pp.folder': 'Game folder', 'pp.folder.warn': 'The game folder no longer has game_scarlett_master.exe: choose it again in Settings.',
+  'pp.disk': "Free space on the caches' drive: {n} GB", 'pp.disk.warn': "{n} GB are free on the caches' drive (under 10): the shader preparation and Windows' virtual memory need room. Free some space.",
+  'pp.ram': 'Free RAM: {n} GB', 'pp.ram.warn': 'Only {n} GB of RAM are free (under 6): the game commits 9 to 12 GB. Close the browser and other programs before playing.',
+  'pp.commit': 'Memory Windows can still commit: {n} GB', 'pp.commit.warn': 'Windows can commit only {n} GB more (under 8) and the game commits 9 to 12 GB: it may close for lack of memory. Close programs or let Windows manage the page file.',
+  'pp.prepared': 'Version prepared', 'pp.prepared.info': 'This version is not prepared in this mode yet: the start prepares the shaders first and takes a few minutes (done once and kept).',
+  'pp.driver': 'Graphics driver', 'pp.driver.warn': "Windows finds no graphics card with a driver of its own (only the basic adapter): install your card's driver (AMD Software: Adrenalin Edition, or NVIDIA's or Intel's).",
+  'pp.unknown': 'could not be checked',
+  'last.button': 'Last session: FPS', 'last.title': 'Last session', 'last.loading': "Reading the session's log…",
+  'last.none': 'There is no session log yet: play and, when the game closes, it shows here.',
+  'last.when': 'Ended', 'last.length': 'Length', 'last.min': ' min', 'last.setup': 'Picture and mode',
+  'last.all': 'Real FPS (median of all that was played)', 'last.world': 'In the open world', 'last.light': 'In light scenes (cutscenes, interiors)',
+  'last.low': 'Slow moments (9 windows of 10 are above)', 'last.long': 'Frames over 100 ms (stutters)', 'last.errors': 'ERROR lines in the log', 'last.warnings': 'Warnings (WARN)',
+  'last.share': '{n} % of the time', 'last.breakdown': 'Breakdown', 'last.compare': 'Compared with the session before ({when})',
+  'last.better': 'Better than the one before', 'last.worse': 'Worse than the one before', 'last.same': 'The same as the one before (under 3 % apart)',
+  'last.noprev': 'There is no earlier played session to compare with.',
+  'last.differs': 'Mind: the session before used another picture or mode ({what}), so the comparison is not a fair one.',
+  'last.live': 'The game is open: these numbers are of the session in progress and may be incomplete.',
+  'last.real': 'Real FPS: the frames the game draws. Frame generation shows twice as many on screen.',
+  'last.before': 'before {v}',
+  'tier.16': "Recommended profile: a card of 16 GB or more ({vram} GB). The test PC's class: the default settings.",
+  'tier.12': 'Recommended profile: a 12 GB card ({vram} GB). The same picture as the defaults; ray tracing only with performance to spare.',
+  'tier.8': 'Recommended profile: an 8 GB card ({vram} GB). The same picture, with more VRAM left free against stutters.',
+  'tier.low': 'Recommended profile: a card under 8 GB ({vram} GB). A lighter FSR and less room for textures; the port is not made for this size.',
+  'pc.apply': 'Apply this profile',
+  'pc.unmeasured': 'A recommendation, not a measurement: the port has only been tested on a Ryzen 5 3600X with an RX 9060 XT 16 GB and 48 GB of RAM. There are no numbers for other cards yet; if something runs worse, go back to "Recommended" in Settings. It changes only the picture, FSR, frame generation, filtering and the room for textures.',
+  'note.ram.16': 'You have {ram} GB of RAM: the game commits 9 to 12 GB. With 16 GB or less close the browser and other programs before playing, and let Windows manage the page file; there can be stutters and crashes.',
+  'note.ram.32': 'You have {ram} GB of RAM: enough, but the game commits 9 to 12 GB. Close a browser with many tabs or other big programs. (The test PC has 48 GB.)',
+  'note.try.x': 'You have {cores} cores and {vram} GB of VRAM, more than the test PC: you can try the picture "1440p (1080p scene) + AMD FSR" in Play. It is not measured on your PC; if it runs worse, go back to Series S + FSR.',
+  'why.room.full': '80 % of the VRAM for textures, the default (measured with 16 GB).',
+  'clean.note': 'Only what is safe to delete: versions not chosen, unfinished downloads, logs older than 30 days and preparation marks of versions that are gone. Never the saved games, the settings or the shader caches. Nothing can be deleted while the game is open.',
+  'kind.marks': 'preparation marks of versions no longer installed',
+  'size.title': 'What takes how much', 'size.scan': 'Measure', 'size.measuring': 'Measuring… (with many shaders it takes a while)',
+  'size.note': "The shader and pipeline caches are shared by every version and do not carry a version's name: the launcher cannot tell for certain which belong to a version you no longer have, so it shows them and does not delete them.",
+  'size.shaders': 'Translated shaders', 'size.pipelines': 'Pipelines', 'size.images': "The game's program, prepared", 'size.logs': 'Logs', 'size.versions': 'Installed versions',
+  'size.saves': 'Saved games', 'size.copies': 'Copies of saved games',
+  'size.shared': 'kept', 'size.list': 'see the list above', 'size.never': 'never deleted', 'size.files': '{n} files', 'size.total': 'Total',
+});
+
+// The checks before PLAY (read on this PC; only "block" stops a start).
+let preplay = [];
+async function loadPreplay() {
+  try { preplay = await invoke('preplay_checks', { tag: $('#play-version').value || '' }); } catch { preplay = []; }
+  renderPreplay();
+  return preplay;
+}
+
+function renderPreplay() {
+  const box = $('#preplay'); if (!box) return;
+  box.hidden = !preplay.length; if (!preplay.length) return;
+  box.replaceChildren(el('b', '', t('pp.title')));
+  const bad = preplay.filter((c) => c.level !== 'ok');
+  const list = el('div', 'rec');
+  for (const c of bad) {
+    const vars = { n: c.value ?? '?' };
+    const d = el('div', `item ${c.level === 'warn' || c.level === 'block' ? 'warn' : ''}`);
+    if (c.level === 'unknown') d.append(el('b', '', `? ${fill(t(`pp.${c.code}`), vars)}`), el('p', '', t('pp.unknown')));
+    else d.append(el('b', '', `${c.level === 'info' ? 'ℹ' : '⚠'} ${fill(t(`pp.${c.code}.${c.level}`), vars)}`));
+    list.append(d);
+  }
+  const fine = preplay.filter((c) => c.level === 'ok').map((c) => `✓ ${fill(t(`pp.${c.code}`), { n: c.value ?? '?' })}`);
+  if (!bad.length) { const d = el('div', 'item ok'); d.append(el('b', '', `✓ ${t('pp.allok')}`)); list.append(d); }
+  box.append(list, el('p', 'muted small', fine.join(' · ')));
+}
+
+// The last run's FPS screen. `session`: the start that just ended (its version, when the launcher started it).
+let lastRunBusy = false;
+async function showLastRun(session) {
+  if (lastRunBusy) return;
+  lastRunBusy = true;
+  const body = $('#fps-body'); body.replaceChildren(el('div', 'muted', t('last.loading')));
+  try { $('#fps-dialog').showModal(); } catch { /* already open */ }
+  let run = null; let live = false;
+  try { run = await invoke('last_run'); live = (await loadPreplay()).some((c) => c.code === 'running' && c.level === 'block'); } catch (e) { toast(String(e), 'err'); }
+  finally { lastRunBusy = false; }
+  renderLastRun(run, session, live);
+}
+
+function renderLastRun(run, session, live) {
+  const body = $('#fps-body'); body.replaceChildren();
+  const last = run && run.last;
+  if (!last) { body.append(el('div', 'muted', t('last.none'))); return; }
+  const s = last.summary; const p = run.previous; const d = run.delta;
+  const setup = (r) => [r.picture, r.mode].filter(Boolean).join(' · ') || '–';
+  // A number with what it was the run before, when there is one.
+  const withBefore = (now, before) => (p && before != null ? `${now}  (${fill(t('last.before'), { v: before })})` : String(now));
+  const share = (n) => (s.windows ? ` · ${fill(t('last.share'), { n: Math.round((100 * n) / s.windows) })}` : '');
+  if (live) body.append(el('div', 'item warn', t('last.live')));
+  if (session && session.tag) body.append(el('div', '', session.tag));
+  const head = el('dl', 'facts');
+  for (const [k, v] of [['last.when', when(last.when)], ['last.length', `${s.minutes}${t('last.min')}`], ['last.setup', setup(last)]]) head.append(el('dt', '', t(k)), el('dd', '', v));
+  body.append(head);
+  if (!s.windows) { body.append(el('div', 'muted', t('fps.nodata'))); }
+  else {
+    const dl = el('dl', 'facts');
+    const ps = p ? p.summary : {};
+    for (const [k, v] of [
+      ['last.all', withBefore(fps(s.all_fps), p && fps(ps.all_fps))],
+      ['last.world', withBefore(fps(s.world_fps), p && fps(ps.world_fps)) + share(s.world_windows)],
+      ['last.light', withBefore(fps(s.light_fps), p && fps(ps.light_fps)) + share(s.light_windows)],
+      ['last.low', withBefore(fps(s.low_fps), p && fps(ps.low_fps))],
+      ['last.long', withBefore(s.long_frames, p && ps.long_frames)],
+    ]) dl.append(el('dt', '', t(k)), el('dd', '', v));
+    body.append(el('b', '', t('last.breakdown')), dl, el('p', 'muted small', t('last.real')));
+  }
+  const errs = el('dl', 'facts');
+  for (const [k, v] of [['last.errors', withBefore(s.errors, p && p.summary.errors)], ['last.warnings', withBefore(s.warnings, p && p.summary.warnings)]]) errs.append(el('dt', '', t(k)), el('dd', '', v));
+  body.append(errs);
+  if (!p) { body.append(el('p', 'muted small', t('last.noprev'))); return; }
+  const cmp = el('div', 'rec');
+  cmp.append(el('b', '', fill(t('last.compare'), { when: when(p.when) })));
+  if (d && d.verdict) {
+    const sign = (v) => (v == null ? '–' : `${v > 0 ? '+' : ''}${v.toFixed(1)}`);
+    const line = el('div', `item ${d.verdict === 'better' ? 'ok' : d.verdict === 'worse' ? 'warn' : ''}`);
+    line.append(el('b', '', `${t(`last.${d.verdict}`)}: ${sign(d.all_fps)} FPS`));
+    cmp.append(line);
+  }
+  if (!run.same_settings) cmp.append(el('p', 'muted small', fill(t('last.differs'), { what: setup(p) })));
+  body.append(cmp);
+}
+
+// How much each folder takes (measured only when asked: hundreds of thousands of shader files).
+let sizes = null; let measuring = false;
+async function scanSizes() {
+  if (measuring) return;
+  measuring = true; renderSizes();
+  try { sizes = await invoke('cache_sizes'); } catch (e) { toast(String(e), 'err'); }
+  finally { measuring = false; }
+  renderSizes();
+}
+
+function renderSizes() {
+  const list = $('#size-list'); if (!list) return; list.replaceChildren();
+  if (measuring) { list.append(el('dd', 'muted', t('size.measuring'))); return; }
+  if (!sizes) return;
+  for (const p of sizes) {
+    list.append(el('dt', '', t(`size.${p.id}`)),
+      el('dd', '', `${mb(p.bytes)} · ${fill(t('size.files'), { n: Number(p.files).toLocaleString(lang) })} · ${t(`size.${p.rule}`)}`));
+  }
+  list.append(el('dt', '', t('size.total')), el('dd', '', mb(sizes.reduce((a, p) => a + p.bytes, 0))));
 }
