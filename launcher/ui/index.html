@@ -73,6 +73,7 @@
           </div>
           <button id="btn-play" class="play" data-i18n="play.button">JUGAR</button>
         </div>
+        <div class="panel preplay" id="preplay" hidden></div>
 
         <div class="panel profile-panel">
           <div class="field">
@@ -83,6 +84,7 @@
           <button class="ghost" id="profile-save" data-i18n="profile.save">Guardar actual…</button>
           <button class="ghost" id="profile-delete" data-i18n="profile.delete">Borrar</button>
           <button class="ghost" id="btn-rollback" hidden></button>
+          <button class="ghost" id="btn-last-run" data-i18n="last.button">Última partida: FPS</button>
         </div>
 
         <div class="panel prep" id="prep" hidden>
@@ -114,6 +116,8 @@
         <div class="panel">
           <h3 data-i18n="saves.copies">Copias guardadas</h3>
           <div class="pick"><input id="saves-name" maxlength="48"><button class="ghost" id="saves-keep" data-i18n="saves.keep">Guardar copia</button></div>
+          <div class="pick"><button class="ghost" id="saves-import-dir" data-i18n="saves.importDir">Importar carpeta…</button><button class="ghost" id="saves-import-zip" data-i18n="saves.importZip">Importar .zip…</button></div>
+          <p class="muted small" data-i18n="saves.importNote"></p>
           <div id="saves-copies"></div>
         </div>
       </section>
@@ -147,8 +151,10 @@
           </div>
           <div class="panel">
             <h3 data-i18n="pc.rec">Recomendado para tu PC</h3>
+            <p class="small" id="pc-tier" hidden></p>
             <div id="pc-rec" class="rec"><div class="muted" data-i18n="pc.none">Pulsa «Analizar».</div></div>
             <div class="row-buttons"><button class="ghost" id="btn-apply-rec" data-i18n="pc.apply" disabled>Aplicar</button></div>
+            <p class="muted small" data-i18n="pc.unmeasured"></p>
           </div>
           <div class="panel">
             <h3 data-i18n="pc.check">Comprobación del sistema</h3>
@@ -161,6 +167,7 @@
       <section class="view" id="view-perf">
         <div class="view-head">
           <h2 data-i18n="perf.title">Rendimiento</h2>
+          <button class="ghost" id="btn-last-run2" data-i18n="last.button">Última partida: FPS</button>
           <button class="ghost" id="btn-report-view" data-i18n="perf.view">Ver informe</button>
           <button class="ghost" id="btn-report-copy" data-i18n="perf.copy">Copiar</button>
           <button class="ghost" id="btn-report-issue" data-i18n="perf.issue">Abrir issue en GitHub</button>
@@ -276,6 +283,10 @@
               <button class="ghost" id="clean-scan" data-i18n="clean.scan">Buscar</button>
               <button class="ghost" id="clean-delete" data-i18n="clean.delete" disabled>Borrar lo marcado</button>
             </div>
+            <h3 style="margin-top:18px" data-i18n="size.title">Cuánto ocupa cada cosa</h3>
+            <p class="muted small" data-i18n="size.note"></p>
+            <dl class="facts" id="size-list"></dl>
+            <div class="row-buttons"><button class="ghost" id="size-scan" data-i18n="size.scan">Medir</button></div>
           </div>
         </div>
       </section>
@@ -326,7 +337,7 @@
   </div>
 
   <dialog id="fps-dialog" class="panel">
-    <h3 data-i18n="fps.title">Resumen de la partida</h3>
+    <h3 data-i18n="last.title">Última partida</h3>
     <div id="fps-body" class="rec"></div>
     <div class="row-buttons"><button class="ghost" id="fps-close" data-i18n="close">Cerrar</button></div>
   </dialog>

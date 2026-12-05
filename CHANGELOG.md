@@ -1,5 +1,16 @@
 # Changelog
 
+## Launcher 0.3.0 — 2026-12-05
+
+- **Beta.22 settings:** every setting of the beta.22 F1 menu (pictures, AMD FSR quality and version, frame generation, interior light, FPS limit, mouse camera, keys, gamepad) with the same keys and values in the same file; a new test ties the launcher to the runtime's own menu. Older versions still get only what their script takes.
+- **Recommended profile:** *My PC* gives a one-click preset by the card's VRAM (16 GB or more, 12 GB, 8 GB, under 8 GB) with notes for 32 GB and 16 GB of RAM or less. Only F1 menu keys and the texture room are written. A recommendation: measured only on the project's PC (Ryzen 5 3600X, RX 9060 XT 16 GB, 48 GB), where it equals the defaults.
+- **Last session:** after the game closes, and from a button, the session's length, median real FPS, world and light-scene breakdown, slow moments, stutters, ERROR lines, and the comparison with the session before. Logs are streamed, colour codes removed.
+- **Before PLAY:** warnings for the game folder, free disk, free RAM (under 6 GB), commit room (under 8 GB), preparation and graphics driver; only a game already running stops the start.
+- **Sizes and clean-up:** shows what each cache takes; deletes, after asking and never while the game or a preparation runs, only versions not chosen, unfinished downloads, logs older than 30 days and preparation marks of versions that are gone. Shader and pipeline caches are shown and kept: which version a file belongs to cannot be told for certain. Saved games and settings are never touched.
+- **Import saved games:** *Saved games → Import folder…* or *Import .zip…* brings saves from another PC or a friend (a `saves` folder or any folder holding `SARC0001~…` containers, up to 10 levels deep) into the copies as "Imported: <name>"; the player's own game settings are kept, links, names that leave the folder and archives over 1 GiB or 20,000 files are refused, and the current saves are not touched until a copy is chosen. *Play with this* on any copy puts it in the game (an automatic copy of the current saves first) and starts the chosen version.
+- **Changed:** the recommendation no longer picks the 1080p + FSR picture for 8 cores and 16 GB (it is suggested as something to try); a start is refused while the game is already running.
+
+
 ## v0.2.0-beta.22 — 2026-12-05
 
 - **Defaults:** the tester's set `b22h` over the beta.21 defaults. The title's detail distance is really set (`VICTORY_LOD_SCALE=1`; earlier betas only rewrote the scale), small far objects are culled (`VICTORY_SMALL_CULL=1.35`), far cars are simpler (`VICTORY_VEHICLE_LOD_BIAS=0.5`), grass casts no shadows, and the title's texture, tree and far-tree quality levels are 2 (`VICTORY_TITLE_QUALITY`; Series S ran 1, 0, 0). Ported from VIctory-xmem `df5e808`/`95966c7`, ReVictory-RDNA3 `ee24708` and ReVIctory `78d9dcb` (GPL-3.0-or-later). `-Experiment b21m` starts with the beta.21 values.
