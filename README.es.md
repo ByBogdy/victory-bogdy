@@ -10,7 +10,7 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 
 | Descarga | Cuándo elegirla |
 | --- | --- |
-| [VIctory Bogdy Launcher 0.2.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.2.0) | Recomendado para la primera instalación. Verifica las descargas, instala cada beta por separado y recuerda tus ajustes. Nuevo: jugar en el móvil (experimental). |
+| [VIctory Bogdy Launcher 0.3.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.3.0) | Recomendado para la primera instalación. Verifica las descargas, instala cada beta por separado y recuerda tus ajustes. Nuevo: importar partidas desde una carpeta o un .zip y jugar con ellas, comprobaciones antes de jugar y los FPS de tu última sesión. |
 | [**Recomendada** · Beta 22 · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-znver2.zip) | Para instalar a mano en AMD Zen 2 o posterior. Incluye el ejecutable, los scripts de inicio y el manifiesto. |
 | [**Recomendada** · Beta 22 · ZIP · **Intel** y AMD antiguos](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-generic.zip) | El lanzador 0.2.0 elige según el procesador. La variante genérica aún no se ha probado jugando. |
 | [Beta 21](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.21) · [Beta 20](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.20) | Versiones anteriores para comparar o volver atrás. |
