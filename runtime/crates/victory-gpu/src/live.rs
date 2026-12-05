@@ -127,6 +127,12 @@ fn asked(name: &str) -> bool {
 /// constant, whichever `VICTORY_AMBIENT` set.
 pub(crate) static AMBIENT_LEVEL: LiveF32 = LiveF32::new(crate::ambient_rv::level_at_start);
 
+/// The least light of a room nothing lights (`VICTORY_AMBIENT_FLOOR`: `low`
+/// 0.02, `medium` 0.04, `high` 0.08 or a number; unset, `game` or 0: none;
+/// this fork's, not in ReVIctory's set). The F1 menu sets it
+/// (`crate::ambient_rv::set_interior_light`).
+pub(crate) static AMBIENT_FLOOR: LiveF32 = LiveF32::new(crate::ambient_rv::floor_at_start);
+
 /// The stand-in reads the camera's near plane and vertical field of view from
 /// each view's constants (`VICTORY_AMBIENT_CAMERA=1`; unset: the fixed 0.1 m
 /// and 0.45 as before; ReVIctory: on unless `0` or `off`).

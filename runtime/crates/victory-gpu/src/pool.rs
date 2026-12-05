@@ -63,6 +63,26 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
+/// The host is out of memory (`crate::host::relieve_memory`): every empty
+/// block goes now, of textures and of staging buffers, instead of the few
+/// kept spare ([`room`] sets how many again within a second). A pool
+/// another thread works in is passed by. The bytes of the blocks let go.
+pub(crate) fn give_back_empty() -> u64 {
+    let tick = now();
+    let mut blocks = 0;
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        let before = pool.blocks();
+        pool.reclaim(tick, 0, true);
+        blocks += before - pool.blocks();
+    }
+    if let Ok(mut pool) = STAGING.try_lock() {
+        let before = pool.blocks();
+        pool.reclaim(tick, 0, true);
+        blocks += before - pool.blocks();
+    }
+    blocks as u64 * BLOCK
+}
+
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => {
@@ -972,6 +992,145 @@ fn small_placement() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
 }
 
+// From Jenslee Dsouza/VIctory-xmem 51704b2 and 12b71f7 (GPL-3.0), adapted:
+// there the tight flag replaced the 4 KiB ask; here it comes first and the
+// asks before it stay behind it for a host without the tier.
+
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (Agility SDK 1.618 and later;
+/// not in the `windows` crate's headers).
+const TIGHT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+/// `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`, whose data is one
+/// `D3D12_TIGHT_ALIGNMENT_TIER`.
+const TIGHT_ALIGNMENT_FEATURE: D3D12_FEATURE = D3D12_FEATURE(54);
+/// The most a piece's place in a block is aligned to: a block is a heap
+/// aligned to 64 KiB (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
+const BLOCK_ALIGNMENT: u64 = 64 << 10;
+
+/// Textures made in blocks with the tight flag, since the start.
+pub(crate) static TIGHT_PLACED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether textures in blocks are asked with tight alignment where the host
+/// has it (on; `VICTORY_POOL_TIGHT_ALIGN=0`: asked as before, 4 KiB or
+/// 64 KiB). Every texture cut from a block took a multiple of 4 KiB at the
+/// least, 64 KiB for one whose first level is more than 64 KiB; with the
+/// flag the host answers a tighter alignment (and so size) where its driver
+/// lays the texture out tighter, never a worse one (the D3D12 tight
+/// alignment spec). VIctory-xmem measured 1,161 MB of such rounding in
+/// 2,760 MB of pieces where every texture was at 64 KiB (on RADV, Linux).
+fn tight_alignment() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_POOL_TIGHT_ALIGN") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_TIGHT_ALIGN").is_none_or(|v| v != "0"))
+}
+
+/// The host's tight alignment tier (0 where the runtime or the driver has
+/// none, such as the Agility SDK before 1.618), asked once.
+static TIGHT_TIER: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+
+/// Whether `device` places resources with tight alignment (a tier of 1 or
+/// more). The flag is invalid on a host without it.
+fn tight_tier(device: &ID3D12Device) -> bool {
+    *TIGHT_TIER.get_or_init(|| {
+        let mut tier = 0i32;
+        // SAFETY: the feature's data is one tier, written in place.
+        let asked = unsafe {
+            device.CheckFeatureSupport(
+                TIGHT_ALIGNMENT_FEATURE,
+                (&raw mut tier).cast(),
+                size_of::<i32>() as u32,
+            )
+        };
+        let tier = if asked.is_ok() { tier } else { 0 };
+        tracing::info!(
+            tier,
+            on = tight_alignment(),
+            "pool: the host's tight alignment tier (VICTORY_POOL_TIGHT_ALIGN)"
+        );
+        tier
+    }) >= 1
+}
+
+/// What the pool's report says of tight alignment: the host's tier (`None`
+/// before it was asked) and the textures made with it.
+pub(crate) fn tight_report() -> (Option<i32>, u64) {
+    (
+        TIGHT_TIER.get().copied(),
+        TIGHT_PLACED.load(Ordering::Relaxed),
+    )
+}
+
+/// Whether the tight flag is allowed with `desc`: not with the card's own
+/// 64 KiB tile layouts (refused) nor with cross-adapter sharing (ignored).
+fn tight_allowed(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+        && !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)
+}
+
+/// One way of asking the host for a texture's size: the alignment asked
+/// (0: the host's choice) and whether with the tight flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ask {
+    alignment: u64,
+    tight: bool,
+}
+
+/// The ways a texture in a block is asked, the first the host takes being
+/// the one: the tight flag where it may be used, then 4 KiB where
+/// [`small_placement`] says so, then the host's own choice (64 KiB).
+fn ways_to_ask(tight: bool, small: bool) -> Vec<Ask> {
+    let mut ways = Vec::with_capacity(3);
+    if tight {
+        ways.push(Ask {
+            alignment: 0,
+            tight: true,
+        });
+    }
+    if small {
+        ways.push(Ask {
+            alignment: u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT),
+            tight: false,
+        });
+    }
+    ways.push(Ask {
+        alignment: 0,
+        tight: false,
+    });
+    ways
+}
+
+/// The description a texture of `desc` is made with in a block, and the
+/// size and alignment of its piece, as `size_of` (the host's
+/// `GetResourceAllocationInfo`: size, alignment) answers for that very
+/// description. A way is passed over where the host refuses it (size
+/// `u64::MAX`), where it answers another alignment than one asked for
+/// (4 KiB for a texture that is not small), or where the alignment is past
+/// what a place in a block has (64 KiB; a multisampled texture wants 4 MiB,
+/// and none is sent here). `None`: no way is taken, not pooled.
+fn placement(
+    desc: &D3D12_RESOURCE_DESC,
+    ways: &[Ask],
+    mut size_of: impl FnMut(&D3D12_RESOURCE_DESC) -> (u64, u64),
+) -> Option<(D3D12_RESOURCE_DESC, (u64, u64))> {
+    ways.iter().find_map(|way| {
+        let mut d = *desc;
+        d.Alignment = way.alignment;
+        if way.tight {
+            d.Flags |= TIGHT;
+        } else {
+            d.Flags &= !TIGHT;
+        }
+        let (size, alignment) = size_of(&d);
+        let taken = size != u64::MAX
+            && (way.alignment == 0 || alignment == way.alignment)
+            && alignment <= BLOCK_ALIGNMENT
+            && (alignment == 0 || alignment.is_power_of_two());
+        taken.then_some((d, (size, alignment)))
+    })
+}
+
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
 /// was placed in. A block's address is taken as the lowest of its textures'
 /// descriptor bases less their pieces' starts (a texture's first level may
@@ -1312,35 +1471,28 @@ pub(crate) unsafe fn texture(
     if !on() {
         return None;
     }
-    // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
-    // each otherwise.
+    // Asked with tight alignment where the host has it and
+    // [`tight_alignment`] says so; else small textures lie at multiples of
+    // 4 KiB where the host allows it (the top mip is 64 KiB at most) and
+    // [`small_placement`] says so: 64 KiB each otherwise. Whatever the way,
+    // the piece is the size at the alignment the host answers for the very
+    // description the texture is then made with ([`placement`]).
     // SAFETY: the caller's description.
-    let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() {
-        u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
-    } else {
-        0
-    };
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    }
-    if info.SizeInBytes == u64::MAX {
-        return None;
-    }
+    let asked = unsafe { *desc };
+    let ways = ways_to_ask(
+        tight_alignment() && tight_tier(device) && tight_allowed(&asked),
+        small_placement(),
+    );
+    let (d, info) = placement(&asked, &ways, |d| {
+        // SAFETY: plain query of a valid description.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[*d]) };
+        (info.SizeInBytes, info.Alignment)
+    })?;
     // For want of room: only free space in blocks already made
     // ([`HolesOnly`]), which adds nothing to the card's memory in use.
     let holes = holes_only();
-    let taken = lock(&TEXTURES).take_ripe_as(
-        info.SizeInBytes,
-        info.Alignment.max(1),
-        now(),
-        Ripe::now(),
-        !holes,
-        || {
+    let taken =
+        lock(&TEXTURES).take_ripe_as(info.0, info.1.max(1), now(), Ripe::now(), !holes, || {
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: BLOCK,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -1368,8 +1520,7 @@ pub(crate) unsafe fn texture(
                 crate::host::texture_priority(device, h);
             }
             heap
-        },
-    );
+        });
     if holes {
         HOLES_USED[usize::from(taken.is_none())].fetch_add(1, Ordering::Relaxed);
     }
@@ -1383,6 +1534,9 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
+            if d.Flags.contains(TIGHT) {
+                TIGHT_PLACED.fetch_add(1, Ordering::Relaxed);
+            }
             give_back_with(&made, piece);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
@@ -1448,6 +1602,177 @@ mod tests {
         assert!(!bar_room(16 * gib, 16 * gib / 100 * 85, BLOCK));
         assert!(!bar_room(0, 0, BLOCK));
         assert!(!bar_room(16 * gib, u64::MAX, BLOCK));
+    }
+
+    /// The ways a texture in a block is asked: the tight flag first where it
+    /// may be used, 4 KiB with `VICTORY_POOL_SMALL`, the host's own choice
+    /// last whatever the switches.
+    #[test]
+    fn textures_are_asked_tight_first_and_the_hosts_choice_last() {
+        let tight = Ask {
+            alignment: 0,
+            tight: true,
+        };
+        let small = Ask {
+            alignment: 4096,
+            tight: false,
+        };
+        let own = Ask {
+            alignment: 0,
+            tight: false,
+        };
+        assert_eq!(ways_to_ask(true, true), [tight, small, own]);
+        assert_eq!(ways_to_ask(true, false), [tight, own]);
+        assert_eq!(ways_to_ask(false, true), [small, own]);
+        assert_eq!(ways_to_ask(false, false), [own]);
+    }
+
+    fn small_texture() -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 7,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC1_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The tight flag is taken where the host answers it, and the
+    /// description the size was asked for is the one returned (with the
+    /// flag and alignment 0).
+    #[test]
+    fn a_tight_answer_is_taken_with_the_description_it_was_asked_for() {
+        let mut asked = Vec::new();
+        let (d, info) = placement(&small_texture(), &ways_to_ask(true, true), |d| {
+            asked.push((d.Alignment, d.Flags.contains(TIGHT)));
+            (0x9100, 256)
+        })
+        .unwrap();
+        assert_eq!(asked, [(0, true)]);
+        assert!(d.Flags.contains(TIGHT));
+        assert_eq!(d.Alignment, 0);
+        assert_eq!(info, (0x9100, 256));
+    }
+
+    /// A refused tight ask falls back to 4 KiB, and a 4 KiB ask answered
+    /// at another alignment (a texture that is not small) to the host's own
+    /// choice, without the flag.
+    #[test]
+    fn refused_asks_fall_back_without_the_flag() {
+        let (d, info) = placement(&small_texture(), &ways_to_ask(true, true), |d| {
+            if d.Flags.contains(TIGHT) {
+                (u64::MAX, 0)
+            } else {
+                (0x10000, 4096)
+            }
+        })
+        .unwrap();
+        assert!(!d.Flags.contains(TIGHT));
+        assert_eq!((d.Alignment, info), (4096, (0x10000, 4096)));
+        let (d, info) = placement(&small_texture(), &ways_to_ask(true, true), |d| {
+            if d.Flags.contains(TIGHT) {
+                (u64::MAX, 0)
+            } else {
+                (0x30000, 0x10000)
+            }
+        })
+        .unwrap();
+        assert!(!d.Flags.contains(TIGHT));
+        assert_eq!((d.Alignment, info), (0, (0x30000, 0x10000)));
+    }
+
+    /// An alignment past a block's 64 KiB (a multisampled texture's 4 MiB)
+    /// or one that is no power of two is never taken: a place in a block
+    /// could not honour it. Nothing taken: not pooled.
+    #[test]
+    fn alignments_a_block_cannot_honour_are_not_taken() {
+        let answers = |tight: (u64, u64), plain: (u64, u64)| {
+            placement(&small_texture(), &ways_to_ask(true, false), move |d| {
+                if d.Flags.contains(TIGHT) {
+                    tight
+                } else {
+                    plain
+                }
+            })
+            .map(|(d, info)| (d.Flags.contains(TIGHT), info))
+        };
+        assert_eq!(answers((0x40_0000, 4 << 20), (0x40_0000, 4 << 20)), None);
+        assert_eq!(
+            answers((0x9000, 3000), (0x10000, 0x10000)),
+            Some((false, (0x10000, 0x10000)))
+        );
+        assert_eq!(answers((u64::MAX, 0), (u64::MAX, 0)), None);
+    }
+
+    /// The flag only with the layout the host picks and without
+    /// cross-adapter sharing.
+    #[test]
+    fn the_tight_flag_is_kept_off_tiled_and_shared_textures() {
+        let mut d = small_texture();
+        assert!(tight_allowed(&d));
+        d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        assert!(!tight_allowed(&d));
+        let mut d = small_texture();
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+        assert!(!tight_allowed(&d));
+    }
+
+    /// On this host, where it has the tier: a texture asked with the flag
+    /// is never given a worse alignment or a bigger size than asked as
+    /// before, and its alignment is within a block's 64 KiB (the D3D12
+    /// tight alignment spec's promise, checked against the driver).
+    #[test]
+    fn the_hosts_tight_answers_are_never_worse() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let device = &host.device;
+        let tier = tight_tier(device);
+        println!("the host's tight alignment tier: {:?}", tight_report().0);
+        if !tier {
+            return;
+        }
+        let tex = |format, side: u32, levels: u16| D3D12_RESOURCE_DESC {
+            Width: u64::from(side),
+            Height: side,
+            MipLevels: levels,
+            Format: format,
+            ..small_texture()
+        };
+        for desc in [
+            tex(DXGI_FORMAT_BC1_UNORM, 256, 7),
+            tex(DXGI_FORMAT_BC7_UNORM, 256, 9),
+            tex(DXGI_FORMAT_BC3_UNORM, 4, 1),
+            tex(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 7),
+            tex(DXGI_FORMAT_BC7_UNORM, 512, 10),
+            tex(DXGI_FORMAT_R8G8B8A8_UNORM, 1024, 1),
+        ] {
+            let ask = |ways: &[Ask]| {
+                placement(&desc, ways, |d| {
+                    // SAFETY: plain query of a valid description.
+                    let info = unsafe { device.GetResourceAllocationInfo(0, &[*d]) };
+                    (info.SizeInBytes, info.Alignment)
+                })
+            };
+            let (_, before) = ask(&ways_to_ask(false, true)).unwrap();
+            let (d, tight) = ask(&ways_to_ask(true, true)).unwrap();
+            assert!(d.Flags.contains(TIGHT), "{desc:?}");
+            assert!(
+                tight.1 <= before.1 && tight.1 <= BLOCK_ALIGNMENT,
+                "{desc:?}"
+            );
+            assert!(
+                tight.0 <= before.0,
+                "{desc:?}: {tight:?} against {before:?}"
+            );
+        }
     }
 
     #[test]

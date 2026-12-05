@@ -697,6 +697,93 @@ pub(crate) fn level_at_start() -> f32 {
     }
 }
 
+/// The least light of a room nothing lights, in the units of the title's
+/// diffuse light (`VICTORY_AMBIENT_FLOOR`; this fork's, 2026-12-05).
+///
+/// The estimate is a share of the light the screen shows, so a room without
+/// lamp or sun, whose real light is the sky's through its windows (rays the
+/// title traces and this build leaves out), has nothing to estimate from and
+/// stays black. With a floor above 0, [`Role::Resolve`]'s `raise` writes no
+/// less than it where the title's own typical light is below it
+/// ([`floor_share`]): indoors, where that light is 0; out of doors the
+/// sky's light is tens of times the floor by day and by night (1.40 and
+/// 0.40 in ReVIctory's captures), so nothing changes there. A lamp-lit room's
+/// diffuse light is about 0.1 (0.13, 0.11, 0.09 in the cutscene of
+/// capture-1), the secondary views' neutral fill 0.15.
+///
+/// `game`, `off`, `0` or unset: none (the stand-in as it was); `low`: 0.02
+/// (ReVIctory a094f8b has 0.018 as its rooms' least); `medium`: 0.04; `high`:
+/// 0.08; a number: that, at most [`FLOOR_MOST`]. Only with the estimate
+/// (`VICTORY_AMBIENT=<share>`), not the constant. Read each frame
+/// ([`crate::live::AMBIENT_FLOOR`]): [`set_interior_light`] changes it while
+/// playing. Our own pass's constant: no translated shader, root signature or
+/// sampler of the title changes with it.
+pub(crate) fn floor_at_start() -> f32 {
+    floor_parse(std::env::var("VICTORY_AMBIENT_FLOOR").ok().as_deref())
+}
+
+/// The most a floor may be: half a lamp-lit room's light would already
+/// flatten the picture; above it is a mistake in the setting.
+const FLOOR_MOST: f32 = 0.5;
+const FLOOR_LOW: f32 = 0.02;
+const FLOOR_MEDIUM: f32 = 0.04;
+const FLOOR_HIGH: f32 = 0.08;
+
+fn floor_parse(set: Option<&str>) -> f32 {
+    match set.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off" | "game") => 0.0,
+        Some("low") => FLOOR_LOW,
+        Some("medium") => FLOOR_MEDIUM,
+        Some("high") => FLOOR_HIGH,
+        Some(v) => v
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(0.0, |v| v.min(FLOOR_MOST)),
+    }
+}
+
+/// The floor the resolve's pass is given now: only with the estimate.
+fn interior_floor() -> f32 {
+    if matches!(set(), Set::Estimate(_)) {
+        crate::live::AMBIENT_FLOOR.get().clamp(0.0, FLOOR_MOST)
+    } else {
+        0.0
+    }
+}
+
+/// The F1 menu's "INTERIOR LIGHT" changed while playing: `value` as
+/// `VICTORY_AMBIENT_FLOOR` takes it. From the next frame on.
+pub(crate) fn set_interior_light(value: &str) {
+    let floor = floor_parse(Some(value));
+    crate::live::AMBIENT_FLOOR.store(floor);
+    tracing::info!(
+        floor,
+        acts = on() && matches!(set(), Set::Estimate(_)),
+        "ambient: the least light of an unlit room (VICTORY_AMBIENT_FLOOR)"
+    );
+}
+
+/// The share of the floor a pixel gets, by the title's own typical light
+/// (`raise`'s `dim`): all of it where that light is 0, none from where it
+/// reaches the floor.
+#[cfg_attr(not(test), allow(dead_code))]
+fn floor_share(typical: f32, floor: f32) -> f32 {
+    if floor > 0.0 {
+        (1.0 - typical / floor).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// The luma `raise` writes with the floor: `written` as it was without it,
+/// `open` the creases' shade (1: none).
+#[cfg_attr(not(test), allow(dead_code))]
+fn floor_lit(written: f32, typical: f32, floor: f32, open: f32) -> f32 {
+    const TINT_LUMA: f32 = 1.02 * 0.2126 + 0.99 * 0.7152 + 0.94 * 0.0722;
+    written.max(TINT_LUMA * floor * open * floor_share(typical, floor))
+}
+
 /// The stand-in's level and the creases' shade changed while playing: by
 /// the overlay's menu (`crate::live::AMBIENT_*`), and by keys
 /// (`VICTORY_AMBIENT_KEYS`, on; `0`: the menu only). While the title's
@@ -798,9 +885,9 @@ mod live {
     /// Everything back to what the run started with (F9).
     fn reset() {
         use crate::live::{
-            AMBIENT_AIR, AMBIENT_ALPHA, AMBIENT_CAMERA, AMBIENT_JUMP, AMBIENT_LIGHTS,
-            AMBIENT_LOCAL_GATE, AMBIENT_RADIUS, AMBIENT_SECONDARY, AMBIENT_SETTLE_MS, LASER_DEPTH,
-            PARTICLE_DEPTH,
+            AMBIENT_AIR, AMBIENT_ALPHA, AMBIENT_CAMERA, AMBIENT_FLOOR, AMBIENT_JUMP,
+            AMBIENT_LIGHTS, AMBIENT_LOCAL_GATE, AMBIENT_RADIUS, AMBIENT_SECONDARY,
+            AMBIENT_SETTLE_MS, LASER_DEPTH, PARTICLE_DEPTH,
         };
         use crate::live::{
             REFLECT_GLASS, REFLECT_LEAST, REFLECT_LEVEL, REFLECT_MOST, REFLECT_RAYMISS,
@@ -818,6 +905,7 @@ mod live {
             &AMBIENT_RADIUS,
             &AMBIENT_AIR,
             &AMBIENT_ALPHA,
+            &AMBIENT_FLOOR,
             &AMBIENT_LIGHTS,
             &AMBIENT_SECONDARY,
             &AMBIENT_SETTLE_MS,
@@ -1515,8 +1603,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // `hole == 0`, and `typical * most >= est_u * most_r`, crease AO cannot
     // change `lack`, `top`, or `written` (outdoors: skips 12-tap SSAO).
     float open = 1.0;
+    // The least light of a room nothing lights (`VICTORY_AMBIENT_FLOOR`; it
+    // comes in `follow`'s place, which only `mean` reads): 0, none.
+    float least_l = max(follow, 0.0);
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0
-        && (is_probe || typical < est_u || hole > 0.0 || typical * most < est_u * most_r))
+        && (is_probe || typical < est_u || hole > 0.0 || typical * most < est_u * most_r
+            || typical < least_l))
     {
         float ao_sum = 0.0;
         const int N = 12;
@@ -1541,7 +1633,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
         was *= top / max(has, 1e-6);
     }
     float3 written = lift > 0.0 ? max(was, found * lift) : was;
-    if (is_bad || clamped || lift > 0.0) {
+    // Where the title's own light is below that least light (indoors it is
+    // 0; out of doors, by day or night, the sky's and well above it), what
+    // is written is no darker than it, shaded in creases as the estimate is:
+    // a room without lamp or sun has nothing on screen to estimate from, and
+    // was black. The bound above (`top`) is left as it was. (`floor_share`
+    // and `floor_lit` are this in Rust, for the tests. The tint and the idea
+    // of a least light: ReTerryDavis/ReVIctory a094f8b, `room_bounce_base`.)
+    float dim = least_l > 0.0 ? saturate(1.0 - typical / least_l) : 0.0;
+    if (dim > 0.0) {
+        written = max(written, float3(1.02, 0.99, 0.94) * (least_l * open * dim));
+    }
+    if (is_bad || clamped || lift > 0.0 || dim > 0.0) {
         light[p] = pack(written);
     }
     if (is_probe) {
@@ -3259,6 +3362,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 tan_y = camera[1],
                 level,
                 constant,
+                floor = interior_floor(),
                 reflect,
                 glass,
                 water,
@@ -3463,7 +3567,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             words[6] = views.size[0];
             words[7] = views.size[1];
-            words[8] = follow(role).to_bits();
+            // (The resolve's passes do not read the share of the way, only
+            // `mean` after the keeping does: there the least light of an
+            // unlit room goes, `VICTORY_AMBIENT_FLOOR`.)
+            words[8] = if matches!(role, Role::Resolve { .. }) {
+                interior_floor()
+            } else {
+                follow(role)
+            }
+            .to_bits();
             words[9] = if role == Role::Alpha { alpha } else { 4.0f32 }.to_bits();
             words[10] = air().to_bits();
             // (ReVIctory: else its light probe, `crate::lightprobe::on()`, which this fork has not.)
@@ -3673,6 +3785,77 @@ static DEPTH_CACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_AMBIENT_FLOOR` and the F1 menu's "INTERIOR LIGHT" values.
+    #[test]
+    fn the_interior_floor_reads_its_names_and_numbers() {
+        for none in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("game"),
+            Some(" GAME "),
+        ] {
+            assert_eq!(floor_parse(none), 0.0, "{none:?}");
+        }
+        assert_eq!(floor_parse(Some("low")), 0.02);
+        assert_eq!(floor_parse(Some("Medium")), 0.04);
+        assert_eq!(floor_parse(Some("high")), 0.08);
+        assert_eq!(floor_parse(Some(" 0.03 ")), 0.03);
+        // A mistake stays harmless: nothing, or no more than the most.
+        assert_eq!(floor_parse(Some("5")), FLOOR_MOST);
+        for bad in ["-1", "nan", "inf", "bright"] {
+            assert_eq!(floor_parse(Some(bad)), 0.0, "{bad}");
+        }
+        assert!(FLOOR_LOW < FLOOR_MEDIUM && FLOOR_MEDIUM < FLOOR_HIGH && FLOOR_HIGH < FLOOR_MOST);
+    }
+
+    /// The floor lifts only what the title leaves unlit: all of it indoors
+    /// (typical light 0), nothing out of doors by day (1.40) or night (0.40),
+    /// and never darkens.
+    #[test]
+    fn the_interior_floor_lifts_unlit_rooms_and_leaves_the_rest() {
+        // No floor: as before, whatever the light.
+        for typical in [0.0, 0.01, 0.4, 1.4] {
+            assert_eq!(floor_share(typical, 0.0), 0.0);
+            assert_eq!(floor_lit(0.003, typical, 0.0, 1.0), 0.003);
+        }
+        for floor in [FLOOR_LOW, FLOOR_MEDIUM, FLOOR_HIGH] {
+            // An unlit room: black becomes the floor (its tint's luma is about 1).
+            assert_eq!(floor_share(0.0, floor), 1.0);
+            let lit = floor_lit(0.0, 0.0, floor, 1.0);
+            assert!((lit - floor).abs() < 0.01 * floor, "{lit} {floor}");
+            // Creases stay darker than open walls, and fully shut ones black.
+            assert!(floor_lit(0.0, 0.0, floor, 0.5) < lit);
+            assert_eq!(floor_lit(0.0, 0.0, floor, 0.0), 0.0);
+            // Out of doors, night and day: untouched.
+            for typical in [0.4, 1.4] {
+                assert_eq!(floor_share(typical, floor), 0.0);
+                assert_eq!(floor_lit(0.2, typical, floor, 1.0), 0.2);
+                assert_eq!(floor_lit(0.0, typical, floor, 1.0), 0.0);
+            }
+            // A lamp-lit room (0.1 written): already above every floor.
+            assert_eq!(floor_lit(0.1, 0.0, floor, 1.0), 0.1);
+            // Between: it fades out as the title's own light reaches the floor.
+            let half = floor_share(floor / 2.0, floor);
+            assert!((half - 0.5).abs() < 1e-6);
+            assert_eq!(floor_share(floor, floor), 0.0);
+            // Never darker than what was there.
+            for was in [0.0, 0.001, 0.05, 3.0] {
+                assert!(floor_lit(was, 0.0, floor, 1.0) >= was);
+            }
+        }
+    }
+
+    /// The pass reads the floor where the code puts it: `follow`'s word, and
+    /// the shader's rule is the one tested above.
+    #[test]
+    fn the_raise_pass_has_the_floor() {
+        assert!(SOURCE.contains("float least_l = max(follow, 0.0);"));
+        assert!(SOURCE.contains("saturate(1.0 - typical / least_l)"));
+        assert!(SOURCE.contains("float3(1.02, 0.99, 0.94) * (least_l * open * dim)"));
+    }
 
     #[test]
     fn settings() {

@@ -197,23 +197,41 @@ struct MouseCapture {
 static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
 static MOUSE_WINDOW: AtomicUsize = AtomicUsize::new(0);
-static MOUSE_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// Whether the window thread was last asked to hold the mouse ([`mouse_wanted`]).
+static MOUSE_WANTED: AtomicBool = AtomicBool::new(false);
 const WM_MOUSE_MENU_CAPTURE: u32 = wm::WM_APP + 0x3B7;
 
+/// The mouse camera is on (`VICTORY_MOUSE_CAPTURE=1`; the F1 menu changes it while the game
+/// runs) and the F1 menu is closed: the game's window holds the mouse.
+fn mouse_wanted() -> bool {
+    enabled("VICTORY_MOUSE_CAPTURE") && !victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+}
+
+/// The cursor goes back to the middle of the window after each sample (`VICTORY_MOUSE_WARP=0`:
+/// not). Without it the cursor stops at the window's edge and the camera with it, which is what
+/// players who turned the capture on by itself saw (2026-12-04), so it is on with the capture.
+fn mouse_warps() -> bool {
+    std::env::var_os("VICTORY_MOUSE_WARP").is_none_or(|v| v != "0")
+}
+
 fn capture_mouse(hwnd: HWND, active: bool) {
-    if !enabled("VICTORY_MOUSE_CAPTURE") {
-        return;
-    }
+    // Kept whether the capture is on or not: the F1 menu can turn it on later.
     if active {
         MOUSE_WINDOW.store(hwnd as usize, Ordering::Relaxed);
     }
+    let on = enabled("VICTORY_MOUSE_CAPTURE");
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // Off and nothing held: nothing to do. Off while held (turned off in F1): let go below.
+    if !on && state.window == 0 {
+        return;
+    }
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
         if active && !wm::GetParent(hwnd).is_null() {
             return;
         }
         let active = active
+            && on
             && !victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
             && wm::GetForegroundWindow() == hwnd
             && wm::IsIconic(hwnd) == 0;
@@ -261,19 +279,18 @@ fn capture_mouse(hwnd: HWND, active: bool) {
 }
 
 pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
-    if !enabled("VICTORY_MOUSE_CAPTURE") {
-        return None;
-    }
-    let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
-    if MOUSE_MENU_OPEN.swap(menu_open, Ordering::Relaxed) != menu_open {
+    // Asked at every poll: the F1 menu opens and closes, and turns the capture on and off,
+    // while the game runs. The window's own thread then takes or lets go of the mouse.
+    let wanted = mouse_wanted();
+    if MOUSE_WANTED.swap(wanted, Ordering::Relaxed) != wanted {
         let window = MOUSE_WINDOW.load(Ordering::Relaxed) as HWND;
         if !window.is_null() {
             // SAFETY: ask the window's own thread to release or regain its
-            // clip and cursor count when F1 opens or closes.
+            // clip and cursor count.
             unsafe { wm::PostMessageW(window, WM_MOUSE_MENU_CAPTURE, 0, 0) };
         }
     }
-    if menu_open {
+    if !wanted {
         return None;
     }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
@@ -288,7 +305,7 @@ pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
             return None;
         }
         let point = (point.x, point.y);
-        let warp = std::env::var_os("VICTORY_MOUSE_WARP").is_some_and(|v| v == "1");
+        let warp = mouse_warps();
         let warped =
             (warp && wm::SetCursorPos(state.center.0, state.center.1) != 0).then_some(state.center);
         Some(mouse_motion(&mut state.reference, point, warped))

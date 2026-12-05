@@ -1,5 +1,15 @@
 # Verified test record
 
+## 2026-12-05 — beta.22 release source (`b22h` defaults)
+
+- `scripts/tests/PLAY_AMD.Tests.ps1`: 55 synthetic cases passed; the run without a set equals `-Experiment b22h` and carries the detail, cull and title quality switches. `cargo test -p victory-loader`: 77 + 2 + 1 passed (24 new, detail/RAGE 9/title quality parsing). `scripts/VALIDATE_SOURCE.ps1` passed from a clean tree. All 20 new code sites byte-checked against the retail executable 1.0.2.1.
+- Gameplay, test PC (Ryzen 5 3600X + RX 9060 XT 16 GB), Series S + FSR quality + frame generation 2X, about 3 minutes each, medians of 5-second log lines in real frames per draw band (1-3k / 3-5k / 5-8k / 8k+): beta.21 `b21m` 23.8 / 18.7 / 14.1 / 9.3; `b22f` (detail, cull, no quality levels) 24.2 / 19.9 / 15.6 / 12.0; `b22h` 23.0 / 18.4 / 15.4 / 13.6. The log probe showed the levels applied (texture, tree, far tree 2). Series X 1080p + FSR ultra quality with `b22h`: 12.7 real FPS median, 0 pipelines made while playing. 0 errors in every beta.22 run. The tester reported sharper far trees, much sharper with the Series X picture. Short runs on one PC: an indication, not a strict benchmark. Long sessions, other PCs, 8 GB cards and the generic build in game are not verified. See [audit 026](reports/AUDIT_026_BETA22_SOURCE.md).
+
+
+## 2026-12-05 — beta.22 picture work (`work/b22-pic`, source checks only)
+
+- `VICTORY_AMBIENT_FLOOR` (off unless set) and the FSR version texts: `cargo check --offline --locked -p victory-gpu -p victory -j 4` finished without errors (12 warnings, none in the changed code); `cargo test --offline --locked -p victory-gpu --lib -j 4`: 767 passed, 0 failed, 43 ignored, including the stand-in's passes compiled by the system compiler and built on the test PC's device, the floor's rule, its values, and the notice and F3 panel texts. No game session: how unlit interiors look with `low`/`medium`/`high`, and what an RX 6000/7000 card's FidelityFX names as its upscaler, are not verified.
+
 ## 2026-12-04 — beta.21 release source (`b21m` defaults)
 
 - `scripts/tests/PLAY_AMD.Tests.ps1`: 53 synthetic cases passed; the run without a set equals `-Experiment b21m`, and `b20i` and `b21a`-`b21d` stay without the beta.21 defaults. `cargo fmt --check` clean on both workspaces; `scripts/VALIDATE_SOURCE.ps1` passed from a clean tree.

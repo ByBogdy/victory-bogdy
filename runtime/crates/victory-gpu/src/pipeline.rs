@@ -907,6 +907,13 @@ pub fn save_pipeline_cache() {
     library::save(true);
 }
 
+/// Saves the pipeline cache at a host failure, waiting at most `limit`
+/// (the device may be gone): whether the save finished in time.
+#[cfg(windows)]
+pub fn save_pipeline_cache_before_ending(limit: std::time::Duration) -> bool {
+    library::save_before_ending(limit)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(all(windows, feature = "diagnostics"))]

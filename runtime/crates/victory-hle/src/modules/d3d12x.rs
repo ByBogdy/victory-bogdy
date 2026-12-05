@@ -31,6 +31,11 @@ extern "system" fn create_device(
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     victory_loader::log_crash(&format!("VIctory: host GPU failure: {what}"));
+    // The pipelines this run made are kept for the next one, if the save
+    // finishes in a few seconds (beta.22: they were all lost here before).
+    let saved =
+        victory_gpu::pipeline::save_pipeline_cache_before_ending(std::time::Duration::from_secs(8));
+    tracing::warn!(saved, "host pipeline library at a host GPU failure");
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };

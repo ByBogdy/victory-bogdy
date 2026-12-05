@@ -28,6 +28,9 @@ pub use victory_gpu::console;
 pub use victory_gpu::replay;
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
+/// The small-card profile (`VICTORY_SMALL_CARD`): applied before the title runs.
+#[cfg(windows)]
+pub use victory_gpu::small_card;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
 pub use victory_gpu::streamline;

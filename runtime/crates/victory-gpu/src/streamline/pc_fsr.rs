@@ -58,6 +58,155 @@ struct Provider {
     id: u64,
     name: *const std::ffi::c_char,
 }
+/// `ffxQueryDescGetVersions` (FidelityFX API, SDK 2.4.0): the versions the
+/// DLL offers a device for one kind of context.
+#[repr(C)]
+struct GetVersions {
+    header: Header,
+    create_kind: u64,
+    device: *mut c_void,
+    count: *mut u64,
+    ids: *mut u64,
+    names: *mut *const std::ffi::c_char,
+}
+/// `ffxOverrideVersion`: the version a context is made with.
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
+}
+const CREATE_UPSCALE: u64 = 0x1_0000;
+const GET_VERSIONS: u64 = 4;
+const OVERRIDE_VERSION: u64 = 5;
+
+/// The upscaler version asked for (`VICTORY_FSR_VERSION`, the F1 menu's
+/// "FSR VERSION"; beta.22). Other forks measured FSR 3.1.6 about 7 % faster
+/// than 4.1.2 on cards without FSR 4's matrix units (RX 6700 XT 25.1 against
+/// 23.4 fps, xmem PR #526; RX 7900 XTX 31.7 against 28.3, ReVictory-RDNA3),
+/// with a softer picture. The idea and the API's version query follow
+/// ReVIctory f9049a5 and Vesper 2b3afab6 (both GPL); written here anew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wanted {
+    /// The DLL's own choice (4.1.2 where it offers it): as before beta.22.
+    Auto,
+    /// The newest FSR 3.1.x offered, even beside 4.
+    Fsr3_1,
+    /// FSR 4.1.x where offered, otherwise the newest 3.1.
+    Fsr4,
+}
+
+fn wanted_of(set: Option<&str>) -> Wanted {
+    match set.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("3" | "3.1") => Wanted::Fsr3_1,
+        Some("4" | "4.1") => Wanted::Fsr4,
+        _ => Wanted::Auto,
+    }
+}
+
+/// A version name as a number list: `"FSR 3.1.6"`, `"v4.1.2"` → `[3, 1, 6]`
+/// / `[4, 1, 2]`; anything after the numbers (`" (ML)"`, `"*"`) is left out.
+fn version_parts(name: &str) -> Vec<u32> {
+    let name = name.trim();
+    let name = name
+        .get(..3)
+        .filter(|head| head.eq_ignore_ascii_case("fsr"))
+        .map_or(name, |_| name[3..].trim_start());
+    let name = name.strip_prefix(['v', 'V']).unwrap_or(name);
+    let end = name
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(name.len());
+    name[..end]
+        .split('.')
+        .map_while(|part| part.parse().ok())
+        .collect()
+}
+
+/// Of the versions offered, the one `wanted` names: its place, or none
+/// (the DLL's own choice stands).
+fn choose(offered: &[(u64, String)], wanted: Wanted) -> Option<usize> {
+    let newest = |major: u32, minor: u32| {
+        offered
+            .iter()
+            .enumerate()
+            .map(|(at, (_, name))| (at, version_parts(name)))
+            .filter(|(_, parts)| parts.len() >= 2 && parts[0] == major && parts[1] == minor)
+            .max_by(|(_, a), (_, b)| a.cmp(b))
+            .map(|(at, _)| at)
+    };
+    match wanted {
+        Wanted::Auto => None,
+        Wanted::Fsr3_1 => newest(3, 1),
+        Wanted::Fsr4 => newest(4, 1).or_else(|| newest(3, 1)),
+    }
+}
+
+/// The version id to make upscaler contexts with, asked of the DLL once
+/// (none: its own choice).
+fn override_id(api: &Api, device: &ID3D12Device) -> Option<u64> {
+    static CHOSEN: OnceLock<Option<u64>> = OnceLock::new();
+    *CHOSEN.get_or_init(|| {
+        let wanted = wanted_of(std::env::var("VICTORY_FSR_VERSION").ok().as_deref());
+        if wanted == Wanted::Auto {
+            return None;
+        }
+        let offered = offered(api, device);
+        tracing::info!(
+            ?wanted,
+            offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+            "AMD PC FSR: upscaler versions the DLL offers this card"
+        );
+        let Some(at) = choose(&offered, wanted) else {
+            tracing::warn!(
+                ?wanted,
+                "AMD PC FSR: the version asked for is not offered; the DLL's own choice is used"
+            );
+            return None;
+        };
+        Some(offered[at].0)
+    })
+}
+
+/// The upscaler versions the DLL offers `device`: id and name.
+fn offered(api: &Api, device: &ID3D12Device) -> Vec<(u64, String)> {
+    let mut count = 0u64;
+    let mut query = GetVersions {
+        header: header(GET_VERSIONS),
+        create_kind: CREATE_UPSCALE,
+        device: device.as_raw(),
+        count: &mut count,
+        ids: std::ptr::null_mut(),
+        names: std::ptr::null_mut(),
+    };
+    // SAFETY: a version query (no context) naming a live device; first the count.
+    let code = unsafe { (api.query)(std::ptr::null_mut(), &raw mut query.header) };
+    if code != 0 || count == 0 {
+        return Vec::new();
+    }
+    let mut ids = vec![0u64; count as usize];
+    let mut names = vec![std::ptr::null::<std::ffi::c_char>(); count as usize];
+    query.ids = ids.as_mut_ptr();
+    query.names = names.as_mut_ptr();
+    // SAFETY: as above, with room for `count` ids and names.
+    let code = unsafe { (api.query)(std::ptr::null_mut(), &raw mut query.header) };
+    if code != 0 {
+        return Vec::new();
+    }
+    let filled = (count as usize).min(ids.len());
+    ids.into_iter()
+        .zip(names)
+        .take(filled)
+        .filter(|(_, name)| !name.is_null())
+        // SAFETY: NUL-terminated names the DLL owns.
+        .map(|(id, name)| {
+            (
+                id,
+                unsafe { CStr::from_ptr(name) }
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        })
+        .collect()
+}
 type CreateFn = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
 type DestroyFn = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
 type Call = unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32;
@@ -83,6 +232,16 @@ struct Context {
     // its upscaler after draining GPU work. Never wait for that work from
     // inside the submitting thread or free an in-flight SDK allocation.
     retired: Vec<usize>,
+}
+
+/// The provider the last upscaler context made runs, as FidelityFX names it
+/// (`ffxQueryGetProviderVersion`: "4.1.2", "3.1.5", with a trailing `*` when
+/// it is the driver's): for the start's notice and the F3 panel.
+static PROVIDER: Mutex<Option<String>> = Mutex::new(None);
+
+/// That name; none before the first context (the start's probe makes one).
+pub(super) fn provider() -> Option<String> {
+    PROVIDER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 fn header(kind: u64) -> Header {
@@ -173,6 +332,14 @@ fn create(
         message: 0,
     };
     desc.header.next = &raw mut backend.header;
+    // The version asked for (`VICTORY_FSR_VERSION`), after the backend.
+    let mut version = override_id(api, device).map(|id| OverrideVersion {
+        header: header(OVERRIDE_VERSION),
+        id,
+    });
+    if let Some(version) = version.as_mut() {
+        backend.header.next = &raw mut version.header;
+    }
     let mut ctx = std::ptr::null_mut();
     // SAFETY: owned SDK descriptions and a live D3D12 device.
     let code = unsafe { (api.create)(&mut ctx, &raw mut desc.header, std::ptr::null()) };
@@ -198,6 +365,9 @@ fn create(
         unsafe { CStr::from_ptr(provider.name) }.to_string_lossy()
     };
     tracing::info!(provider = %name, ?render, ?output, flags, "AMD PC FSR context created");
+    if !provider.name.is_null() {
+        *PROVIDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.into_owned());
+    }
     Ok(ctx as usize)
 }
 
@@ -383,6 +553,63 @@ pub(super) fn probe() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offered(names: &[&str]) -> Vec<(u64, String)> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(id, name)| (id as u64, (*name).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn should_read_the_fsr_version_setting() {
+        assert_eq!(wanted_of(None), Wanted::Auto);
+        assert_eq!(wanted_of(Some("")), Wanted::Auto);
+        assert_eq!(wanted_of(Some("auto")), Wanted::Auto);
+        assert_eq!(wanted_of(Some("3.1")), Wanted::Fsr3_1);
+        assert_eq!(wanted_of(Some(" 3 ")), Wanted::Fsr3_1);
+        assert_eq!(wanted_of(Some("4")), Wanted::Fsr4);
+        assert_eq!(wanted_of(Some("9")), Wanted::Auto);
+    }
+
+    #[test]
+    fn should_read_version_names_as_numbers() {
+        assert_eq!(version_parts("FSR 3.1.6"), vec![3, 1, 6]);
+        assert_eq!(version_parts("v4.1.2 (ML)"), vec![4, 1, 2]);
+        assert_eq!(version_parts("4.1.2*"), vec![4, 1, 2]);
+        assert_eq!(version_parts("3.1.10"), vec![3, 1, 10]);
+    }
+
+    #[test]
+    fn should_choose_the_newest_3_1_even_beside_4() {
+        let all = offered(&["2.3.4", "3.1.5", "4.1.2", "3.1.6"]);
+        assert_eq!(choose(&all, Wanted::Fsr3_1), Some(3));
+        assert_eq!(
+            choose(&offered(&["3.1.9", "3.1.10"]), Wanted::Fsr3_1),
+            Some(1)
+        );
+        assert_eq!(choose(&offered(&["4.1.2", "2.3.4"]), Wanted::Fsr3_1), None);
+    }
+
+    #[test]
+    fn should_choose_4_where_offered_else_the_newest_3_1() {
+        assert_eq!(choose(&offered(&["3.1.6", "4.1.2"]), Wanted::Fsr4), Some(1));
+        assert_eq!(choose(&offered(&["3.1.5", "3.1.6"]), Wanted::Fsr4), Some(1));
+        assert_eq!(choose(&offered(&["4.0.3", "2.3.4"]), Wanted::Fsr4), None);
+    }
+
+    #[test]
+    fn should_leave_the_dlls_choice_on_auto() {
+        assert_eq!(choose(&offered(&["3.1.6", "4.1.2"]), Wanted::Auto), None);
+    }
+
+    #[test]
+    fn version_query_layouts_match_sdk() {
+        assert_eq!(size_of::<GetVersions>(), 56);
+        assert_eq!(size_of::<OverrideVersion>(), 24);
+    }
+
     #[test]
     fn pc_fsr_layouts_match_sdk() {
         assert_eq!(size_of::<Create>(), 48);

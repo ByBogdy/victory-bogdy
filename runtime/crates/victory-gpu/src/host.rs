@@ -1206,6 +1206,14 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             None => {}
         }
     }
+    // Out of memory: said in plain words for the player too, with the
+    // card's numbers (the report and the crash log carry both).
+    if crate::small_card::says_out_of_memory(&text) {
+        let advice =
+            crate::small_card::out_of_memory_advice(host_made().and_then(|h| h.video_memory()));
+        text.push_str(". ");
+        text.push_str(&advice);
+    }
     tracing::error!("{text}");
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
@@ -3218,6 +3226,41 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 /// since the start.
 pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a command list's reset that failed for want of memory is tried
+/// once more after [`relieve_memory`] (on by default: it only acts where the
+/// run would end; `VICTORY_OOM_LIST_RETRY=0`: the run ends at once, as before).
+fn oom_list_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OOM_LIST_RETRY").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: second tries of a list's reset after want of memory
+/// that went through, and those that failed again (the run ends there).
+pub(crate) static OOM_LIST_RETRIES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The host was out of memory (`error`): gives back at once what is only
+/// kept spare, and waits a moment for the system to have it. The lists'
+/// spare scratch chunks and the empty blocks of textures and of staging
+/// buffers go (nothing names them: the sweep lets the same go under
+/// pressure), and new texture uploads wait half a second
+/// (`crate::residency::allocation_error`). The bytes given back.
+///
+/// Takes no lock a caller may hold: the chunks' own (free in a list's
+/// reset), and the pools' only if nobody has them.
+fn relieve_memory(error: &windows::core::Error) -> u64 {
+    crate::residency::allocation_error(error);
+    let before = ALIVE[4].load(Ordering::Relaxed);
+    trim_spare_chunks();
+    let chunks = before.saturating_sub(ALIVE[4].load(Ordering::Relaxed));
+    let blocks = crate::pool::give_back_empty();
+    // The memory comes back to the system as the objects are destroyed; a
+    // reset tried in the same instant found none in tests of the kind
+    // (`resource::hosted_with` waits half a second for its textures).
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    chunks + blocks
+}
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
@@ -5967,6 +6010,7 @@ fn late_line(frames: f64) {
                 t[2],
                 t[3] / 1000.0,
             );
+            tracing::info!("{}", send::report());
         }
         readback::log(frames);
         let t: Vec<f64> = torn::STATS
@@ -9896,10 +9940,39 @@ impl HostList {
             let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
             // SAFETY: the list is not executing; a fresh allocator is new
             // and empty.
-            let reset = unsafe {
+            let mut reset = unsafe {
                 (if fresh { Ok(()) } else { allocator.Reset() })
                     .and_then(|()| self.list.Reset(&*allocator, None))
             };
+            // Out of memory (a player's 8 GB-class card at 104 % of its
+            // budget, the PC's shared memory over its own too): what is
+            // kept spare is given back and the reset tried once more before
+            // the run ends (`VICTORY_OOM_LIST_RETRY=0`: it ends at once, as
+            // before). The list is closed and the allocator holds nothing
+            // that runs either way, so both resets may be made again.
+            if let Err(e) = &reset
+                && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+                && oom_list_retry()
+            {
+                let freed = relieve_memory(e);
+                // SAFETY: as above.
+                reset = unsafe {
+                    allocator
+                        .Reset()
+                        .and_then(|()| self.list.Reset(&*allocator, None))
+                };
+                let n = OOM_LIST_RETRIES[usize::from(reset.is_err())]
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if reset.is_ok() && (n == 1 || n.is_power_of_two()) {
+                    tracing::warn!(
+                        times = n,
+                        freed_mb = freed >> 20,
+                        "a host command list reset for want of memory only at the second try, after spare memory was given back: \
+                         the card or the PC is short of memory (a smaller picture, frame generation off and fewer other programs help)"
+                    );
+                }
+            }
             if let Err(e) = reset {
                 fail(format_args!("a host command list did not reset ({e})"));
             }
@@ -13675,6 +13748,13 @@ impl Meter {
                         crate::pool::HOLES_USED[0].load(Ordering::Relaxed),
                         crate::pool::HOLES_USED[1].load(Ordering::Relaxed),
                         u8::from(crate::pool::holes_first()),
+                    );
+                }
+                // Textures in blocks with tight alignment (VICTORY_POOL_TIGHT_ALIGN).
+                if let (Some(tier), placed) = crate::pool::tight_report() {
+                    tracing::info!(
+                        "texture blocks: the host's tight alignment tier {tier}; {placed} textures placed \
+                         with it since the start"
                     );
                 }
                 // `VICTORY_SMALL_WHEN_FULL` (#2493): only once something was

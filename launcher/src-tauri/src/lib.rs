@@ -19,6 +19,8 @@ mod prepare;
 mod providers;
 mod saves;
 mod selfupdate;
+mod settings;
+mod cachestate;
 
 const REPO: &str = "ByBogdy/victory-bogdy";
 const DISCORD: &str = "https://discord.gg/Q2qbVBvW9c";
@@ -30,15 +32,50 @@ const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MENU_ALLOWED: &[(&str, &[&str])] = &[
     ("VICTORY_MENU_PICTURE", &["series-s-fsr", "series-s", "1080p-to-1440p", "native-1440p", "series-x", "1080p-fsr"]),
     ("VICTORY_MENU_FSR_QUALITY", &["quality", "balanced", "performance"]),
+    ("VICTORY_FSR_VERSION", &["", "3.1", "4"]),
     ("VICTORY_MENU_FRAMEGEN", &["0", "2"]),
     ("VICTORY_FPS_LINE", &["0", "1"]),
     ("VICTORY_PANEL", &["0", "1"]),
+    ("VICTORY_AMBIENT_FLOOR", &["0", "low", "medium", "high"]),
     ("VICTORY_FULLSCREEN", &["", "1"]),
-    ("VICTORY_MOUSE_CAPTURE", &["", "1"]),
+    ("VICTORY_MOUSE_CAPTURE", &["", "0", "1"]),
+    ("VICTORY_FPS_CAP", &["", "20", "24", "30", "40", "50", "60", "90", "120", "144"]),
     ("VICTORY_IME_ENGLISH", &["", "1"]),
     ("VICTORY_DISCORD_PRESENCE", &["", "0"]),
     ("VICTORY_ANISOTROPY", &["", "16", "title"]),
+    // Mouse camera, and which key or pad button is each face button (F1's own lines).
+    ("VICTORY_MOUSE_SENSITIVITY", &["0.5", "1", "1.5", "2", "3"]),
+    ("VICTORY_MOUSE_INVERT_Y", &["0", "1"]),
+    ("VICTORY_KEY_A", &["", "32", "69", "70"]),
+    ("VICTORY_KEY_B", &["", "27", "71", "81"]),
+    ("VICTORY_KEY_X", &["", "82", "69", "70"]),
+    ("VICTORY_KEY_Y", &["", "84", "81", "71"]),
+    ("VICTORY_PAD_A", &["", "B", "X", "Y"]),
+    ("VICTORY_PAD_B", &["", "A", "X", "Y"]),
+    ("VICTORY_PAD_X", &["", "A", "B", "Y"]),
+    ("VICTORY_PAD_Y", &["", "A", "B", "X"]),
 ];
+
+/// The table of the chosen version's own `scripts/PLAY_AMD.ps1` (what that version applies at
+/// a start), when it is installed and has one.
+fn version_table() -> Option<settings::Table> {
+    let tag = read_config().selected;
+    if !valid_tag(&tag) {
+        return None;
+    }
+    let script = std::fs::read_to_string(versions_dir().ok()?.join(&tag).join("scripts").join("PLAY_AMD.ps1")).ok()?;
+    Some(settings::table_of_script(&script)).filter(|t| !t.is_empty())
+}
+
+/// What the settings page offers: the chosen version's table, else the launcher's own.
+fn shown_table() -> settings::Table {
+    version_table().unwrap_or_else(|| settings::table_of(MENU_ALLOWED))
+}
+
+/// What a save may hold: a value the launcher's table or the chosen version's takes.
+fn saved_tables() -> Vec<settings::Table> {
+    std::iter::once(settings::table_of(MENU_ALLOWED)).chain(version_table()).collect()
+}
 
 fn local_app_data() -> Result<PathBuf, String> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or_else(|| "LOCALAPPDATA is not set".into())
@@ -284,20 +321,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn read_settings() -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
     let Ok(text) = settings_file().and_then(|p| std::fs::read_to_string(p).map_err(|e| e.to_string())) else {
-        return out;
+        return BTreeMap::new();
     };
-    for line in text.lines().take(200) {
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let (k, v) = (k.trim(), v.trim());
-        if let Some((_, allowed)) = MENU_ALLOWED.iter().find(|(key, _)| *key == k) {
-            if allowed.contains(&v) {
-                out.insert(k.to_string(), v.to_string());
-            }
-        }
-    }
-    out
+    let tables = saved_tables();
+    settings::known(&text, &tables.iter().collect::<Vec<_>>())
 }
 
 #[derive(Serialize)]
@@ -305,6 +333,8 @@ pub struct State {
     launcher_version: &'static str,
     config: Config,
     settings: BTreeMap<String, String>,
+    /// The keys and values the settings page offers ([`shown_table`]).
+    allowed: BTreeMap<String, Vec<String>>,
     installed: Vec<String>,
     game_ok: bool,
     tables_ok: bool,
@@ -479,6 +509,7 @@ fn get_state() -> State {
         tables_ok: tables_path(&config).is_some_and(|p| tables_file_valid(&p)),
         pwsh_ok: pwsh().is_some(),
         settings: read_settings(),
+        allowed: shown_table().into_iter().collect(),
         installed: installed_tags(),
         config,
         discord: DISCORD,
@@ -513,23 +544,22 @@ fn write_config(c: &Config) -> Result<(), String> {
     write_atomic(&config_file()?, serde_json::to_string_pretty(c).map_err(|e| e.to_string())?.as_bytes())
 }
 
+/// Saves the settings given over the file's: the page sends the one it changed, so a choice
+/// made in the F1 menu since the page was drawn is not written over.
 #[tauri::command]
 fn save_settings(settings: BTreeMap<String, String>) -> Result<State, String> {
     write_settings(&settings)?;
     Ok(get_state())
 }
 
+/// Puts `settings` over the file's lines; the others stay, also those this launcher does not
+/// know ([`settings::merged`]). The file is read again here, as the F1 menu may have saved since.
 fn write_settings(settings: &BTreeMap<String, String>) -> Result<(), String> {
-    let mut text = String::from("# Saved by the F1 menu or the VIctory Bogdy launcher; applied at every start (an empty value: unset).\n");
-    for (key, allowed) in MENU_ALLOWED {
-        if let Some(v) = settings.get(*key) {
-            if !allowed.contains(&v.as_str()) {
-                return Err(format!("{key}: value not allowed"));
-            }
-            text.push_str(&format!("{key}={v}\n"));
-        }
-    }
-    write_atomic(&settings_file()?, text.as_bytes())
+    let path = settings_file()?;
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let tables = saved_tables();
+    let new = settings::merged(&text, settings, &tables.iter().collect::<Vec<_>>())?;
+    write_atomic(&path, new.as_bytes())
 }
 
 /// The current settings with a profile's keys put over them.
@@ -1129,6 +1159,34 @@ fn prepare_status(tag: String) -> Result<PrepareStatus, String> {
     Ok(PrepareStatus { prepared: prepare::is_prepared(&dir, &mode), mode })
 }
 
+/// What is kept of the shaders and pipelines, for the Play page.
+#[derive(Serialize)]
+pub struct CacheReport {
+    #[serde(flatten)]
+    state: cachestate::CacheState,
+    /// Whether the launcher prepared the chosen version for the mode it would start in, and when.
+    prepared: bool,
+    prepared_when: u64,
+    mode: String,
+}
+
+/// Reads the cache's state (nothing is written): the newest finished preparation's own
+/// numbers, the pipeline library's file and the launcher's marker for `tag` (may be empty).
+#[tauri::command]
+async fn cache_state(tag: String) -> Result<CacheReport, String> {
+    let home = local_app_data()?.join("VIctoryBogdy").join("amd-preload-v1");
+    let state = tauri::async_runtime::spawn_blocking(move || cachestate::read(&home)).await.map_err(|e| e.to_string())?;
+    let (mode, when) = match start_script(&tag) {
+        Ok((dir, script)) => {
+            let mode = start_mode(&read_config(), &script);
+            let when = prepare::prepared_when(&dir, &mode);
+            (mode, when)
+        }
+        Err(_) => (String::new(), None),
+    };
+    Ok(CacheReport { state, prepared: when.is_some(), prepared_when: when.unwrap_or(0), mode })
+}
+
 /// Prepares the version for the mode it would start in now ("prepare-progress" events).
 #[tauri::command]
 async fn prepare_version(app: AppHandle, tag: String) -> Result<(), String> {
@@ -1370,6 +1428,10 @@ fn note_rt_start(plan: &StartPlan) -> Result<(), String> {
 #[tauri::command]
 fn play(app: AppHandle, tag: String, prepared: Option<bool>) -> Result<bool, String> {
     let mut plan = start_plan(&tag, prepared)?;
+    // A start that fails keeps its console until Enter, with the reason in it (PLAY_AMD.ps1 from
+    // beta.22 on; older versions' scripts ignore the variable). Not for the start without a
+    // window (`play_headless`): nobody is there to press the key.
+    plan.cmd.env("VICTORY_PAUSE_ON_FAILURE", "1");
     let mut child = plan.cmd.spawn().map_err(|e| e.to_string())?;
     // When the start ends (the game closed), its FPS summary from the runtime's own log.
     let started = std::time::SystemTime::now();
@@ -1627,6 +1689,7 @@ pub fn run() {
             perf_report,
             open_issue,
             prepare_status,
+            cache_state,
             prepare_version,
             cancel_prepare,
             preflight,
@@ -1797,6 +1860,55 @@ mod tests {
             for v in values.iter().filter(|v| !v.is_empty()) {
                 assert!(script.contains(&format!("'{v}'")), "{key}={v} not accepted by PLAY_AMD.ps1");
             }
+        }
+    }
+
+    /// The launcher's own table is the script's `$menuAllowed`, key for key and value for value:
+    /// what the page saves is what a start applies (the runtime's F1 menu is tied to the same
+    /// block by `every_value_the_menu_saves_is_one_the_launcher_takes`).
+    #[test]
+    fn should_hold_the_scripts_table_when_the_launcher_is_built() {
+        use std::collections::BTreeSet;
+        let sets = |t: settings::Table| t.into_iter().map(|(k, v)| (k, v.into_iter().collect::<BTreeSet<_>>())).collect::<BTreeMap<_, _>>();
+        let script = settings::table_of_script(include_str!("../../../scripts/PLAY_AMD.ps1"));
+        assert!(script.len() >= 20, "{script:?}");
+        assert_eq!(sets(settings::table_of(MENU_ALLOWED)), sets(script));
+    }
+
+    /// The settings page has a control for every key of the table (the picture is on the Play
+    /// page), and offers no value the table does not take.
+    #[test]
+    fn should_offer_every_setting_of_the_table_when_the_page_is_drawn() {
+        let page = include_str!("../../ui/index.html");
+        // Keys the page already has a control for, shown once the chosen version's script names them.
+        let later = ["VICTORY_FPS_CAP"];
+        let mut seen = Vec::new();
+        for part in page.split("data-key=\"").skip(1) {
+            let key = &part[..part.find('"').expect("a closed attribute")];
+            seen.push(key.to_string());
+            let Some((_, allowed)) = MENU_ALLOWED.iter().find(|(k, _)| *k == key) else {
+                assert!(later.contains(&key), "{key} is not a setting");
+                continue;
+            };
+            let control = &part[..part.find("</div>").or_else(|| part.find("</label>")).unwrap_or(part.len())];
+            let values: Vec<&str> = if control.contains("data-on=\"") {
+                let attr = |name: &str| control.split(&format!("{name}=\"")).nth(1).and_then(|r| r.split('"').next()).unwrap_or_default();
+                // An "off" of several: the first one the version takes (`|` between them).
+                std::iter::once(attr("data-on")).chain(attr("data-off").split('|')).collect()
+            } else {
+                control.split("<option value=\"").skip(1).filter_map(|r| r.split('"').next()).collect()
+            };
+            assert!(values.len() >= 2, "{key}: {values:?}");
+            for v in values {
+                assert!(allowed.contains(&v) || (key == "VICTORY_MOUSE_CAPTURE" && v == "0"), "{key}={v} is not in the table");
+            }
+        }
+        assert!(page.contains("id=\"play-picture\""));
+        for (key, _) in MENU_ALLOWED.iter().filter(|(k, _)| *k != "VICTORY_MENU_PICTURE") {
+            assert!(seen.iter().any(|s| s == key), "{key} has no control on the settings page");
+        }
+        for key in later {
+            assert!(seen.iter().any(|s| s == key), "{key} has no control on the settings page");
         }
     }
 

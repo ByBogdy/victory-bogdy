@@ -5,12 +5,14 @@ $ErrorActionPreference='Stop'
 $launcher=Join-Path (Split-Path $PSScriptRoot -Parent) 'PLAY_AMD.ps1'
 $scratch=Join-Path ([IO.Path]::GetTempPath()) ('victory-launch-test-'+[guid]::NewGuid().ToString('N'))
 $old=@{}
-foreach($key in @('VICTORY_TEXTURE_NO_WAIT','VICTORY_TEST_SENTINEL')) {
+foreach($key in @('VICTORY_TEXTURE_NO_WAIT','VICTORY_TEST_SENTINEL','VICTORY_LAST_START_DIR','VICTORY_PAUSE_ON_FAILURE')) {
     $old[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
 }
 function Assert([bool]$Condition,[string]$Message) { if(!$Condition){throw $Message} }
 try {
     New-Item -ItemType Directory -Path $scratch | Out-Null
+    # Failed starts leave their summary in the fixture folder, never in the player's, and do not wait for a key.
+    $env:VICTORY_LAST_START_DIR=$scratch; $env:VICTORY_PAUSE_ON_FAILURE=$null
     $image=Join-Path $scratch 'game_scarlett_master.exe'
     [IO.File]::WriteAllText($image,'Synthetic fixture; never loaded.')
     $runtime=Join-Path $scratch 'mock-runtime.ps1'
@@ -97,6 +99,15 @@ exit 0
     $rejected=$false
     try { & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $trialLog -InspectOnly -TextureNoWait } catch { $rejected=$_.Exception.Message -like '*code 7*' }
     Assert ($rejected -and $env:VICTORY_TEXTURE_NO_WAIT -eq 'inherited' -and $env:VICTORY_TEST_SENTINEL -eq 'keep') 'Failure did not restore the process environment.'
+    # A failed start leaves its reason beside the logs, without paths: the exit code and the log's name alone.
+    $lastStart=Get-Content -LiteralPath (Join-Path $trialLog 'last-start.json') -Raw | ConvertFrom-Json
+    Assert (!$lastStart.Ok -and $lastStart.ExitCode -eq 7 -and $lastStart.ExitCodeHex -eq '0x00000007' -and $lastStart.Stage -eq 'the runtime ran') 'The failed start did not leave its exit code in last-start.json.'
+    Assert ($lastStart.LogFile -like '*-runtime.log' -and $lastStart.LogFile -notmatch '[\\/]' -and $lastStart.Reason -notmatch '[A-Za-z]:\\') 'last-start.json holds a path.'
+    # One before the runtime ran says so, with the script's own words and no folder.
+    $rejected=$false
+    try { & $launcher -Executable $runtime -GameDirectory (Join-Path $scratch 'no-such-folder') -LogDirectory $trialLog -InspectOnly } catch { $rejected=$true }
+    $lastStart=Get-Content -LiteralPath (Join-Path $trialLog 'last-start.json') -Raw | ConvertFrom-Json
+    Assert ($rejected -and !$lastStart.Ok -and $null -eq $lastStart.ExitCode -and $lastStart.Stage -eq 'before the runtime started' -and $lastStart.Reason -notmatch [regex]::Escape($scratch)) 'A start that failed before the runtime did not say so in last-start.json.'
     Remove-Item -LiteralPath (Join-Path $scratch 'fail.marker'),$manifestPath
     $unknownLog=Join-Path $scratch 'unknown'
     & $launcher -Executable $runtime -GameDirectory $scratch -LogDirectory $unknownLog -InspectOnly
@@ -336,11 +347,25 @@ exit 0
         $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
         Assert ($over.VICTORY_TEXSPK_PASS_MS -eq '24' -and $over.VICTORY_TWIN_JOIN -eq '1' -and $over.VICTORY_BC_HISTORY_REUSE -eq '1' -and $over.VICTORY_HEAP_TWIN -eq '1' -and !$over.PSObject.Properties['VICTORY_QUIET_WAITS']) 'The beta.21 defaults lost the b20i/beta.19 base or the 24 ms texture cap.'
         Assert ($over.VICTORY_READBACK_DIRECT -eq '1' -and $over.VICTORY_DSTORAGE_ORDER -eq 'oldest' -and $over.VICTORY_ASK_HOLD_RUNS -eq '1' -and $over.VICTORY_TWIN_AHEAD_MS -eq '6' -and $over.VICTORY_SAFE_DIFF_SEND -eq '1' -and $over.VICTORY_NOTE_PARTS -eq '1' -and $over.VICTORY_MOUSE_CAPTURE -eq '1' -and !$over.PSObject.Properties['VICTORY_GUARD_PAGES']) 'The beta.21 defaults are not b21m.'
-        $dirM=Join-Path $scratch 'b21-m'
-        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dirM -SkipPreparation -SettingsFile $noSettings -Experiment b21m | Out-Null
+        # The beta.22 defaults ('b22h', over b21m): the detail distance really set, culling and title quality levels.
+        Assert ($over.VICTORY_LOD_SCALE -eq '1' -and $over.VICTORY_SMALL_CULL -eq '1.35' -and $over.VICTORY_VEHICLE_LOD_BIAS -eq '0.5' -and $over.VICTORY_GRASS_SHADOWS -eq '0' -and $over.VICTORY_TITLE_QUALITY -eq 'textureQuality=2,treeQuality=2,imposterQuality=2') 'The beta.22 defaults are not b22h.'
+        $dirM=Join-Path $scratch 'b22-h'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dirM -SkipPreparation -SettingsFile $noSettings -Experiment b22h | Out-Null
         $overM=(Get-ChildItem -LiteralPath $dirM -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
         $pairs={ param($o) (@($o.PSObject.Properties | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ';') }
-        Assert ((& $pairs $over) -eq (& $pairs $overM)) 'The beta.21 defaults differ from -Experiment b21m.'
+        Assert ((& $pairs $over) -eq (& $pairs $overM)) 'The beta.22 defaults differ from -Experiment b22h.'
+        # The beta.22 test sets: the beta.21 defaults with only their own change.
+        foreach($set in 'b22a','b22b','b22c','b22d') {
+            $dir=Join-Path $scratch ('beta22-'+$set)
+            & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment $set | Out-Null
+            $o22=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+            Assert ($o22.VICTORY_READBACK_DIRECT -eq '1' -and $o22.VICTORY_SAFE_DIFF_SEND -eq '1' -and $o22.VICTORY_MOUSE_CAPTURE -eq '1') "The beta.22 $set lacks the beta.21 defaults."
+            $used = $(if ($set -in 'b22a','b22d') { '1024' } else { '2048' })
+            $pass = $(if ($set -in 'b22b','b22d') { '32' } else { '24' })
+            Assert ($o22.VICTORY_TITLE_USED_MB -eq $used -and $o22.VICTORY_TEXSPK_PASS_MS -eq $pass) "The beta.22 $set texture switches differ."
+            Assert ((($set -in 'b22b','b22d') -and $o22.VICTORY_TEXSPK_BACKLOG -eq '1') -or (($set -notin 'b22b','b22d') -and !$o22.PSObject.Properties['VICTORY_TEXSPK_BACKLOG'])) "The beta.22 $set backlog switch differs."
+            Assert ((($set -eq 'b22c') -and $o22.VICTORY_TITLE_PRIORITY_MOST -eq 'above-normal') -or (($set -ne 'b22c') -and !$o22.PSObject.Properties['VICTORY_TITLE_PRIORITY_MOST'])) "The beta.22 $set priority switch differs."
+        }
         # The beta.20 comparison set stays beta.20 I, without the beta.21 defaults.
         $dir=Join-Path $scratch 'b20-b20i'
         & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment b20i | Out-Null
@@ -356,6 +381,24 @@ exit 0
             Assert ((($set -eq 'b21d') -and $over.VICTORY_FSR_MIP_BIAS -eq '-1') -or (($set -ne 'b21d') -and !$over.PSObject.Properties['VICTORY_FSR_MIP_BIAS'])) "The beta.21 $set FSR mip bias differs."
             Assert (!$over.PSObject.Properties['VICTORY_READBACK_DIRECT']) "The beta.21 comparison set $set got the beta.21 defaults."
         }
+        # Beta.22: the F1 menu's saved choices decide over the defaults (the mouse camera off stays off), and the
+        # frame cap, mouse speed, inverted Y and key and pad assignments it saved reach the runtime.
+        $dir=Join-Path $scratch 'b22-saved'
+        $saved=Join-Path $scratch 'b22-saved-settings.txt'
+        Set-Content -LiteralPath $saved -Encoding utf8 -Value @('VICTORY_MOUSE_CAPTURE=0','VICTORY_FPS_CAP=30','VICTORY_MOUSE_SENSITIVITY=1.5','VICTORY_MOUSE_INVERT_Y=1','VICTORY_KEY_A=32','VICTORY_PAD_B=A','VICTORY_FPS_CAP_X=9','VICTORY_KEY_X=999','VICTORY_AMBIENT_FLOOR=medium','VICTORY_FSR_VERSION=3.1')
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $saved | Out-Null
+        $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+        Assert ($over.VICTORY_MOUSE_CAPTURE -eq '0' -and $over.VICTORY_FPS_CAP -eq '30' -and $over.VICTORY_MOUSE_SENSITIVITY -eq '1.5' -and $over.VICTORY_MOUSE_INVERT_Y -eq '1' -and $over.VICTORY_KEY_A -eq '32' -and $over.VICTORY_PAD_B -eq 'A') 'The F1 menu''s saved mouse, frame cap or button choices did not reach the runtime.'
+        # INTERIOR LIGHT acts only with the ambient estimate, which the default set must keep.
+        Assert ($over.VICTORY_AMBIENT_FLOOR -eq 'medium' -and $over.VICTORY_AMBIENT -and $over.VICTORY_AMBIENT_RV -eq '1') 'The F1 menu''s INTERIOR LIGHT did not reach the runtime, or the default set has no ambient estimate.'
+        Assert ($over.VICTORY_FSR_VERSION -eq '3.1') 'The F1 menu''s AMD FSR VERSION did not reach the runtime.'
+        Assert (!$over.PSObject.Properties['VICTORY_FPS_CAP_X'] -and !$over.PSObject.Properties['VICTORY_KEY_X']) 'A key or value the menu does not write was taken from its file.'
+        # An older save's empty mouse capture is this start's own (on); no frame cap unless one was saved.
+        Set-Content -LiteralPath $saved -Encoding utf8 -Value @('VICTORY_MOUSE_CAPTURE=','VICTORY_FPS_CAP=')
+        $dir=Join-Path $scratch 'b22-saved-empty'
+        & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $saved | Out-Null
+        $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
+        Assert ($over.VICTORY_MOUSE_CAPTURE -eq '1' -and !$over.PSObject.Properties['VICTORY_FPS_CAP']) 'An empty saved value did not leave the start''s own.'
         $dir=Join-Path $scratch 'b20-b19c'
         & $launcherScript -Executable $runtime -GameDirectory $scratch -LogDirectory $dir -SkipPreparation -SettingsFile $noSettings -Experiment b19c | Out-Null
         $over=(Get-ChildItem -LiteralPath $dir -Filter '*.launch.json' | Get-Content -Raw | ConvertFrom-Json).LauncherOverrides
@@ -404,7 +447,7 @@ exit 0
     $prep=Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json
     Assert ($prep.B16 -eq ',1,1,1,500,1' -and $prep.RtNative -eq '1') 'PREPARE_AMD overrode a named switch or skipped VICTORY_BVH_SKIP wrongly.'
     Remove-Item -LiteralPath $prepared
-    Write-Output 'LAUNCHER_TESTS: 53 cases passed; synthetic runtime only, no title or DLL execution.'
+    Write-Output 'LAUNCHER_TESTS: 55 cases passed; synthetic runtime only, no title or DLL execution.'
 } finally {
     foreach($key in $old.Keys){[Environment]::SetEnvironmentVariable($key,$old[$key],'Process')}
     $resolved=[IO.Path]::GetFullPath($scratch)

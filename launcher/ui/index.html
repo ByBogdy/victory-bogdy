@@ -94,6 +94,7 @@
           </div>
         </div>
 
+        <div class="panel cache-panel" id="cache-state" hidden></div>
         <div class="update" id="new-version" hidden></div>
         <div class="checks" id="checks"></div>
         <div class="update" id="launcher-update" hidden></div>
@@ -195,41 +196,76 @@
           </div>
 
           <div class="panel">
-            <h3 data-i18n="settings.picture">Imagen y texturas</h3>
+            <h3 data-i18n="g.picture">Imagen</h3>
             <div class="field"><label data-i18n="settings.fsrq">Calidad AMD FSR</label>
               <select data-key="VICTORY_MENU_FSR_QUALITY"><option value="quality" data-i18n="q.quality">Calidad</option><option value="balanced" data-i18n="q.balanced">Equilibrado</option><option value="performance" data-i18n="q.performance">Rendimiento</option></select></div>
+            <div class="field"><label data-i18n="s.fsrver">Versión de AMD FSR (3.1 es más rápida en RX 6000/7000 y algo menos nítida)</label>
+              <select data-key="VICTORY_FSR_VERSION" data-default=""><option value="" data-i18n="fsrver.auto">Automática</option><option value="3.1" data-i18n="fsrver.31">3.1 (más rápida, más suave)</option><option value="4" data-i18n="fsrver.4">4 (más nítida)</option></select></div>
             <div class="field"><label data-i18n="settings.fg">Generación de fotogramas (imagen con FSR). Con menos de 30 FPS reales, lo rápido puede verse doble: ponla en Apagada</label>
-              <select data-key="VICTORY_MENU_FRAMEGEN"><option value="0" data-i18n="off">Apagada</option><option value="2">2X</option></select></div>
+              <select data-key="VICTORY_MENU_FRAMEGEN" data-default="2"><option value="0" data-i18n="off">Apagada</option><option value="2">2X</option></select></div>
             <div class="field"><label data-i18n="settings.aniso">Filtrado de texturas</label>
-              <select data-key="VICTORY_ANISOTROPY"><option value="" data-i18n="aniso.16">16x anisotrópico</option><option value="title" data-i18n="aniso.game">El del juego</option></select></div>
+              <select data-key="VICTORY_ANISOTROPY" data-default="16"><option value="16" data-i18n="aniso.16">16x anisotrópico</option><option value="title" data-i18n="aniso.game">El del juego</option></select></div>
+            <div class="field"><label data-i18n="s.interior">Luz en interiores sin luz (la mínima de una habitación sin lámpara ni sol; fuera no cambia nada)</label>
+              <select data-key="VICTORY_AMBIENT_FLOOR" data-default="0"><option value="0" data-i18n="interior.game">La del juego</option><option value="low" data-i18n="interior.low">Baja</option><option value="medium" data-i18n="interior.medium">Media</option><option value="high" data-i18n="interior.high">Alta</option></select></div>
+            <label class="switch"><input type="checkbox" data-key="VICTORY_FULLSCREEN" data-on="1" data-off=""><span></span><b data-i18n="s.full">Pantalla completa</b></label>
             <div class="field"><label data-i18n="settings.room">Espacio para texturas (% de la VRAM)</label>
               <input type="range" id="texture-room" min="50" max="97" step="1"><span class="value" id="texture-room-v"></span></div>
             <div class="field"><label data-i18n="settings.reserve">Reserva de VRAM (MiB)</label>
               <input type="range" id="texture-reserve" min="0" max="8192" step="256"><span class="value" id="texture-reserve-v"></span></div>
-          </div>
-
-          <div class="panel">
-            <h3 data-i18n="settings.game.h">Juego</h3>
-            <label class="switch"><input type="checkbox" data-key="VICTORY_FPS_LINE" data-on="1" data-off="0"><span></span><b data-i18n="s.fps">FPS arriba</b></label>
-            <label class="switch"><input type="checkbox" data-key="VICTORY_PANEL" data-on="1" data-off="0"><span></span><b data-i18n="s.panel">Panel de estadísticas</b></label>
-            <label class="switch"><input type="checkbox" data-key="VICTORY_FULLSCREEN" data-on="1" data-off=""><span></span><b data-i18n="s.full">Pantalla completa</b></label>
-            <label class="switch"><input type="checkbox" data-key="VICTORY_MOUSE_CAPTURE" data-on="1" data-off=""><span></span><b data-i18n="s.mouse">Capturar ratón</b></label>
-            <label class="switch"><input type="checkbox" data-key="VICTORY_IME_ENGLISH" data-on="1" data-off=""><span></span><b data-i18n="s.ime">Teclado en inglés</b></label>
-            <label class="switch"><input type="checkbox" data-key="VICTORY_DISCORD_PRESENCE" data-on="" data-off="0"><span></span><b data-i18n="s.discord">Discord Rich Presence</b></label>
-            <div class="field"><label data-i18n="s.build">Compilación para tu procesador</label>
-              <select id="cpu-build"><option value="" data-i18n="build.auto">Automática (recomendado)</option><option value="znver2" data-i18n="build.zen2">AMD Zen 2 o posterior</option><option value="generic" data-i18n="build.generic">Genérica (Intel y AMD anteriores)</option></select></div>
-            <label class="switch"><input type="checkbox" id="skip-prep"><span></span><b data-i18n="s.skip">Saltar preparación de shaders</b></label>
-            <div class="row-buttons">
-              <button class="ghost" id="btn-reset" data-i18n="reset">Recomendado</button>
-            </div>
-            <p class="muted small" data-i18n="settings.note">Son los mismos ajustes que el menú F1 dentro del juego.</p>
             <label class="switch" style="margin-top:14px"><input type="checkbox" id="ray-tracing"><span></span><b data-i18n="s.rt">Ray tracing (experimental)</b></label>
             <p class="muted small" data-i18n="settings.rtnote">Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.</p>
             <p class="muted small" id="rt-wins" data-i18n="settings.rtwins" hidden>El ray tracing está activado: el modo de prueba no se usa.</p>
             <p class="muted small" id="rt-missing" data-i18n="settings.rtmissing" hidden>La versión elegida no tiene ray tracing: arranca sin él.</p>
+          </div>
+
+          <div class="panel">
+            <h3 data-i18n="g.perf">Rendimiento</h3>
+            <div class="field"><label data-i18n="s.cap">Límite de FPS (fotogramas reales; la generación de fotogramas muestra el doble)</label>
+              <select data-key="VICTORY_FPS_CAP" data-default=""><option value="" data-i18n="cap.none">Sin límite</option><option value="20">20</option><option value="24">24</option><option value="30">30</option><option value="40">40</option><option value="50">50</option><option value="60">60</option><option value="90">90</option><option value="120">120</option><option value="144">144</option></select></div>
+            <label class="switch"><input type="checkbox" data-key="VICTORY_FPS_LINE" data-on="1" data-off="0" data-default="on"><span></span><b data-i18n="s.fps">FPS arriba</b></label>
+            <label class="switch"><input type="checkbox" data-key="VICTORY_PANEL" data-on="1" data-off="0"><span></span><b data-i18n="s.panel">Panel de estadísticas</b></label>
+            <div class="field"><label data-i18n="s.build">Compilación para tu procesador</label>
+              <select id="cpu-build"><option value="" data-i18n="build.auto">Automática (recomendado)</option><option value="znver2" data-i18n="build.zen2">AMD Zen 2 o posterior</option><option value="generic" data-i18n="build.generic">Genérica (Intel y AMD anteriores)</option></select></div>
+            <label class="switch"><input type="checkbox" id="skip-prep"><span></span><b data-i18n="s.skip">Saltar preparación de shaders</b></label>
+            <p class="muted small" data-i18n="s.skipnote"></p>
+          </div>
+
+          <div class="panel">
+            <h3 data-i18n="g.input">Ratón, teclado y mando</h3>
+            <label class="switch"><input type="checkbox" data-key="VICTORY_MOUSE_CAPTURE" data-on="1" data-off="0|" data-default="on:0"><span></span><b data-i18n="s.mouse">Capturar ratón</b></label>
+            <div class="field"><label data-i18n="s.sens">Velocidad de la cámara con el ratón</label>
+              <select data-key="VICTORY_MOUSE_SENSITIVITY" data-default="1"><option value="0.5" data-i18n="sens.05">Baja</option><option value="1" data-i18n="sens.1">Normal</option><option value="1.5" data-i18n="sens.15">Alta</option><option value="2" data-i18n="sens.2">Muy alta</option><option value="3" data-i18n="sens.3">La más rápida</option></select></div>
+            <label class="switch"><input type="checkbox" data-key="VICTORY_MOUSE_INVERT_Y" data-on="1" data-off="0"><span></span><b data-i18n="s.invert">Invertir el eje Y de la cámara con el ratón</b></label>
+            <label class="switch"><input type="checkbox" data-key="VICTORY_IME_ENGLISH" data-on="1" data-off=""><span></span><b data-i18n="s.ime">Teclado en inglés</b></label>
+            <div class="field"><label data-i18n="key.a">Teclado: A / confirmar</label>
+              <select data-key="VICTORY_KEY_A"><option value="" data-i18n="key.enter">Intro (por defecto)</option><option value="32" data-i18n="key.space">Espacio</option><option value="69">E</option><option value="70">F</option></select></div>
+            <div class="field"><label data-i18n="key.b">Teclado: B / atrás</label>
+              <select data-key="VICTORY_KEY_B"><option value="" data-i18n="key.back">Retroceso (por defecto)</option><option value="27">Esc</option><option value="71">G</option><option value="81">Q</option></select></div>
+            <div class="field"><label data-i18n="key.x">Teclado: X</label>
+              <select data-key="VICTORY_KEY_X"><option value="" data-i18n="key.xdef">X (por defecto)</option><option value="82">R</option><option value="69">E</option><option value="70">F</option></select></div>
+            <div class="field"><label data-i18n="key.y">Teclado: Y</label>
+              <select data-key="VICTORY_KEY_Y"><option value="" data-i18n="key.ydef">Y (por defecto)</option><option value="84">T</option><option value="81">Q</option><option value="71">G</option></select></div>
+            <div class="field"><label data-i18n="pad.a">Mando: botón A</label>
+              <select data-key="VICTORY_PAD_A"><option value="" data-i18n="pad.adef">A (por defecto)</option><option value="B">B</option><option value="X">X</option><option value="Y">Y</option></select></div>
+            <div class="field"><label data-i18n="pad.b">Mando: botón B</label>
+              <select data-key="VICTORY_PAD_B"><option value="" data-i18n="pad.bdef">B (por defecto)</option><option value="A">A</option><option value="X">X</option><option value="Y">Y</option></select></div>
+            <div class="field"><label data-i18n="pad.x">Mando: botón X</label>
+              <select data-key="VICTORY_PAD_X"><option value="" data-i18n="pad.xdef">X (por defecto)</option><option value="A">A</option><option value="B">B</option><option value="Y">Y</option></select></div>
+            <div class="field"><label data-i18n="pad.y">Mando: botón Y</label>
+              <select data-key="VICTORY_PAD_Y"><option value="" data-i18n="pad.ydef">Y (por defecto)</option><option value="A">A</option><option value="B">B</option><option value="X">X</option></select></div>
+          </div>
+
+          <div class="panel">
+            <h3 data-i18n="g.other">Otros</h3>
+            <label class="switch"><input type="checkbox" data-key="VICTORY_DISCORD_PRESENCE" data-on="" data-off="0" data-default="on"><span></span><b data-i18n="s.discord">Discord Rich Presence</b></label>
             <div class="field" style="margin-top:14px"><label data-i18n="settings.exp">Modo de prueba (avanzado)</label>
               <select id="experiment"><option value="" data-i18n="exp.none">Ninguno (recomendado)</option></select></div>
             <p class="muted small" data-i18n="settings.expnote">Activa un conjunto de opciones de la versión elegida para comparar rendimiento. Déjalo en «Ninguno» para jugar normal.</p>
+            <div class="row-buttons">
+              <button class="ghost" id="btn-reset" data-i18n="reset">Recomendado</button>
+            </div>
+            <p class="muted small" data-i18n="settings.note">Son los mismos ajustes que el menú F1 dentro del juego.</p>
+            <p class="muted small" id="settings-version" hidden></p>
           </div>
 
           <div class="panel">

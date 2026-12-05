@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.0-beta.22 — 2026-12-05
+
+- **Defaults:** the tester's set `b22h` over the beta.21 defaults. The title's detail distance is really set (`VICTORY_LOD_SCALE=1`; earlier betas only rewrote the scale), small far objects are culled (`VICTORY_SMALL_CULL=1.35`), far cars are simpler (`VICTORY_VEHICLE_LOD_BIAS=0.5`), grass casts no shadows, and the title's texture, tree and far-tree quality levels are 2 (`VICTORY_TITLE_QUALITY`; Series S ran 1, 0, 0). Ported from VIctory-xmem `df5e808`/`95966c7`, ReVictory-RDNA3 `ee24708` and ReVIctory `78d9dcb` (GPL-3.0-or-later). `-Experiment b21m` starts with the beta.21 values.
+- **Also:** F1 FPS limit, mouse camera off switch, INTERIOR LIGHT and AMD FSR VERSION (also in the launcher settings); range allocator lock fix, idle upload buffers released, pipeline library saved on a timer and before a host failure, a late texture upload stays dirty, river flow map copied back; clearer failed starts.
+- **Measured (one PC, Series S + FSR quality + frame generation 2X, short runs, real FPS per draw band):** 23.0/18.4/15.4/13.6 against beta.21's 23.8/18.7/14.1/9.3 at 1-3k/3-5k/5-8k/8k+ draws; sharper far trees reported, much sharper with the Series X 1080p + FSR picture (12.7 real FPS median).
+- **Recommended:** beta.22 replaces beta.21 as the recommended release.
+- **Known:** far trees are still somewhat soft at the Series S picture's 1280x720; 8 GB cards with the higher quality levels are not verified. See [audit 026](docs/reports/AUDIT_026_BETA22_SOURCE.md).
+
+
 ## v0.2.0-beta.21 — 2026-12-04
 
 - **Defaults:** the tester's set `b21m` over the beta.20 defaults: direct copy-back fetched ahead, write-watch asking cuts (journal mirror after foxhound PR #527, own code), safe diff sends and 4 KiB own-write notes, DirectStorage wake-one/oldest-first (after ReVIctory `f49e421`) and a decoded cache, audio off the title's threads (after ReVIctory `71de60b2`, `04d9ff39`), 24 ms a frame for texture passes, partly mapped textures clamped to their first complete level (after foxhound), far-depth occlusion stand-in (after ReVIctory `cac3d3c7`), mouse camera with F1 row clicks, camera speed, Y inversion and A/B/X/Y assignments. `-Experiment b20i` starts with the beta.20 defaults.

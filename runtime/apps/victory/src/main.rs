@@ -19,6 +19,49 @@ use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+#[cfg(test)]
+mod cpu_check_tests {
+    use super::cpu_feature_missing;
+
+    // Leaf 1 ECX: FMA 12, OSXSAVE 27, AVX 28. Leaf 7 EBX: BMI1 3, AVX2 5, BMI2 8.
+    const AVX_OS: u32 = (1 << 27) | (1 << 28);
+    const FMA: u32 = 1 << 12;
+    const ZEN2_EBX: u32 = (1 << 3) | (1 << 5) | (1 << 8);
+    const ALL: [bool; 4] = [true; 4];
+
+    #[test]
+    fn a_zen_2_processor_has_what_the_build_uses() {
+        assert_eq!(cpu_feature_missing(AVX_OS | FMA, ZEN2_EBX, 7, ALL), None);
+    }
+
+    #[test]
+    fn each_missing_feature_is_named() {
+        // A processor before AVX2 (Sandy Bridge, FX): AVX but no AVX2.
+        assert_eq!(cpu_feature_missing(AVX_OS, 0, 7, ALL), Some("AVX2"));
+        // A Pentium or Celeron: no AVX at all.
+        assert_eq!(cpu_feature_missing(0, ZEN2_EBX, 0, ALL), Some("AVX2"));
+        // AVX2 in the processor but Windows does not save the registers.
+        assert_eq!(
+            cpu_feature_missing(AVX_OS | FMA, ZEN2_EBX, 3, ALL),
+            Some("AVX2")
+        );
+        assert_eq!(cpu_feature_missing(AVX_OS, ZEN2_EBX, 7, ALL), Some("FMA"));
+        assert_eq!(
+            cpu_feature_missing(AVX_OS | FMA, (1 << 5) | (1 << 8), 7, ALL),
+            Some("BMI1")
+        );
+        assert_eq!(
+            cpu_feature_missing(AVX_OS | FMA, (1 << 3) | (1 << 5), 7, ALL),
+            Some("BMI2")
+        );
+    }
+
+    #[test]
+    fn a_generic_build_is_never_refused() {
+        assert_eq!(cpu_feature_missing(0, 0, 0, [false; 4]), None);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod discord_presence_cli_tests {
     use super::*;
@@ -287,7 +330,87 @@ fn valid_jobs(jobs: Option<usize>) -> Result<Option<usize>> {
     Ok(jobs)
 }
 
+/// Of the processor features this build was compiled to use freely (`-C target-cpu=znver2`:
+/// AVX2, BMI1, BMI2, FMA), the first this processor or Windows does not offer, from the CPUID
+/// words given (leaf 1 ECX, leaf 7 EBX) and XCR0. `needs` says which the build uses: a generic
+/// build uses none and is never refused here (a run still needs AVX2 for the title's own code,
+/// `run::check_cpu_features`).
+///
+/// `is_x86_feature_detected!` cannot tell: for a feature the build is compiled with it is `true`
+/// without asking the processor.
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+fn cpu_feature_missing(
+    leaf1_ecx: u32,
+    leaf7_ebx: u32,
+    xcr0: u64,
+    needs: [bool; 4],
+) -> Option<&'static str> {
+    let [avx2, bmi1, bmi2, fma] = needs;
+    // AVX registers: the processor has them (AVX, OSXSAVE) and Windows saves them (XCR0 bits 1, 2).
+    let avx = leaf1_ecx & (1 << 28) != 0 && leaf1_ecx & (1 << 27) != 0 && xcr0 & 6 == 6;
+    if avx2 && !(avx && leaf7_ebx & (1 << 5) != 0) {
+        Some("AVX2")
+    } else if fma && !(avx && leaf1_ecx & (1 << 12) != 0) {
+        Some("FMA")
+    } else if bmi1 && leaf7_ebx & (1 << 3) == 0 {
+        Some("BMI1")
+    } else if bmi2 && leaf7_ebx & (1 << 8) == 0 {
+        Some("BMI2")
+    } else {
+        None
+    }
+}
+
+/// The very first thing a start does: a build for Zen 2 on a processor without AVX2, BMI or FMA
+/// ends at its first such instruction (0xC000001D) with nothing said, which players see as "a
+/// window opens and closes". Said here instead, and the process ends with that same code so the
+/// launcher names the reason too. `VICTORY_SKIP_CPU_CHECK=1` goes on. Kept to plain integer
+/// code and out of line: it must itself run on such a processor.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[inline(never)]
+fn check_build_cpu() {
+    let needs = [
+        cfg!(target_feature = "avx2"),
+        cfg!(target_feature = "bmi1"),
+        cfg!(target_feature = "bmi2"),
+        cfg!(target_feature = "fma"),
+    ];
+    if !needs.contains(&true) {
+        return;
+    }
+    use std::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+    // SAFETY: CPUID is there on every x86-64 processor; XGETBV only where leaf 1 says so.
+    #[allow(unused_unsafe)]
+    let (leaf1_ecx, leaf7_ebx, xcr0) = unsafe {
+        let leaf1 = __cpuid(1);
+        let leaf7 = if __cpuid(0).eax >= 7 {
+            __cpuid_count(7, 0).ebx
+        } else {
+            0
+        };
+        let xcr0 = if leaf1.ecx & (1 << 27) != 0 {
+            _xgetbv(0)
+        } else {
+            0
+        };
+        (leaf1.ecx, leaf7, xcr0)
+    };
+    let Some(missing) = cpu_feature_missing(leaf1_ecx, leaf7_ebx, xcr0, needs) else {
+        return;
+    };
+    if std::env::var_os("VICTORY_SKIP_CPU_CHECK").is_some_and(|v| v == "1") {
+        return;
+    }
+    eprintln!(
+        "Error: this processor does not have {missing}, which this build of VIctory Bogdy AMD (made for AMD Zen 2 and newer) uses.          Use the generic build (the windows-x64-generic ZIP; in the launcher choose the generic processor build).          A processor without AVX2 cannot run the title at all. VICTORY_SKIP_CPU_CHECK=1 starts anyway."
+    );
+    const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+    std::process::exit(STATUS_ILLEGAL_INSTRUCTION as i32);
+}
+
 fn main() -> Result<()> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    check_build_cpu();
     let cli = Cli::parse();
     #[cfg(windows)]
     d3d12_runtime::match_d3d12_core();
@@ -431,6 +554,9 @@ fn main() -> Result<()> {
                         eprintln!("texture render-target reserve override: {reserve} MiB");
                     }
                 }
+                // A card with 8 GB of its own or less gets the switches that give its
+                // memory back (VICTORY_SMALL_CARD=0: not); other cards are left as they are.
+                victory_hle::small_card::apply();
                 victory_hle::runtime::set_title_args(title_args);
             }
             #[cfg(not(windows))]

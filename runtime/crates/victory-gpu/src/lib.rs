@@ -106,6 +106,9 @@ mod sampler;
 pub mod shader_cache;
 mod shadow;
 pub mod signature;
+/// The small-card profile (`VICTORY_SMALL_CARD`).
+#[cfg(windows)]
+pub mod small_card;
 #[cfg(windows)]
 pub mod streamline;
 #[cfg(windows)]

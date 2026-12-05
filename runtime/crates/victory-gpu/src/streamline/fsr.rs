@@ -346,6 +346,10 @@ fn analytical_provider(query: Query, effect: u64) -> Result<u64, String> {
     for (id, name) in providers(query, effect, std::ptr::null_mut())? {
         if name.starts_with("3.") {
             tracing::info!(provider = %name, effect, "AMD FSR analytical provider selected; ML camera path disabled");
+            if effect == CREATE_FRAMEGENERATION {
+                // What the generation context will be asked of, until one is made and says.
+                note_generation_provider(&name);
+            }
             return Ok(id);
         }
     }
@@ -1156,6 +1160,164 @@ pub(crate) fn panel_text(d: &Display) -> String {
     )
 }
 
+/// The provider frame generation runs (or, before its context is made, the
+/// one it will be asked of), as FidelityFX names it: "3.1.6", "4.0.2".
+static GENERATION_PROVIDER: Mutex<Option<String>> = Mutex::new(None);
+
+fn note_generation_provider(name: &str) {
+    *GENERATION_PROVIDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(name.to_owned());
+}
+
+pub(crate) fn generation_provider() -> Option<String> {
+    GENERATION_PROVIDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// A provider's name as the texts show its version: "4.1.2", and "4.1.2*"
+/// for a version the driver provides (AMD's manual, "FSR 4.1.2 *": the mark
+/// is to be kept). None without a version in it.
+fn shown_version(name: &str) -> Option<String> {
+    let name = name.trim();
+    let driver = name.ends_with('*');
+    let core = name.trim_end_matches('*').trim();
+    let core = core
+        .strip_prefix("FSR")
+        .or_else(|| core.strip_prefix("fsr"))
+        .unwrap_or(core)
+        .trim();
+    version_of(core)?;
+    let version: String = core
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    (!version.is_empty()).then(|| format!("{version}{}", if driver { "*" } else { "" }))
+}
+
+/// Whether that provider is one of AMD's machine-learning ones (FSR 4 and up).
+fn is_ml(name: &str) -> bool {
+    shown_version(name)
+        .and_then(|v| version_of(&v))
+        .is_some_and(|v| v.0 >= 4)
+}
+
+/// "AMD FSR 4.1.2 (ML)", "AMD FSR 3.1.6"; `unknown` when FidelityFX gave no
+/// name with a version.
+fn label(name: Option<&str>, unknown: &str) -> String {
+    match name.and_then(shown_version) {
+        Some(v) if name.is_some_and(is_ml) => format!("AMD FSR {v} (ML)"),
+        Some(v) => format!("AMD FSR {v}"),
+        None => unknown.to_owned(),
+    }
+}
+
+/// A Radeon RX 9000 card by its adapter name ("AMD Radeon RX 9060 XT"): the
+/// series AMD's ML frame generation is for.
+fn radeon_rx_9000(adapter: &str) -> bool {
+    let name = adapter.to_ascii_uppercase();
+    name.match_indices("RX 9").any(|(at, _)| {
+        let digits = name[at + 3..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        digits == 4
+    })
+}
+
+/// What the start's notice says of AMD FSR while its frame generation has the
+/// presents: the versions FidelityFX really runs (`upscaler`: the PC
+/// upscaler's provider, when it is `ready`; `generation`: the frame
+/// generation's), and, where one of them is not FSR 4, why, in one line.
+/// At most 52 characters a line, in the picture's letters.
+///
+/// AMD's FSR SDK 2.4.0 manual (2026-12-05): FSR Upscaling 4.1.2 "requires an
+/// AMD Radeon RX 9000, RX 7000, RX 6000 Series discrete GPU" (or some Ryzen
+/// AI processors); FSR Frame Generation 4.0.2 (ML) "an AMD Radeon RX 9000
+/// Series GPU or later", and the camera in the world with every frame, which
+/// this build gives only with `VICTORY_FG_ML=1` (off: not measured in play).
+pub(crate) fn notice_lines(
+    ready: bool,
+    upscaler: Option<&str>,
+    generation: Option<&str>,
+    instead_of_dlss: bool,
+    adapter: &str,
+) -> Vec<String> {
+    let generation_label = label(generation, "AMD FSR 3");
+    let ml_generation = generation.is_some_and(is_ml);
+    let mut first = if instead_of_dlss {
+        format!("USING {generation_label} FRAME GEN INSTEAD: 2X AT MOST")
+    } else if ml_generation {
+        format!("FRAME GEN: {generation_label}, 2X AT MOST")
+    } else {
+        format!("FRAME GEN: {generation_label} (CHOSEN IN F1), 2X AT MOST")
+    };
+    if first.len() > 52 {
+        first = format!("FRAME GEN: {generation_label}, 2X AT MOST");
+    }
+    let mut lines = vec![first];
+    if !ready {
+        lines.push("FSR 3 FRAME GEN NEEDS DLSS UPSCALING (ON)".into());
+        return lines;
+    }
+    lines.push(format!(
+        "UPSCALING: {}, NO DLSS REQUIRED",
+        label(upscaler, "AMD PC FSR")
+    ));
+    // Why not FSR 4, where FidelityFX said what runs.
+    let known = |name: Option<&str>| name.and_then(shown_version).is_some();
+    if known(upscaler) && !upscaler.is_some_and(is_ml) {
+        lines.push("NO FSR 4 FROM THIS CARD OR DRIVER (RX 6000 AND UP)".into());
+    } else if known(upscaler) && known(generation) && !ml_generation {
+        lines.push(
+            if radeon_rx_9000(adapter) {
+                "FSR 4 UPSCALES. ITS ML FRAME GEN IS NOT ON YET"
+            } else {
+                "FSR 4 UPSCALES. ITS ML FRAME GEN NEEDS AN RX 9000"
+            }
+            .into(),
+        );
+    }
+    lines
+}
+
+/// The F3 panel's line of what AMD FSR runs (at most 40 columns).
+pub(crate) fn versions_text(
+    ready: bool,
+    upscaler: Option<&str>,
+    swap_chain: bool,
+    generation: Option<&str>,
+) -> String {
+    let version = |name: Option<&str>, unknown: &str| {
+        name.and_then(shown_version)
+            .unwrap_or_else(|| unknown.to_owned())
+    };
+    let mut line = match (ready, swap_chain) {
+        (false, false) => "NO PC FSR (THE GAME UPSCALES)".to_owned(),
+        (false, true) => format!("FRAME GEN FSR {}", version(generation, "3")),
+        (true, false) => format!("UPSCALE FSR {}  NO FSR FRAME GEN", version(upscaler, "?")),
+        (true, true) => format!(
+            "UPSCALE FSR {}  FRAME GEN FSR {}",
+            version(upscaler, "?"),
+            version(generation, "3")
+        ),
+    };
+    line.truncate(40);
+    line
+}
+
+/// [`versions_text`] of this run.
+pub(crate) fn versions_line() -> String {
+    versions_text(
+        super::pc_fsr::ready(),
+        super::pc_fsr::provider().as_deref(),
+        SWAP_CHAIN.load(Relaxed),
+        generation_provider().as_deref(),
+    )
+}
+
 pub(crate) fn enabled() -> bool {
     SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)
 }
@@ -1815,6 +1977,9 @@ fn configure_with(
     unsafe { (ffx.configure)(&mut **context, (&raw mut configure).cast()) }
 }
 
+/// The generation context's provider was asked and logged.
+static SAID: AtomicBool = AtomicBool::new(false);
+
 fn create_context(
     ffx: &Ffx,
     device: &ID3D12Device,
@@ -1875,6 +2040,8 @@ fn create_context(
             code,
             "FSR ML frame generation: its context was not made; the analytical provider instead"
         );
+        // (The next context says which provider runs.)
+        SAID.store(false, Relaxed);
         crate::fg_camera::give_up();
         return create_context(ffx, device, size, render, format, flags, hudless_format);
     }
@@ -1887,13 +2054,13 @@ fn create_context(
         return None;
     }
     // Which provider runs the generation, as FidelityFX says (once).
-    static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed)
         && let Some(query) = ffx.query
     {
         match provider_of(query, &mut context) {
             Some((id, name)) => {
-                tracing::info!(provider = %name, id = format_args!("{id:#x}"), "FSR frame generation provider running")
+                tracing::info!(provider = %name, id = format_args!("{id:#x}"), "FSR frame generation provider running");
+                note_generation_provider(&name);
             }
             None => tracing::info!("FSR frame generation provider: FidelityFX did not say which"),
         }
@@ -2290,6 +2457,145 @@ mod tests {
         let mut quiet = facts(true, true, true, false);
         (quiet.dlss_fg_asked, quiet.fsr_asked) = (false, false);
         assert!(notice_of(&quiet, false, false).is_empty());
+    }
+
+    /// The notice and the panel name the versions FidelityFX runs, and say
+    /// in one line why something is not FSR 4.
+    #[test]
+    fn the_texts_name_the_fsr_versions_that_run() {
+        let fits = |lines: &[String]| {
+            for l in lines {
+                assert!(l.len() <= 52, "{l}");
+                assert!(
+                    l.bytes().all(|c| c.is_ascii_uppercase()
+                        || c.is_ascii_digit()
+                        || b" .,:()/->+!?_=*".contains(&c)),
+                    "{l}"
+                );
+            }
+        };
+        assert_eq!(shown_version("4.1.2").as_deref(), Some("4.1.2"));
+        assert_eq!(shown_version("FSR 4.1.2 *").as_deref(), Some("4.1.2*"));
+        assert_eq!(shown_version(" 3.1.6 ").as_deref(), Some("3.1.6"));
+        assert_eq!(shown_version("unknown"), None);
+        assert!(is_ml("4.0.2") && is_ml("FSR 4.1.2 *") && !is_ml("3.1.7") && !is_ml("x"));
+        assert!(radeon_rx_9000("AMD Radeon RX 9060 XT"));
+        assert!(radeon_rx_9000("AMD Radeon(TM) RX 9070"));
+        for other in [
+            "AMD Radeon RX 6700 XT",
+            "AMD Radeon RX 7900 XTX",
+            "NVIDIA GeForce RTX 9000",
+            "RX 960",
+        ] {
+            assert!(!radeon_rx_9000(other), "{other}");
+        }
+        // The maintainer's RX 9060 XT (its logs: 4.1.2 upscaling, 3.1.6 generation).
+        let rx9000 = notice_lines(
+            true,
+            Some("4.1.2"),
+            Some("3.1.6"),
+            false,
+            "AMD Radeon RX 9060 XT",
+        );
+        fits(&rx9000);
+        assert_eq!(
+            rx9000,
+            [
+                "FRAME GEN: AMD FSR 3.1.6 (CHOSEN IN F1), 2X AT MOST",
+                "UPSCALING: AMD FSR 4.1.2 (ML), NO DLSS REQUIRED",
+                "FSR 4 UPSCALES. ITS ML FRAME GEN IS NOT ON YET",
+            ]
+        );
+        // An RX 6000/7000 the upscaler DLL gives FSR 4 on: ML frame generation is not for it.
+        let rx6000 = notice_lines(
+            true,
+            Some("4.1.2"),
+            Some("3.1.6"),
+            false,
+            "AMD Radeon RX 6700 XT",
+        );
+        fits(&rx6000);
+        assert_eq!(rx6000[1], "UPSCALING: AMD FSR 4.1.2 (ML), NO DLSS REQUIRED");
+        assert_eq!(
+            rx6000[2],
+            "FSR 4 UPSCALES. ITS ML FRAME GEN NEEDS AN RX 9000"
+        );
+        // A card or driver FidelityFX gives FSR 3.1 on: said, with why.
+        let old = notice_lines(
+            true,
+            Some("3.1.5"),
+            Some("3.1.6"),
+            false,
+            "AMD Radeon RX 580",
+        );
+        fits(&old);
+        assert_eq!(old[1], "UPSCALING: AMD FSR 3.1.5, NO DLSS REQUIRED");
+        assert_eq!(old[2], "NO FSR 4 FROM THIS CARD OR DRIVER (RX 6000 AND UP)");
+        // Both FSR 4 (`VICTORY_FG_ML=1` on an RX 9000), the driver's upscaler: nothing to explain.
+        let ml = notice_lines(
+            true,
+            Some("FSR 4.1.2 *"),
+            Some("4.0.2"),
+            false,
+            "AMD Radeon RX 9070 XT",
+        );
+        fits(&ml);
+        assert_eq!(
+            ml,
+            [
+                "FRAME GEN: AMD FSR 4.0.2 (ML), 2X AT MOST",
+                "UPSCALING: AMD FSR 4.1.2* (ML), NO DLSS REQUIRED",
+            ]
+        );
+        // FidelityFX gave no names: the texts as before, and no guess at a reason.
+        let unknown = notice_lines(true, None, None, false, "AMD Radeon RX 6700 XT");
+        assert_eq!(
+            unknown,
+            [
+                "FRAME GEN: AMD FSR 3 (CHOSEN IN F1), 2X AT MOST",
+                "UPSCALING: AMD PC FSR, NO DLSS REQUIRED",
+            ]
+        );
+        // Instead of DLSS Frame Generation, with DLSS upscaling (no PC upscaler).
+        let nvidia = notice_lines(false, None, Some("3.1.6"), true, "NVIDIA GeForce RTX 3080");
+        fits(&nvidia);
+        assert_eq!(
+            nvidia,
+            [
+                "USING AMD FSR 3.1.6 FRAME GEN INSTEAD: 2X AT MOST",
+                "FSR 3 FRAME GEN NEEDS DLSS UPSCALING (ON)",
+            ]
+        );
+        // The panel's line: 40 columns.
+        for (line, want) in [
+            (
+                versions_text(true, Some("4.1.2"), true, Some("3.1.6")),
+                "UPSCALE FSR 4.1.2  FRAME GEN FSR 3.1.6",
+            ),
+            (
+                versions_text(true, Some("FSR 4.1.2 *"), true, Some("4.0.2")),
+                "UPSCALE FSR 4.1.2*  FRAME GEN FSR 4.0.2",
+            ),
+            (
+                versions_text(true, Some("3.1.5"), false, None),
+                "UPSCALE FSR 3.1.5  NO FSR FRAME GEN",
+            ),
+            (
+                versions_text(true, None, true, None),
+                "UPSCALE FSR ?  FRAME GEN FSR 3",
+            ),
+            (
+                versions_text(false, None, true, Some("3.1.6")),
+                "FRAME GEN FSR 3.1.6",
+            ),
+            (
+                versions_text(false, None, false, None),
+                "NO PC FSR (THE GAME UPSCALES)",
+            ),
+        ] {
+            assert_eq!(line, want);
+            assert!(line.len() <= 40, "{line}");
+        }
     }
 
     /// `VICTORY_FSR_PROVIDER`: FidelityFX picks unless `3` or `newest`.

@@ -262,6 +262,9 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 /// Since the start: uploads, bytes, microseconds from the asking until the
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Uploads ahead that landed after a list had taken their texture: left
+/// dirty for the list ([`finish`]).
+static RACED: AtomicU64 = AtomicU64::new(0);
 
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
@@ -622,9 +625,24 @@ fn abort_jobs(jobs: Vec<Arc<Job>>) {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        let staging = &job.staging;
+        let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+        // After `listed` gave up waiting (a second), a draw list may have
+        // taken this staging buffer (`once` false) and refreshed it under
+        // this lock: marking it clean now would drop that newer refresh,
+        // and the texture would show what it held before. Only an upload
+        // still the one-shot one is marked clean; the others stay dirty and
+        // the list uploads them itself. (The race was read in SlaktarnVI
+        // 765eb53, after Darner cc3a00d150, GPL-3.0.)
+        if staging.once.load(Relaxed) {
+            staging.uploaded.store(true, Relaxed);
+            staging.dirty.store(false, Relaxed);
+            drop(last);
+            staging.note_held();
+        } else {
+            drop(last);
+            RACED.fetch_add(1, Relaxed);
+        }
         job.copy
             .ahead
             .store(DONE, std::sync::atomic::Ordering::Release);
@@ -638,12 +656,13 @@ fn finish(jobs: Vec<Arc<Job>>) {
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
         if n == 1 || n.is_multiple_of(5000) {
             tracing::info!(
-                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
+                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists, {} landed after a list took them (left for the list)",
                 bytes >> 20,
                 all as f64 / n as f64 / 1e3,
                 most as f64 / 1e3,
                 STATS[4].load(Relaxed),
-                STATS[5].load(Relaxed)
+                STATS[5].load(Relaxed),
+                RACED.load(Relaxed)
             );
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
