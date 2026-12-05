@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn should_refuse_everything_but_versions_and_log_files_when_asked_to_delete() {
-        let private = Path::new(r"C:\Users\someone\AppData\Local\VIctoryBogdy");
+        let private = Path::new(r"D:\port\VIctoryBogdy");
         for ok in [r"launcher\versions\v0.2.0-beta.20", r"launcher\versions\v0.2.0-beta.21.zip.part", r"amd-preload-v1\logs\20261001-runtime.log"] {
             assert!(may_delete(&private.join(ok), private), "{ok}");
         }

@@ -73,6 +73,7 @@
           </div>
           <button id="btn-play" class="play" data-i18n="play.button">JUGAR</button>
         </div>
+        <div class="panel preplay" id="preplay" hidden></div>
 
         <div class="panel profile-panel">
           <div class="field">
@@ -83,6 +84,7 @@
           <button class="ghost" id="profile-save" data-i18n="profile.save">Guardar actual…</button>
           <button class="ghost" id="profile-delete" data-i18n="profile.delete">Borrar</button>
           <button class="ghost" id="btn-rollback" hidden></button>
+          <button class="ghost" id="btn-last-run" data-i18n="last.button">Última partida: FPS</button>
         </div>
 
         <div class="panel prep" id="prep" hidden>
@@ -97,8 +99,6 @@
         <div class="panel cache-panel" id="cache-state" hidden></div>
         <div class="update" id="new-version" hidden></div>
         <div class="checks" id="checks"></div>
-        <div class="panel preplay" id="preplay" hidden></div>
-        <div class="row-buttons"><button class="ghost" id="btn-last-run" data-i18n="last.button">Última partida: FPS</button></div>
         <div class="update" id="launcher-update" hidden></div>
       </section>
 
@@ -116,6 +116,8 @@
         <div class="panel">
           <h3 data-i18n="saves.copies">Copias guardadas</h3>
           <div class="pick"><input id="saves-name" maxlength="48"><button class="ghost" id="saves-keep" data-i18n="saves.keep">Guardar copia</button></div>
+          <div class="pick"><button class="ghost" id="saves-import-dir" data-i18n="saves.importDir">Importar carpeta…</button><button class="ghost" id="saves-import-zip" data-i18n="saves.importZip">Importar .zip…</button></div>
+          <p class="muted small" data-i18n="saves.importNote"></p>
           <div id="saves-copies"></div>
         </div>
       </section>

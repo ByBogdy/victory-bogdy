@@ -91,6 +91,10 @@ Object.assign(STRINGS.es, {
   'saves.note': 'Cierra el juego antes de cambiar algo. Antes de cada cambio se guarda una copia automática de todo (se conservan las 10 últimas); tus copias con nombre no se borran solas.',
   'saves.slot': 'Partida ', 'saves.none': 'No hay partidas guardadas.', 'saves.nocopies': 'Todavía no hay copias.', 'saves.use': 'Usar esta', 'saves.delete': 'Borrar', 'saves.name': 'Mi partida', 'saves.slots': ' partida(s)', 'saves.auto': 'Automática', 'saves.done': 'Hecho',
   'saves.askOver': '¿Empezar la historia de cero? Se quitan las partidas y el perfil del jugador (los ajustes del juego se quedan). Antes se guarda una copia.',
+  'saves.importedName': 'Importada: ', 'saves.importDir': 'Importar carpeta…', 'saves.importZip': 'Importar .zip…', 'saves.play': 'Jugar con esta', 'saves.imported': 'Partida importada a tus copias.',
+  'saves.importNote': 'Trae partidas de otro PC o de un amigo: elige su carpeta saves (o la que tenga carpetas SARC0001~…) o un .zip. Se guardan como una copia más y tus ajustes del juego se conservan; tus partidas actuales no se tocan hasta que eliges «Usar esta» o «Jugar con esta».',
+  'saves.askImportPlay': 'Partida importada. ¿Jugar ahora con ella? Sustituye a las partidas actuales, que antes se guardan.',
+  'saves.askPlay': '¿Jugar con esta copia? Sustituye a las partidas actuales (antes se guardan) y arranca el juego.',
   'saves.askSlot': '¿Borrar esta partida? Antes se guarda una copia automática.', 'saves.askUse': '¿Jugar con esta copia? Sustituye a las partidas actuales, que antes se guardan.', 'saves.askCopy': '¿Borrar esta copia para siempre? No se puede deshacer.',
   'prep.start': 'Preparando shaders y pipelines de este modo (solo la primera vez)…', 'prep.shaders': 'Preparando shaders: ', 'prep.pipelines': 'Preparando pipelines: ',
   'prep.of': ' de ', 'prep.eta': ' · quedan ~', 'prep.done': 'Preparado. Arrancando…', 'prep.fail': 'La preparación falló: ',
@@ -149,6 +153,10 @@ Object.assign(STRINGS.en, {
   'saves.note': 'Close the game before changing anything. Every change first keeps an automatic copy of everything (the last 10 stay); your own named copies are never removed on their own.',
   'saves.slot': 'Saved game ', 'saves.none': 'There are no saved games.', 'saves.nocopies': 'No copies yet.', 'saves.use': 'Use this one', 'saves.delete': 'Delete', 'saves.name': 'My game', 'saves.slots': ' saved game(s)', 'saves.auto': 'Automatic', 'saves.done': 'Done',
   'saves.askOver': "Start the story from zero? The saved games and the player profile are taken away (the game's settings stay). A copy is kept first.",
+  'saves.importedName': 'Imported: ', 'saves.importDir': 'Import folder…', 'saves.importZip': 'Import .zip…', 'saves.play': 'Play with this', 'saves.imported': 'Saved game imported into your copies.',
+  'saves.importNote': "Bring saved games from another PC or a friend: choose their saves folder (or one holding SARC0001~… folders) or a .zip. They are kept as one more copy and your game settings stay; your current saved games are not touched until you choose “Use this one” or “Play with this”.",
+  'saves.askImportPlay': 'Saved game imported. Play with it now? It replaces the current saved games, which are kept first.',
+  'saves.askPlay': 'Play with this copy? It replaces the current saved games (kept first) and starts the game.',
   'saves.askSlot': 'Delete this saved game? An automatic copy is kept first.', 'saves.askUse': 'Play with this copy? It replaces the current saved games, which are kept first.', 'saves.askCopy': 'Delete this copy for good? This cannot be undone.',
   'prep.start': "Preparing this mode's shaders and pipelines (first time only)…", 'prep.shaders': 'Preparing shaders: ', 'prep.pipelines': 'Preparing pipelines: ',
   'prep.of': ' of ', 'prep.eta': ' · about ', 'prep.done': 'Prepared. Starting…', 'prep.fail': 'The preparation failed: ',
@@ -193,6 +201,17 @@ const t = (k) => STRINGS[lang][k] ?? STRINGS.es[k] ?? k;
 
 // The launcher's own messages come in English; the ones a player meets, in Spanish too.
 const ERRORS_ES = [
+  ['no saved game of this game was found there (folders named SARC0001~... and so on)', 'ahí no hay partidas de este juego (carpetas llamadas SARC0001~… y similares)'],
+  ['that is too big to be a saved game of this game: nothing was imported', 'es demasiado grande para ser una partida de este juego: no se importó nada'],
+  ['the zip holds a name that leaves its folder: nothing was imported', 'el zip tiene una ruta que sale de su carpeta: no se importó nada'],
+  ['the zip holds a link: nothing was imported', 'el zip tiene un enlace: no se importó nada'],
+  ['the saved game holds a link: nothing was imported', 'la partida tiene un enlace: no se importó nada'],
+  ['the zip is damaged: nothing was imported', 'el zip está dañado: no se importó nada'],
+  ['not a zip file the launcher can read', 'no es un zip que el launcher pueda leer'],
+  ["choose a folder outside the launcher's copies", 'elige una carpeta fuera de las copias del launcher'],
+  ['choose a folder or a .zip file', 'elige una carpeta o un archivo .zip'],
+  ['that file or folder is not there', 'ese archivo o carpeta no existe'],
+  ['the import failed, nothing was changed', 'la importación falló, no se cambió nada'],
   ['a DLL is missing: install Microsoft Visual C++ 2015-2022 x64 and try again', 'falta una DLL: instala Microsoft Visual C++ 2015-2022 x64 y vuelve a probar'],
   ['a system DLL is too old: update Windows and the graphics driver', 'una DLL del sistema es antigua: actualiza Windows y el driver de la gráfica'],
   ['this processor does not have an instruction this version uses: choose a build for your processor', 'tu procesador no tiene una instrucción que usa esta versión: hace falta una compilada para él'],
@@ -665,11 +684,33 @@ function renderSaves() {
   const copies = $('#saves-copies'); copies.replaceChildren();
   if (!saves.copies.length) copies.append(el('div', 'muted', t('saves.nocopies')));
   for (const c of saves.copies) {
-    copies.append(saveRow(c.automatic ? t('saves.auto') : c.name, `${when(c.created)} · ${c.slots}${t('saves.slots')}`,
-      [['saves.use', () => changeSaves('restore', c.id, 'saves.askUse')], ['saves.delete', () => changeSaves('delete-copy', c.id, 'saves.askCopy')]]));
+    copies.append(saveRow(c.automatic ? t('saves.auto') : c.name.replace(/^Imported: /, t('saves.importedName')), `${when(c.created)} · ${c.slots}${t('saves.slots')}`,
+      [['saves.play', () => playCopy(c.id, 'saves.askPlay')], ['saves.use', () => changeSaves('restore', c.id, 'saves.askUse')], ['saves.delete', () => changeSaves('delete-copy', c.id, 'saves.askCopy')]]));
   }
 }
 
+// Puts a copy in the game and starts the chosen version with it.
+async function playCopy(id, ask) {
+  if (!confirm(t(ask))) return;
+  try { saves = await invoke('change_saves', { action: 'restore', id }); renderSaves(); }
+  catch (e) { toast(errText(e), 'err'); return; }
+  const tag = $('#play-version').value;
+  show('play');
+  startGame(tag);
+}
+
+async function importSaves(directory) {
+  const path = await T.dialog.open(directory ? { directory: true, title: t('saves.importDir') }
+    : { title: t('saves.importZip'), filters: [{ name: 'ZIP', extensions: ['zip'] }] });
+  if (!path) return;
+  try {
+    const [list, id] = await invoke('import_saves', { path });
+    saves = list; renderSaves(); toast(t('saves.imported'), 'ok');
+    await playCopy(id, 'saves.askImportPlay');
+  } catch (e) { toast(errText(e), 'err'); }
+}
+$('#saves-import-dir').onclick = () => importSaves(true);
+$('#saves-import-zip').onclick = () => importSaves(false);
 $('#saves-over').onclick = () => changeSaves('start-over', '', 'saves.askOver');
 $('#saves-keep').onclick = () => { changeSaves('keep', $('#saves-name').value.trim() || t('saves.name')); $('#saves-name').value = ''; };
 

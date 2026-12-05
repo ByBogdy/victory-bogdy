@@ -1360,6 +1360,19 @@ async fn change_saves(action: String, id: String) -> Result<saves::Saves, String
     .map_err(|e| e.to_string())?
 }
 
+/// Brings saved games from a folder or a `.zip` the player chose into the copies (`saves::import`):
+/// the game's own saves are not touched. The list and the new copy's id.
+#[tauri::command]
+async fn import_saves(path: String) -> Result<(saves::Saves, String), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = save_places()?;
+        let id = saves::import(&p, std::path::Path::new(&path))?;
+        Ok((saves::list(&p), id))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Something the launcher itself put on the disk that can go.
 #[derive(Serialize, Debug, PartialEq)]
 pub struct CleanItem {
@@ -1571,7 +1584,15 @@ fn note_rt_start(plan: &StartPlan) -> Result<(), String> {
 #[tauri::command]
 fn play(app: AppHandle, tag: String, prepared: Option<bool>) -> Result<bool, String> {
     // The one check that stops a start: a second game over the first one's caches and saved games.
-    if prepare::game_running() {
+    // A preparation that has just ended or been cancelled may take a moment to leave: asked
+    // again for up to three seconds before the start is refused.
+    let still_running = (0..6).all(|again| {
+        if again > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        prepare::game_running()
+    });
+    if still_running {
         return Err("the game is already running".into());
     }
     let mut plan = start_plan(&tag, prepared)?;
@@ -1844,6 +1865,7 @@ pub fn run() {
             give_default_picture,
             list_saves,
             change_saves,
+            import_saves,
             cleanup_scan,
             cleanup_delete,
             cache_sizes,
@@ -2190,6 +2212,20 @@ mod tests {
         assert_eq!((r.last.as_ref().map(|l| l.summary.windows), r.delta.is_none(), r.same_settings), (Some(0), true, false));
         assert_eq!(r.previous.map(|p| p.summary.all_fps), Some(Some(25.0)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// This PC's own logs and checks (run with --ignored): they are read without failing.
+    #[test]
+    #[ignore]
+    fn reads_this_pcs_last_run_and_checks() {
+        let started = std::time::Instant::now();
+        let r = last_runs(&runtime_logs_dir().unwrap());
+        println!("last run in {:?}: {r:?}", started.elapsed());
+        assert!(r.last.is_some());
+        let private = local_app_data().unwrap().join("VIctoryBogdy");
+        println!("free: {:?} GiB, memory: {:?} MiB, driver: {:?}", pcinfo::free_gb(&private), pcinfo::memory_now(), pcinfo::driver_present());
+        println!("orphan marks: {}", prepare::orphan_marks(&versions_dir().unwrap()));
+        println!("clean items: {:?}", clean_items(&read_config().selected));
     }
 
     /// The F1 menu of this tree's runtime (`ITEMS` of `host/menu.rs`): every setting and value it
