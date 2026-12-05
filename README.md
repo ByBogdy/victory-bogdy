@@ -10,7 +10,7 @@ Independent community project under GPL-3.0-or-later. Rockstar Games, Take-Two, 
 
 | Download | When to use it |
 | --- | --- |
-| [VIctory Bogdy Launcher 0.2.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.2.0) | Recommended for a first install. It verifies downloads, keeps installed betas separate and remembers your settings. New: play on your phone (experimental). |
+| [VIctory Bogdy Launcher 0.3.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.3.0) | Recommended for a first install. It verifies downloads, keeps installed betas separate and remembers your settings. New: import saved games from a folder or a .zip and play them, a checks panel before you play and your last session’s FPS. |
 | [**Recommended** · Beta 22 · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-znver2.zip) | The recommended build for the tested AMD configuration. For manual setup on a modern AMD processor (`znver2`). Includes the runtime, launch scripts and build manifest. |
 | [**Recommended** · Beta 22 · ZIP · **Intel** and older AMD](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-generic.zip) | For manual setup on an Intel or older AMD processor (`generic`). Not played yet, nor tried on an Intel PC. The processor counts, not the graphics card; launcher 0.2.0 chooses by itself. |
 | [Beta 21](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.21) · [Beta 20](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.20) | Earlier betas, for comparison or to go back. |
