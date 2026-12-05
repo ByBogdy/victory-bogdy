@@ -149,7 +149,12 @@ pub fn exe_sha(version_dir: &Path) -> Option<String> {
 }
 
 pub fn is_prepared(version_dir: &Path, mode: &str) -> bool {
-    exe_sha(version_dir).is_some_and(|sha| read_markers().contains_key(&marker_key(&sha, mode)))
+    prepared_when(version_dir, mode).is_some()
+}
+
+/// When the launcher finished preparing this version for `mode` (seconds since 1970).
+pub fn prepared_when(version_dir: &Path, mode: &str) -> Option<u64> {
+    read_markers().get(&marker_key(&exe_sha(version_dir)?, mode)).copied()
 }
 
 fn mark_prepared(version_dir: &Path, mode: &str) -> Result<(), String> {

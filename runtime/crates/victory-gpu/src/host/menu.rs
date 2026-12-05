@@ -56,6 +56,27 @@ const ABOUT_PICTURE: [&str; 3] = [
     "GAME ITSELF, ITS SCENE AT 1080P (SHARPER) OR AT 1440P",
     "(SHARPEST, MOST GPU). APPLIES AT THE NEXT START.",
 ];
+/// The frame cap, and what is said of it while it is picked.
+const FPS_CAP: &str = "VICTORY_FPS_CAP";
+const ABOUT_FPS_CAP: [&str; 3] = [
+    "THE MOST FRAMES THE GAME RENDERS A SECOND. FRAME GEN 2X",
+    "SHOWS TWICE AS MANY. A VALUE YOUR PC HOLDS ALL THE TIME",
+    "GIVES AN EVEN PICTURE AND LESS HEAT. CHANGES AT ONCE.",
+];
+/// The mouse camera, and what is said of it while it is picked.
+const MOUSE: &str = "VICTORY_MOUSE_CAPTURE";
+const ABOUT_MOUSE: [&str; 3] = [
+    "THE MOUSE MOVES THE CAMERA AND STAYS INSIDE THE WINDOW",
+    "OF THE GAME. THE CURSOR IS FREE WHILE THIS MENU IS OPEN.",
+    "CHANGES AT ONCE, WHEN THE MENU CLOSES.",
+];
+/// The least light of an unlit room (`ambient_rv`), and what is said of it while it is picked.
+const INTERIOR: &str = "VICTORY_AMBIENT_FLOOR";
+const ABOUT_INTERIOR: [&str; 3] = [
+    "THE LEAST LIGHT OF A ROOM NO LAMP OR SUN LIGHTS, SO IT",
+    "IS NOT BLACK. GAME: AS THE GAME DRAWS IT. OUT OF DOORS",
+    "NOTHING CHANGES. CHANGES AT ONCE.",
+];
 /// The restart action, and what is said of it while it is picked.
 const RESTART: usize = 0;
 const ABOUT_RESTART: [&str; 3] = [
@@ -90,16 +111,24 @@ const ITEMS: &[Item] = &[
     // The launcher's own choices.
     Item { var: PICTURE, label: "PICTURE", values: &[("series-s-fsr", "SERIES S + AMD FSR"), ("series-s", "SERIES S (NO PC FSR)"), ("1080p-to-1440p", "SERIES X 1080P TO 1440P"), ("1080p-fsr", "SERIES X 1080P + AMD FSR TO 1440P"), ("native-1440p", "SERIES X NATIVE 1440P"), ("series-x", "SERIES X (GAME DEFAULT)")], live: false },
     Item { var: "VICTORY_MENU_FSR_QUALITY", label: "AMD FSR (SERIES S)", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE")], live: false },
+    // Which FSR upscaler the DLL makes (`streamline::pc_fsr`): 3.1 is faster on cards without FSR 4's units, softer.
+    Item { var: "VICTORY_FSR_VERSION", label: "AMD FSR VERSION", values: &[("", "AUTO"), ("3.1", "3.1 (FASTER, SOFTER)"), ("4", "4 (SHARPER)")], live: false },
     // AMD FSR 3 frame generation (Series S picture only); generated frames are not real FPS.
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GEN (SERIES S + FSR)", values: &[("0", "OFF"), ("2", "2X")], live: false },
     // 16x where the title already filters anisotropically (sampler::raised_anisotropy; the default since beta16B).
     Item { var: "VICTORY_ANISOTROPY", label: "TEXTURE FILTERING", values: &[("16", "16X ANISOTROPIC"), ("title", "GAME DEFAULT")], live: false },
+    // The least light of an unlit room (`ambient_rv::set_interior_light`; with the default sets' estimate).
+    Item { var: INTERIOR, label: "INTERIOR LIGHT", values: &[("0", "GAME"), ("low", "LOW"), ("medium", "MEDIUM"), ("high", "HIGH")], live: true },
+    // A cap on the frames the game renders (`pace`): frame generation shows twice as many.
+    Item { var: FPS_CAP, label: "FPS LIMIT (REAL FRAMES)", values: &[("", "OFF"), ("20", "20"), ("24", "24"), ("30", "30"), ("40", "40"), ("50", "50"), ("60", "60"), ("90", "90"), ("120", "120"), ("144", "144")], live: true },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MOUSE_SENSITIVITY", label: "MOUSE CAMERA SPEED", values: &[("0.5", "LOW"), ("1", "NORMAL"), ("1.5", "HIGH"), ("2", "VERY HIGH"), ("3", "FASTEST")], live: false },
-    Item { var: "VICTORY_MOUSE_INVERT_Y", label: "INVERT MOUSE CAMERA Y", values: &[("0", "OFF"), ("1", "ON")], live: false },
+    // The mouse moves the camera (the pad's right stick) and stays in the window. The input
+    // module reads these three at each use, so they change while the game runs.
+    Item { var: MOUSE, label: "MOUSE CAMERA (CAPTURE)", values: &[("1", "ON"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_MOUSE_SENSITIVITY", label: "MOUSE CAMERA SPEED", values: &[("1", "NORMAL"), ("0.5", "LOW"), ("1.5", "HIGH"), ("2", "VERY HIGH"), ("3", "FASTEST")], live: true },
+    Item { var: "VICTORY_MOUSE_INVERT_Y", label: "INVERT MOUSE CAMERA Y", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // Assignments take effect after restart. Each source button can choose a
     // logical face button; duplicate targets are allowed on purpose.
     Item { var: "VICTORY_KEY_A", label: "KEYBOARD: A / CONFIRM", values: &[("", "ENTER (DEFAULT)"), ("32", "SPACE"), ("69", "E"), ("70", "F")], live: false },
@@ -615,14 +644,7 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        let about = if self.at == ITEMS.len() + RESTART {
-            ABOUT_RESTART
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == PICTURE) {
-            ABOUT_PICTURE
-        } else {
-            [""; 3]
-        };
-        out.extend(about.iter().map(|l| (*l).to_owned()));
+        out.extend(self.about().iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() {
             "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned()
         } else {
@@ -630,6 +652,20 @@ impl Menu {
         });
         out.push(REPO.to_owned());
         out
+    }
+
+    /// What is said of the line picked, under the lines.
+    fn about(&self) -> [&'static str; 3] {
+        if self.at == ITEMS.len() + RESTART {
+            return ABOUT_RESTART;
+        }
+        match ITEMS.get(self.at).map(|i| i.var) {
+            Some(PICTURE) => ABOUT_PICTURE,
+            Some(FPS_CAP) => ABOUT_FPS_CAP,
+            Some(MOUSE) => ABOUT_MOUSE,
+            Some(INTERIOR) => ABOUT_INTERIOR,
+            _ => [""; 3],
+        }
     }
 
     /// What [`look`] paints; none with `VICTORY_MENU_PLAIN=1`.
@@ -655,13 +691,7 @@ impl Menu {
         Some(look::Page {
             rows: settings.chain(actions).collect(),
             settings: ITEMS.len(),
-            about: if self.at == ITEMS.len() + RESTART {
-                ABOUT_RESTART
-            } else if ITEMS.get(self.at).is_some_and(|i| i.var == PICTURE) {
-                ABOUT_PICTURE
-            } else {
-                [""; 3]
-            },
+            about: self.about(),
             note: self.note.clone(),
             link: REPO,
         })
@@ -702,6 +732,9 @@ impl Menu {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+            // From the next present on.
+            FPS_CAP => super::pace::set_cap(value),
+            INTERIOR => crate::ambient_rv::set_interior_light(value),
             _ => {}
         }
     }
@@ -1221,6 +1254,12 @@ mod tests {
                     assert_eq!(about, ABOUT_RESTART);
                 } else if at < ITEMS.len() && ITEMS[at].var == PICTURE {
                     assert_eq!(about, ABOUT_PICTURE);
+                } else if at < ITEMS.len() && ITEMS[at].var == FPS_CAP {
+                    assert_eq!(about, ABOUT_FPS_CAP);
+                } else if at < ITEMS.len() && ITEMS[at].var == MOUSE {
+                    assert_eq!(about, ABOUT_MOUSE);
+                } else if at < ITEMS.len() && ITEMS[at].var == INTERIOR {
+                    assert_eq!(about, ABOUT_INTERIOR);
                 } else {
                     assert!(about.iter().all(String::is_empty), "{about:?}");
                 }
@@ -1228,6 +1267,18 @@ mod tests {
         }
         assert_eq!(ACTIONS[RESTART], "SAVE AND RESTART NOW");
         assert_eq!(ITEMS.iter().filter(|i| i.var == PICTURE).count(), 1);
+        assert_eq!(ITEMS.iter().filter(|i| i.var == FPS_CAP).count(), 1);
+        assert_eq!(ITEMS.iter().filter(|i| i.var == MOUSE).count(), 1);
+        // The first value is what the launcher starts with: the mouse camera on, no frame cap.
+        let first = |var| {
+            ITEMS
+                .iter()
+                .find(|i| i.var == var)
+                .expect("in the menu")
+                .values[0]
+                .0
+        };
+        assert_eq!((first(MOUSE), first(FPS_CAP)), ("1", ""));
     }
 
     #[test]

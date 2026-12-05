@@ -461,15 +461,96 @@ pub fn run(
             );
         }
     }
-    // How far the title draws its detail (VICTORY_LOD_SCALE, off without it).
+    // The title's range allocator changed under its own lock, and its -1 no free node: the
+    // long-session hang and -1 link crash (VICTORY_RANGE_ALLOCATOR_FIX, on; `0` leaves it; from
+    // VIctory-xmem PR #466 by vMohammad24).
     #[cfg(windows)]
-    if execute && let Some(scale) = victory_loader::lod_scale::asked() {
+    if execute && victory_loader::range_allocator::asked() {
         if retail {
+            use victory_loader::range_allocator::{Patched, RETAIL, apply};
             let size = image.info().size_of_image as usize;
-            victory_loader::lod_scale::hold(image.base(), size, scale);
-            println!("world detail   {scale} (VICTORY_LOD_SCALE)");
+            // SAFETY: the executable's hash matched; the image stays mapped and nothing of it
+            // has run yet.
+            let done = unsafe { apply(image.base(), size, &RETAIL) };
+            let said = |p: Patched| match p {
+                Patched::Done => "changed",
+                Patched::Differs => "left alone (other bytes)",
+                Patched::Failed(_) => "not changed (failed)",
+            };
+            println!(
+                "range allocator: lock held {}, sentinel check {}",
+                said(done.locked),
+                said(done.sentinel)
+            );
         } else {
-            println!("world detail   left alone: not the retail executable of version 1.0.2.1");
+            println!("range allocator: left alone, not the retail executable of version 1.0.2.1");
+        }
+    }
+    // How far the title draws its detail, and what it culls (VICTORY_LOD_SCALE,
+    // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it; from VIctory-xmem
+    // df5e808): the places in its settings apply store the values asked, which are kept.
+    #[cfg(windows)]
+    if execute {
+        let asked = victory_loader::detail::asked();
+        if asked.any() {
+            if retail {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the executable's hash matched; the image stays mapped and nothing of
+                // it has run yet.
+                let done = unsafe { victory_loader::detail::apply(image.base(), size, &asked) };
+                println!(
+                    "world detail   {done} place(s) changed (scale {:?}, small cull {:?}, vehicle bias {:?})",
+                    asked.lod_scale, asked.small_cull, asked.vehicle_lod_bias
+                );
+            } else {
+                println!("world detail   left alone: not the retail executable of version 1.0.2.1");
+            }
+        }
+    }
+    // The title's shadow, volumetric, foliage and world distance levels (VICTORY_LOW_SHADOWS,
+    // VICTORY_SHADOW_CASCADES, ..., VICTORY_WORLD_DIST_SCALE; each off without it; from
+    // VIctory-xmem 95966c7).
+    #[cfg(windows)]
+    if execute {
+        let changes = victory_loader::render_tiers::plan_asked();
+        if !changes.is_empty() {
+            if retail {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: as above.
+                let done =
+                    unsafe { victory_loader::render_tiers::apply(image.base(), size, &changes) };
+                println!(
+                    "render tiers   {done} of {} place(s) changed",
+                    changes.len()
+                );
+            } else {
+                println!("render tiers   left alone: not the retail executable of version 1.0.2.1");
+            }
+        }
+    }
+    // The title's quality levels settings.xml cannot hold (VICTORY_TITLE_QUALITY, off without
+    // it), and a probe of the live ones with it or VICTORY_TITLE_SETTINGS_PROBE=1 (from
+    // ReTerryDavis/ReVIctory 78d9dcb, zeex64).
+    #[cfg(windows)]
+    if execute {
+        let stores = victory_loader::title_quality::asked();
+        if let Some(stores) = &stores {
+            if retail {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: as above.
+                let done = unsafe {
+                    victory_loader::title_quality::apply_asked(image.base(), size, stores)
+                };
+                println!(
+                    "title quality  {}: {done:?}",
+                    victory_loader::title_quality::describe(stores)
+                );
+            } else {
+                println!("title quality  left alone: not the retail executable of version 1.0.2.1");
+            }
+        }
+        if retail && (stores.is_some() || victory_loader::title_quality::probe_asked()) {
+            victory_loader::title_quality::probe(image.base());
         }
     }
     if !execute {

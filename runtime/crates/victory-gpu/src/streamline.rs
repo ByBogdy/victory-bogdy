@@ -481,16 +481,15 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
         lines.push("FRAME GEN: DLSS, SUPPORTED HERE (F1 MENU: 2X-6X)".into());
         lines.push("MORE THAN 2X NEEDS AN RTX 50 CARD".into());
     } else if fsr_live {
-        lines.push(if no_dlss_fg {
-            "USING AMD FSR 3 FRAME GEN INSTEAD: 2X AT MOST".into()
-        } else {
-            "FRAME GEN: AMD FSR 3 (CHOSEN IN F1), 2X AT MOST".into()
-        });
-        lines.push(if pc_fsr::ready() {
-            "UPSCALING: AMD PC FSR, NO DLSS REQUIRED".into()
-        } else {
-            "FSR 3 FRAME GEN NEEDS DLSS UPSCALING (ON)".into()
-        });
+        // The versions FidelityFX really runs, and why not FSR 4 where it is not
+        // (players asked why it said "FSR 3", 2026-12-04).
+        lines.extend(fsr::notice_lines(
+            pc_fsr::ready(),
+            pc_fsr::provider().as_deref(),
+            fsr::generation_provider().as_deref(),
+            no_dlss_fg,
+            &f.adapter,
+        ));
     } else if f.fsr_needs_dlss {
         lines.push("FRAME GEN OFF: FSR 3 NEEDS DLSS UPSCALING ON".into());
         lines.push(

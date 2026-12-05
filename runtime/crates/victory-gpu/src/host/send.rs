@@ -120,8 +120,166 @@ pub(super) struct Memory {
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
+impl Drop for Memory {
+    fn drop(&mut self) {
+        COUNTS[ALIVE].fetch_sub(1, Ordering::Relaxed);
+        COUNTS[ALIVE_BYTES].fetch_sub(self.size, Ordering::Relaxed);
+    }
+}
+
+// From Jenslee Dsouza/VIctory-xmem d7ee411 (GPL-3.0), adapted: buffers by
+// doubles from 64 KiB instead of 8 MiB, the spare ones not needed in 10 s
+// let go, and both through `retire`.
+
+/// Whether buffers are made for what is sent and idle spare ones let go
+/// (on; `VICTORY_SEND_TRIM=0`: at least 8 MiB each and kept, as before).
+/// With 8 MiB the least, every submission in flight at the busiest moment
+/// held 8 MiB: VIctory-xmem counted 71 buffers and 568 MB for 0.1 MB sent a
+/// frame (on RADV, Linux).
+fn trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_TRIM").is_none_or(|v| v != "0"))
+}
+
+/// About the memory, for the line ([`report`]): buffers alive and their
+/// bytes; of them the spare ones and their bytes (the others are with
+/// submissions in flight); the most bytes one submission asked for; the most
+/// in flight at once; buffers made since the start; and those let go, by the
+/// trim and for being over what is kept ([`kept`]).
+static COUNTS: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+const ALIVE: usize = 0;
+const ALIVE_BYTES: usize = 1;
+const SPARE_NOW: usize = 2;
+const SPARE_BYTES: usize = 3;
+const LARGEST: usize = 4;
+const MOST_FLYING: usize = 5;
+const MADE: usize = 6;
+const TRIMMED: usize = 7;
+const OVER: usize = 8;
+
+/// The line about the memory submissions' sends come from.
+pub(super) fn report() -> String {
+    let c = COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let mb = |bytes: u64| bytes as f64 / f64::from(1u32 << 20);
+    format!(
+        "bytes submissions send up: {} buffers alive ({:.1} MB), {} in flight, {} spare ({:.1} MB), \
+         largest asked {} KB, most in flight at once {}, made {}, let go by the trim {}, \
+         let go over the {} MB kept {} (VICTORY_SEND_TRIM={})",
+        c[ALIVE],
+        mb(c[ALIVE_BYTES]),
+        c[ALIVE].saturating_sub(c[SPARE_NOW]),
+        c[SPARE_NOW],
+        mb(c[SPARE_BYTES]),
+        c[LARGEST].div_ceil(1 << 10),
+        c[MOST_FLYING],
+        c[MADE],
+        c[TRIMMED],
+        kept() >> 20,
+        c[OVER],
+        u8::from(trim_on()),
+    )
+}
+
+/// The least a buffer is made with ([`trim_on`]; 8 MiB without it).
+const LEAST: u64 = 64 << 10;
+
+/// The size a buffer for `asked` bytes is made with: by doubles, so that
+/// the next of about this size finds it (what submissions send differs from
+/// frame to frame), from `least`.
+fn made_size(asked: u64, least: u64) -> u64 {
+    asked.max(least).next_power_of_two()
+}
+
+/// Things of some sizes that nothing holds now, with, for each size, the
+/// fewest there were since the last trim: that many nobody needed in all
+/// that time, whichever of them were taken and given back meanwhile.
+struct Kept<T> {
+    things: Vec<(T, u64)>,
+    /// By size. A size without an entry had none at the last trim: 0.
+    low: std::collections::BTreeMap<u64, usize>,
+}
+
+impl<T> Kept<T> {
+    const fn new() -> Self {
+        Kept {
+            things: Vec::new(),
+            low: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.things.iter().map(|(_, size)| size).sum()
+    }
+
+    /// One of `size` went: the fewest of that size since the last trim.
+    fn fewer(&mut self, size: u64) {
+        let now = self.things.iter().filter(|(_, s)| *s == size).count();
+        if let Some(low) = self.low.get_mut(&size) {
+            *low = (*low).min(now);
+        }
+    }
+
+    /// The smallest thing of at least `size` bytes, with its size.
+    fn take(&mut self, size: u64) -> Option<(T, u64)> {
+        let at = self
+            .things
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, s))| *s >= size)
+            .min_by_key(|(_, (_, s))| *s)
+            .map(|(i, _)| i)?;
+        let taken = self.things.swap_remove(at);
+        self.fewer(taken.1);
+        Some(taken)
+    }
+
+    /// Keeps `thing` (`size` bytes). What comes back is what goes for the
+    /// kept bytes being over `most`, the largest first.
+    fn give(&mut self, thing: T, size: u64, most: u64) -> Vec<(T, u64)> {
+        self.things.push((thing, size));
+        let mut over = Vec::new();
+        while self.bytes() > most {
+            let Some(at) = (0..self.things.len()).max_by_key(|&i| self.things[i].1) else {
+                break;
+            };
+            let gone = self.things.swap_remove(at);
+            self.fewer(gone.1);
+            over.push(gone);
+        }
+        over
+    }
+
+    /// What nobody needed since the last trim, taken out; the time until
+    /// the next begins.
+    fn trim(&mut self) -> Vec<(T, u64)> {
+        let mut out = Vec::new();
+        for (size, idle) in std::mem::take(&mut self.low) {
+            for _ in 0..idle {
+                let Some(at) = self.things.iter().position(|(_, s)| *s == size) else {
+                    break;
+                };
+                out.push(self.things.swap_remove(at));
+            }
+        }
+        for (_, size) in &self.things {
+            *self.low.entry(*size).or_insert(0) += 1;
+        }
+        out
+    }
+}
+
 /// What submissions that have run gave back.
-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+static SPARE: Mutex<Kept<Memory>> = Mutex::new(Kept::new());
+
+/// Between two trims of the spare ones, milliseconds.
+const TRIM_EVERY: u64 = 10_000;
+
+/// The spare ones, for the line. Under their lock.
+fn note_spare(spare: &Kept<Memory>) {
+    COUNTS[SPARE_NOW].store(spare.things.len() as u64, Ordering::Relaxed);
+    COUNTS[SPARE_BYTES].store(spare.bytes(), Ordering::Relaxed);
+}
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
@@ -141,45 +299,73 @@ fn on_card() -> bool {
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
+    COUNTS[LARGEST].fetch_max(size, Ordering::Relaxed);
+    let spare = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.size >= size)
-            .min_by_key(|(_, m)| m.size)
-            .map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+        let taken = spare.take(size);
+        note_spare(&spare);
+        taken
+    };
+    let memory = match spare {
+        Some((memory, _)) => memory,
+        None => {
+            let size = made_size(size, if trim_on() { LEAST } else { 8 << 20 });
+            let mapped = if on_card() {
+                host.mapped_card_buffer(size, false)
+            } else {
+                None
+            };
+            let (buffer, data) = match mapped {
+                Some(made) => made,
+                None => host.upload_buffer(size)?,
+            };
+            name(&buffer, || "bytes a submission sends up".into());
+            COUNTS[ALIVE].fetch_add(1, Ordering::Relaxed);
+            COUNTS[ALIVE_BYTES].fetch_add(size, Ordering::Relaxed);
+            COUNTS[MADE].fetch_add(1, Ordering::Relaxed);
+            Memory {
+                buffer,
+                data: data as usize,
+                size,
+            }
         }
-    }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() {
-        host.mapped_card_buffer(size, false)
-    } else {
-        None
     };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
-    };
-    name(&buffer, || "bytes a submission sends up".into());
-    Some(Memory {
-        buffer,
-        data: data as usize,
-        size,
-    })
+    let flying = COUNTS[ALIVE]
+        .load(Ordering::Relaxed)
+        .saturating_sub(COUNTS[SPARE_NOW].load(Ordering::Relaxed));
+    COUNTS[MOST_FLYING].fetch_max(flying, Ordering::Relaxed);
+    Some(memory)
 }
 
-/// The submission has run.
+/// The submission has run: its memory is kept for the next. What is over
+/// what is kept ([`kept`]) goes, and with [`trim_on`] every [`TRIM_EVERY`]
+/// what no submission needed in that time. Those go through [`retire`], as
+/// other memory the card may have read, outside the lock.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let mut gone = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let size = memory.size;
+        let over = spare.give(memory, size, kept());
+        COUNTS[OVER].fetch_add(over.len() as u64, Ordering::Relaxed);
+        gone.extend(over);
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = now_ms();
+        let last = LAST.load(Ordering::Relaxed);
+        if trim_on()
+            && now >= last + TRIM_EVERY
+            && LAST
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let idle = spare.trim();
+            COUNTS[TRIMMED].fetch_add(idle.len() as u64, Ordering::Relaxed);
+            gone.extend(idle);
+        }
+        note_spare(&spare);
+    }
+    for (memory, _) in gone {
+        retire(memory);
     }
 }
 
@@ -402,6 +588,118 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::{Kept, LEAST, made_size};
+
+    fn sizes<T>(things: &[(T, u64)]) -> Vec<u64> {
+        let mut sizes: Vec<u64> = things.iter().map(|(_, s)| *s).collect();
+        sizes.sort_unstable();
+        sizes
+    }
+
+    /// A buffer is as large as what is asked, by doubles, and not under the
+    /// least: a submission that sends a few KB does not make 8 MiB (as it
+    /// did, and does with `VICTORY_SEND_TRIM=0`).
+    #[test]
+    fn a_buffer_is_made_for_what_is_sent() {
+        assert_eq!(made_size(1, LEAST), 64 << 10);
+        assert_eq!(made_size(4000, LEAST), 64 << 10);
+        assert_eq!(made_size(64 << 10, LEAST), 64 << 10);
+        assert_eq!(made_size((64 << 10) + 1, LEAST), 128 << 10);
+        assert_eq!(made_size(100 << 10, LEAST), 128 << 10);
+        assert_eq!(made_size(3 << 20, LEAST), 4 << 20);
+        assert_eq!(made_size(9 << 20, LEAST), 16 << 20);
+        assert_eq!(made_size(4000, 8 << 20), 8 << 20);
+        assert_eq!(made_size(9 << 20, 8 << 20), 16 << 20);
+    }
+
+    /// The smallest that fits is taken, and nothing if none fits.
+    #[test]
+    fn the_smallest_that_fits_is_taken() {
+        let mut kept = Kept::new();
+        for (name, size) in [('a', 256), ('b', 64), ('c', 128)] {
+            assert!(kept.give(name, size, u64::MAX).is_empty());
+        }
+        assert_eq!(kept.take(100), Some(('c', 128)));
+        assert_eq!(kept.take(100), Some(('a', 256)));
+        assert_eq!(kept.take(100), None);
+        assert_eq!(kept.take(1), Some(('b', 64)));
+    }
+
+    /// Past the most kept, the largest go until the rest is under it.
+    #[test]
+    fn over_the_most_kept_the_largest_go() {
+        let mut kept = Kept::new();
+        assert!(kept.give('a', 64, 200).is_empty());
+        assert!(kept.give('b', 128, 200).is_empty());
+        assert_eq!(kept.give('c', 64, 200), vec![('b', 128)]);
+        assert_eq!(kept.bytes(), 128);
+        assert_eq!(kept.give('d', 512, 200), vec![('d', 512)]);
+        assert_eq!(sizes(&kept.things), [64, 64]);
+    }
+
+    /// Five of a size, of which at most two are out at once between two
+    /// trims: three go, whichever were taken. What came back since the last
+    /// trim stays one time more.
+    #[test]
+    fn the_trim_lets_go_what_was_never_needed() {
+        let mut kept = Kept::new();
+        for i in 0..5 {
+            kept.give(i, 64, u64::MAX);
+        }
+        kept.give(9, 1024, u64::MAX);
+        // All came since the last trim: none is known to be idle.
+        assert!(kept.trim().is_empty());
+        for _ in 0..3 {
+            let a = kept.take(10).unwrap();
+            let b = kept.take(10).unwrap();
+            kept.give(a.0, a.1, u64::MAX);
+            kept.give(b.0, b.1, u64::MAX);
+        }
+        assert_eq!(sizes(&kept.trim()), [64, 64, 64, 1024]);
+        assert_eq!(sizes(&kept.things), [64, 64]);
+        // The same use again: nothing more to let go.
+        let a = kept.take(10).unwrap();
+        let b = kept.take(10).unwrap();
+        assert_eq!(kept.take(10), None);
+        kept.give(a.0, a.1, u64::MAX);
+        kept.give(b.0, b.1, u64::MAX);
+        assert!(kept.trim().is_empty());
+        assert_eq!(sizes(&kept.things), [64, 64]);
+    }
+
+    /// A larger one that served a smaller asking was needed: it stays.
+    #[test]
+    fn a_larger_one_taken_for_want_of_a_smaller_stays() {
+        let mut kept = Kept::new();
+        kept.give('a', 64, u64::MAX);
+        kept.give('b', 256, u64::MAX);
+        assert!(kept.trim().is_empty());
+        let a = kept.take(10).unwrap();
+        let b = kept.take(10).unwrap();
+        assert_eq!((a.1, b.1), (64, 256));
+        kept.give(a.0, a.1, u64::MAX);
+        kept.give(b.0, b.1, u64::MAX);
+        assert!(kept.trim().is_empty());
+        assert_eq!(kept.things.len(), 2);
+    }
+
+    /// After one went for being over the most kept, the trim lets go the
+    /// idle one that is left, and not the one that came since.
+    #[test]
+    fn the_trim_after_one_went_over_the_most_kept() {
+        let mut kept = Kept::new();
+        kept.give('a', 128, u64::MAX);
+        kept.give('b', 128, u64::MAX);
+        assert!(kept.trim().is_empty());
+        assert_eq!(kept.give('c', 64, 200).len(), 1);
+        let out = kept.trim();
+        assert_eq!(sizes(&out), [128]);
+        assert_eq!(sizes(&kept.things), [64]);
     }
 }
 

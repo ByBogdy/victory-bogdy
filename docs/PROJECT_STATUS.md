@@ -1,5 +1,10 @@
 # Project status
 
+## v0.2.0-beta.22 — 2026-12-05
+
+The defaults are the tester's set `b22h` over the beta.21 defaults: the title's detail distance really set to its own 1.0 (the beta.18 to beta.21 value 0.5 only rewrote a scale the title had already turned into a distance), small far objects culled, far cars simpler, grass without shadows, and the title's texture, tree and far-tree quality levels at 2 instead of Series S's 1, 0 and 0. On the test PC (Ryzen 5 3600X + RX 9060 XT 16 GB, Series S + FSR quality + frame generation 2X, short runs) light scenes run as beta.21 and the busiest ones faster (13.6 against 9.3 real FPS above 8,000 draws), with 0 errors; the tester saw sharper far trees, much sharper with the Series X 1080p + FSR picture. Beta.22 also brings the F1 FPS limit, INTERIOR LIGHT and AMD FSR VERSION. Beta.22 becomes the recommended release in place of beta.21. Open: far trees still somewhat soft at 1280x720; 8 GB cards with the higher levels unverified. Details in [audit 026](reports/AUDIT_026_BETA22_SOURCE.md).
+
+
 ## v0.2.0-beta.21 — 2026-12-04
 
 The defaults are the tester's set `b21m` over the beta.20 defaults: direct copy-back, write-watch asking cuts, safe diff sends and 4 KiB own-write notes, DirectStorage wake-one/oldest-first with a decoded cache, audio off the title's threads, 24 ms a frame for texture passes, the partial-texture clamp, the far-depth occlusion stand-in and the mouse camera. On the test PC (Ryzen 5 3600X + RX 9060 XT 16 GB, Series S + FSR quality + frame generation 2X, same route, short runs of about 3 minutes) the real FPS median was 19.8 against beta.20's 18.4, 19.2 against 16.3 at 4,000-6,000 draws, and CPU preparation about 24 ms a frame against about 30, with 0 errors. Beta.21 becomes the recommended release in place of beta.19. Open: some textures may still flicker or load late; the F1 FPS limiter is planned for beta.22; `VICTORY_GUARD_PAGES` stays off. Details in [audit 025](reports/AUDIT_025_BETA21_SOURCE.md). The beta.21 sections below are the history of the test sets.

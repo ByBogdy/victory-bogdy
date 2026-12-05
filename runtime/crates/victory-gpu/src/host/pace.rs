@@ -15,24 +15,65 @@
 //! are pre-rendered videos, not the in-engine cutscenes, and nothing in `hle`
 //! or the frame pacing marks a cinematic or letterbox state).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// `VICTORY_FPS_CAP=<n>`: frames a second at most (1-1000); 0, unset or not a
-/// number: no cap.
+/// number: no cap. Read at the first present; the F1 menu changes it while
+/// the game runs ([`set_cap`]).
 pub(super) fn cap_interval() -> Option<Duration> {
-    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        let interval = interval_of(std::env::var("VICTORY_FPS_CAP").ok().as_deref());
-        if let Some(interval) = interval {
-            tracing::info!(
-                fps = format_args!("{:.2}", 1.0 / interval.as_secs_f64()),
-                "frame cap on a high-resolution waitable timer at the host's Present (VICTORY_FPS_CAP)"
-            );
+    let nanos = match CAP_NANOS.load(Ordering::Relaxed) {
+        CAP_UNREAD => {
+            let interval = interval_of(std::env::var("VICTORY_FPS_CAP").ok().as_deref());
+            if let Some(interval) = interval {
+                tracing::info!(
+                    fps = format_args!("{:.2}", 1.0 / interval.as_secs_f64()),
+                    "frame cap on a high-resolution waitable timer at the host's Present (VICTORY_FPS_CAP)"
+                );
+            }
+            let nanos = nanos_of(interval);
+            // (A change by the menu in the meantime stays.)
+            match CAP_NANOS.compare_exchange(
+                CAP_UNREAD,
+                nanos,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => nanos,
+                Err(set) => set,
+            }
         }
-        interval
+        nanos => nanos,
+    };
+    (nanos != 0).then(|| Duration::from_nanos(nanos))
+}
+
+/// The cap as [`CAP_NANOS`] keeps it: the interval in nanoseconds, 0 without one.
+fn nanos_of(interval: Option<Duration>) -> u64 {
+    interval.map_or(0, |i| {
+        u64::try_from(i.as_nanos())
+            .unwrap_or(u64::MAX - 1)
+            .clamp(1, u64::MAX - 1)
     })
 }
+
+/// The cap changed while the game runs (the F1 menu's FPS LIMIT line): `value` as
+/// `VICTORY_FPS_CAP` is read, from the next present on. The cadence starts again.
+pub(super) fn set_cap(value: &str) {
+    let interval = interval_of(Some(value));
+    CAP_NANOS.store(nanos_of(interval), Ordering::Relaxed);
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    tracing::info!(
+        fps = interval.map(|i| (1.0 / i.as_secs_f64()).round()),
+        "frame cap changed in the settings menu (none: no cap)"
+    );
+}
+
+/// Not read yet ([`cap_interval`]).
+const CAP_UNREAD: u64 = u64::MAX;
+/// The cap's interval in nanoseconds; 0: no cap.
+static CAP_NANOS: AtomicU64 = AtomicU64::new(CAP_UNREAD);
 
 fn interval_of(value: Option<&str>) -> Option<Duration> {
     let fps: f64 = value?.trim().parse().ok()?;
@@ -236,6 +277,26 @@ mod tests {
             interval_of(Some(" 30 ")),
             Some(Duration::from_secs_f64(1.0 / 30.0))
         );
+    }
+
+    #[test]
+    fn the_menu_changes_the_cap_while_the_game_runs() {
+        set_cap("30");
+        assert_eq!(
+            cap_interval(),
+            Some(Duration::from_nanos(nanos_of(interval_of(Some("30")))))
+        );
+        set_cap("");
+        assert_eq!(cap_interval(), None);
+        set_cap("60");
+        assert_eq!(
+            cap_interval().map(|i| (1.0 / i.as_secs_f64()).round()),
+            Some(60.0)
+        );
+        set_cap("0");
+        assert_eq!(cap_interval(), None);
+        assert_eq!(nanos_of(None), 0);
+        assert_eq!(nanos_of(Some(Duration::from_nanos(0))), 1);
     }
 
     #[test]

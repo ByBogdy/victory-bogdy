@@ -617,10 +617,65 @@ fn library() -> Option<&'static Library> {
             let library = open(&device, blob);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
+            } else if DIR.get().is_some() && !PREPARING.load(Ordering::Relaxed) {
+                save_on_a_timer();
             }
             library
         })
         .as_ref()
+}
+
+/// How often a run saves what it added to the library while it plays
+/// (`VICTORY_LIBRARY_SAVE_S`, seconds; `0`: only at the end, as before
+/// beta.22). Pipelines a run makes while drawing were kept only by a clean
+/// end, so a crash or a closed console lost them all (beta.22 launcher
+/// research, C6/P5). Five minutes by default: a save writes the whole library
+/// again (1.3 GB on the maintainer's PC) and holds stores meanwhile.
+fn save_every() -> Option<std::time::Duration> {
+    save_every_of(std::env::var("VICTORY_LIBRARY_SAVE_S").ok().as_deref())
+}
+
+/// [`save_every`] of a setting: 300 s unset or unreadable, none at `0`, at
+/// least 30 s.
+fn save_every_of(set: Option<&str>) -> Option<std::time::Duration> {
+    let seconds = set
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(300);
+    (seconds > 0).then(|| std::time::Duration::from_secs(seconds.max(30)))
+}
+
+/// A thread of its own saves the library every [`save_every`]: nothing is
+/// written when nothing was added ([`save`]).
+fn save_on_a_timer() {
+    let Some(every) = save_every() else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("pipeline-library-save".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(every);
+                save(false);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "the pipeline library is saved only at the end");
+    }
+}
+
+/// Saves the library at a host failure, waiting at most `limit`: the
+/// device may be gone or a lock held where the failure came from, so the
+/// save runs on a thread of its own and the caller ends the run either way.
+/// Whether it finished in time.
+pub(crate) fn save_before_ending(limit: std::time::Duration) -> bool {
+    let (done, finished) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("pipeline-library-last-save".into())
+        .spawn(move || {
+            save(true);
+            let _ = done.send(());
+        });
+    spawned.is_ok() && finished.recv_timeout(limit).is_ok()
 }
 
 /// The library in `blob`, or an empty one if the host rejects the blob (an
@@ -1022,6 +1077,16 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_save_every_five_minutes_unless_set_otherwise() {
+        let s = std::time::Duration::from_secs;
+        assert_eq!(save_every_of(None), Some(s(300)));
+        assert_eq!(save_every_of(Some("junk")), Some(s(300)));
+        assert_eq!(save_every_of(Some("0")), None);
+        assert_eq!(save_every_of(Some("5")), Some(s(30)));
+        assert_eq!(save_every_of(Some(" 120 ")), Some(s(120)));
+    }
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {

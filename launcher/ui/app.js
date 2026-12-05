@@ -224,7 +224,7 @@ function applyLang() {
   $$('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
   $$('[data-i18n-ph]').forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
   $$('.lang button').forEach((b) => b.classList.toggle('active', b.dataset.lang === lang));
-  renderChecks(); renderReleases(); renderProfiles(); renderAnalysis(); renderPerf(); renderSaves();
+  renderChecks(); renderReleases(); renderProfiles(); renderAnalysis(); renderPerf(); renderSaves(); renderCache();
 }
 
 function toast(msg, kind = '') {
@@ -270,11 +270,23 @@ function renderChecks() {
 function renderSettings() {
   const s = state.settings;
   $('#play-picture').value = s.VICTORY_MENU_PICTURE || 'series-s-fsr';
-  $$('select[data-key]').forEach((el) => { el.value = s[el.dataset.key] ?? (el.dataset.key === 'VICTORY_MENU_FRAMEGEN' ? '2' : el.options[0].value); });
-  $$('input[type=checkbox][data-key]').forEach((el) => {
-    const v = s[el.dataset.key];
-    el.checked = v === undefined ? (el.dataset.key === 'VICTORY_FPS_LINE' || el.dataset.key === 'VICTORY_DISCORD_PRESENCE') : v === el.dataset.on;
+  // Only what the chosen version takes (its own table): the rest is hidden, never saved.
+  $$('select[data-key]').forEach((el) => {
+    const takes = allowedOf(el.dataset.key);
+    el.closest('.field').hidden = !takes.length;
+    [...el.options].forEach((o) => { o.hidden = o.disabled = !takes.includes(o.value); });
+    const v = s[el.dataset.key]; const first = el.dataset.default ?? el.options[0].value;
+    el.value = [...el.options].some((o) => o.value === v && !o.disabled) ? v : first;
   });
+  $$('input[type=checkbox][data-key]').forEach((el) => {
+    el.closest('.switch').hidden = !allowedOf(el.dataset.key).length;
+    const v = s[el.dataset.key];
+    // Not saved, or saved empty where "off" has a value of its own: the start's own default.
+    const unset = v === undefined || (v === '' && el.dataset.on !== '' && offValue(el) !== '');
+    el.checked = unset ? defaultOn(el) : v === el.dataset.on;
+  });
+  const note = $('#settings-version');
+  if (note) { note.hidden = !state.config.selected; note.textContent = t('settings.version') + state.config.selected; }
   $('#game-dir').value = state.config.game_dir; $('#tables-path').value = state.config.tables_path;
   $('#skip-prep').checked = state.config.skip_preparation;
   $('#cpu-build').value = state.config.cpu_build || '';
@@ -317,16 +329,34 @@ function showNewVersion() {
   b.onclick = () => { show('versions'); install(newest.tag); }; box.append(b);
 }
 
-function collectSettings() {
-  const out = { VICTORY_MENU_PICTURE: $('#play-picture').value };
-  $$('select[data-key]').forEach((el) => { out[el.dataset.key] = el.value; });
-  $$('input[type=checkbox][data-key]').forEach((el) => { out[el.dataset.key] = el.checked ? el.dataset.on : el.dataset.off; });
-  return out;
+// The values the chosen version takes for a key (its PLAY_AMD.ps1 table; the launcher's own without one).
+const allowedOf = (key) => (state && state.allowed && state.allowed[key]) || [];
+// A switch's "off": the first of its values (`0|`: "0", else unset) the version takes.
+function offValue(el) {
+  const all = el.dataset.off.split('|'); const takes = allowedOf(el.dataset.key);
+  return all.find((v) => takes.includes(v)) ?? all[all.length - 1];
+}
+// `data-default="on"`, or `on:<value>`: on where the version takes that value as "off".
+function defaultOn(el) {
+  const d = el.dataset.default || '';
+  return d === 'on' || (d.startsWith('on:') && allowedOf(el.dataset.key).includes(d.slice(3)));
+}
+const valueOf = (el) => (el.type === 'checkbox' ? (el.checked ? el.dataset.on : offValue(el)) : el.value);
+
+// Saves these settings alone, over the file: what the F1 menu saved meanwhile stays.
+async function saveSettings(changes) {
+  try { state = await invoke('save_settings', { settings: changes }); renderSettings(); renderChecks(); }
+  catch (e) { toast(String(e), 'err'); }
 }
 
-async function saveSettings() {
-  try { state = await invoke('save_settings', { settings: collectSettings() }); renderChecks(); }
-  catch (e) { toast(String(e), 'err'); }
+// Reads the settings file again: a change made in the F1 menu shows here without restarting the launcher.
+let refreshing = false;
+async function refreshState() {
+  if (refreshing || !state) return;
+  refreshing = true;
+  try { state = await invoke('get_state'); renderSettings(); renderChecks(); loadCache(); }
+  catch { /* the next focus tries again */ }
+  finally { refreshing = false; }
 }
 
 async function saveConfig(patch) {
@@ -439,9 +469,11 @@ function wire() {
   $$('.lang button').forEach((b) => { b.onclick = () => { lang = b.dataset.lang; try { localStorage.setItem('lang', lang); } catch {} applyLang(); }; });
   $$('.tab').forEach((b) => { b.onclick = () => { filter = b.dataset.filter; $$('.tab').forEach((x) => x.classList.toggle('active', x === b)); renderReleases(); }; });
   $('#btn-refresh').onclick = loadReleases;
-  $('#play-picture').onchange = saveSettings;
-  $$('select[data-key], input[type=checkbox][data-key]').forEach((el) => { el.onchange = saveSettings; });
-  $('#play-version').onchange = async (e) => { await saveConfig({ selected: e.target.value }); loadExperiments(); };
+  $('#play-picture').onchange = (e) => saveSettings({ VICTORY_MENU_PICTURE: e.target.value });
+  $$('select[data-key], input[type=checkbox][data-key]').forEach((el) => { el.onchange = () => saveSettings({ [el.dataset.key]: valueOf(el) }); });
+  $('#play-version').onchange = async (e) => { await saveConfig({ selected: e.target.value }); loadExperiments(); loadCache(); };
+  window.addEventListener('focus', refreshState);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshState(); });
   $('#experiment').onchange = (e) => saveConfig({ experiment: e.target.value });
   $('#cpu-build').onchange = async (e) => { await saveConfig({ cpu_build: e.target.value }); toast(t('build.again'), 'ok'); loadReleases(); };
   $('#skip-prep').onchange = (e) => saveConfig({ skip_preparation: e.target.checked });
@@ -461,8 +493,11 @@ function wire() {
   $('#find-tables').onclick = () => findTables(true);
   $$('[data-folder]').forEach((b) => { b.onclick = () => invoke('open_folder', { which: b.dataset.folder }).catch((e) => toast(String(e), 'err')); });
   $('#btn-reset').onclick = async () => {
+    // As the F1 menu's "RESET ALL TO RECOMMENDED": every setting the version takes, asked first.
+    if (!confirm(t('reset.ask'))) return;
     try {
-      state = await invoke('save_settings', { settings: { VICTORY_MENU_PICTURE: 'series-s-fsr', VICTORY_MENU_FRAMEGEN: '2', VICTORY_FPS_LINE: '1', VICTORY_PANEL: '0', VICTORY_ANISOTROPY: '', VICTORY_DISCORD_PRESENCE: '' } });
+      const all = Object.fromEntries(Object.entries(RECOMMENDED).filter(([k, v]) => allowedOf(k).includes(v)));
+      state = await invoke('save_settings', { settings: all });
       await saveConfig({ texture_room: 80, texture_reserve_mb: 3072, skip_preparation: false, ray_tracing: false });
       renderSettings(); toast(t('saved'), 'ok');
     } catch (e) { toast(String(e), 'err'); }
@@ -549,8 +584,7 @@ async function settle(tag, why) {
   }
   if (why === 'fgpic') {
     if (confirm(t('pre.fgpic'))) {
-      $('#play-picture').value = 'series-s-fsr';
-      await saveSettings();
+      await saveSettings({ VICTORY_MENU_PICTURE: 'series-s-fsr' });
       for (const next of await invoke('preflight', { tag })) if (next === 'fsr' && !(await settle(tag, next))) return false;
     }
     return true;
@@ -563,7 +597,8 @@ async function startGame(tag, skip = false) {
   if (!tag || preparing) return;
   const btn = $('#btn-play'); btn.disabled = true;
   try {
-    await saveSettings();
+    // The file as it is now (the F1 menu may have saved since this page was drawn): nothing is written here.
+    await refreshState();
     for (const why of await invoke('preflight', { tag })) if (!(await settle(tag, why))) return;
     let prepared = skip;
     if (!skip && !(await invoke('prepare_status', { tag })).prepared) {
@@ -645,6 +680,8 @@ T.event.listen('game-closed', ({ payload }) => {
   }
   try { $('#fps-dialog').showModal(); } catch { /* already open */ }
   loadPerf();
+  // What the F1 menu saved in that game, and the pipelines it recorded.
+  refreshState();
 });
 
 async function analyse() {
@@ -696,7 +733,7 @@ async function applyRecommendation() {
   if (!analysis) return;
   const r = analysis.recommendation;
   try {
-    state = await invoke('save_settings', { settings: { ...collectSettings(), VICTORY_MENU_PICTURE: r.picture, VICTORY_MENU_FSR_QUALITY: r.fsr_quality, VICTORY_MENU_FRAMEGEN: r.framegen } });
+    state = await invoke('save_settings', { settings: { VICTORY_MENU_PICTURE: r.picture, VICTORY_MENU_FSR_QUALITY: r.fsr_quality, VICTORY_MENU_FRAMEGEN: r.framegen } });
     await saveConfig({ texture_room: r.texture_room });
     renderSettings(); toast(t('pc.applied'), 'ok');
   } catch (e) { toast(String(e), 'err'); }
@@ -805,6 +842,7 @@ async function findTables(loud) {
   checkUpdate();
   loadExperiments();
   loadReleases();
+  loadCache();
 })();
 
 // Launcher 0.2.0: play from the phone (Sunshine + Moonlight).
@@ -893,4 +931,86 @@ async function addToSunshine() {
   } catch (e) { toast(t(String(e)), 'err'); }
   pass.value = '';
   loadMobile();
+}
+
+// Launcher 0.2.1: the F1 menu's settings, all of them and the same file; what is kept of the preparation.
+const RECOMMENDED = {
+  VICTORY_MENU_PICTURE: 'series-s-fsr', VICTORY_MENU_FSR_QUALITY: 'quality', VICTORY_FSR_VERSION: '',VICTORY_MENU_FRAMEGEN: '2', VICTORY_ANISOTROPY: '16',
+  VICTORY_FPS_LINE: '1', VICTORY_PANEL: '0', VICTORY_AMBIENT_FLOOR: '0',VICTORY_FULLSCREEN: '', VICTORY_MOUSE_CAPTURE: '', VICTORY_IME_ENGLISH: '',
+  VICTORY_MOUSE_SENSITIVITY: '1', VICTORY_MOUSE_INVERT_Y: '0', VICTORY_FPS_CAP: '', VICTORY_DISCORD_PRESENCE: '',
+  VICTORY_KEY_A: '', VICTORY_KEY_B: '', VICTORY_KEY_X: '', VICTORY_KEY_Y: '', VICTORY_PAD_A: '', VICTORY_PAD_B: '', VICTORY_PAD_X: '', VICTORY_PAD_Y: '',
+};
+Object.assign(STRINGS.es, {
+  'g.picture': 'Imagen', 'g.perf': 'Rendimiento', 'g.input': 'Ratón, teclado y mando', 'g.other': 'Otros',
+  's.cap': 'Límite de FPS (fotogramas reales; la generación de fotogramas muestra el doble)', 'cap.none': 'Sin límite',
+  's.interior': 'Luz en interiores sin luz (la mínima de una habitación sin lámpara ni sol; fuera no cambia nada)',
+  'interior.game': 'La del juego', 'interior.low': 'Baja', 'interior.medium': 'Media', 'interior.high': 'Alta',
+  's.fsrver': 'Versión de AMD FSR (3.1 es más rápida en RX 6000/7000 y algo menos nítida)',
+  'fsrver.auto': 'Automática', 'fsrver.31': '3.1 (más rápida, más suave)', 'fsrver.4': '4 (más nítida)',
+  's.sens': 'Velocidad de la cámara con el ratón', 'sens.05': 'Baja', 'sens.1': 'Normal', 'sens.15': 'Alta', 'sens.2': 'Muy alta', 'sens.3': 'La más rápida',
+  's.invert': 'Invertir el eje Y de la cámara con el ratón',
+  'key.a': 'Teclado: A / confirmar', 'key.b': 'Teclado: B / atrás', 'key.x': 'Teclado: X', 'key.y': 'Teclado: Y',
+  'key.enter': 'Intro (por defecto)', 'key.space': 'Espacio', 'key.back': 'Retroceso (por defecto)', 'key.xdef': 'X (por defecto)', 'key.ydef': 'Y (por defecto)',
+  'pad.a': 'Mando: botón A', 'pad.b': 'Mando: botón B', 'pad.x': 'Mando: botón X', 'pad.y': 'Mando: botón Y',
+  'pad.adef': 'A (por defecto)', 'pad.bdef': 'B (por defecto)', 'pad.xdef': 'X (por defecto)', 'pad.ydef': 'Y (por defecto)',
+  's.skipnote': 'Sin marcar, cada arranque repasa la preparación antes de abrir el juego: con todo ya guardado son unos segundos.',
+  'settings.note': 'Son los mismos ajustes que el menú F1 del juego y el mismo archivo: lo que cambies aquí aparece en F1 y lo que cambies en F1 aparece aquí. Casi todos se aplican en el siguiente arranque.',
+  'settings.version': 'Se muestran los ajustes que acepta la versión elegida: ',
+  'reset.ask': '¿Poner TODOS los ajustes en lo recomendado? También los del ratón, las teclas y el mando elegidos en el menú F1.',
+  'cache.title': 'Shaders y pipelines guardados',
+  'cache.shaders': 'Shaders: {n} guardados', 'cache.pipes': 'Pipelines: {ready} de {known} hechos', 'cache.lib': '{n} en la biblioteca',
+  'cache.last': 'última preparación: {when}', 'cache.rt': ' (ray tracing)',
+  'cache.kept': 'Se guardan en tu PC y se reutilizan en cada arranque y entre versiones; el launcher nunca los borra.',
+  'cache.first': 'Todavía no hay una preparación terminada. La primera prepara todos los shaders del juego y tarda varios minutos: se hace una sola vez y se guarda. Los pipelines se van apuntando mientras juegas y se preparan en el arranque siguiente.',
+  'cache.nopipes': 'Aún no hay pipelines apuntados: se apuntan mientras juegas, y el siguiente arranque los prepara (ese arranque tarda más).',
+  'cache.new': 'Esta versión aún no se ha preparado en este modo: su primer arranque repasa los pipelines ya apuntados. Los shaders traducidos se reutilizan si el traductor de la versión no ha cambiado.',
+});
+Object.assign(STRINGS.en, {
+  'g.picture': 'Picture', 'g.perf': 'Performance', 'g.input': 'Mouse, keyboard and gamepad', 'g.other': 'Other',
+  's.cap': 'FPS limit (real frames; frame generation shows twice as many)', 'cap.none': 'No limit',
+  's.interior': 'Interior light (the least light of a room no lamp or sun lights; nothing changes out of doors)',
+  'interior.game': "The game's", 'interior.low': 'Low', 'interior.medium': 'Medium', 'interior.high': 'High',
+  's.fsrver': 'AMD FSR version (3.1 is faster on RX 6000/7000 and a little softer)',
+  'fsrver.auto': 'Automatic', 'fsrver.31': '3.1 (faster, softer)', 'fsrver.4': '4 (sharper)',
+  's.sens': 'Mouse camera speed', 'sens.05': 'Low', 'sens.1': 'Normal', 'sens.15': 'High', 'sens.2': 'Very high', 'sens.3': 'Fastest',
+  's.invert': 'Invert mouse camera Y',
+  'key.a': 'Keyboard: A / confirm', 'key.b': 'Keyboard: B / back', 'key.x': 'Keyboard: X', 'key.y': 'Keyboard: Y',
+  'key.enter': 'Enter (default)', 'key.space': 'Space', 'key.back': 'Backspace (default)', 'key.xdef': 'X (default)', 'key.ydef': 'Y (default)',
+  'pad.a': 'Gamepad: A button', 'pad.b': 'Gamepad: B button', 'pad.x': 'Gamepad: X button', 'pad.y': 'Gamepad: Y button',
+  'pad.adef': 'A (default)', 'pad.bdef': 'B (default)', 'pad.xdef': 'X (default)', 'pad.ydef': 'Y (default)',
+  's.skipnote': 'Unticked, every start goes over the preparation before the game opens: with everything already kept it takes seconds.',
+  'settings.note': "These are the game's F1 menu settings and the same file: what you change here shows in F1 and what you change in F1 shows here. Most apply at the next start.",
+  'settings.version': 'Showing the settings the chosen version takes: ',
+  'reset.ask': 'Set ALL settings to the recommended ones? Also the mouse, key and gamepad choices made in the F1 menu.',
+  'cache.title': 'Kept shaders and pipelines',
+  'cache.shaders': 'Shaders: {n} kept', 'cache.pipes': 'Pipelines: {ready} of {known} made', 'cache.lib': '{n} in the library',
+  'cache.last': 'last preparation: {when}', 'cache.rt': ' (ray tracing)',
+  'cache.kept': 'They are kept on your PC and used again at every start and between versions; the launcher never deletes them.',
+  'cache.first': "No preparation has finished yet. The first one prepares all the game's shaders and takes several minutes: it is done once and kept. Pipelines are noted while you play and prepared at the next start.",
+  'cache.nopipes': 'No pipelines noted yet: they are noted while you play, and the next start prepares them (that start takes longer).',
+  'cache.new': "This version has not been prepared in this mode yet: its first start goes over the pipelines already noted. Translated shaders are used again if the version's translator has not changed.",
+});
+
+// What is kept of the shaders and pipelines (read from the newest finished preparation; nothing is written).
+let cacheState = null;
+async function loadCache() {
+  try { cacheState = await invoke('cache_state', { tag: $('#play-version').value || '' }); } catch { cacheState = null; }
+  renderCache();
+}
+
+function renderCache() {
+  const box = $('#cache-state'); if (!box) return;
+  box.hidden = !cacheState; if (!cacheState) return;
+  const n = (v) => Number(v).toLocaleString(lang);
+  const c = cacheState; const p = c.last;
+  box.replaceChildren(el('b', '', t('cache.title')));
+  if (!p) { box.append(el('p', 'muted small', t('cache.first'))); return; }
+  const parts = [fill(t('cache.shaders'), { n: n(p.shaders) })];
+  if (p.pipelines_known) parts.push(`${fill(t('cache.pipes'), { ready: n(p.pipelines_ready), known: n(p.pipelines_known) })}${p.library ? ` (${fill(t('cache.lib'), { n: n(p.library) })})` : ''}`);
+  parts.push(fill(t('cache.last'), { when: when(c.last_when) }) + (p.kind === 'rt' ? t('cache.rt') : ''));
+  box.append(el('p', 'small', parts.join(' · ')));
+  const notes = [t('cache.kept')];
+  if (!p.pipelines_known) notes.unshift(t('cache.nopipes'));
+  else if (c.mode && !c.prepared) notes.unshift(t('cache.new'));
+  box.append(el('p', 'muted small', notes.join(' ')));
 }

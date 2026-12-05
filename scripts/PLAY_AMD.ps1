@@ -12,6 +12,8 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
     [switch]$FsrFallback,
     [ValidateRange(50,97)][Nullable[int]]$TextureRoomPercent,
     [ValidateRange(0,8192)][Nullable[int]]$TextureTargetReserveMB,
+    # The host's wait for pipelines per title frame, in ms (VICTORY_PIPELINE_WAIT_MS; unset: the runtime's own 500).
+    [ValidateRange(0,30000)][Nullable[int]]$PipelineWaitMs,
     [ValidateSet('profile','direct')][string]$RecordingMode='profile',
     [switch]$AllowTearing, [switch]$NoConsole, [switch]$NoDiscordPresence,
     # Series X picture: the title's own 2560x1440 output, its scene drawn at 1920x1080 or at 1440p;
@@ -39,9 +41,87 @@ param([string]$GameDirectory, [string]$Executable, [switch]$InspectOnly, [string
         'pipe-nowait','pipe-nowait-100','fsr-auto','fsr-newest','fsr-cadence-raw','pipe-wait','fsr-3','pipe-nowait-all',
         'tex-bias','tex-sharp','tex-aniso','tex-cold','held-ab','held-copy-off','rt-lite-b16','rtoff-skip','pace-free','fg-bars','hang-safe','packed-off','sections64','map-aside','mem-d','b16-tex',
         'compact','stencil','ldsneg','e-off','copyfit-off','askgap512','refresh-adaptive','detile-bands','texture-extras','mesh-link','rt-lite-bound','map-aside-split','split-6core-off','mem-peel','batch-trust','batch-trust-fenced','rt-lite-ambcap','mesh-old','guardrest-ab','guardrest500','askfirst','askfirst-ab','offline','composer','fssm','loopguard-off',
-        'shader-legacy','brdf-old','uav-order-off','tex-off','b16-best','b16-normal','fg-nosnap','fg-min28','b17-tex','b17-light','b17-best','b18-cpu','b18-tex','b18-bar','b18b','b18c','b18d','b18e','b18f','b18g','b18h','b18i','b18j','b18k','b18l','b18m','b18n','b17-off','b18-off','lod-full','b19a','b19b','b19c','b19d','b19e','b20a','b20b','b20c','b20d','b20e','b20f','b20h','b20i','b21a','b21b','b21c','b21d','b21e','b21f','b21g','b21h','b21i','b21j','b21k','b21l','b21m')][string]$Experiment='none')
+        'shader-legacy','brdf-old','uav-order-off','tex-off','b16-best','b16-normal','fg-nosnap','fg-min28','b17-tex','b17-light','b17-best','b18-cpu','b18-tex','b18-bar','b18b','b18c','b18d','b18e','b18f','b18g','b18h','b18i','b18j','b18k','b18l','b18m','b18n','b17-off','b18-off','lod-full','b19a','b19b','b19c','b19d','b19e','b20a','b20b','b20c','b20d','b20e','b20f','b20h','b20i','b21a','b21b','b21c','b21d','b21e','b21f','b21g','b21h','b21i','b21j','b21k','b21l','b21m','b22a','b22b','b22c','b22d','b22e','b22f','b22g','b22h')][string]$Experiment='none')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# A start that fails must say why and stay readable. The AMD launcher opens this script in a console
+# of its own, which closed at once on any error ("a window opens and closes"): with
+# VICTORY_PAUSE_ON_FAILURE=1 (the launcher sets it; the .cmd files pause themselves) the window waits
+# for Enter. Every failed start also leaves last-start.json beside the logs, without paths or names.
+# (VICTORY_LAST_START_DIR: where, for a start that fails before it has a log folder; the tests use it.)
+$pauseOnFailure = $env:VICTORY_PAUSE_ON_FAILURE -eq '1'
+# The player's own choice of the small-card profile is the one switch kept from the caller (below).
+$smallCardAsked = $env:VICTORY_SMALL_CARD
+$startState = @{ Stage = 'before the runtime started'; Log = $null; ExitCode = $null; LogDirectory = $(if ($LogDirectory) { $LogDirectory } elseif ($env:VICTORY_LAST_START_DIR) { $env:VICTORY_LAST_START_DIR } else { $null }) }
+# What an exit code of the runtime says, in the player's words.
+function Get-StartFailureReason([long]$Code) {
+    $u = [uint32]($Code -band 0xFFFFFFFFL)
+    switch ($u) {
+        0xC000001D { return 'This processor does not have an instruction this build uses (AVX2, BMI2 or FMA). Use the generic build of VIctory Bogdy AMD; a processor without AVX2 cannot run the title at all.' }
+        0xC0000135 { return 'A DLL is missing: install Microsoft Visual C++ 2015-2022 Redistributable (x64) and try again.' }
+        0xC0000139 { return 'A system DLL is too old: update Windows and the graphics driver.' }
+        0xC06D007E { return 'Direct3D 12 could not be loaded (d3d12.dll): update Windows and the graphics driver.' }
+        0x887A0005 { return 'The graphics card failed or ran out of memory. On a card with 8 GB or less choose the Series S picture, AMD FSR at performance, frame generation off, and close other programs; update the graphics driver.' }
+        0xC0000017 { return 'Windows ran out of memory: close other programs or enlarge the page file (16 GB of RAM is the least that works).' }
+        0xC000012D { return 'Windows ran out of memory: close other programs or enlarge the page file (16 GB of RAM is the least that works).' }
+        0xC0000005 { return 'The runtime crashed (an access violation; often the graphics driver): update the driver; the log says where.' }
+        0xC0000409 { return 'The runtime stopped itself after an internal error; the log says which.' }
+        3 { return 'This PC''s Direct3D 12 cannot run the translated shaders: Shader Model 6.6 is needed (Windows 11, or Windows 10 with the newer Direct3D 12 the launcher fetches, and a current graphics driver; cards before Radeon RX 400 / GeForce GTX 900 do not have it).' }
+        2 { return 'The runtime did not accept its start arguments; the log says which.' }
+        default { return 'The runtime reported an error; its last lines are below and in the log.' }
+    }
+}
+# Processor features a znver2 build needs for certain and this processor lacks (PowerShell 7 asks .NET).
+function Get-MissingCpuFeatures {
+    $missing = @()
+    foreach ($name in 'Avx2','Bmi1','Bmi2','Fma','Lzcnt','Popcnt') {
+        try {
+            $type = [Type]::GetType("System.Runtime.Intrinsics.X86.$name")
+            if ($type -and !$type.GetProperty('IsSupported').GetValue($null)) { $missing += $name.ToUpperInvariant() }
+        } catch { }
+    }
+    return ,$missing
+}
+function Write-StartFailure($ErrorRecord) {
+    $code = $startState.ExitCode
+    $said = [string]$ErrorRecord.Exception.Message
+    $reason = $(if ($null -ne $code) { Get-StartFailureReason $code } else { $said })
+    Write-Host ''
+    Write-Host '=== VIctory Bogdy AMD did not start or stopped with an error ===' -ForegroundColor Red
+    Write-Host ("Stage: " + $startState.Stage)
+    Write-Host ("Reason: " + $reason) -ForegroundColor Yellow
+    if ($null -ne $code) { Write-Host $said }
+    $log = $startState.Log
+    if ($log -and (Test-Path -LiteralPath $log -PathType Leaf)) {
+        # The runtime's own last words (with the launcher they are only in the files).
+        $tail = @()
+        foreach ($file in @($log, ($log + '.stdout.log'))) {
+            if (Test-Path -LiteralPath $file -PathType Leaf) {
+                try { $tail += @(Get-Content -LiteralPath $file -Tail 400 -ErrorAction Stop | Where-Object { $_ -match '^Error:|ERROR|panicked|VIctory:|host GPU failure|this CPU|cannot run' } | Select-Object -Last 6) } catch { }
+            }
+        }
+        if ($tail.Count) { Write-Host 'The runtime said:'; foreach ($line in $tail) { Write-Host ('  ' + $line) } }
+        Write-Host "Private log: $log"
+    }
+    try {
+        $directory = $startState.LogDirectory
+        if (!$directory) { $directory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy/amd-preload-v1/logs' }
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+        # No paths and no names: a script error may quote a folder, so only its first sentence without paths is kept.
+        $plain = ($said -replace '[A-Za-z]:\\[^\s''"]+','<path>')
+        [ordered]@{
+            EndedUtc = [DateTime]::UtcNow.ToString('o'); Ok = $false; Stage = $startState.Stage
+            ExitCode = $code
+            ExitCodeHex = $(if ($null -ne $code) { '0x' + ([uint32]($code -band 0xFFFFFFFFL)).ToString('X8') } else { $null })
+            Reason = $(if ($null -ne $code) { $reason } else { $plain })
+            LogFile = $(if ($log) { Split-Path $log -Leaf } else { $null })
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'last-start.json') -Encoding utf8
+    } catch { }
+    if ($pauseOnFailure) {
+        try { $null = Read-Host 'Press Enter to close this window' } catch { }
+    }
+}
+trap { Write-StartFailure $_; break }
 # Named comparison sets; nothing else from the caller's environment reaches the runtime.
 # The portable profile keeps a value set here instead of its own.
 # Beta.16 defaults (the operator's preferred best-of set): applied unless the chosen set names the switch.
@@ -85,6 +165,14 @@ function Get-RunSwitches([string]$Name) {
         # passes, mouse camera). The beta.20 and beta.21 sets name their own.
         if ($Name -notlike 'b19*' -and $Name -notlike 'b20*' -and $Name -notlike 'b21*' -and !$chosen.Contains('VICTORY_RT_NATIVE')) {
             $best = Get-ExperimentSwitches 'b21m'
+            foreach ($key in $best.Keys) { if (!$chosen.Contains($key)) { $run[$key] = $best[$key] } }
+        }
+        # Beta.22 defaults (the operator's played 'b22h': the title's detail distance really set, 1 instead of the
+        # b18m 0.5 that never reached it; small far objects culled; far cars simpler; grass without shadows; texture,
+        # tree and far-tree levels 2). The beta.22 sets name their own.
+        if ($Name -notlike 'b19*' -and $Name -notlike 'b20*' -and $Name -notlike 'b21*' -and $Name -notlike 'b22*' -and
+            !$chosen.Contains('VICTORY_RT_NATIVE')) {
+            $best = Get-ExperimentSwitches 'b22h'
             foreach ($key in $best.Keys) { if (!$chosen.Contains($key)) { $run[$key] = $best[$key] } }
         }
     }
@@ -264,6 +352,28 @@ function Get-ExperimentSwitches([string]$Name) {
         'b21l' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24'; VICTORY_APU_ASYNC = '1'; VICTORY_DSP_ASYNC = '1'; VICTORY_OCCLUSION_FAR = '1'; VICTORY_READBACK_DIRECT = '1'; VICTORY_DSTORAGE_WAKE_ONE = '1'; VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_DECODED_CACHE = '1'; VICTORY_ASK_HOLD_RUNS = '1'; VICTORY_JOURNAL_MIRROR = '1'; VICTORY_TWIN_AHEAD_MS = '6' } }
         # beta21 M: L plus K's content-compared sends and 4 KiB own-write notes.
         'b21m' { return [ordered]@{ VICTORY_MOUSE_CAPTURE = '1'; VICTORY_MOUSE_WARP = '1'; VICTORY_PARTLY_CLAMP = '1'; VICTORY_TEXSPK_PASS_MS = '24'; VICTORY_APU_ASYNC = '1'; VICTORY_DSP_ASYNC = '1'; VICTORY_OCCLUSION_FAR = '1'; VICTORY_READBACK_DIRECT = '1'; VICTORY_DSTORAGE_WAKE_ONE = '1'; VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_DECODED_CACHE = '1'; VICTORY_ASK_HOLD_RUNS = '1'; VICTORY_JOURNAL_MIRROR = '1'; VICTORY_TWIN_AHEAD_MS = '6'; VICTORY_SAFE_DIFF_SEND = '1'; VICTORY_NOTE_PARTS = '1' } }
+        # beta22 test sets, each on top of the beta.21 defaults ('b21m'), one change at a time:
+        # A: the title is told it uses at most 1024 MiB (2048 in the defaults), so its own streaming may keep higher mips.
+        'b22a' { return [ordered]@{ VICTORY_TITLE_USED_MB = '1024' } }
+        # B: more texture pass time a frame (24 -> 32 ms) and three times that in a backlog: fewer late/black textures.
+        'b22b' { return [ordered]@{ VICTORY_TEXSPK_PASS_MS = '32'; VICTORY_TEXSPK_BACKLOG = '1' } }
+        # C: the title's threads capped at above normal, so they no longer pre-empt our translators (CPU / FPS).
+        'b22c' { return [ordered]@{ VICTORY_TITLE_PRIORITY_MOST = 'above-normal' } }
+        # D: A and B together.
+        'b22d' { return [ordered]@{ VICTORY_TITLE_USED_MB = '1024'; VICTORY_TEXSPK_PASS_MS = '32'; VICTORY_TEXSPK_BACKLOG = '1' } }
+        # E: the title's own world detail distance (1, as on the console) instead of the b18m default 0.5:
+        # distant trees and buildings; no pipeline changes.
+        'b22e' { return [ordered]@{ VICTORY_LOD_SCALE = '1' } }
+        # F (7e692277): the detail distance now really moves (0.85: 857 m instead of the title's 1000),
+        # small far objects culled (RDNA3 PC_QUALITY 1.35), far cars simpler, grass without shadows,
+        # and the title's live quality levels logged (textureQuality) for the next step.
+        'b22f' { return [ordered]@{ VICTORY_LOD_SCALE = '0.85'; VICTORY_SMALL_CULL = '1.35'; VICTORY_VEHICLE_LOD_BIAS = '0.5'; VICTORY_GRASS_SHADOWS = '0'; VICTORY_TITLE_SETTINGS_PROBE = '1' } }
+        # G: F (measured: more real FPS in every draw band than beta21 final) with the title's texture,
+        # tree and far-tree (imposter) levels one step up from what Series S runs (1, 0, 0).
+        'b22g' { return [ordered]@{ VICTORY_LOD_SCALE = '0.85'; VICTORY_SMALL_CULL = '1.35'; VICTORY_VEHICLE_LOD_BIAS = '0.5'; VICTORY_GRASS_SHADOWS = '0'; VICTORY_TITLE_SETTINGS_PROBE = '1'; VICTORY_TITLE_QUALITY = 'textureQuality=2,treeQuality=1,imposterQuality=1' } }
+        # H: G with the title's full detail distance (1: trees turn from far stand-ins into models
+        # further out) and trees and far trees one more step (operator: distant trees still blurry).
+        'b22h' { return [ordered]@{ VICTORY_LOD_SCALE = '1'; VICTORY_SMALL_CULL = '1.35'; VICTORY_VEHICLE_LOD_BIAS = '0.5'; VICTORY_GRASS_SHADOWS = '0'; VICTORY_TITLE_SETTINGS_PROBE = '1'; VICTORY_TITLE_QUALITY = 'textureQuality=2,treeQuality=2,imposterQuality=2' } }
         'b20b' { return [ordered]@{ VICTORY_QUIET_WAITS = '1'; VICTORY_TWIN_JOIN = '1'; VICTORY_BC_HISTORY_REUSE = '1' } }
         'b19e' { return [ordered]@{ VICTORY_TEXTURE_LOOK_BACKOFF = '1'; VICTORY_INDEX_HEAP_SPANS = '1'; VICTORY_LAZY_BACKS = '1'; VICTORY_LIST_POOL_MOST = '192'; VICTORY_HEAP_TWIN = '1'; VICTORY_CBV_ALIGN = '1' } }
         # The beta.18 defaults with the title's own world detail distance (they draw less of it: 0.5).
@@ -361,7 +471,15 @@ $menuAllowed = [ordered]@{
     VICTORY_MENU_FSR_QUALITY = @('quality','balanced','performance')
     VICTORY_MENU_FRAMEGEN = @('0','2')
     VICTORY_FPS_LINE = @('0','1'); VICTORY_PANEL = @('0','1')
-    VICTORY_FULLSCREEN = @('','1'); VICTORY_MOUSE_CAPTURE = @('','1'); VICTORY_IME_ENGLISH = @('','1')
+    # The F1 menu's INTERIOR LIGHT: the least light of an unlit room; '0': the game's own.
+    VICTORY_AMBIENT_FLOOR = @('0','low','medium','high')
+    # The F1 menu's AMD FSR VERSION: '' the DLL's own (4.1.2 where offered), 3.1 or 4.
+    VICTORY_FSR_VERSION = @('','3.1','4')
+    VICTORY_FULLSCREEN = @('','1'); VICTORY_IME_ENGLISH = @('','1')
+    # '' (saves of beta.20 and beta.21): this start's own, the mouse camera on.
+    VICTORY_MOUSE_CAPTURE = @('','0','1')
+    # The F1 menu's FPS LIMIT: real frames a second at most; '': none.
+    VICTORY_FPS_CAP = @('','20','24','30','40','50','60','90','120','144')
     VICTORY_MOUSE_SENSITIVITY = @('0.5','1','1.5','2','3'); VICTORY_MOUSE_INVERT_Y = @('0','1')
     VICTORY_KEY_A = @('','32','69','70'); VICTORY_KEY_B = @('','27','71','81')
     VICTORY_KEY_X = @('','82','69','70'); VICTORY_KEY_Y = @('','84','81','71')
@@ -454,6 +572,14 @@ if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
         throw 'Selected runtime does not match its build manifest.'
     }
 }
+# A znver2 build on a processor without AVX2, BMI2 or FMA ends at its first such instruction (0xC000001D)
+# before it can say anything: said here instead. (An Intel processor with them runs it.)
+if ($manifest -and $manifest.PSObject.Properties['cpuTarget'] -and $manifest.cpuTarget -eq 'znver2' -and $env:VICTORY_SKIP_CPU_CHECK -ne '1') {
+    $missingCpu = Get-MissingCpuFeatures
+    if ($missingCpu.Count) {
+        throw ("This processor lacks " + ($missingCpu -join ', ') + ", which this build (znver2) needs: it would close at once with no message. Use the generic build of VIctory Bogdy AMD (the windows-x64-generic ZIP; in the launcher choose the generic processor build). A processor without AVX2 cannot run the title at all. VICTORY_SKIP_CPU_CHECK=1 starts anyway.")
+    }
+}
 if (!$InspectOnly -and !$SkipPreparation -and $CacheProfile -eq 'amd-preload-v1') {
     # Prepared with this start's comparison set: 'rt' changes the shader cache key (VICTORY_SEAM_LOADS,
     # VICTORY_EARLY_DEPTH) and the ray tracing sets make pipelines a run without them never records,
@@ -494,6 +620,7 @@ $privateRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 
 $runtimeHome = if ($CacheProfile -eq 'alpha') { $privateRoot } else { Join-Path $privateRoot 'amd-preload-v1' }
 if (!$LogDirectory) { $LogDirectory = Join-Path $runtimeHome 'logs' }
 New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null
+$startState.LogDirectory = $LogDirectory
 $log = Join-Path $LogDirectory ((Get-Date -Format yyyyMMdd-HHmmss-fff) + '-' + [guid]::NewGuid().ToString('N').Substring(0,8) + '-runtime.log')
 $previous = @{}
 foreach ($key in [Environment]::GetEnvironmentVariables('Process').Keys) {
@@ -507,6 +634,8 @@ try {
     $env:VICTORY_DATA_DIR = Join-Path $privateRoot 'data'
     # An explicitly configured external table file is private and optional.
     if ($previous.ContainsKey('VICTORY_BCPACK_TABLES')) { $env:VICTORY_BCPACK_TABLES = $previous['VICTORY_BCPACK_TABLES'] }
+    # The small-card profile (cards with 8 GB or less; the runtime decides by the card): 0, 1, 6, 8 or auto.
+    if ($smallCardAsked -in '0','1','6','8','auto','on','off') { $env:VICTORY_SMALL_CARD = $smallCardAsked }
     # The player's own Discord opt-out (process variable) is kept; -NoDiscordPresence is the switch.
     $presenceOff = $NoDiscordPresence -or ($previous.ContainsKey('VICTORY_DISCORD_PRESENCE') -and $previous['VICTORY_DISCORD_PRESENCE'] -eq '0')
     # The menu's saved choice decides over both (a restart from the menu inherits the old run's variables).
@@ -527,7 +656,8 @@ try {
     # Shown as they are: the FPS line is on and the stats panel off unless saved otherwise.
     $env:VICTORY_FPS_LINE = $(if ($menuSaved.Contains('VICTORY_FPS_LINE')) { $menuSaved['VICTORY_FPS_LINE'] } else { '1' })
     $env:VICTORY_PANEL = $(if ($menuSaved.Contains('VICTORY_PANEL')) { $menuSaved['VICTORY_PANEL'] } else { '0' })
-    foreach ($key in 'VICTORY_FULLSCREEN','VICTORY_MOUSE_CAPTURE','VICTORY_IME_ENGLISH') {
+    $env:VICTORY_AMBIENT_FLOOR = $(if ($menuSaved.Contains('VICTORY_AMBIENT_FLOOR')) { $menuSaved['VICTORY_AMBIENT_FLOOR'] } else { '0' })
+    foreach ($key in 'VICTORY_FULLSCREEN','VICTORY_IME_ENGLISH') {
         if ($menuSaved.Contains($key) -and $menuSaved[$key] -ne '') { [Environment]::SetEnvironmentVariable($key,$menuSaved[$key],'Process') }
     }
     # PowerShell 7 both waits in the menu's new console (VICTORY_MENU_SHELL) and runs this launcher:
@@ -550,8 +680,15 @@ try {
     $env:VICTORY_MENU_ARGS = $relaunch -join ' '
     $env:VICTORY_ANISOTROPY = $Anisotropy
     foreach ($pair in (Get-RunSwitches $Experiment).GetEnumerator()) { [Environment]::SetEnvironmentVariable($pair.Key,$pair.Value,'Process') }
+    # The player's own saved choices decide over this start's sets: the mouse camera (on in the defaults, so
+    # "off" in F1 did nothing before beta.22), the frame cap, and the mouse speed, inverted Y and key and pad
+    # assignments, which the menu saved and no start applied before beta.22.
+    foreach ($key in @($menuSaved.Keys | Where-Object { $_ -in 'VICTORY_MOUSE_CAPTURE','VICTORY_FPS_CAP','VICTORY_MOUSE_SENSITIVITY','VICTORY_MOUSE_INVERT_Y','VICTORY_FSR_VERSION' -or $_ -like 'VICTORY_KEY_*' -or $_ -like 'VICTORY_PAD_*' })) {
+        if ($menuSaved[$key] -ne '') { [Environment]::SetEnvironmentVariable($key,$menuSaved[$key],'Process') }
+    }
     # One-variable experiment: translation settings, PSOs and frame generation are unchanged.
     if ($TextureNoWait) { $env:VICTORY_TEXTURE_NO_WAIT = '1' }
+    if ($null -ne $PipelineWaitMs) { $env:VICTORY_PIPELINE_WAIT_MS = [string]$PipelineWaitMs }
     $capture = [ordered]@{
         CapturedUtc=[DateTime]::UtcNow.ToString('o')
         Executable=$Executable; ExecutableSha256=$runtimeHash
@@ -580,11 +717,15 @@ try {
         LauncherOverrides=$(
             $o = @{}
             if ($TextureNoWait) { $o['VICTORY_TEXTURE_NO_WAIT'] = '1' }
+            if ($null -ne $PipelineWaitMs) { $o['VICTORY_PIPELINE_WAIT_MS'] = [string]$PipelineWaitMs }
             if ($Picture -eq '1080p-to-1440p') { $o['VICTORY_RENDER_1080P'] = '1' }
             if ($Picture -eq '1080p-fsr') { $o['VICTORY_RENDER_1080P'] = '1' }
             if ($Picture -eq 'native-1440p') { $o['VICTORY_NATIVE_1440P'] = '1' }
             $o['VICTORY_ANISOTROPY'] = $Anisotropy
             foreach ($pair in (Get-RunSwitches $Experiment).GetEnumerator()) { $o[$pair.Key] = $pair.Value }
+            foreach ($key in @($menuSaved.Keys | Where-Object { $_ -in 'VICTORY_MOUSE_CAPTURE','VICTORY_FPS_CAP','VICTORY_MOUSE_SENSITIVITY','VICTORY_MOUSE_INVERT_Y','VICTORY_AMBIENT_FLOOR','VICTORY_FSR_VERSION' -or $_ -like 'VICTORY_KEY_*' -or $_ -like 'VICTORY_PAD_*' })) {
+                if ($menuSaved[$key] -ne '') { $o[$key] = $menuSaved[$key] }
+            }
             $o
         )
         Notes='Private launch metadata. Requests are not proof of feature activation. Correlate runtime provider and presentation counters; no FPS inferred.'
@@ -593,6 +734,7 @@ try {
     Write-Host ('Texture refresh: ' + $(if ($TextureNoWait) { 'explicit nonblocking override' } elseif ($PerformanceProfile -eq 'portable') { 'portable profile' } else { 'baseline profile' }))
     Write-Host 'Experimental runtime. Stable gameplay, FSR and 30 real FPS have not been verified.'
     Write-Host 'Licensing is not granted automatically. Required external codec tables are not included.'
+    $startState.Stage = 'the runtime ran'; $startState.Log = $log
     if ($InspectOnly) {
         if($NoConsole){$result=Invoke-DirectRuntime $Executable @('inspect',$image) $log}
         else { & $Executable inspect $image 2>&1 | Tee-Object -FilePath $log; $result=$LASTEXITCODE }
@@ -617,7 +759,12 @@ try {
     $capture | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ($log + '.launch.json') -Encoding utf8
     Write-Host "Private log: $log"
     Write-Host 'Do not upload this raw log without removing private and proprietary details.'
+    if ($result -eq 0) {
+        # The last start ended well: the launcher shows nothing.
+        try { [ordered]@{ EndedUtc = [DateTime]::UtcNow.ToString('o'); Ok = $true; Stage = 'the runtime ran'; ExitCode = 0; ExitCodeHex = '0x00000000'; Reason = $null; LogFile = (Split-Path $log -Leaf) } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $LogDirectory 'last-start.json') -Encoding utf8 } catch { }
+    }
     if ($result -ne 0) {
+        $startState.ExitCode = $result
         $hex=[Convert]::ToString([int]$result,16).PadLeft(8,'0').ToUpperInvariant()
         throw "Runtime exited with code $result (0x$hex). Inspect the private log."
     }

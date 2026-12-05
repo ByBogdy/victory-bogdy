@@ -22,15 +22,18 @@
 //!    on, pass every thread start and end on to the attached images.
 
 pub mod cbv_align;
+pub mod code_site;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+pub mod detail;
 pub mod frame_rate;
-pub mod lod_scale;
 pub mod prepare;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 pub(crate) mod publish;
+pub mod range_allocator;
+pub mod render_tiers;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
@@ -40,6 +43,7 @@ pub mod submit_merge;
 mod threads;
 #[cfg(windows)]
 mod thunks;
+pub mod title_quality;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
