@@ -21,6 +21,8 @@ mod saves;
 mod selfupdate;
 mod settings;
 mod cachestate;
+mod cachesize;
+mod preplay;
 
 const REPO: &str = "ByBogdy/victory-bogdy";
 const DISCORD: &str = "https://discord.gg/Q2qbVBvW9c";
@@ -303,7 +305,7 @@ fn read_config() -> Config {
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
     if c.texture_room == 0 {
-        c.texture_room = 80;
+        c.texture_room = advice::DEFAULT_TEXTURE_ROOM;
     }
     if c.texture_reserve_mb == 0 {
         c.texture_reserve_mb = 3072;
@@ -1017,13 +1019,94 @@ fn newest_summary(since: std::time::SystemTime) -> Option<perf::Summary> {
         .filter(|(m, _)| *m >= since)
         .max_by_key(|(m, _)| *m)?
         .1;
-    let mut stdout = newest.clone().into_os_string();
+    Some(summary_of_log(&newest))
+}
+
+/// A runtime log summarized, streamed: its tracing file or the console's copy next to it
+/// (`<log>.stdout.log`), whichever holds more frame-time windows.
+fn summary_of_log(log: &Path) -> perf::Summary {
+    let mut stdout = log.to_path_buf().into_os_string();
     stdout.push(".stdout.log");
-    [newest, PathBuf::from(stdout)]
-        .iter()
-        .filter_map(|p| std::fs::read(p).ok())
-        .map(|b| perf::summarize(&String::from_utf8_lossy(&b)))
-        .max_by_key(|s| s.windows)
+    [log.to_path_buf(), PathBuf::from(stdout)].iter().filter_map(|p| perf::summarize_file(p).ok()).max_by_key(|s| s.windows).unwrap_or_default()
+}
+
+/// One run of the game, as its runtime log tells it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct RunInfo {
+    /// When the log was last written (seconds since 1970): the end of the run.
+    when: u64,
+    bytes: u64,
+    /// The picture and the comparison set it started with (the start's own note beside the log); empty: not known.
+    picture: String,
+    mode: String,
+    summary: perf::Summary,
+}
+
+/// The newest run and the one to compare it with.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct LastRun {
+    last: Option<RunInfo>,
+    /// The newest earlier run that was played at all (starts that never drew the game are passed over).
+    previous: Option<RunInfo>,
+    delta: Option<perf::Delta>,
+    /// Both ran with the same picture and set: only then is the comparison a fair one.
+    same_settings: bool,
+}
+
+/// Earlier logs looked at to find a played run to compare with.
+const PREVIOUS_TRIED: usize = 8;
+
+/// A word of the start's note, kept only if it is a plain one.
+fn plain_word(v: Option<&serde_json::Value>) -> String {
+    v.and_then(|v| v.as_str()).filter(|s| s.len() <= 40 && s.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))).unwrap_or_default().to_string()
+}
+
+fn run_info(log: &Path) -> Option<RunInfo> {
+    let meta = std::fs::metadata(log).ok()?;
+    let mut note = log.to_path_buf().into_os_string();
+    note.push(".launch.json");
+    let note = PathBuf::from(note);
+    // The start's own note (`PLAY_AMD.ps1` writes it): a small file, or it is not read.
+    let launch: serde_json::Value = std::fs::metadata(&note)
+        .ok()
+        .filter(|m| m.len() <= 256 << 10)
+        .and_then(|_| std::fs::read(&note).ok())
+        .and_then(|b| serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).ok())
+        .unwrap_or_default();
+    let set = plain_word(launch.get("Experiment"));
+    Some(RunInfo {
+        when: meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()),
+        bytes: meta.len(),
+        picture: plain_word(launch.get("Picture")),
+        mode: if set.is_empty() || set == "none" { "normal".into() } else { set },
+        summary: summary_of_log(log),
+    })
+}
+
+/// Reads the newest runtime log of `logs` and the played one before it. Blocking (the logs
+/// are streamed, tens of megabytes each): call it off the UI thread.
+fn last_runs(logs: &Path) -> LastRun {
+    let mut all: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(logs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with("-runtime.log"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    all.sort_by(|a, b| b.cmp(a));
+    let mut paths = all.into_iter().map(|(_, p)| p);
+    let Some(last) = paths.next().and_then(|p| run_info(&p)) else { return LastRun::default() };
+    let previous = paths.take(PREVIOUS_TRIED).filter_map(|p| run_info(&p)).find(|r| r.summary.windows > 0);
+    let delta = previous.as_ref().filter(|_| last.summary.windows > 0).map(|p| perf::delta(&last.summary, &p.summary));
+    let same_settings = previous.as_ref().is_some_and(|p| p.picture == last.picture && p.mode == last.mode);
+    LastRun { last: Some(last), previous, delta, same_settings }
+}
+
+/// The last run's FPS screen: session length, real FPS, its breakdown, errors, and the run before.
+#[tauri::command]
+async fn last_run() -> Result<LastRun, String> {
+    let logs = runtime_logs_dir()?;
+    tauri::async_runtime::spawn_blocking(move || last_runs(&logs)).await.map_err(|e| e.to_string())
 }
 
 /// Summarizes the start that just ended and keeps it in the history (when it played at all).
@@ -1074,6 +1157,43 @@ async fn analyse_pc() -> Result<Analysis, String> {
         let _ = serde_json::to_string_pretty(&pc).map(|t| write_atomic(&p, t.as_bytes()));
     }
     Ok(Analysis { recommendation: advice::recommend(&pc), checks: advice::system_check(&pc, tables_ok), pc })
+}
+
+/// Applies the recommended preset for this PC: only F1 menu keys, only those the chosen
+/// version takes ([`advice::preset_for`]), and the texture room. Ray tracing stays as it is.
+#[tauri::command]
+async fn apply_recommendation() -> Result<State, String> {
+    let pc = tauri::async_runtime::spawn_blocking(pcinfo::read).await.map_err(|e| e.to_string())?;
+    let rec = advice::recommend(&pc);
+    write_settings(&advice::preset_for(&rec, &shown_table()))?;
+    let mut c = read_config();
+    c.texture_room = rec.texture_room.clamp(50, 97);
+    write_config(&c)?;
+    Ok(get_state())
+}
+
+/// The checks shown before PLAY for the chosen version (`tag` may be empty): see [`preplay`].
+#[tauri::command]
+async fn preplay_checks(tag: String) -> Result<Vec<preplay::Check>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = read_config();
+        let private = local_app_data().ok().map(|l| l.join("VIctoryBogdy"));
+        // The caches' own folder when it exists, else the drive it will be made on.
+        let cache_drive = private.as_ref().map(|p| p.join("amd-preload-v1")).filter(|p| p.is_dir()).or_else(|| local_app_data().ok());
+        let memory = pcinfo::memory_now();
+        let prepared = start_script(&tag).ok().map(|(dir, script)| prepare::is_prepared(&dir, &start_mode(&c, &script)));
+        preplay::checks(&preplay::Facts {
+            game_running: prepare::game_running(),
+            game_folder_ok: game_ok(&c.game_dir),
+            free_disk_gb: cache_drive.and_then(|p| pcinfo::free_gb(&p)),
+            free_ram_mb: memory.map(|m| m.0),
+            commit_free_mb: memory.map(|m| m.1),
+            prepared,
+            driver: pcinfo::driver_present(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Values that would identify the player, hidden from any report.
@@ -1244,7 +1364,7 @@ async fn change_saves(action: String, id: String) -> Result<saves::Saves, String
 #[derive(Serialize, Debug, PartialEq)]
 pub struct CleanItem {
     id: String,
-    /// "version", "partial", "logs".
+    /// "version", "partial", "logs", "marks".
     kind: &'static str,
     label: String,
     bytes: u64,
@@ -1305,8 +1425,20 @@ fn clean_items(selected: &str) -> Vec<CleanItem> {
             out.push(CleanItem { id: "logs:old".into(), kind: "logs", label: old.len().to_string(), bytes: old.iter().map(|(_, b)| b).sum() });
         }
     }
+    // The launcher's "prepared" marks of programs that are gone (a few bytes: listed to keep the file true).
+    let marks = versions_dir().map_or(0, |v| prepare::orphan_marks(&v));
+    if marks > 0 {
+        out.push(CleanItem { id: "marks:orphan".into(), kind: "marks", label: marks.to_string(), bytes: 0 });
+    }
     out.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| version_key(&a.label).cmp(&version_key(&b.label))));
     out
+}
+
+/// The size of the port's folders, caches included (shown, never deleted: [`cachesize`]).
+#[tauri::command]
+async fn cache_sizes() -> Result<Vec<cachesize::Part>, String> {
+    let private = local_app_data()?.join("VIctoryBogdy");
+    tauri::async_runtime::spawn_blocking(move || cachesize::parts(&private)).await.map_err(|e| e.to_string())
 }
 
 /// What the launcher could free: versions not selected, unfinished downloads, logs older than 30 days.
@@ -1319,6 +1451,11 @@ fn cleanup_scan() -> Vec<CleanItem> {
 /// Deletes the chosen items (each checked again); the bytes freed.
 #[tauri::command]
 fn cleanup_delete(ids: Vec<String>) -> Result<u64, String> {
+    // Never while the game or a preparation runs (both are `victory-amd.exe`; ours is also flagged).
+    if prepare::running() || prepare::game_running() {
+        return Err("close the game first".into());
+    }
+    let private = local_app_data()?.join("VIctoryBogdy");
     let selected = read_config().selected;
     let allowed = clean_items(&selected);
     let mut freed = 0;
@@ -1327,14 +1464,20 @@ fn cleanup_delete(ids: Vec<String>) -> Result<u64, String> {
         match item.kind {
             "version" | "partial" => {
                 let p = versions_dir()?.join(&item.label);
+                if !cachesize::may_delete(&p, &private) {
+                    continue;
+                }
                 let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
                 r.map_err(|e| e.to_string())?;
             }
             "logs" => {
                 for (p, _) in old_logs(&runtime_logs_dir()?, std::time::SystemTime::now()) {
-                    let _ = std::fs::remove_file(p);
+                    if cachesize::may_delete(&p, &private) {
+                        let _ = std::fs::remove_file(p);
+                    }
                 }
             }
+            "marks" => drop(prepare::forget_orphan_marks(&versions_dir()?)?),
             _ => continue,
         }
         freed += item.bytes;
@@ -1427,6 +1570,10 @@ fn note_rt_start(plan: &StartPlan) -> Result<(), String> {
 /// `prepared`: the launcher has just prepared it, so this start does not prepare again.
 #[tauri::command]
 fn play(app: AppHandle, tag: String, prepared: Option<bool>) -> Result<bool, String> {
+    // The one check that stops a start: a second game over the first one's caches and saved games.
+    if prepare::game_running() {
+        return Err("the game is already running".into());
+    }
     let mut plan = start_plan(&tag, prepared)?;
     // A start that fails keeps its console until Enter, with the reason in it (PLAY_AMD.ps1 from
     // beta.22 on; older versions' scripts ignore the variable). Not for the start without a
@@ -1698,7 +1845,11 @@ pub fn run() {
             list_saves,
             change_saves,
             cleanup_scan,
-            cleanup_delete
+            cleanup_delete,
+            cache_sizes,
+            last_run,
+            apply_recommendation,
+            preplay_checks
         ])
         .run(tauri::generate_context!())
         .expect("error while running the launcher");
@@ -1979,6 +2130,123 @@ mod tests {
         assert_eq!(old.len(), 1);
         assert!(old[0].0.ends_with("a-runtime.log"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The clean-up never takes a log of the last week, whatever its limit becomes.
+    #[test]
+    fn should_keep_the_logs_of_the_last_seven_days_when_cleaning() {
+        const _: () = assert!(OLD_LOG_DAYS >= 7);
+        let dir = std::env::temp_dir().join(format!("victory-launcher-week-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a-runtime.log"), b"abc").unwrap();
+        let in_a_week = std::time::SystemTime::now() + std::time::Duration::from_secs(7 * 86_400);
+        assert!(old_logs(&dir, in_a_week).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A runtime log of `windows` world windows at `ms` a frame, last written `age` seconds ago.
+    fn put_run(dir: &Path, name: &str, windows: u32, ms: f64, age: u64, launch: Option<&str>) {
+        let mut text = String::from("\x1b[2m2026-12-05T10:00:00.000000Z\x1b[0m \x1b[32m INFO\x1b[0m x: started\n");
+        for i in 0..windows {
+            let (m, s) = (i * 5 / 60, i * 5 % 60);
+            text += &format!("\x1b[2m2026-12-05T10:{m:02}:{s:02}.000000Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mvictory_gpu::host\x1b[0m: frame times: 100 frames, median {ms:.1} ms, p95 1, p99 1, longest 1; 0 over 100 ms,\n");
+            text += &format!("\x1b[2m2026-12-05T10:{m:02}:{s:02}.000100Z\x1b[0m \x1b[32m INFO\x1b[0m x: 20.0 fps, 4000 draws/frame, dropped 0\n");
+        }
+        text += "\x1b[2m2026-12-05T10:59:00.000000Z\x1b[0m \x1b[31mERROR\x1b[0m x: failed\n";
+        let path = dir.join(format!("{name}-runtime.log"));
+        std::fs::write(&path, text).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+        if let Some(launch) = launch {
+            std::fs::write(dir.join(format!("{name}-runtime.log.launch.json")), launch).unwrap();
+        }
+    }
+
+    #[test]
+    fn should_compare_the_newest_run_with_the_played_one_before_when_the_logs_are_read() {
+        let dir = std::env::temp_dir().join(format!("victory-launcher-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(last_runs(&dir), LastRun::default());
+        let launch = r#"{"Picture":"series-s-fsr","Experiment":"b22h","Executable":"C:\\somewhere\\victory-amd.exe"}"#;
+        put_run(&dir, "20261203-a", 12, 50.0, 3000, Some(launch));
+        // A start that never drew the game: passed over as "the run before".
+        put_run(&dir, "20261204-b", 0, 50.0, 2000, None);
+        put_run(&dir, "20261205-c", 12, 40.0, 1000, Some(launch));
+        // Not a runtime log.
+        std::fs::write(dir.join("20261205-d-prepare.log"), "x").unwrap();
+        let r = last_runs(&dir);
+        let (last, previous, delta) = (r.last.unwrap(), r.previous.unwrap(), r.delta.unwrap());
+        assert_eq!((last.summary.all_fps, last.summary.world_windows, last.summary.errors), (Some(25.0), 12, 1));
+        assert_eq!((last.picture.as_str(), last.mode.as_str()), ("series-s-fsr", "b22h"));
+        assert_eq!(last.summary.minutes, 0.9);
+        assert_eq!(previous.summary.all_fps, Some(20.0));
+        assert!(last.when > previous.when);
+        assert_eq!((delta.all_fps, delta.errors, delta.verdict), (Some(5.0), 0, "better"));
+        assert!(r.same_settings);
+        // Only a run that was not played: shown as such, with nothing to compare.
+        put_run(&dir, "20261205-e", 0, 50.0, 10, None);
+        let r = last_runs(&dir);
+        assert_eq!((r.last.as_ref().map(|l| l.summary.windows), r.delta.is_none(), r.same_settings), (Some(0), true, false));
+        assert_eq!(r.previous.map(|p| p.summary.all_fps), Some(Some(25.0)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The F1 menu of this tree's runtime (`ITEMS` of `host/menu.rs`): every setting and value it
+    /// saves is one the launcher's table takes and the page offers, and the launcher has no key
+    /// the menu does not have.
+    #[test]
+    fn should_offer_every_value_the_f1_menu_saves_when_the_runtime_is_this_trees() {
+        let menu = include_str!("../../../runtime/crates/victory-gpu/src/host/menu.rs");
+        let page = include_str!("../../ui/index.html");
+        let quoted = |text: &str| text.split('"').nth(1).map(str::to_string);
+        let constant = |name: &str| menu.lines().find(|l| l.starts_with(&format!("const {name}: "))).and_then(|l| quoted(l.split_once('=')?.1));
+        let unset_on = menu.lines().find(|l| l.starts_with("const UNSET_ON")).expect("UNSET_ON");
+        let pairs = |list: &str| list.split("(\"").skip(1).filter_map(|p| p.split('"').next().map(str::to_string)).collect::<Vec<_>>();
+        let mut keys = Vec::new();
+        for line in menu.lines().filter(|l| l.trim_start().starts_with("Item { var: ")) {
+            let var = line.split("var: ").nth(1).unwrap().split(',').next().unwrap().trim();
+            let key = if var.starts_with('"') { var.trim_matches('"').to_string() } else { constant(var).unwrap_or_else(|| panic!("{var} is not a constant")) };
+            let list = line.split("values: ").nth(1).unwrap().split(", live:").next().unwrap();
+            let values = if list.trim() == "UNSET_ON" { pairs(unset_on.split_once('=').unwrap().1) } else { pairs(list) };
+            assert!(values.len() >= 2, "{key}: {values:?}");
+            let (_, allowed) = MENU_ALLOWED.iter().find(|(k, _)| *k == key).unwrap_or_else(|| panic!("{key} of the F1 menu is not in the table"));
+            // The page's control for the key: the picture's select, or the `data-key` one.
+            let control = if key == "VICTORY_MENU_PICTURE" {
+                page.split("id=\"play-picture\"").nth(1).and_then(|r| r.split("</select>").next())
+            } else {
+                page.split(&format!("data-key=\"{key}\"")).nth(1).map(|r| &r[..r.find("</div>").or_else(|| r.find("</label>")).unwrap_or(r.len())])
+            }
+            .unwrap_or_else(|| panic!("{key} has no control"));
+            for v in &values {
+                assert!(allowed.contains(&v.as_str()), "{key}={v} of the F1 menu is not in the table");
+                let offered = if control.contains("data-on=\"") {
+                    let attr = |name: &str| control.split(&format!("{name}=\"")).nth(1).and_then(|r| r.split('"').next()).unwrap_or_default();
+                    attr("data-on") == v || attr("data-off").split('|').any(|o| o == v)
+                } else {
+                    control.contains(&format!("<option value=\"{v}\""))
+                };
+                assert!(offered, "{key}={v} of the F1 menu cannot be chosen on the page");
+            }
+            keys.push(key);
+        }
+        assert!(keys.len() >= 23, "{keys:?}");
+        for (key, _) in MENU_ALLOWED {
+            assert!(keys.iter().any(|k| k == key), "{key} is not a setting of the F1 menu");
+        }
+    }
+
+    /// "Recommended" on the settings page and the 16 GB preset are the same picture.
+    #[test]
+    fn should_reset_to_the_presets_defaults_when_recommended_is_pressed() {
+        let script = include_str!("../../ui/app.js");
+        let block = script.split("const RECOMMENDED = {").nth(1).and_then(|r| r.split("};").next()).expect("RECOMMENDED");
+        for (key, value) in advice::DEFAULT_SETTINGS {
+            assert!(block.contains(&format!("{key}: '{value}'")), "{key} is not '{value}' in the page's defaults");
+        }
+        assert_eq!(advice::DEFAULT_SETTINGS.iter().find(|(k, _)| *k == "VICTORY_MENU_PICTURE").map(|(_, v)| *v), Some(DEFAULT_PICTURE));
+        assert_eq!(advice::DEFAULT_SETTINGS.iter().find(|(k, _)| *k == "VICTORY_MENU_FRAMEGEN").map(|(_, v)| *v), Some(DEFAULT_FRAMEGEN));
+        assert!(script.contains(&format!("texture_room: {}, texture_reserve_mb: 3072", advice::DEFAULT_TEXTURE_ROOM)));
     }
 
     #[test]
