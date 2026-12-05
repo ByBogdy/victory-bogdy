@@ -154,7 +154,34 @@ fn display(info: &mut PcInfo) {
     }
 }
 
-fn free_gb(path: &std::path::Path) -> Option<u64> {
+/// The memory a start can count on now, in MiB: physical memory that is free, and how much
+/// more the system lets a program commit (RAM and page file together, less what is committed).
+pub fn memory_now() -> Option<(u64, u64)> {
+    let mut mem = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: our structure with its length set.
+    unsafe { GlobalMemoryStatusEx(&mut mem) }.ok()?;
+    Some((mem.ullAvailPhys >> 20, mem.ullAvailPageFile >> 20))
+}
+
+/// Whether a graphics card with a driver of its own answers (DXGI alone, no device is made):
+/// `Some(false)` when Windows offers only its software adapter; `None` without an answer.
+pub fn driver_present() -> Option<bool> {
+    // SAFETY: plain COM calls on interfaces we own; the description is read in place.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut i = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 && adapter.CheckInterfaceSupport(&IDXGIDevice::IID).is_ok() {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+}
+
+pub fn free_gb(path: &std::path::Path) -> Option<u64> {
     let p = HSTRING::from(path.as_os_str());
     let mut free = 0u64;
     // SAFETY: a path string and an out value, ours for the call.
@@ -197,6 +224,9 @@ mod tests {
     #[test]
     #[ignore]
     fn reads_this_pc() {
+        let (free, commit) = super::memory_now().expect("the memory status");
+        assert!(free > 0 && commit > 0);
+        assert_eq!(super::driver_present(), Some(true));
         let pc = super::read();
         println!("{pc:#?}");
         assert!(pc.threads > 0 && pc.ram_mb > 0);

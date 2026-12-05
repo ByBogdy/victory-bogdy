@@ -9,6 +9,7 @@
 //! player can choose a copy to play again. Never while the game runs.
 
 use serde::Serialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// The title's folder of the runtime's data.
@@ -315,6 +316,193 @@ pub fn delete_copy(p: &Places, id: &str) -> Result<(), String> {
     std::fs::remove_dir_all(dir).map_err(|e| e.to_string())
 }
 
+/// Where the containers go when an import brings them loose: the runtime's own user and service.
+const DEFAULT_USER: &str = "0009000000000001";
+const DEFAULT_SERVICE: &str = "00000000-0000-0000-0000-00007952987a";
+/// An import is refused past these (a saved game is a few MB).
+const IMPORT_MAX_BYTES: u64 = 1 << 30;
+const IMPORT_MAX_FILES: usize = 20_000;
+const IMPORT_MAX_DEPTH: usize = 10;
+
+/// A container this game writes: `SARC` + four digits, `Player` or `SettingsProfileSettings`, `~` and a hex hash.
+fn known_container(name: &str) -> bool {
+    let Some((kind, hash)) = name.split_once('~') else {
+        return false;
+    };
+    let hex = !hash.is_empty() && hash.len() <= 32 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    hex && (slot_name(name).is_some() || kind == "Player" || kind == "SettingsProfileSettings")
+}
+
+/// The game's containers anywhere below `dir` (not looked into), at most `IMPORT_MAX_DEPTH` deep.
+fn find_containers(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > IMPORT_MAX_DEPTH {
+        return;
+    }
+    for d in subdirs(dir) {
+        if known_container(&name_of(&d)) {
+            out.push(d);
+        } else {
+            find_containers(&d, depth + 1, out);
+        }
+    }
+}
+
+/// Files and bytes below `dir`; an error for a link or past the import's limits.
+fn import_size(dir: &Path, files: &mut usize, bytes: &mut u64) -> Result<(), String> {
+    for e in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let e = e.map_err(|e| e.to_string())?;
+        let kind = e.file_type().map_err(|e| e.to_string())?;
+        if kind.is_symlink() {
+            return Err("the saved game holds a link: nothing was imported".into());
+        } else if kind.is_dir() {
+            import_size(&e.path(), files, bytes)?;
+        } else {
+            *files += 1;
+            *bytes += e.metadata().map_err(|e| e.to_string())?.len();
+        }
+        if *files > IMPORT_MAX_FILES || *bytes > IMPORT_MAX_BYTES {
+            return Err("that is too big to be a saved game of this game: nothing was imported".into());
+        }
+    }
+    Ok(())
+}
+
+/// Unpacks a `.zip` into `to`: names that would leave `to` and links are refused, as are huge archives.
+fn unzip(file: &Path, to: &Path) -> Result<(), String> {
+    let f = std::fs::File::open(file).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("not a zip file the launcher can read: {e}"))?;
+    if zip.len() > IMPORT_MAX_FILES {
+        return Err("that is too big to be a saved game of this game: nothing was imported".into());
+    }
+    let mut total = 0u64;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = entry.enclosed_name() else {
+            return Err("the zip holds a name that leaves its folder: nothing was imported".into());
+        };
+        if entry.is_symlink() {
+            return Err("the zip holds a link: nothing was imported".into());
+        }
+        let target = to.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            continue;
+        }
+        total += entry.size();
+        if total > IMPORT_MAX_BYTES {
+            return Err("that is too big to be a saved game of this game: nothing was imported".into());
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = std::fs::File::create(&target).map_err(|e| e.to_string())?;
+        // The real size, not the one the archive claims.
+        let written = std::io::copy(&mut (&mut entry).take(IMPORT_MAX_BYTES + 1), &mut out)
+            .map_err(|e| e.to_string())?;
+        if written > entry.size() {
+            return Err("the zip is damaged: nothing was imported".into());
+        }
+    }
+    Ok(())
+}
+
+/// The user and service folders of the current saves, or the runtime's own.
+fn home(p: &Places) -> (String, String) {
+    containers(&p.saves)
+        .first()
+        .and_then(|c| {
+            let service = c.parent()?;
+            Some((name_of(service.parent()?), name_of(service)))
+        })
+        .unwrap_or_else(|| (DEFAULT_USER.into(), DEFAULT_SERVICE.into()))
+}
+
+/// Builds a copy from the containers found in `dir`: the story's ones (saved games and the
+/// player's profile) come from there; the game's settings are the player's own when they have them.
+fn import_dir(p: &Places, dir: &Path, name: &str) -> Result<String, String> {
+    let mut found = Vec::new();
+    find_containers(dir, 0, &mut found);
+    if !found.iter().any(|c| slot_name(&name_of(c)).is_some()) {
+        return Err("no saved game of this game was found there (folders named SARC0001~... and so on)".into());
+    }
+    let (mut files, mut bytes) = (0, 0);
+    for c in &found {
+        import_size(c, &mut files, &mut bytes)?;
+    }
+    let own_settings: Vec<PathBuf> = containers(&p.saves)
+        .into_iter()
+        .filter(|c| !story(&name_of(c)))
+        .collect();
+    let mut chosen: Vec<PathBuf> = Vec::new();
+    let mut take = |c: &PathBuf| {
+        if !chosen.iter().any(|k| name_of(k) == name_of(c)) {
+            chosen.push(c.clone());
+        }
+    };
+    found.iter().filter(|c| story(&name_of(c))).for_each(&mut take);
+    own_settings.iter().for_each(&mut take);
+    found.iter().for_each(&mut take);
+
+    let now = seconds(std::time::SystemTime::now());
+    let id = (0..1000)
+        .map(|n| format!("{OWN}{now}-{n}"))
+        .find(|id| !p.library.join(id).exists())
+        .ok_or("too many copies at once")?;
+    let part = p.library.join(format!("{id}.part"));
+    let (user, service) = home(p);
+    let place = part.join("saves").join(user).join(service);
+    let done = chosen
+        .iter()
+        .try_for_each(|c| copy_tree(c, &place.join(name_of(c))))
+        .and_then(|()| std::fs::write(part.join("name.txt"), name).map_err(|e| e.to_string()))
+        .and_then(|()| std::fs::rename(&part, p.library.join(&id)).map_err(|e| e.to_string()));
+    if let Err(why) = done {
+        let _ = std::fs::remove_dir_all(&part);
+        return Err(format!("the import failed, nothing was changed: {why}"));
+    }
+    Ok(id)
+}
+
+/// Brings saved games from outside (a folder or a `.zip`, from another PC or a friend) into the
+/// library as a new copy of the player's own; the saves of the game are not touched until the
+/// player chooses that copy. The copy's id.
+pub fn import(p: &Places, from: &Path) -> Result<String, String> {
+    let label: String = from
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(36)
+        .collect();
+    let name = format!("Imported: {}", if label.trim().is_empty() { "saves" } else { label.trim() });
+    let meta = std::fs::symlink_metadata(from).map_err(|_| "that file or folder is not there".to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("that is a link: choose the folder itself".into());
+    }
+    if meta.is_dir() {
+        let inside = |q: &Path| q.canonicalize().ok();
+        if let (Some(f), Some(l)) = (inside(from), inside(&p.library)) {
+            if f.starts_with(&l) || l.starts_with(&f) {
+                return Err("choose a folder outside the launcher's copies".into());
+            }
+        }
+        return import_dir(p, from, &name);
+    }
+    let zip = from
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !zip {
+        return Err("choose a folder or a .zip file".into());
+    }
+    let now = seconds(std::time::SystemTime::now());
+    let unpacked = p.library.join(format!("import-{now}-{}.tmp", std::process::id()));
+    let _ = std::fs::remove_dir_all(&unpacked);
+    let out = unzip(from, &unpacked).and_then(|()| import_dir(p, &unpacked, &name));
+    let _ = std::fs::remove_dir_all(&unpacked);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +604,57 @@ mod tests {
         assert_eq!(text(&p, SLOT), None);
         assert_eq!(text(&p, "Player~333dc56ddffd8ea0").as_deref(), Some("me"));
         std::fs::remove_dir_all(p.library.parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn importing_a_folder_keeps_the_players_own_settings() {
+        let p = scratch("import-dir");
+        let outside = p.library.parent().unwrap().join("friend");
+        let slot = outside.join("x").join("y").join("z").join("SARC0003~0011aabb").join("v1");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join("0"), "friend").unwrap();
+        let set = outside.join("x").join("y").join("z").join("SettingsProfileSettings~0b4e25fca06268d0").join("v1");
+        std::fs::create_dir_all(&set).unwrap();
+        std::fs::write(set.join("0"), "theirs").unwrap();
+        let id = import(&p, &outside).unwrap();
+        assert_eq!(text(&p, SLOT).as_deref(), Some("one"));
+        restore(&p, &id).unwrap();
+        assert_eq!(text(&p, "SARC0003~0011aabb").as_deref(), Some("friend"));
+        assert_eq!(text(&p, SLOT), None);
+        assert_eq!(
+            text(&p, "SettingsProfileSettings~0b4e25fca06268d0").as_deref(),
+            Some("set")
+        );
+        std::fs::remove_dir_all(p.library.parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn importing_a_zip_and_refusing_what_is_not_a_save() {
+        use std::io::Write;
+        let p = scratch("import-zip");
+        let root = p.library.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("saves.zip");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        w.start_file("my saves/SARC0001~abcdef/v1/0", o).unwrap();
+        w.write_all(b"zipped").unwrap();
+        w.finish().unwrap();
+        let id = import(&p, &file).unwrap();
+        restore(&p, &id).unwrap();
+        assert_eq!(text(&p, "SARC0001~abcdef").as_deref(), Some("zipped"));
+        assert!(list(&p).copies.iter().any(|c| c.name == "Imported: saves"));
+
+        let bad = root.join("bad.zip");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&bad).unwrap());
+        w.start_file("../SARC0002~ab/0", o).unwrap();
+        w.write_all(b"x").unwrap();
+        w.finish().unwrap();
+        assert!(import(&p, &bad).is_err());
+        let empty = root.join("empty");
+        std::fs::create_dir_all(empty.join("Player~ab")).unwrap();
+        assert!(import(&p, &empty).is_err());
+        assert!(import(&p, &p.library).is_err());
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 }

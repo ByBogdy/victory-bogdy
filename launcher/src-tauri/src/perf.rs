@@ -33,6 +33,12 @@ pub struct Summary {
     pub long_frames: u32,
     pub errors: u32,
     pub minutes: f64,
+    /// How many of the played windows were cutscene-like and how many open world.
+    pub light_windows: u32,
+    pub world_windows: u32,
+    /// The real FPS nine played windows of ten stay above; `None` for a short session.
+    pub low_fps: Option<f64>,
+    pub warnings: u32,
 }
 
 /// `HH:MM:SS` of a tracing line's timestamp, as seconds of the day.
@@ -81,29 +87,88 @@ fn strip_ansi(line: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-pub fn parse_windows(log: &str) -> (Vec<Window>, u32) {
-    let mut windows: Vec<Window> = Vec::new();
-    let mut errors = 0;
-    for line in log.lines() {
-        let line = strip_ansi(line);
+/// A tracing line's level (`INFO`, `WARN`, `ERROR`...): the word after its timestamp.
+fn level_of(line: &str) -> Option<&str> {
+    let mut words = line.split_ascii_whitespace();
+    let stamp = words.next()?;
+    (stamp.len() >= 20 && stamp.ends_with('Z') && stamp.as_bytes()[0].is_ascii_digit()).then(|| words.next()).flatten()
+}
+
+/// Reads a runtime log a line at a time, so a log of tens of megabytes is never held whole:
+/// its 5-second windows (one small entry each) and its counts of errors and warnings.
+#[derive(Default)]
+pub struct Scanner {
+    windows: Vec<Window>,
+    errors: u32,
+    warnings: u32,
+}
+
+impl Scanner {
+    /// One line of the log, with or without its colour codes.
+    pub fn line(&mut self, raw: &str) {
+        let line = strip_ansi(raw);
         let line = line.as_ref();
-        if line.contains(" ERROR ") {
-            errors += 1;
+        match level_of(line) {
+            Some("ERROR") => self.errors += 1,
+            Some("WARN") => self.warnings += 1,
+            Some(_) => {}
+            // A line without a timestamp (the console's copy): the word alone.
+            None if line.contains(" ERROR ") => self.errors += 1,
+            None => {}
         }
         if let Some(at) = line.find("frame times: ") {
             let text = &line[at..];
             let frames = number_after(text, "frame times:").and_then(|n| n.parse().ok());
             let median = number_after(text, "median").and_then(|n| n.parse().ok());
-            let (Some(frames), Some(median_ms)) = (frames, median) else { continue };
+            let (Some(frames), Some(median_ms)) = (frames, median) else { return };
             let over_100 = number_before(text, " over 100 ms").map_or(0, |n| n as u32);
-            windows.push(Window { frames, median_ms, over_100, draws: None, seconds: seconds_of(line) });
+            self.windows.push(Window { frames, median_ms, over_100, draws: None, seconds: seconds_of(line) });
         } else if line.contains(" draws/frame") {
-            if let Some(w) = windows.last_mut().filter(|w| w.draws.is_none()) {
+            if let Some(w) = self.windows.last_mut().filter(|w| w.draws.is_none()) {
                 w.draws = number_before(line, " draws/frame");
             }
         }
     }
-    (windows, errors)
+
+    pub fn finish(self) -> Summary {
+        let Self { windows, errors, warnings } = self;
+        // Played windows only: loading screens and menus run at hundreds of FPS.
+        let played: Vec<&Window> = windows
+            .iter()
+            .filter(|w| w.frames >= 5 && w.median_ms > 0.0)
+            .filter(|w| match w.draws {
+                Some(d) => d >= LOADING_DRAWS,
+                None => w.median_ms >= 4.0,
+            })
+            .collect();
+        let fps = |w: &&Window| 1000.0 / w.median_ms;
+        let light: Vec<f64> = played.iter().filter(|w| w.draws.is_some_and(|d| d <= LIGHT_DRAWS)).map(fps).collect();
+        let world: Vec<f64> = played.iter().filter(|w| w.draws.is_some_and(|d| d > LIGHT_DRAWS)).map(fps).collect();
+        let minutes = match (windows.first().and_then(|w| w.seconds), windows.last().and_then(|w| w.seconds)) {
+            (Some(a), Some(b)) => f64::from((b + 86_400 - a) % 86_400) / 60.0,
+            _ => 0.0,
+        };
+        Summary {
+            light_windows: light.len() as u32,
+            world_windows: world.len() as u32,
+            low_fps: tenth(played.iter().map(fps).collect()),
+            light_fps: median(light),
+            world_fps: median(world),
+            all_fps: median(played.iter().map(fps).collect()),
+            windows: played.len() as u32,
+            long_frames: played.iter().map(|w| w.over_100).sum(),
+            errors,
+            warnings,
+            minutes: (minutes * 10.0).round() / 10.0,
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn parse_windows(log: &str) -> (Vec<Window>, u32) {
+    let mut s = Scanner::default();
+    log.lines().for_each(|l| s.line(l));
+    (s.windows, s.errors)
 }
 
 fn median(mut v: Vec<f64>) -> Option<f64> {
@@ -116,32 +181,92 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
     Some((value * 10.0).round() / 10.0)
 }
 
+/// The FPS nine windows of ten stay above (the slow moments); `None` below ten windows.
+fn tenth(mut v: Vec<f64>) -> Option<f64> {
+    if v.len() < 10 {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    Some((v[v.len() / 10] * 10.0).round() / 10.0)
+}
+
+/// The summary of a log held whole (the tests' way; the launcher streams: [`summarize_file`]).
+#[cfg(test)]
 pub fn summarize(log: &str) -> Summary {
-    let (windows, errors) = parse_windows(log);
-    // Played windows only: loading screens and menus run at hundreds of FPS.
-    let played: Vec<&Window> = windows
-        .iter()
-        .filter(|w| w.frames >= 5 && w.median_ms > 0.0)
-        .filter(|w| match w.draws {
-            Some(d) => d >= LOADING_DRAWS,
-            None => w.median_ms >= 4.0,
-        })
-        .collect();
-    let fps = |w: &&Window| 1000.0 / w.median_ms;
-    let light = played.iter().filter(|w| w.draws.is_some_and(|d| d <= LIGHT_DRAWS)).map(fps).collect();
-    let world = played.iter().filter(|w| w.draws.is_some_and(|d| d > LIGHT_DRAWS)).map(fps).collect();
-    let minutes = match (windows.first().and_then(|w| w.seconds), windows.last().and_then(|w| w.seconds)) {
-        (Some(a), Some(b)) => f64::from((b + 86_400 - a) % 86_400) / 60.0,
-        _ => 0.0,
+    let mut s = Scanner::default();
+    log.lines().for_each(|l| s.line(l));
+    s.finish()
+}
+
+/// The longest piece of a line that is looked at; the rest of a longer line is skipped.
+const LINE_MOST: u64 = 64 << 10;
+
+/// [`summarize`] of a stream, read a line at a time (bytes that are not UTF-8 are replaced).
+pub fn summarize_stream(mut from: impl std::io::BufRead) -> std::io::Result<Summary> {
+    use std::io::{BufRead, Read};
+    let mut s = Scanner::default();
+    let mut buf = Vec::with_capacity(1024);
+    let mut whole = true;
+    loop {
+        buf.clear();
+        if from.by_ref().take(LINE_MOST).read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let starts_a_line = whole;
+        whole = buf.last() == Some(&b'\n');
+        if starts_a_line {
+            s.line(String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']));
+        }
+    }
+    Ok(s.finish())
+}
+
+/// [`summarize`] of a log file, streamed. Blocking: call it off the UI thread.
+pub fn summarize_file(path: &std::path::Path) -> std::io::Result<Summary> {
+    summarize_stream(std::io::BufReader::with_capacity(256 << 10, std::fs::File::open(path)?))
+}
+
+/// What changed from the session before to this one (this one minus the one before).
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Delta {
+    pub all_fps: Option<f64>,
+    pub world_fps: Option<f64>,
+    pub light_fps: Option<f64>,
+    pub low_fps: Option<f64>,
+    /// Frames over 100 ms a played minute, this one minus the one before.
+    pub long_per_minute: Option<f64>,
+    pub errors: i64,
+    /// "better", "worse" or "same" by the real FPS of all that was played; empty without both numbers.
+    pub verdict: &'static str,
+}
+
+/// A change of real FPS below this share is "the same" (run-to-run noise).
+pub const SAME_SHARE: f64 = 0.03;
+
+/// Frames over 100 ms a played minute (a window is 5 seconds).
+fn long_per_minute(s: &Summary) -> Option<f64> {
+    (s.windows > 0).then(|| f64::from(s.long_frames) / (f64::from(s.windows) * 5.0 / 60.0))
+}
+
+pub fn delta(now: &Summary, before: &Summary) -> Delta {
+    let round = |v: f64| (v * 10.0).round() / 10.0;
+    let diff = |a: Option<f64>, b: Option<f64>| Some(round(a? - b?));
+    let verdict = match (now.all_fps, before.all_fps) {
+        (Some(a), Some(b)) if b > 0.0 => match (a - b) / b {
+            share if share > SAME_SHARE => "better",
+            share if share < -SAME_SHARE => "worse",
+            _ => "same",
+        },
+        _ => "",
     };
-    Summary {
-        light_fps: median(light),
-        world_fps: median(world),
-        all_fps: median(played.iter().map(fps).collect()),
-        windows: played.len() as u32,
-        long_frames: played.iter().map(|w| w.over_100).sum(),
-        errors,
-        minutes: (minutes * 10.0).round() / 10.0,
+    Delta {
+        all_fps: diff(now.all_fps, before.all_fps),
+        world_fps: diff(now.world_fps, before.world_fps),
+        light_fps: diff(now.light_fps, before.light_fps),
+        low_fps: diff(now.low_fps, before.low_fps),
+        long_per_minute: diff(long_per_minute(now), long_per_minute(before)),
+        errors: i64::from(now.errors) - i64::from(before.errors),
+        verdict,
     }
 }
 
@@ -415,13 +540,64 @@ mod tests {
         }
     }
 
-    /// A real runtime log (run with --ignored and VICTORY_TEST_LOG set to its path).
+    #[test]
+    fn should_give_the_same_summary_when_the_log_is_streamed() {
+        // Windows line ends, a line that is not UTF-8 and one far longer than is looked at.
+        let mut bytes = LOG.replace('\n', "\r\n").into_bytes();
+        bytes.extend_from_slice(b"2026-11-30T21:15:11.000000Z  WARN x: \xff\xfe odd bytes\r\n");
+        bytes.extend_from_slice(format!("2026-11-30T21:15:12.000000Z  WARN x: {} ERROR frame times: 9 frames, median 1.0 ms\n", "y".repeat(3 * LINE_MOST as usize)).as_bytes());
+        let streamed = summarize_stream(std::io::BufReader::with_capacity(64, bytes.as_slice())).unwrap();
+        let whole = summarize(LOG);
+        assert_eq!(Summary { warnings: 0, ..streamed.clone() }, whole);
+        // The long line counts once, by its level, and what is past the limit is not read as a line of its own.
+        assert_eq!((streamed.warnings, streamed.errors), (2, 1));
+    }
+
+    #[test]
+    fn should_count_errors_by_the_level_of_the_line_when_it_has_a_timestamp() {
+        let log = "2026-11-30T21:10:00.000000Z  INFO x: the last start said ERROR twice\n2026-11-30T21:10:01.000000Z  WARN x: slow\n2026-11-30T21:10:02.000000Z ERROR x: failed\nno timestamp ERROR here\n";
+        let s = summarize(log);
+        assert_eq!((s.errors, s.warnings), (2, 1));
+    }
+
+    #[test]
+    fn should_break_the_session_down_when_it_is_long_enough() {
+        let mut log = String::new();
+        // Ten world windows at 20 FPS, one slow one at 10 FPS, nine light ones at 40 FPS.
+        for (i, (ms, draws)) in std::iter::repeat_n((50.0, 4000), 10).chain([(100.0, 4000)]).chain(std::iter::repeat_n((25.0, 800), 9)).enumerate() {
+            log += &format!("2026-11-30T21:{:02}:{:02}.000000Z  INFO x: frame times: 100 frames, median {ms:.1} ms, p95 1, p99 1, longest 1; 1 over 100 ms,\n", i * 5 / 60, i * 5 % 60);
+            log += &format!("2026-11-30T21:{:02}:{:02}.000100Z  INFO x: 20.0 fps, {draws} draws/frame\n", i * 5 / 60, i * 5 % 60);
+        }
+        let s = summarize(&log);
+        assert_eq!((s.windows, s.world_windows, s.light_windows), (20, 11, 9));
+        assert_eq!((s.world_fps, s.light_fps, s.all_fps), (Some(20.0), Some(40.0), Some(20.0)));
+        // Nine windows of ten are above this: the 20 FPS ones, not the single slow one.
+        assert_eq!(s.low_fps, Some(20.0));
+        assert_eq!(summarize(LOG).low_fps, None);
+    }
+
+    #[test]
+    fn should_call_a_run_better_or_worse_only_beyond_the_noise() {
+        let run = |fps: f64, long: u32, errors: u32| Summary { all_fps: Some(fps), world_fps: Some(fps - 2.0), windows: 120, long_frames: long, errors, ..Default::default() };
+        let d = delta(&run(22.0, 5, 3), &run(20.0, 25, 1));
+        assert_eq!((d.all_fps, d.world_fps, d.light_fps, d.errors, d.verdict), (Some(2.0), Some(2.0), None, 2, "better"));
+        // 120 windows are 10 minutes: 0.5 against 2.5 long frames a minute.
+        assert_eq!(d.long_per_minute, Some(-2.0));
+        assert_eq!(delta(&run(19.0, 0, 0), &run(20.0, 0, 0)).verdict, "worse");
+        assert_eq!(delta(&run(20.5, 0, 0), &run(20.0, 0, 0)).verdict, "same");
+        assert_eq!(delta(&Summary::default(), &run(20.0, 0, 0)).verdict, "");
+    }
+
+    /// A real runtime log (run with --ignored and VICTORY_TEST_LOG set to its path): streamed
+    /// and read whole give the same summary.
     #[test]
     #[ignore]
     fn summarizes_a_real_log() {
         let path = std::env::var("VICTORY_TEST_LOG").expect("VICTORY_TEST_LOG");
-        let s = summarize(&String::from_utf8_lossy(&std::fs::read(path).unwrap()));
-        println!("{s:?}");
+        let started = std::time::Instant::now();
+        let s = summarize_file(std::path::Path::new(&path)).unwrap();
+        println!("{s:?} in {:?}", started.elapsed());
         assert!(s.windows > 0);
+        assert_eq!(s, summarize(&String::from_utf8_lossy(&std::fs::read(path).unwrap())));
     }
 }

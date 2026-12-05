@@ -165,6 +165,34 @@ fn mark_prepared(version_dir: &Path, mode: &str) -> Result<(), String> {
     crate::write_atomic(&markers_file()?, serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?.as_bytes())
 }
 
+/// The marks of programs that are not installed any more: a mark is `<exe sha256>:<mode>`,
+/// so one whose SHA-256 is no installed version's belongs to a version that is gone.
+pub fn orphans_of(marks: &BTreeMap<String, u64>, installed: &[String]) -> Vec<String> {
+    marks.keys().filter(|k| !k.split_once(':').is_some_and(|(sha, _)| installed.iter().any(|i| i == sha))).cloned().collect()
+}
+
+/// The SHA-256 of every installed version's program (the folders of `versions` with a build manifest).
+fn installed_shas(versions: &Path) -> Vec<String> {
+    std::fs::read_dir(versions).into_iter().flatten().flatten().filter_map(|e| exe_sha(&e.path())).collect()
+}
+
+/// How many "prepared" marks belong to versions that are not installed any more.
+pub fn orphan_marks(versions: &Path) -> usize {
+    orphans_of(&read_markers(), &installed_shas(versions)).len()
+}
+
+/// Forgets those marks (the caches themselves stay); how many went.
+pub fn forget_orphan_marks(versions: &Path) -> Result<usize, String> {
+    let mut marks = read_markers();
+    let gone = orphans_of(&marks, &installed_shas(versions));
+    if gone.is_empty() {
+        return Ok(0);
+    }
+    marks.retain(|k, _| !gone.contains(k));
+    crate::write_atomic(&markers_file()?, serde_json::to_string_pretty(&marks).map_err(|e| e.to_string())?.as_bytes())?;
+    Ok(gone.len())
+}
+
 #[derive(Serialize, Clone)]
 pub struct Progress {
     pub tag: String,
@@ -184,6 +212,21 @@ pub fn game_running() -> bool {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("victory-amd.exe"))
+}
+
+/// A preparation of the launcher's own is under way ([`run`]).
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub fn running() -> bool {
+    RUNNING.load(Ordering::Relaxed)
+}
+
+/// Says "not running" again however [`run`] ends.
+struct Running;
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::Relaxed);
+    }
 }
 
 /// The player asked the running preparation to stop.
@@ -239,6 +282,8 @@ pub fn run(tag: &str, version_dir: &Path, game_dir: &Path, mode: &str, switches:
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     CANCEL.store(false, Ordering::Relaxed);
+    RUNNING.store(true, Ordering::Relaxed);
+    let _running = Running;
     let exe = version_dir.join("victory-amd.exe");
     if !exe.is_file() {
         return Err("this version is not installed".into());
@@ -352,6 +397,17 @@ pub fn run(tag: &str, version_dir: &Path, game_dir: &Path, mode: &str, switches:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_call_a_mark_orphan_only_when_no_installed_program_has_its_sha() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let marks = BTreeMap::from([(format!("{a}:normal"), 1), (format!("{a}:rt-lite"), 2), (format!("{b}:normal"), 3), ("odd".to_string(), 4)]);
+        assert_eq!(orphans_of(&marks, std::slice::from_ref(&a)), [format!("{b}:normal"), "odd".to_string()]);
+        assert!(orphans_of(&marks, &[a.clone(), b.clone()]).iter().all(|k| k == "odd"));
+        // Nothing installed: every mark is one of a version that is gone.
+        assert_eq!(orphans_of(&marks, &[]).len(), 4);
+        assert!(orphans_of(&BTreeMap::new(), &[a]).is_empty());
+    }
 
     #[test]
     fn progress_lines_are_read() {
