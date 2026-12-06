@@ -283,8 +283,8 @@ mod tests {
 
     #[test]
     fn should_find_the_log_the_script_names_when_it_starts() {
-        let line = r"Preparing shaders and pipelines into C:\Users\p\AppData\Local\VIctoryBogdy\bogdy-cache (log: C:\Users\p\AppData\Local\VIctoryBogdy\amd-preload-v1\logs\20261205-210000-prepare.log)";
-        assert_eq!(log_named(line), Some(PathBuf::from(r"C:\Users\p\AppData\Local\VIctoryBogdy\amd-preload-v1\logs\20261205-210000-prepare.log")));
+        let line = r"Preparing shaders and pipelines into C:\Profiles\p\AppData\Local\VIctoryBogdy\bogdy-cache (log: C:\Profiles\p\AppData\Local\VIctoryBogdy\amd-preload-v1\logs\20261205-210000-prepare.log)";
+        assert_eq!(log_named(line), Some(PathBuf::from(r"C:\Profiles\p\AppData\Local\VIctoryBogdy\amd-preload-v1\logs\20261205-210000-prepare.log")));
         assert_eq!(log_named("exit 0"), None);
         // The package's script says it in those words.
         assert!(PREPARE.contains("Write-Host \"Preparing shaders and pipelines into $CacheDirectory (log: $log)\""));
