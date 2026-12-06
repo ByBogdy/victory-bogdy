@@ -98,7 +98,7 @@ main { flex: 1; overflow: auto; padding: 30px 38px; }
 .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
 .play-panel .field { margin: 0; }
 label { color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: .03em; }
-select, input[readonly], #saves-name { background: rgba(0, 0, 0, .35); border: 1px solid var(--panel-line); border-radius: 10px;
+select, input[readonly], #saves-name, #text-dialog-input { background: rgba(0, 0, 0, .35); border: 1px solid var(--panel-line); border-radius: 10px;
   padding: 10px 12px; outline: none; min-width: 0; }
 select:focus, input:focus { border-color: var(--pink); }
 option { background: var(--bg-2); }
@@ -223,3 +223,6 @@ dialog::backdrop { background: rgba(0, 0, 0, .55); }
 /* 0.4.0: the failed start's lines, the note of versions from beta.23 */
 .fail-tail { white-space: pre-wrap; font: 12px/1.5 "Cascadia Mono", Consolas, monospace; max-height: 220px; overflow: auto; user-select: text; margin: 4px 0 10px; }
 .own-note { max-width: 980px; margin: 8px 0 0; }
+/* 0.4.1: in-app text question (profile name) */
+#text-dialog form { display: flex; flex-direction: column; gap: 10px; }
+#text-dialog-input { color: var(--text); width: 100%; }

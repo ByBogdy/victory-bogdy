@@ -1,5 +1,10 @@
 # Changelog
 
+## Launcher 0.4.1 — 2026-12-06
+
+- **Fixed:** the launcher's questions (remove a version, reset settings, clean-up, restore saved games, the checks before PLAY) failed with "Command plugin:dialog|message not allowed by ACL", and, being promises, never stopped what they asked about. They are now awaited Yes/No windows (`dialog:allow-message` granted); a failed one counts as No. The profile name is asked in the launcher's own window instead of `prompt()`.
+- **Tests:** every Tauri call of the window must have its permission in the capability, and no `confirm`/`alert`/`prompt` may be left; 126 launcher tests pass.
+
 ## Launcher 0.3.0 — 2026-12-05
 
 - **Beta.22 settings:** every setting of the beta.22 F1 menu (pictures, AMD FSR quality and version, frame generation, interior light, FPS limit, mouse camera, keys, gamepad) with the same keys and values in the same file; a new test ties the launcher to the runtime's own menu. Older versions still get only what their script takes.
