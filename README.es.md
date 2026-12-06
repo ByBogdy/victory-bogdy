@@ -11,7 +11,8 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 | Descarga | Cuándo elegirla |
 | --- | --- |
 | [VIctory Bogdy Launcher 0.4.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.4.1) | Recomendado para la primera instalación. Verifica las descargas, instala cada versión por separado y recuerda tus ajustes. La 0.4.1 arregla el error «not allowed by ACL»: las preguntas (quitar, restablecer, liberar espacio, comprobaciones antes de jugar) vuelven a funcionar. Nuevo en la 0.4: arregla el «código 2» al arrancar la V1, prepara los pipelines de una versión nueva en segundo plano nada más descargarla (JUGAR nunca espera) y una página «Mods» opcional con el menú Kerosene (F2), descargado de su release oficial y comprobado por SHA-256. |
-| [**Recomendada** · **V1 (1.0.0)** · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.0.0/victory-bogdy-v1.0.0-windows-x64-znver2.zip) | La primera versión estable. Imagen Series X por defecto (Series S se elige en el launcher o en el modo de imagen del menú F1). Para instalar a mano en AMD Zen 2 o posterior (`znver2`). |
+| [**Recomendada** · **v1.0.1** · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.0.1/victory-bogdy-v1.0.1-windows-x64-znver2.zip) | Actualización de arreglos de la V1: trabajo sobre el cuelgue de GPU en el mundo en RDNA 4 y RDNA 2 (una partida de prueba de 23 minutos sin cuelgue; aún sin demostrar en partidas largas). Para instalar a mano en AMD Zen 2 o posterior (`znver2`). SHA-256 `64d040937742751065d91d8b2f4ba721cbf3e71911e53df2eda4c7dae396aec9`. |
+| [Anterior · **V1 (1.0.0)** · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.0.0/victory-bogdy-v1.0.0-windows-x64-znver2.zip) | La primera versión estable. Imagen Series X por defecto (Series S se elige en el launcher o en el modo de imagen del menú F1). Para instalar a mano en AMD Zen 2 o posterior (`znver2`). |
 | [Beta 22 · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-znver2.zip) | Para instalar a mano en AMD Zen 2 o posterior. Incluye el ejecutable, los scripts de inicio y el manifiesto. |
 | [Beta 22 · ZIP · **Intel** y AMD antiguos](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-generic.zip) | El lanzador 0.2.0 elige según el procesador. La V1 aún no tiene compilación genérica. La variante genérica aún no se ha probado jugando. |
 | [Beta 21](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.21) · [Beta 20](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.20) | Versiones anteriores para comparar o volver atrás. |
@@ -20,7 +21,7 @@ El lanzador y el entorno de ejecución se versionan por separado. La V1 está en
 
 ## Antes de empezar
 
-- Windows 10 u 11 de 64 bits, PowerShell 7 y una GPU Direct3D 12 con Shader Model 6.6 o posterior. El lanzador gráfico también utiliza WebView2.
+- Windows 10 u 11 de 64 bits, PowerShell 7 y una tarjeta gráfica DirectX 12 Ultimate con mesh shaders: **AMD Radeon RX 6000 (RDNA 2) o más nueva**. Las RX 5000 (RDNA 1) no son compatibles ([por qué](docs/TROUBLESHOOTING.es.md#tarjetas-gráficas-compatibles)). El lanzador gráfico también utiliza WebView2.
 - Conserva el juego completo en su propia carpeta. El lanzador te pedirá esa carpeta y el archivo autorizado de tablas BCPack.
 - Los modos AMD FSR utilizan las DLL oficiales del SDK FidelityFX v2.4.0. La descarga incluye un script para instalarlas y verificarlas.
 
@@ -81,6 +82,15 @@ El mantenedor probó el ejecutable publicado de la beta 16 con un Ryzen 5 3600X,
 | Sesión comparativa independiente con `b16-normal` | Mediana de 24,1 FPS reales, con 41,5 ms por fotograma de mediana y 70,9 ms en el percentil 95 |
 
 La escena y los ajustes influyen en cada sesión. Queda por verificar la estabilidad en partidas largas, el guardado y la carga de partidas, y alcanzar 30 FPS reales sostenidos.
+
+## Novedades de la v1.0.1
+
+- **Actualización de arreglos para la V1.** Busca corregir los cierres que se han comunicado en la V1. PC de prueba (Ryzen 5 3600X + RX 9060 XT, 16 GB): una sesión de 23 minutos (unos 18-20 min en el mundo), sin cuelgue de GPU, salida normal, mediana de 22,9 FPS. Aún no está demostrado que el cuelgue en el mundo esté resuelto en sesiones más largas.
+- **Bloqueo de la gráfica en el mundo con RDNA 4 y RDNA 2** (`device removed` / `device hung`): varios arreglos de shaders y descriptores van a por él. **Todavía no está confirmado que esté resuelto.**
+- **Ventana blanca «No responde»** al entrar en el mundo: la pantalla de carga debería seguir visible mientras se preparan los pipelines.
+- **Gráficas de hasta 8 GB:** presupuesto de texturas más pequeño de forma automática al arrancar con `scripts\PLAY_AMD.ps1` o el launcher, y el registro indica la causa real si la gráfica se pierde antes de un cierre `WaterTarget`.
+- Conserva la última partida guardada completa si la más reciente está dañada, mantiene las texturas si falla la subida de un mip, y nuevo aspecto oscuro para el menú F1 y el panel F9.
+- ¿Se cierra el juego? Consulta **[cierres y códigos de salida](docs/TROUBLESHOOTING.es.md#cierres-y-códigos-de-salida-v1)** y comunica las últimas líneas de `crashes.log`. [Notas](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.1)
 
 ## Novedades de la V1 (1.0.0)
 

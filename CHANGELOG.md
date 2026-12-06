@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.0.1 — 2026-12-06
+
+Fix update for V1. Test results: Test PC (Ryzen 5 3600X + RX 9060 XT, 16 GB): one 23-minute session (about 18-20 min in the world), no GPU hang, normal exit, median 22.9 FPS. The in-world hang is not yet proven fixed with longer sessions. ZIP: victory-bogdy-v1.0.1-windows-x64-znver2.zip, SHA-256 64d040937742751065d91d8b2f4ba721cbf3e71911e53df2eda4c7dae396aec9.
+
+### Fixed
+
+- In-world GPU hang on RDNA 4 and RDNA 2 (`device removed` / `device hung`): on AMD, pixel programs read an unmarked heap index once per wave (compute programs keep each lane's own index); heap indices are marked non-uniform in one compute program on RDNA 2; sampler records in list slots get a null view; unfilled indirect records run empty and mesh dispatches are capped. Aims to stop the hang; not confirmed fixed.
+- The window should no longer turn white with "Not responding" while pipelines are made; the loading screen stays visible.
+- With the opt-in pipeline wait budget (`BOGDY_PIPELINE_WAIT_MS`), one-time lighting lookup passes and the characters' decoration pass are no longer lost for good when their pipeline is late. The default path is unchanged.
+- Truncated pipeline stream descriptions are rejected instead of read.
+- GPU readback keeps separate write ranges of a buffer apart, so it no longer overwrites bytes the CPU wrote between them.
+- Keeps the last complete save when the newest one is torn, and the last complete texture when a mip upload fails.
+- Native pipeline blobs are tied to the GPU and driver, so a driver or card change no longer reuses stale ones.
+- On PCs with an integrated and a dedicated GPU, the game picks the high-performance card (`BOGDY_ADAPTER` overrides it).
+- Panels in the overlay keep their shape on monitors that are not 16:9.
+
+### Changed
+
+- Cards with up to 8 GB get a smaller texture streaming budget automatically when the game is started with `scripts\PLAY_AMD.ps1` or the launcher (`VICTORY_STREAM_BUDGET_MB` overrides it).
+- The first start after updating makes shader translations and driver pipeline blobs anew once, so it takes longer.
+- Pipeline preparation runs compute pipelines first and uses more workers at the menu, capped by the PC's RAM.
+- New dark look for the F1 menu, F9 overlay and pipelines card.
+- The log now names the GPU removal reason, card, driver and memory, also before a `WaterTarget` stop, and warns that custom resolutions are unsafe on executables other than the supported one.
+
+### Added
+
+- Switches for testing: `BOGDY_TITLE_WATCHDOG=0`, `BOGDY_HEAP_NONUNIFORM`, `BOGDY_HEAP_FIRST_LANE`, `BOGDY_FSR_FG_VERSION`, `BOGDY_HEAP_MB` and others. See [troubleshooting](docs/TROUBLESHOOTING.md#crashes-and-exit-codes-v1).
+
 ## Easy startup and beta.4 gameplay audit — 2026-11-28
 
 - Added English/Spanish beginner guides with separate runtime/game folder layouts, full ZIP download, PowerShell/SDK/external BCPack configuration and common error messages.

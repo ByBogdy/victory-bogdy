@@ -11,16 +11,17 @@ Independent community project under GPL-3.0-or-later. Rockstar Games, Take-Two, 
 | Download | When to use it |
 | --- | --- |
 | [VIctory Bogdy Launcher 0.4.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.4.1) | Recommended for a first install. It verifies downloads, keeps installed versions separate and remembers your settings. 0.4.1 fixes the "not allowed by ACL" error: the questions (remove, reset, clean-up, checks before Play) work again. New in 0.4: fixes the "code 2" start of V1, prepares a new version's pipelines in the background right after the download (Play never waits on it) and an optional *Mods* page with the Kerosene mod menu (F2), downloaded from its official release and checked by SHA-256. |
-| [**Recommended** · **V1 (1.0.0)** · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.0.0/victory-bogdy-v1.0.0-windows-x64-znver2.zip) | The first stable version. Series X picture by default (Series S selectable in the launcher or the F1 picture mode). For manual setup on a modern AMD processor (`znver2`). |
-| [Beta 22 · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-znver2.zip) | The previous release. For manual setup on a modern AMD processor (`znver2`). Includes the runtime, launch scripts and build manifest. |
+| [**Recommended** · **v1.0.1** · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.0.1/victory-bogdy-v1.0.1-windows-x64-znver2.zip) | Fix update for V1: work on the in-world GPU hang on RDNA 4 and RDNA 2 (one 23-minute test session without a hang; not yet proven in longer sessions). For manual setup on a modern AMD processor (`znver2`). SHA-256 `64d040937742751065d91d8b2f4ba721cbf3e71911e53df2eda4c7dae396aec9`. |
+| [Previous · **V1 (1.0.0)** · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.0.0/victory-bogdy-v1.0.0-windows-x64-znver2.zip) | The first stable version. Series X picture by default (Series S selectable in the launcher or the F1 picture mode). For manual setup on a modern AMD processor (`znver2`). |
+| [Beta 22 · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-znver2.zip) | An earlier beta. For manual setup on a modern AMD processor (`znver2`). Includes the runtime, launch scripts and build manifest. |
 | [Beta 22 · ZIP · **Intel** and older AMD](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-generic.zip) | For manual setup on an Intel or older AMD processor (`generic`). V1 has no generic build yet. Not played yet, nor tried on an Intel PC. The processor counts, not the graphics card; launcher 0.2.0 chooses by itself. |
 | [Beta 21](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.21) · [Beta 20](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.20) | Earlier betas, for comparison or to go back. |
 
-The runtime and launcher have separate version numbers. V1 lives on the [`engine/v1`](https://github.com/ByBogdy/victory-bogdy/tree/engine/v1) branch; beta 22 was built from [`14a8204`](https://github.com/ByBogdy/victory-bogdy/commit/14a8204). Use this repository’s releases for official downloads. [V1 release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.0) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
+The runtime and launcher have separate version numbers. V1 lives on the [`engine/v1`](https://github.com/ByBogdy/victory-bogdy/tree/engine/v1) branch; beta 22 was built from [`14a8204`](https://github.com/ByBogdy/victory-bogdy/commit/14a8204). Use this repository’s releases for official downloads. [v1.0.1 release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.1) · [V1 release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.0) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
 
 ## Before you start
 
-- Windows 10 or 11 (x64), PowerShell 7 and a Direct3D 12 GPU with Shader Model 6.6 or later. The graphical launcher also uses WebView2.
+- Windows 10 or 11 (x64), PowerShell 7 and a DirectX 12 Ultimate graphics card with mesh shaders: **AMD Radeon RX 6000 (RDNA 2) or newer**. RX 5000 cards (RDNA 1) are not supported ([why](docs/TROUBLESHOOTING.md#supported-graphics-cards)). The graphical launcher also uses WebView2.
 - Keep the complete game in its own folder. The launcher asks for that folder and your authorized BCPack tables file.
 - AMD FSR modes use the official FidelityFX SDK v2.4.0 DLLs. The release includes a script to install and verify them.
 
@@ -81,6 +82,15 @@ The maintainer tested the beta 16 release executable on a Ryzen 5 3600X, Radeon 
 | Separate `b16-normal` comparison run | Median 24.1 base FPS, 41.5 ms median frame time and 70.9 ms at the 95th percentile |
 
 Scene and settings affect each run. Sustained 30 base FPS, long-session stability and save/reload reliability remain open test goals.
+
+## What is new in v1.0.1
+
+- **A fix update for V1.** It aims at the crashes reported on V1. Test PC (Ryzen 5 3600X + RX 9060 XT, 16 GB): one 23-minute session (about 18-20 min in the world), no GPU hang, normal exit, median 22.9 FPS. The in-world hang is not yet proven fixed with longer sessions.
+- **In-world GPU hang on RDNA 4 and RDNA 2** (`device removed` / `device hung`): several shader and descriptor fixes target it. It is **not confirmed fixed yet**.
+- **"Not responding" white window** while entering the world: the loading screen should now stay visible while pipelines are made.
+- **Cards with up to 8 GB** get a smaller texture budget automatically when started with `scripts\PLAY_AMD.ps1` or the launcher, and the log names the real cause when the card is lost before a `WaterTarget` stop.
+- Keeps the last complete save if the newest one is broken, keeps textures when a mip upload fails, and a new dark look for the F1 menu and F9 overlay.
+- Crashing? See **[crashes and exit codes](docs/TROUBLESHOOTING.md#crashes-and-exit-codes-v1)** and report the last lines of `crashes.log`. [Notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.1)
 
 ## What's new in V1 (1.0.0)
 
