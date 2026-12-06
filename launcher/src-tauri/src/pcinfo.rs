@@ -11,7 +11,8 @@ use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12CreateDevice, ID3D12Device, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16, D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL,
+    D3D12CreateDevice, ID3D12Device, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS16,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D12_MESH_SHADER_TIER_NOT_SUPPORTED,
     D3D_SHADER_MODEL_6_0, D3D_SHADER_MODEL_6_6,
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
@@ -96,6 +97,52 @@ pub fn shader_model_66() -> Option<bool> {
             Some(m) => Some(m >= D3D_SHADER_MODEL_6_6.0),
             None => ask(D3D_SHADER_MODEL_6_0).map(|_| false),
         }
+    }
+}
+
+/// The graphics card a start would use (the hardware adapter with the most VRAM), for the check before
+/// PLAY: its name, PCI vendor, and whether Direct3D 12 says it runs mesh shaders (`None`: no answer).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuSupport {
+    pub name: String,
+    pub vendor: u32,
+    pub mesh_shaders: Option<bool>,
+}
+
+pub fn gpu_support() -> Option<GpuSupport> {
+    // SAFETY: plain COM calls on interfaces we own; the description and the feature structure are ours.
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let mut best: Option<(IDXGIAdapter1, u64)> = None;
+        let mut i = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let vram = desc.DedicatedVideoMemory as u64;
+            if best.as_ref().is_none_or(|(_, v)| vram > *v) {
+                best = Some((adapter, vram));
+            }
+        }
+        let (adapter, _) = best?;
+        let desc = adapter.GetDesc1().ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let mut out = GpuSupport { name: String::from_utf16_lossy(&desc.Description[..end]).trim().to_string(), vendor: desc.VendorId, mesh_shaders: None };
+        let mut device: Option<ID3D12Device> = None;
+        if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok() {
+            if let Some(device) = device {
+                let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+                if device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&mut o as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS7).cast(), std::mem::size_of_val(&o) as u32)
+                    .is_ok()
+                {
+                    out.mesh_shaders = Some(o.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED);
+                }
+            }
+        }
+        Some(out)
     }
 }
 
