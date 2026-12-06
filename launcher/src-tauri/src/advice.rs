@@ -206,7 +206,9 @@ fn driver_old(pc: &PcInfo) -> Option<bool> {
 
 pub const LOW_DISK_GB: u64 = 30;
 
-pub fn system_check(pc: &PcInfo, tables_ok: bool) -> Vec<Check> {
+/// `tables_ok`: whether the player's BCPack table file is in place; `None` when the chosen
+/// version carries its own (beta.23 on), and the line is left out.
+pub fn system_check(pc: &PcInfo, tables_ok: Option<bool>) -> Vec<Check> {
     let known = |v: Option<bool>| (v.is_some(), v.unwrap_or(true));
     let mut out = Vec::new();
     let mut add = |code: &'static str, (is_known, ok): (bool, bool), fix: &'static str| {
@@ -217,7 +219,9 @@ pub fn system_check(pc: &PcInfo, tables_ok: bool) -> Vec<Check> {
     add("hags", known(pc.hags), "fix.hags");
     add("gamemode", known(pc.game_mode), "fix.gamemode");
     add("disk", known(pc.free_disk_gb.map(|gb| gb >= LOW_DISK_GB)), "fix.disk");
-    add("tables", (true, tables_ok), "fix.tables");
+    if let Some(ok) = tables_ok {
+        add("tables", (true, ok), "fix.tables");
+    }
     out
 }
 
@@ -353,8 +357,11 @@ mod tests {
 
     #[test]
     fn the_system_check_warns_with_a_fix() {
-        let all_ok = system_check(&test_pc(), true);
+        let all_ok = system_check(&test_pc(), Some(true));
         assert!(all_ok.iter().all(|c| c.ok && c.known), "{all_ok:?}");
+        // A version that carries its own tables (beta.23 on): no line for them.
+        let own = system_check(&test_pc(), None);
+        assert!(own.iter().all(|c| c.code != "tables") && own.len() == all_ok.len() - 1, "{own:?}");
         let pc = PcInfo {
             driver: "31.0.14000.1000".into(),
             rebar: Some(false),
@@ -363,10 +370,10 @@ mod tests {
             free_disk_gb: Some(12),
             ..test_pc()
         };
-        let bad = system_check(&pc, false);
+        let bad = system_check(&pc, Some(false));
         assert!(bad.iter().all(|c| !c.ok && c.fix.starts_with("fix.")), "{bad:?}");
         // Unknown facts are shown as unknown, never as a problem.
-        let unknown = system_check(&PcInfo { gpu_vendor: 0x8086, rebar: None, hags: None, game_mode: None, free_disk_gb: None, ..test_pc() }, true);
+        let unknown = system_check(&PcInfo { gpu_vendor: 0x8086, rebar: None, hags: None, game_mode: None, free_disk_gb: None, ..test_pc() }, Some(true));
         assert!(unknown.iter().all(|c| c.ok));
         assert!(unknown.iter().filter(|c| !c.known).count() == 5);
     }

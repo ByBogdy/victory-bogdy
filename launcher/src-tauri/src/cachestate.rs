@@ -124,6 +124,19 @@ pub fn read(home: &Path) -> CacheState {
     out
 }
 
+/// Reads the cache of the versions that make their pipelines in the game (beta.23 on):
+/// `cache\pipelines\created-pipelines.bin` (what the game made and keeps) and `cache\shaders`.
+/// There is no preparation log: `last` stays `None`.
+pub fn read_engine(cache: &Path) -> CacheState {
+    let mut out = CacheState::default();
+    if let Ok(m) = std::fs::metadata(cache.join("pipelines").join("created-pipelines.bin")) {
+        out.library_bytes = m.len();
+        out.library_when = secs(m.modified());
+    }
+    out.shaders_kept = std::fs::read_dir(cache.join("shaders")).is_ok_and(|mut d| d.next().is_some());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +178,20 @@ mod tests {
         assert!(state.last_when > 0 && state.library_when > 0 && state.shaders_kept);
         assert_eq!(state.library_bytes, 10);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn should_read_the_games_own_pipelines_file_when_the_version_makes_them_in_the_game() {
+        let cache = std::env::temp_dir().join(format!("victory-launcher-engine-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let empty = read_engine(&cache);
+        assert_eq!((empty.library_bytes, empty.shaders_kept, empty.last.is_none()), (0, false, true));
+        std::fs::create_dir_all(cache.join("pipelines")).unwrap();
+        std::fs::create_dir_all(cache.join("shaders/ab")).unwrap();
+        std::fs::write(cache.join("pipelines/created-pipelines.bin"), [0u8; 12]).unwrap();
+        let state = read_engine(&cache);
+        assert_eq!(state.library_bytes, 12);
+        assert!(state.library_when > 0 && state.shaders_kept && state.last.is_none());
+        std::fs::remove_dir_all(&cache).unwrap();
     }
 }

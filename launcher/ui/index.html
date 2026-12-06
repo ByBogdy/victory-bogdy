@@ -32,7 +32,8 @@
       <button class="nav" data-view="versions"><span class="ico">&#x29C9;</span><span data-i18n="nav.versions">Versiones</span></button>
       <button class="nav" data-view="pc"><span class="ico">&#x25A3;</span><span data-i18n="nav.pc">Mi PC</span></button>
       <button class="nav" data-view="perf"><span class="ico">&#x2197;</span><span data-i18n="nav.perf">Rendimiento</span></button>
-      <button class="nav" data-view="mobile"><span class="ico">&#x260E;</span><span data-i18n="nav.mobile">Móvil</span></button>
+      <button class="nav" data-view="mods"><span class="ico">&#x2692;</span><span data-i18n="nav.mods">Mods</span></button>
+        <button class="nav" data-view="mobile"><span class="ico">&#x260E;</span><span data-i18n="nav.mobile">Móvil</span></button>
       <button class="nav" data-view="settings"><span class="ico">&#x2699;</span><span data-i18n="nav.settings">Ajustes</span></button>
       <button class="nav" data-view="news"><span class="ico">&#x2709;</span><span data-i18n="nav.news">Noticias</span></button>
       <div class="spacer"></div>
@@ -73,6 +74,7 @@
           </div>
           <button id="btn-play" class="play" data-i18n="play.button">JUGAR</button>
         </div>
+        <p class="muted small own-note" id="own-note" hidden></p>
         <div class="panel preplay" id="preplay" hidden></div>
 
         <div class="panel profile-panel">
@@ -90,6 +92,7 @@
         <div class="panel prep" id="prep" hidden>
           <div class="prep-text" id="prep-text"></div>
           <div class="bar"><div id="prep-bar"></div></div>
+          <pre class="fail-tail" id="prep-tail" hidden></pre>
           <div class="row-buttons">
             <button class="ghost" id="prep-cancel" data-i18n="prep.cancel">Cancelar</button>
             <button class="ghost" id="prep-skip" data-i18n="prep.skip">Jugar sin esperar</button>
@@ -191,7 +194,7 @@
               <label data-i18n="settings.game">Carpeta del juego (con game_scarlett_master.exe)</label>
               <div class="pick"><input id="game-dir" readonly><button class="ghost" id="pick-game" data-i18n="pick">Elegir…</button></div>
             </div>
-            <div class="field">
+            <div class="field" id="tables-field">
               <label data-i18n="settings.tables">Tablas de texturas BCPack (tuyas, no incluidas)</label>
               <div class="pick"><input id="tables-path" readonly><button class="ghost" id="find-tables" data-i18n="findTables">Buscar</button><button class="ghost" id="pick-tables" data-i18n="pick">Elegir…</button></div>
             </div>
@@ -233,6 +236,8 @@
             <label class="switch"><input type="checkbox" data-key="VICTORY_PANEL" data-on="1" data-off="0"><span></span><b data-i18n="s.panel">Panel de estadísticas</b></label>
             <div class="field"><label data-i18n="s.build">Compilación para tu procesador</label>
               <select id="cpu-build"><option value="" data-i18n="build.auto">Automática (recomendado)</option><option value="znver2" data-i18n="build.zen2">AMD Zen 2 o posterior</option><option value="generic" data-i18n="build.generic">Genérica (Intel y AMD anteriores)</option></select></div>
+            <label class="switch"><input type="checkbox" id="skip-intro"><span></span><b data-i18n="s.intro">Saltar intro</b></label>
+            <p class="muted small" data-i18n="s.intronote"></p>
             <label class="switch"><input type="checkbox" id="skip-prep"><span></span><b data-i18n="s.skip">Saltar preparación de shaders</b></label>
             <p class="muted small" data-i18n="s.skipnote"></p>
           </div>
@@ -329,6 +334,20 @@
         </div>
       </section>
 
+      <section class="view" id="view-mods">
+        <div class="view-head"><h2 data-i18n="mods.title">Mods</h2></div>
+        <div class="panel rec">
+          <div class="item warn"><b>Kerosene</b><p data-i18n="mods.intro"></p><p data-i18n="mods.warn"></p></div>
+          <div class="item"><p id="mods-status" class="muted small"></p>
+            <div class="row-buttons">
+              <button class="ghost" id="mods-install" data-i18n="mods.install"></button>
+              <label class="switch"><input type="checkbox" id="mods-enabled"><span></span><b data-i18n="mods.enabled"></b></label>
+              <button class="ghost" id="mods-uninstall" data-i18n="mods.uninstall"></button>
+              <button class="ghost" data-link="kerosene" id="mods-site">GitHub</button>
+            </div>
+          </div>
+        </div>
+      </section>
       <section class="view" id="view-news">
         <div class="view-head"><h2 data-i18n="news.title">Noticias</h2></div>
         <div class="panel news" id="news"><div class="muted" data-i18n="loading">Cargando…</div></div>

@@ -41,6 +41,19 @@ pub fn measure(path: &Path) -> (u64, u64) {
     total
 }
 
+/// The cache folder of the versions that make their pipelines in the game (beta.23 on), under
+/// `private`: `bogdy-cache`; the engine's earlier name (`larp-cache`) when only that one exists
+/// (the start and prepare scripts rename it in place the next time they run).
+pub fn engine_cache_in(private: &Path) -> std::path::PathBuf {
+    let current = private.join("bogdy-cache");
+    let earlier = private.join("larp-cache");
+    if !current.is_dir() && earlier.is_dir() {
+        earlier
+    } else {
+        current
+    }
+}
+
 /// The folders of `%LOCALAPPDATA%\VIctoryBogdy` (`private`) the player may want to know the size
 /// of. Blocking, and slow with hundreds of thousands of shader files: call it off the UI thread.
 pub fn parts(private: &Path) -> Vec<Part> {
@@ -49,6 +62,8 @@ pub fn parts(private: &Path) -> Vec<Part> {
         ("shaders", cache.join("shaders"), "shared"),
         ("pipelines", cache.join("pipelines"), "shared"),
         ("images", cache.join("images"), "shared"),
+        // The shaders and pipelines of the versions that make them in the game (beta.23 on).
+        ("engine", engine_cache_in(private), "shared"),
         ("logs", private.join("amd-preload-v1").join("logs"), "list"),
         ("versions", private.join("launcher").join("versions"), "list"),
         ("saves", private.join("data"), "never"),
@@ -133,6 +148,7 @@ mod tests {
         put(r"amd-preload-v1\logs\a-runtime.log", 3);
         put(r"launcher\versions\v0.2.0-beta.20\victory-amd.exe", 11);
         put(r"data\7952987A\saves\slot\file", 5);
+        put(r"larp-cache\pipelines\created-pipelines.bin", 13);
         let list = parts(&private);
         let of = |id: &str| list.iter().find(|p| p.id == id).cloned().expect("the part");
         assert_eq!((of("shaders").bytes, of("shaders").files, of("shaders").rule), (150, 2, "shared"));
@@ -140,6 +156,23 @@ mod tests {
         assert_eq!((of("images").bytes, of("images").files, of("images").rule), (0, 0, "shared"));
         assert_eq!((of("logs").bytes, of("versions").bytes), (3, 11));
         assert_eq!((of("saves").bytes, of("saves").rule, of("copies").rule), (5, "never", "never"));
+        // Only the cache of the engine's earlier name: that one is measured.
+        assert_eq!((of("engine").bytes, of("engine").rule), (13, "shared"));
+        // Once renamed (or made new) under its current name, that one.
+        put(r"bogdy-cache\pipelines\created-pipelines.bin", 21);
+        assert_eq!(parts(&private).iter().find(|p| p.id == "engine").map(|p| p.bytes), Some(21));
+        let _ = std::fs::remove_dir_all(private);
+    }
+
+    #[test]
+    fn should_pick_the_current_engine_cache_and_fall_back_to_the_earlier_name_only_when_it_is_alone() {
+        let private = scratch("engine");
+        // Neither yet: the current name (where the scripts make it).
+        assert_eq!(engine_cache_in(&private), private.join("bogdy-cache"));
+        std::fs::create_dir_all(private.join("larp-cache")).unwrap();
+        assert_eq!(engine_cache_in(&private), private.join("larp-cache"));
+        std::fs::create_dir_all(private.join("bogdy-cache")).unwrap();
+        assert_eq!(engine_cache_in(&private), private.join("bogdy-cache"));
         let _ = std::fs::remove_dir_all(private);
     }
 }

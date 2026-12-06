@@ -25,6 +25,14 @@ pub struct Facts {
     /// The launcher prepared the chosen version for the mode it would start in; `None`: no version chosen.
     pub prepared: Option<bool>,
     pub driver: Option<bool>,
+    /// The chosen version makes its pipelines in the game at its first start (beta.23 on):
+    /// `prepared` then says whether that start has been.
+    pub pipelines_in_game: bool,
+    /// Whether SDL3.dll is beside such a version's program; `None`: not such a version.
+    pub sdl3: Option<bool>,
+    /// Such a version runs its own preparation before this start (a new program, pipelines listed by
+    /// earlier starts): said as the launcher's preparation is.
+    pub prepare_first: bool,
 }
 
 /// One line: `level` is "ok", "info" (said, nothing wrong), "warn" or "block"; `value` is the
@@ -51,16 +59,22 @@ fn level(answer: Option<bool>, bad: &'static str) -> &'static str {
 
 pub fn checks(f: &Facts) -> Vec<Check> {
     let gib = |mb: Option<u64>| mb.map(|m| m / 1024);
-    vec![
+    let mut out = vec![
         line("running", if f.game_running { "block" } else { "ok" }, None),
         line("folder", if f.game_folder_ok { "ok" } else { "warn" }, None),
         line("disk", level(f.free_disk_gb.map(|g| g >= LOW_DISK_GB), "warn"), f.free_disk_gb),
         line("ram", level(f.free_ram_mb.map(|m| m >= LOW_FREE_RAM_MB), "warn"), gib(f.free_ram_mb)),
         line("commit", level(f.commit_free_mb.map(|m| m >= LOW_COMMIT_MB), "warn"), gib(f.commit_free_mb)),
-        // Not prepared is no fault: the start prepares first, and says how long it takes.
-        line("prepared", level(f.prepared, "info"), None),
+        // Not prepared is no fault: the start prepares first, and says how long it takes
+        // (the launcher's preparation, or the game's own first start).
+        line(if f.pipelines_in_game && !f.prepare_first { "firststart" } else { "prepared" }, level(f.prepared, "info"), None),
         line("driver", level(f.driver, "warn"), None),
-    ]
+    ];
+    // Said, never in the way: the program may run without it.
+    if let Some(present) = f.sdl3 {
+        out.push(line("sdl3", if present { "ok" } else { "info" }, None));
+    }
+    out
 }
 
 
@@ -77,6 +91,9 @@ mod tests {
             commit_free_mb: Some(40 * 1024),
             prepared: Some(true),
             driver: Some(true),
+            pipelines_in_game: false,
+            sdl3: None,
+            prepare_first: false,
         }
     }
 
@@ -110,6 +127,9 @@ mod tests {
             commit_free_mb: Some(4 * 1024),
             prepared: Some(false),
             driver: Some(false),
+            pipelines_in_game: false,
+            sdl3: None,
+            prepare_first: false,
         });
         assert!(!blocked(&bad));
         for code in ["folder", "disk", "ram", "commit", "driver"] {
@@ -128,6 +148,22 @@ mod tests {
         // The numbers the page names, in GiB.
         assert_eq!(under.iter().find(|c| c.code == "commit").and_then(|c| c.value), Some(7));
         assert_eq!((LOW_FREE_RAM_MB, LOW_COMMIT_MB), (6 * 1024, 8 * 1024));
+    }
+
+    #[test]
+    fn should_say_the_first_start_and_a_missing_sdl3_only_as_info_when_the_version_makes_its_own_pipelines() {
+        let first = checks(&Facts { pipelines_in_game: true, prepared: Some(false), sdl3: Some(false), ..fine() });
+        assert!(!blocked(&first));
+        assert!(first.iter().all(|c| c.code != "prepared"), "{first:?}");
+        assert_eq!(level_of(&first, "firststart"), "info");
+        assert_eq!(level_of(&first, "sdl3"), "info");
+        let later = checks(&Facts { pipelines_in_game: true, prepared: Some(true), sdl3: Some(true), ..fine() });
+        assert!(later.iter().all(|c| c.level == "ok"), "{later:?}");
+        assert_eq!(later.len(), 8);
+        // A new program with pipelines listed already: its own preparation runs first, said as such.
+        let again = checks(&Facts { pipelines_in_game: true, prepared: Some(false), prepare_first: true, sdl3: Some(true), ..fine() });
+        assert!(again.iter().all(|c| c.code != "firststart"), "{again:?}");
+        assert_eq!(level_of(&again, "prepared"), "info");
     }
 
     #[test]
