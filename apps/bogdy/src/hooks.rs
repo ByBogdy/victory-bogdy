@@ -39,6 +39,70 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
     );
 }
 
+/// Whether the title is in its mode without an audio output, as the last
+/// [`audio_output_mode`] saw it.
+static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
+/// gives up on an audio output, and when it has one again after that.
+unsafe extern "C" fn audio_output_mode(regs: *mut bogdy_loader::callhook::Regs) {
+    // SAFETY: the thunk passes its saved registers.
+    let on = unsafe { (*regs).rdx } & 0xFF != 0;
+    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
+    if on && !was {
+        tracing::warn!(
+            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
+        );
+    } else if !on && was {
+        tracing::info!("audio: the title has an output again");
+    }
+}
+
+/// Points the early return of the title's audio mix, taken when it has no
+/// output stream, at the function's own exit that gives the stream
+/// manager's lock back, and says when the title runs without an output
+/// (`bogdy_game::hooks::AudioMixUnlock`), if it is a build we have them
+/// for. Without the first, once the title's setup of the playback device
+/// has failed the audio thread waits for the lock forever and the title
+/// breaks when an effect command buffer is full. Call before the title
+/// runs.
+pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
+    let Some(p) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
+        tracing::warn!(
+            "hook: none for this build (audio mix lock): without a playback device the title's audio stalls and it breaks"
+        );
+        return;
+    };
+    let f = &p.no_output;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet; `hook_entry` checks the prologue,
+    // which is whole instructions without a relative operand.
+    if let Err(e) = unsafe { bogdy_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
+        tracing::warn!("hook: audio output mode not watched: {e}");
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; a read of its code.
+    let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
+    if tail != p.tail_bytes {
+        tracing::warn!(
+            "hook: audio mix lock not patched: the unlocking exit at title+{:#x} is {tail:02x?}, expected {:02x?}",
+            p.tail,
+            p.tail_bytes
+        );
+        return;
+    }
+    let Some(new) = p.patched() else {
+        tracing::warn!("hook: audio mix lock not patched: the unlocking exit is out of a jump's reach");
+        return;
+    };
+    // SAFETY: as above, and no title code runs yet; a `je rel32` becomes
+    // one of the same length to another exit of the same function.
+    match unsafe { bogdy_loader::patch(base + p.rva, &p.bytes, &new) } {
+        Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
+        Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
@@ -58,11 +122,27 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
-    if blake3_hex != RETAIL_BUILD {
-        return;
-    }
     // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
     if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
+        return;
+    }
+    if blake3_hex != RETAIL_BUILD {
+        // The pool's offsets are only known for the retail build: on any other
+        // executable a custom resolution can stop the title at System Init
+        // (`+0x247AF2D`, exit -2147483645).
+        tracing::warn!(
+            width = w,
+            height = h,
+            series_s,
+            build = %&blake3_hex[..blake3_hex.len().min(16)],
+            "hook: custom resolution on an executable other than the retail 1.0.2.1 (b99f876b...): the UI \
+             memory pool is NOT adjusted; custom resolutions are unsafe on this build (the title may stop at \
+             System Init, +0x247AF2D); use the console's stock resolution"
+        );
+        println!(
+            "resolution     WARNING: {w}x{h} on a non-retail executable is unsafe: the UI memory pool \
+             cannot be adjusted (use the stock resolution if the game stops at its start)"
+        );
         return;
     }
     let pool = ui_pool_bytes_for(w, h);
@@ -100,6 +180,63 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
 }
 
+/// Lets the retail build's per-object tint lookup (`+0x50EB750`) give up
+/// when the object is not in the table. The title probes the table's
+/// 16-slot groups until it finds the key and never stops at an empty slot,
+/// so a missing key spins its render worker forever and no frame begins
+/// again. That happens when an object is still in a view's draw list after
+/// its entry was removed, as when the house repairs task completes. The
+/// probe's step to the next group (`+0x50EB9D1`) jumps to int3 padding
+/// (`+0x55E824D`), which returns through the function's own exit
+/// (`+0x50EB910`) if the group has an empty slot and steps on otherwise.
+/// The object then draws without its tint. Call before the title runs.
+pub fn tint_lookup_exit(blake3_hex: &str, base: usize) {
+    const STEP: usize = 0x050E_B9D1;
+    const CAVE: usize = 0x055E_824D;
+    const EXIT: usize = 0x050E_B910;
+    const LOOP: usize = 0x050E_B80F;
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    // `BOGDY_TINT_FIX=0`: the title's lookup as it is.
+    if blake3_hex != RETAIL_BUILD || std::env::var("BOGDY_TINT_FIX").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    let rel = |from_end: usize, to: usize| ((to as i64 - from_end as i64) as i32).to_le_bytes();
+    let mut cave = vec![
+        0x4C, 0x8D, 0x1C, 0xC0, // lea r11, [rax + rax*8]
+        0x49, 0xC1, 0xE3, 0x04, // shl r11, 4
+        0xC4, 0xA1, 0x7A, 0x6F, 0x0C, 0x1A, // vmovdqu xmm1, [rdx + r11]
+        0xC5, 0x79, 0xD7, 0xD9, // vpmovmskb r11d, xmm1: one bit per empty (0x80) slot
+        0x45, 0x85, 0xDB, // test r11d, r11d
+        0x0F, 0x85, // jne EXIT
+    ];
+    cave.extend(rel(CAVE + cave.len() + 4, EXIT));
+    cave.extend([0xFF, 0xC0, 0xE9]); // inc eax; jmp LOOP
+    cave.extend(rel(CAVE + cave.len() + 4, LOOP));
+    let padding = vec![0xCC; cave.len()];
+    let mut step = vec![0xE9];
+    step.extend(rel(STEP + 5, CAVE));
+    step.extend([0x90, 0x90]);
+    let stock_step = [0xFF, 0xC0, 0xE9, 0x37, 0xFE, 0xFF, 0xFF]; // inc eax; jmp LOOP
+    // SAFETY: verified retail build hash, and no title code runs yet; both
+    // writes check the exact stock bytes first, and the padding is written
+    // before the jump into it.
+    let placed = unsafe {
+        bogdy_loader::patch(base + CAVE, &padding, &cave)
+            .and_then(|()| bogdy_loader::patch(base + STEP, &stock_step, &step))
+    };
+    match placed {
+        Ok(()) => tracing::info!("hook: tint lookup returns on a missing key"),
+        Err(e) => tracing::warn!("hook: tint lookup not patched: {e}"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn should_match_tint_lookup_stock_jump_to_its_loop() {
+    // The stock `inc eax; jmp LOOP` at +0x50EB9D1 (#553): its rel32 lands on LOOP.
+    let rel = i32::from_le_bytes([0x37, 0xFE, 0xFF, 0xFF]) as i64;
+    assert_eq!(0x050E_B9D1_i64 + 7 + rel, 0x050E_B80F);
+}
 #[cfg(test)]
 mod ui_pool_tests {
     use super::ui_pool_bytes_for;

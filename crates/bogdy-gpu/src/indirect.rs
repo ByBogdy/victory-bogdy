@@ -25,9 +25,13 @@
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
 //! garbage records cannot run for seconds either.
 //!
-//! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
-//! groups per dimension and 2^20 per dispatch, one-dimensional mesh
-//! dispatches, the budget) cut legitimate work beyond them; raise them if
+//! A draw record of 2^23 or more vertices or indices an instance, and a
+//! mesh record over 65,535 groups, is a slot the title has not filled (it
+//! leaves all ones there): such a record runs empty and charges nothing.
+//!
+//! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex
+//! instances, 65,535 groups per dimension and 2^20 per dispatch,
+//! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -61,6 +65,8 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
+// The vertices or indices an instance from which a draw record runs empty.
+static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
 static const uint SPLIT = 2;
@@ -117,7 +123,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
-        uint count = min(want.x, 1u << 24);
+        // A record of MOST_DRAW vertices or indices an instance, or more, is
+        // no draw of the title's (a slot it has not filled): it runs empty
+        // and charges nothing (a window checker found 90 records of 2^24
+        // vertices in one list).
+        if (want.x >= MOST_DRAW) {
+            want = uint2(0, 0);
+        }
+        uint count = want.x;
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
         cost = count * instances;
         draw_counts = uint2(count, instances);
@@ -138,8 +151,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        // A record over the most a dispatch runs is a slot the title has
+        // not filled (all ones): empty, and not counted as asked either.
+        // As 65,535 groups, its meshlets would read through the garbage
+        // beside it, past every buffer.
+        if (g.x > 65535u) {
+            g = uint3(0, 0, 0);
+        }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -719,4 +739,22 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn should_compile_clamp_shader_when_built_with_fxc() {
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: the source and names live through the call; out pointers ours.
+    let compiled = unsafe {
+        D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("clamp"), None, None, s!("main"),
+            s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
+    };
+    let text = errors.map(|e| {
+        // SAFETY: the blob's own bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+        String::from_utf8_lossy(bytes).into_owned()
+    });
+    assert!(compiled.is_ok() && code.is_some(), "clamp shader: {text:?}");
 }

@@ -6,6 +6,7 @@
 mod advisor;
 mod agility;
 mod census;
+mod console_ctrl;
 mod copyback;
 mod heap_events;
 mod hooks;

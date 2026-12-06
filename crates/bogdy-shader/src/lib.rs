@@ -90,9 +90,15 @@ pub fn sources() -> &'static [&'static str] {
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "BOGDY_BVH_FENCES",
+    "BOGDY_HEAP_FIRST_LANE",
+    "BOGDY_HEAP_NONUNIFORM",
     "BOGDY_HOST_WAVE",
     "BOGDY_LOOP_REPORT",
+    "BOGDY_MESH_COUNTS",
     "BOGDY_MESH_EDGE_FLAGS",
+    "BOGDY_NO_LIVE_QUADS",
+    "BOGDY_QUAD_LIVE",
+    "BOGDY_REFUSED_RETRY",
     "BOGDY_SHADER_LOOP_LIMIT",
     "BOGDY_SHADER_OPT",
 ];

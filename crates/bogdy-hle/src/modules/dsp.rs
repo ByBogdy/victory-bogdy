@@ -38,6 +38,39 @@ const FFT_LOG2: u32 = 11;
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 
+/// Whether mono convolutions are computed (`BOGDY_DSP_CONVOLVE=0`: their outputs are silence,
+/// as before the DSP was computed; the speakers in the world, TVs and phone calls, go quiet).
+/// An idea from the Gimzzy build (GPL-3.0), against crackling sound.
+fn convolve_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BOGDY_DSP_CONVOLVE").is_none_or(|v| v != "0"))
+}
+
+/// What the computed convolutions are scaled by on top of the title's own gains
+/// (`BOGDY_DSP_GAIN`, 0 to 4; default 1): below 1 for loud TVs and phone calls that clip.
+fn dsp_gain() -> f32 {
+    static GAIN: OnceLock<f32> = OnceLock::new();
+    *GAIN.get_or_init(|| parse_dsp_gain(std::env::var("BOGDY_DSP_GAIN").ok().as_deref()))
+}
+
+fn parse_dsp_gain(value: Option<&str>) -> f32 {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|g| g.is_finite())
+        .map_or(1.0, |g| g.clamp(0.0, 4.0))
+}
+
+#[cfg(test)]
+#[test]
+fn should_clamp_dsp_gain_and_default_to_one() {
+    assert_eq!(parse_dsp_gain(None), 1.0);
+    assert_eq!(parse_dsp_gain(Some("abc")), 1.0);
+    assert_eq!(parse_dsp_gain(Some(" 0.5 ")), 0.5);
+    assert_eq!(parse_dsp_gain(Some("9")), 4.0);
+    assert_eq!(parse_dsp_gain(Some("-1")), 0.0);
+    assert_eq!(parse_dsp_gain(Some("NaN")), 1.0);
+}
+
 #[derive(Clone, Copy, Default)]
 struct Complex {
     re: f32,
@@ -418,6 +451,7 @@ pub extern "system" fn XDspSubmitCommand(
     if !command.output.is_null() {
         if let Some(conv) = stream.convolution.as_mut()
             && !command.input.is_null()
+            && convolve_on()
         {
             // SAFETY: mono 1024-sample convolution stream; title provides one
             // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
@@ -427,7 +461,8 @@ pub extern "system" fn XDspSubmitCommand(
                     std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
                 )
             };
-            conv.process(input, output, command.gains);
+            let gain = dsp_gain();
+            conv.process(input, output, command.gains.map(|g| g * gain));
         } else {
             let samples = (stream.frames * stream.channels) as usize;
             // SAFETY: the title's output buffer holds one block of the stream.

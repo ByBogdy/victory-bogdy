@@ -42,6 +42,7 @@ pub mod settings;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use bogdy_gpu::bvh;
+pub use bogdy_gpu::device_removed_summary;
 pub use bogdy_gpu::cardmem;
 pub use bogdy_gpu::cardzones;
 pub use bogdy_gpu::dlss;

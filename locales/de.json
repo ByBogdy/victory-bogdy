@@ -99,6 +99,8 @@
     "menu.when.reset": "sofort(Reset)",
     "menu.when.start": "nächster Start",
     "overlay.compiling_pipelines": "Kompiliere Pipelines",
+    "overlay.eta_estimating": "Restzeit wird geschätzt",
+    "overlay.eta_left": "noch etwa {0}",
     "perf.01pct_low": "0,1%-Low",
     "perf.1pct_low": "1%-Low",
     "perf.compiling": "kompiliert",

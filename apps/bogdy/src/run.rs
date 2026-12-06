@@ -18,6 +18,11 @@ pub fn run(
     use bogdy_hle::{HleResolver, HostPolicy};
     use bogdy_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Before anything else lands below 4 GiB: room for the title's
+    // 32-bit graphics heap (`BOGDY_LOW_WINDOW_MB`).
+    if execute {
+        bogdy_hle::modules::xmem::reserve_low_window();
+    }
     // A title that relaunched itself: the old process must be gone first.
     bogdy_hle::modules::lifecycle::wait_for_previous();
     let cfg = bogdy_core::Config::load()?;
@@ -42,6 +47,7 @@ pub fn run(
     if let Some(heartbeat) = bogdy_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         bogdy_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
+    quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -147,6 +153,15 @@ pub fn run(
                 bogdy_game::prompts::Style::PlayStation => "PlayStation symbols",
                 bogdy_game::prompts::Style::KeyCaps => "Keyboard key caps",
             };
+
+            if style == bogdy_game::prompts::Style::KeyCaps
+                && bogdy_hle::modules::gameinput::mouse::mnk_enabled()
+            {
+                bogdy_game::prompts::use_bound_keys(
+                    bogdy_hle::modules::gameinput::mouse::bound_keys(),
+                );
+            }
+
             if let Some(b) = build {
                 match unsafe { bogdy_game::prompts::hook::install(&image, b.key_prompts, style) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
@@ -170,6 +185,8 @@ pub fn run(
     }
     bogdy_loader::report_crashes();
     bogdy_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // A console close or Ctrl+C named in the log (v1.0.1: a run ended silently).
+    crate::console_ctrl::watch();
     bogdy_hle::modules::kernel::report_host_aborts();
     bogdy_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -180,6 +197,8 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::tint_lookup_exit(&hash, image.base());
+    crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
@@ -468,5 +487,39 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+/// `BOGDY_TITLE_WATCHDOG=0` (larp 59bffbb, from VIctory-NVIDIA aee4c45a):
+/// the title's watchdog is told to quit. It ends the process when its
+/// heartbeat has not changed for 30 one-second ticks, by writing to address
+/// 0 (`+0x23cf683`, which reads as a crash, often after `+0x2215c35`); the
+/// layer feeds the heartbeat while pipelines are made, but a stall elsewhere
+/// (stream-in, a long driver call) still trips it. The flag is set again
+/// every half second, as the title may clear it while it starts. Only on
+/// the retail 1.0.2.1 executable and only when the trap bytes are where
+/// they were found. Off by default: with it a real hang stays a hang
+/// instead of ending.
+fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
+    let asked = std::env::var("BOGDY_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0");
+    if !asked {
+        return;
+    }
+    let Some(flag) = bogdy_loader::watchdog_quit_flag(base, hash) else {
+        tracing::warn!("BOGDY_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone");
+        return;
+    };
+    tracing::info!("BOGDY_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
+    let started = std::thread::Builder::new().name("bogdy-watchdog-off".to_owned()).spawn(move || {
+        loop {
+            // SAFETY: a byte of the image's writable data (the flag the
+            // watchdog reads), found by `watchdog_quit_flag`.
+            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+            byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+    if let Err(error) = started {
+        tracing::warn!(%error, "BOGDY_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit");
     }
 }

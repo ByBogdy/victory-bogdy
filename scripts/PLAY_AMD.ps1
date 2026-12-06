@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 # VIctory Bogdy AMD beta23: starts victory-amd.exe (bogdy's engine with VIctory Bogdy's layer) for the
 # AMD launcher and by hand. It takes the launcher's arguments of the earlier betas; those that belonged
 # to the old engine are accepted and have no effect here (the F1 menu in the game holds the picture
@@ -95,7 +95,33 @@ $pictureNote = $(if ($Console -eq 'series-x') { 'series-x' } else { 'series-s' }
     Notes = 'Private launch metadata. No FPS inferred.' } |
     ConvertTo-Json | Set-Content -LiteralPath ($log + '.launch.json') -Encoding utf8
 
-$arguments = @('run', "`"$title`"", '--execute', '--console', $Console, '--')
+# Streamed-memory budget sized to the card (v1.0.1: 6-8 GB cards ran out of card memory in the world,
+# then the water readback stopped the game, 0xC0000409 WaterTarget). 8 GB or less: 2500 MB, 6 GB or
+# less: 2000 MB; larger cards keep the title's own. VICTORY_STREAM_BUDGET_MB=<MB> sets it, =0 keeps
+# the title's own on any card.
+function Get-CardMemoryMB {
+    $largest = 0L
+    $class = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    foreach ($key in (Get-ChildItem -LiteralPath $class -ErrorAction SilentlyContinue)) {
+        $value = $null
+        try { $value = Get-ItemPropertyValue -LiteralPath $key.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction Stop } catch { continue }
+        if ($value -is [byte[]]) { $value = [BitConverter]::ToInt64($value, 0) }
+        if ($value -and [int64]$value -gt $largest) { $largest = [int64]$value }
+    }
+    [int64]($largest / 1MB)
+}
+$streamBudget = $null
+if ($env:VICTORY_STREAM_BUDGET_MB -match '^\s*\d+\s*$') {
+    if ([int]$env:VICTORY_STREAM_BUDGET_MB -gt 0) { $streamBudget = [int]$env:VICTORY_STREAM_BUDGET_MB }
+} else {
+    $cardMB = Get-CardMemoryMB
+    if ($cardMB -gt 0 -and $cardMB -le 6656) { $streamBudget = 2000 }
+    elseif ($cardMB -gt 6656 -and $cardMB -le 8704) { $streamBudget = 2500 }
+    if ($cardMB -gt 0) { Write-Host "Card memory: $cardMB MB; stream budget: $(if ($streamBudget) { "$streamBudget MB" } else { "the title's own" })" }
+}
+$arguments = @('run', "`"$title`"", '--execute', '--console', $Console)
+if ($streamBudget) { $arguments += @('--stream-budget', "$streamBudget") }
+$arguments += '--'
 if (!$Intro) { $arguments += '-skipToIIS' }
 Write-Host "GRAND THEFT AUTO 6 - BY BOGDY (beta23): Xbox Series $(if ($Console -eq 'series-x') { 'X' } else { 'S' })"
 Write-Host 'The first start makes every pipeline before the game takes input: wait for the count at the top to finish.'
@@ -105,4 +131,15 @@ $process = Start-Process -FilePath $Executable -ArgumentList $arguments -Working
 $null = $process.Handle
 $process.WaitForExit()
 Write-Host "exit $($process.ExitCode)"
+# The exit code beside the log (v1.0.1: a run ended with nothing logged). No file at all means
+# this window was closed too (the console's close ends both). 1 with no crash: Task Manager or
+# another TerminateProcess; 0xC000013A: Ctrl+C / console close; 0xC0000409: fail-fast.
+$code = $process.ExitCode
+try {
+    [ordered]@{
+        ExitCode = $code
+        ExitCodeHex = ('0x{0:X8}' -f ($code -band 0xFFFFFFFFL))
+        Ended = (Get-Date).ToUniversalTime().ToString('o')
+    } | ConvertTo-Json | Set-Content -LiteralPath ($log + '.exit.json') -Encoding utf8
+} catch { Write-Host "exit code not written: $_" }
 exit $process.ExitCode

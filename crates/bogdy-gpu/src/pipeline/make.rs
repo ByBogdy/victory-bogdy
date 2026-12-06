@@ -29,7 +29,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -55,6 +55,11 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
+    /// A budgeted wait (`BOGDY_PIPELINE_WAIT_MS`) already dropped a draw or
+    /// dispatch with this pipeline: the next ask waits as without the
+    /// budget, so a one-time draw unknown to [`Pending::lasting`] is lost
+    /// once per pipeline at most, not forever (larp fea84bb, #335).
+    dropped_once: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -79,6 +84,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
+            dropped_once: AtomicBool::new(false),
             base: None,
         }
     }
@@ -97,6 +103,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
+            dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -151,7 +158,12 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // Named in the log every 5 s once past 10 s (v1.0.1: quad variants
+        // with pixel 134379ec4e54d218 took 129 s in the driver, unnamed).
+        let named = format!("{:?}", self.shaders);
+        let flight = super::translation_started("pipeline-create", &named);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        super::translation_finished(flight, "pipeline-create", &named, made.is_some());
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -348,10 +360,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if skips_wait(p.base.is_some(), quad_waits()) {
+            // A quad mask variant being made: the draw runs with the base
+            // pipeline meanwhile (drawn whole, as when the variant cannot
+            // be made), and with the variant once a worker has made it
+            // (v1.0.1: two variants took 129 s in the driver on the
+            // loading screen). Its blob is kept as any other's.
+            return p.made.get()?.as_ref();
+        }
         if !p.lasting()
+            && !p.dropped_once.load(Ordering::Relaxed)
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
+            if p.made.get().is_none() {
+                // Lost a draw to the budget once: the next ask waits in full.
+                p.dropped_once.store(true, Ordering::Relaxed);
+            }
         } else if waits_for_all() {
             wait_for(p, frame);
         } else {
@@ -363,6 +388,35 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     p.made.get()?.as_ref()
 }
+
+/// Whether a draw asking for a pipeline that is being made goes on without
+/// it: only for a quad mask variant (it has a base to draw with), and not
+/// with `BOGDY_QUAD_WAIT=1`. Compute and base pipelines are always waited for.
+fn skips_wait(quad_variant: bool, quad_wait: bool) -> bool {
+    quad_variant && !quad_wait
+}
+
+fn parse_quad_wait(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// `BOGDY_QUAD_WAIT=1`: draws wait for quad mask variants being made, as
+/// up to v1.0.0. Default: they draw with the base pipeline meanwhile.
+fn quad_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_quad_wait(std::env::var("BOGDY_QUAD_WAIT").ok().as_deref());
+        tracing::info!(
+            wait = on,
+            "pipelines: quad mask variants being made are {} (BOGDY_QUAD_WAIT=1 waits)",
+            if on { "waited for" } else { "drawn with the base pipeline meanwhile" }
+        );
+        on
+    })
+}
+
+/// Quad mask variants queued and not made yet (part of [`WAITING`]).
+static QUAD_WAITING: AtomicU64 = AtomicU64::new(0);
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
@@ -512,8 +566,12 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
+        // The window's own thread waits in short slices and tells Windows it
+        // is alive between them ([`crate::host::keep_window_responsive`]).
+        let slice = if crate::host::owns_shown_window() { WINDOW_SLICE } else { Duration::from_secs(1) };
         while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+            held = done.wait_timeout(held, slice).unwrap_or_else(|e| e.into_inner()).0;
+            crate::host::keep_window_responsive();
             if started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
@@ -718,7 +776,7 @@ fn make_here(p: &Pending) {
     p.make();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -813,17 +871,26 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
+/// How long the window's own thread waits between its keep-alive peeks
+/// (Windows judges a window hung after 5 s without one).
+const WINDOW_SLICE: Duration = Duration::from_millis(100);
+
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let window = crate::host::owns_shown_window();
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
         }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        let slice = if window { rest.min(WINDOW_SLICE) } else { rest };
+        held = done.wait_timeout(held, slice).unwrap_or_else(|e| e.into_inner()).0;
+        if window {
+            crate::host::keep_window_responsive();
+        }
     }
 }
 
@@ -923,15 +990,11 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// second batch included, which the title itself creates only when its
 /// world loads.
 ///
-/// With each listed pipeline the quad mask variant ([`Pending::quad_of`])
-/// if it draws to a target set a variant was drawn with. The title sets a
-/// quad sample mask for the fading draws of its G-buffer draw lists, LOD
-/// cross-fades and entity alpha, and one title pipeline serves its masked
-/// and unmasked draws:
-/// which pipelines fade is said only at the draw, but a creation
-/// says what it draws to. In one run 382 of the 451 pipelines with a
-/// variant drew to the two six-target sets, which 6,924 of the listed
-/// creations do.
+/// Prewarms quad mask variants ([`Pending::quad_of`]) only for pipeline
+/// keys a previous draw requested (upstream larp PR #109). Many pipelines
+/// share render targets with fading draws but never use the mask. A first
+/// request for a new variant is handled at the draw, with its usual cache
+/// lookup.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("bogdy-pipelines-listed".into()).spawn(|| {
@@ -953,11 +1016,6 @@ fn queue_listed() -> [u64; 3] {
     let bytes = super::created::container_bytes();
     let mut stored = super::created::ListedShaders::new(&bytes);
     let with_variant = super::created::quads();
-    let target_sets: HashSet<String> = list
-        .iter()
-        .filter(|listed| with_variant.contains(&listed.key()))
-        .filter_map(|listed| Some(listed.graphics()?.target_set()))
-        .collect();
     let [mut queued, mut variants, mut without_shader] = [0u64; 3];
     for listed in &list {
         let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -969,12 +1027,10 @@ fn queue_listed() -> [u64; 3] {
             without_shader += 1;
             continue;
         };
-        let graphics = listed.graphics();
-        let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-        let p = shared(Pending::new(shaders, graphics));
+        let p = shared(Pending::new(shaders, listed.graphics()));
         queue(&p);
         queued += 1;
-        if variant {
+        if p.graphics.is_some() && with_variant.contains(p.key()) {
             queue(&shared(Pending::quad_of(&p)));
             variants += 1;
         }
@@ -983,7 +1039,6 @@ fn queue_listed() -> [u64; 3] {
         listed = list.len(),
         queued,
         quad_mask_variants = variants,
-        their_target_sets = target_sets.len(),
         without_a_stored_shader = without_shader,
         ms = began.elapsed().as_millis() as u64,
         "pipelines: those of the title's creations in earlier runs are queued"
@@ -1100,8 +1155,12 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    // Quad mask variants are not held for unless BOGDY_QUAD_WAIT=1: draws
+    // use the base pipeline until they are made.
+    let skip_quads = !quad_waits();
+    while WAITING.load(Ordering::Relaxed).saturating_sub(if skip_quads { QUAD_WAITING.load(Ordering::Relaxed) } else { 0 }) > 0 {
         std::thread::sleep(Duration::from_millis(50));
+        crate::host::keep_window_responsive();
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     tracing::info!(
@@ -1115,7 +1174,10 @@ pub fn wait_until_all_made() {
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// One left the queue made.
-fn finished() {
+fn finished(p: &Pending) {
+    if p.base.is_some() {
+        QUAD_WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
@@ -1133,8 +1195,10 @@ fn progress() {
     let spawned = std::thread::Builder::new().name("bogdy-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
+        let mut batch_since = Instant::now();
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64)> = None;
+        // The count shown, and whether as the centred card (held) or at the top.
+        let mut shown: Option<(u64, u64, bool)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -1148,6 +1212,7 @@ fn progress() {
                         // (under the lock: a worker that found nothing waits on `AVAILABLE`)
                         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                         HOLD.store(false, Ordering::Relaxed);
+                        HOLD_ENDED.store(true, Ordering::Relaxed);
                         AVAILABLE.notify_all();
                     }
                     tracing::info!(
@@ -1158,46 +1223,215 @@ fn progress() {
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
+                    batch_since = Instant::now();
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
+                        crate::overlay::hide_centred();
                     }
                     continue;
                 }
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
-                shown = Some((made, of));
-                crate::overlay::show_at_top(progress_panel(made, of));
+            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, hold)) {
+                let eta = eta_seconds(made, of, batch_since.elapsed());
+                if hold {
+                    crate::overlay::show_centred(progress_card(made, of, eta));
+                    if shown.is_some_and(|s| !s.2) {
+                        crate::overlay::hide_top();
+                    }
+                } else {
+                    crate::overlay::show_at_top(progress_compact(made, of, eta));
+                    if shown.is_some_and(|s| s.2) {
+                        crate::overlay::hide_centred();
+                    }
+                }
+                shown = Some((made, of, hold));
             }
         }
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         HOLD.store(false, Ordering::Relaxed);
+        HOLD_ENDED.store(true, Ordering::Relaxed);
     }
 }
 
-/// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
+/// The seconds left of a batch, from what was made of it in `elapsed`:
+/// none until a few seconds and pipelines give a rate to go by.
+fn eta_seconds(made: u64, of: u64, elapsed: Duration) -> Option<u64> {
+    const LEAST_MADE: u64 = 20;
+    const LEAST_TIME: Duration = Duration::from_secs(3);
+    if made < LEAST_MADE || elapsed < LEAST_TIME || made >= of {
+        return None;
+    }
+    let per_second = made as f64 / elapsed.as_secs_f64();
+    Some(((of - made) as f64 / per_second).ceil() as u64)
+}
+
+/// A duration as the overlay gives it: "45 s", "3 min 05 s", "1 h 02 min".
+fn duration_text(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min {:02} s", secs / 60, secs % 60),
+        _ => format!("{} h {:02} min", secs / 3600, secs / 60 % 60),
+    }
+}
+
+/// "about 3 min 05 s left", or "estimating time left" with no rate yet.
+fn eta_text(eta: Option<u64>) -> String {
+    match eta {
+        Some(secs) => bogdy_core::i18n::format("overlay.eta_left", &[&duration_text(secs)]),
+        None => bogdy_core::i18n::text("overlay.eta_estimating").to_owned(),
+    }
+}
+
+/// How much of the batch is made: in 65,535ths (a meter's scale) and in
+/// whole percent.
+fn progress_share(made: u64, of: u64) -> (u16, u64) {
+    if of == 0 {
+        return (u16::MAX, 100);
+    }
+    let made = made.min(of);
+    ((made * u64::from(u16::MAX) / of) as u16, made * 100 / of)
+}
+
+/// The progress as a centred card, while the title is held at its start:
+/// the brand, the share made large, the count, what is being done and the
+/// time left, and a gold bar.
+fn progress_card(made: u64, of: u64, eta: Option<u64>) -> crate::overlay::Panel {
+    use crate::overlay::{Band, Chrome, Panel, Row, Span, Tone, theme};
+    const COLUMNS: u16 = 44;
+    let span = |column: u16, text: String, tone: Tone| Span { column, text, tone };
+    let right = |text: String, tone: Tone| {
+        let at = COLUMNS.saturating_sub(crate::overlay::columns_of(&text, tone));
+        Span { column: at, text, tone }
+    };
+    let (filled, percent) = progress_share(made, of);
+    Panel {
+        columns: COLUMNS,
+        rows: vec![
+            Row {
+                band: Band::Plain,
+                spans: vec![span(0, "VI".into(), Tone::Mark), span(4, "VIctory Bogdy".into(), Tone::Caps)],
+            },
+            Row {
+                band: Band::Head,
+                spans: vec![span(0, format!("{percent}%"), Tone::Heading), right(format!("{made} / {of}"), Tone::Dim)],
+            },
+            Row {
+                band: Band::Plain,
+                spans: vec![
+                    span(0, bogdy_core::i18n::text("overlay.compiling_pipelines").into(), Tone::Text),
+                    right(eta_text(eta), Tone::Dim),
+                ],
+            },
+            Row { band: Band::Meter { parts: vec![(filled, theme::GOLD)], mark: None, thick: 6 }, spans: Vec::new() },
+        ],
+        chrome: Chrome::Card,
+        sidebar: None,
+    }
+}
+
+/// The progress as a compact card at the top, while the title runs: what
+/// is being done, the share and the count, a gold bar, the time left.
+fn progress_compact(made: u64, of: u64, eta: Option<u64>) -> crate::overlay::Panel {
+    use crate::overlay::{Band, Chrome, Panel, Row, Span, Tone, theme};
     const COLUMNS: u16 = 40;
-    let title = bogdy_core::i18n::text("overlay.compiling_pipelines");
+    let (filled, percent) = progress_share(made, of);
     let count = format!("{made} / {of}");
-    let count_w = bogdy_core::i18n::display_width(&count) as u16;
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
+    let count_at = COLUMNS.saturating_sub(bogdy_core::i18n::display_width(&count) as u16);
+    let percent = format!("{percent}%");
+    let percent_at = count_at.saturating_sub(bogdy_core::i18n::display_width(&percent) as u16 + 2);
     Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
                 band: Band::Plain,
                 spans: vec![
-                    Span { column: 0, text: title.into(), tone: Tone::Text },
-                    Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
+                    Span { column: 0, text: bogdy_core::i18n::text("overlay.compiling_pipelines").into(), tone: Tone::Text },
+                    Span { column: percent_at, text: percent, tone: Tone::Heading },
+                    Span { column: count_at, text: count, tone: Tone::Dim },
                 ],
             },
-            Row { band: Band::Meter { parts: vec![(filled, crate::overlay::PINK)], mark: None, thick: 4 }, spans: Vec::new() },
+            Row { band: Band::Meter { parts: vec![(filled, theme::GOLD)], mark: None, thick: 4 }, spans: Vec::new() },
+            Row { band: Band::Plain, spans: vec![Span { column: 0, text: eta_text(eta), tone: Tone::Dim }] },
         ],
+        chrome: Chrome::Hud,
+        sidebar: None,
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use std::time::Duration;
+
+    use super::{duration_text, eta_seconds, progress_card, progress_compact, progress_share};
+
+    #[test]
+    fn should_give_no_eta_when_too_little_is_made_or_too_soon() {
+        assert_eq!(eta_seconds(5, 100, Duration::from_secs(10)), None);
+        assert_eq!(eta_seconds(50, 100, Duration::from_secs(1)), None);
+        assert_eq!(eta_seconds(100, 100, Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn should_extrapolate_the_rate_when_enough_is_made() {
+        // 50 in 10 s: 5 a second, 150 left -> 30 s.
+        assert_eq!(eta_seconds(50, 200, Duration::from_secs(10)), Some(30));
+    }
+
+    #[test]
+    fn should_format_durations_when_seconds_minutes_or_hours() {
+        assert_eq!(duration_text(45), "45 s");
+        assert_eq!(duration_text(185), "3 min 05 s");
+        assert_eq!(duration_text(3720), "1 h 02 min");
+    }
+
+    #[test]
+    fn should_clamp_the_share_when_made_passes_the_total() {
+        assert_eq!(progress_share(0, 0), (u16::MAX, 100));
+        assert_eq!(progress_share(5, 4), (u16::MAX, 100));
+        assert_eq!(progress_share(1, 4).1, 25);
+    }
+
+    #[test]
+    fn should_build_both_cards_when_progress_is_shown() {
+        assert_eq!(progress_card(10, 40, Some(12)).rows.len(), 4);
+        assert_eq!(progress_compact(10, 40, None).rows.len(), 3);
+    }
+
+    #[test]
+    fn should_fit_the_card_when_the_output_is_720p() {
+        assert!(crate::overlay::preview::whole(&progress_card(1234, 2950, Some(185)), 1280, 720).is_some());
+    }
+
+    /// Writes PNG previews of the loading card (centred) and the compact
+    /// card (top) to `BOGDY_UI_SHOTS`, in English and Spanish; nothing
+    /// without it.
+    #[test]
+    fn should_write_progress_previews_when_asked() {
+        use crate::overlay::preview;
+        let Some(dir) = std::env::var_os("BOGDY_UI_SHOTS").map(std::path::PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).expect("shots folder");
+        for lang in ["en", "es"] {
+            bogdy_core::i18n::set_language(Some(lang));
+            for (w, h, hud, tag) in [(1920u32, 1080u32, 0.75f32, "1080p"), (3840, 2160, 1.5, "4k")] {
+                let card = preview::whole(&progress_card(1234, 2950, Some(185)), w, h).expect("fits");
+                let mut back = preview::backdrop(w, h);
+                preview::lay(&mut back, w, &card, (w - card.width) / 2, (h - card.height) / 2);
+                std::fs::write(dir.join(format!("loading-card-{lang}-{tag}.png")), preview::png(w, h, &back))
+                    .expect("png");
+                let top = preview::at(&progress_compact(212, 640, None), hud);
+                let mut back = preview::backdrop(w, h);
+                preview::lay(&mut back, w, &top, (w - top.width) / 2, (16.0 * hud).round() as u32);
+                std::fs::write(dir.join(format!("loading-compact-{lang}-{tag}.png")), preview::png(w, h, &back))
+                    .expect("png");
+            }
+        }
+        bogdy_core::i18n::set_language(Some("en"));
     }
 }
 
@@ -1286,14 +1520,26 @@ const REQUESTED: u8 = 3;
 const MAKING: u8 = 4;
 
 struct Queue {
+    /// Compute pipelines, made ahead of the graphics variants (larp
+    /// e168b47): the slowest to make start with every worker free, not as
+    /// the last few. `BOGDY_COMPUTE_FIRST=0` queues them with the rest.
+    compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     idle: VecDeque<Arc<Pending>>,
 }
 
+/// Whether compute pipelines get their own lane ahead of the graphics ones
+/// ([`Queue`]); on unless `BOGDY_COMPUTE_FIRST=0`.
+fn compute_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_COMPUTE_FIRST").map_or(true, |v| v.trim() != "0"))
+}
+
 impl Queue {
     const fn new() -> Self {
         Self {
+            compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             idle: VecDeque::new(),
@@ -1316,6 +1562,7 @@ impl Queue {
                 IDLE_QUEUED.fetch_add(1, Ordering::Relaxed);
                 return Some(false);
             }
+            _ if p.computes() && compute_first() => self.compute_queued.push_back(p.clone()),
             _ => self.queued.push_back(p.clone()),
         }
         Some(prev == NOT_QUEUED || prev == IDLE)
@@ -1327,9 +1574,15 @@ impl Queue {
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
-        let counted = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        });
+        let counted = requested
+            .or_else(|| {
+                std::iter::from_fn(|| self.compute_queued.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })
+            .or_else(|| {
+                std::iter::from_fn(|| self.queued.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            });
         let (p, is_counted) = match counted {
             Some(p) => (p, true),
             // (one asked for since sits among the requested too)
@@ -1369,6 +1622,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
+            if p.base.is_some() {
+                QUAD_WAITING.fetch_add(1, Ordering::Relaxed);
+            }
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
@@ -1397,42 +1653,114 @@ fn next() -> (Arc<Pending>, bool) {
 /// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
-fn worker_count() -> usize {
+///
+/// Fewer on a PC with less memory ([`default_workers_for`], larp e168b47,
+/// replaces the #528 cap), and more while the title is held at its menu
+/// ([`hold_workers_for`]): the second count, of which those past the first
+/// leave when the hold ends. `BOGDY_PRELOAD_THREADS` (or `BOGDY_PRELOAD_CPU`)
+/// sets one count for both: a number is taken as given; `low`, `medium`,
+/// `high` and `max` stay within the memory cap. `BOGDY_HOLD_WORKERS=0`
+/// keeps the hold at the steady count.
+fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let ram_gib = crate::host::total_physical_ram().map(|b| b >> 30);
     let env_val = std::env::var("BOGDY_PRELOAD_THREADS")
         .or_else(|_| std::env::var("BOGDY_PRELOAD_CPU"))
         .ok();
-    let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("low") => (logical / 4).max(1),
-        Some("medium" | "med") => (logical / 2).max(2),
-        Some("high") => (logical * 3 / 4).clamp(2, 24),
-        Some("max" | "full") => logical.clamp(2, 32),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
-        None => (logical * 3 / 4).clamp(2, 24),
+    let chosen = env_val.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let named = |n: usize| Some(n.min(memory_cap(ram_gib)).max(1));
+    let asked = match chosen.as_deref() {
+        Some(n) if n.parse::<usize>().is_ok() => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
+        Some("low") => named((logical / 4).max(1)),
+        Some("medium" | "med") => named((logical / 2).max(2)),
+        Some("high") => named((logical * 3 / 4).clamp(2, 24)),
+        Some("max" | "full") => named(logical.clamp(2, 32)),
+        _ => None,
     };
-    tracing::info!(workers, "host pipeline workers: started");
-    workers
+    let hold_extra = std::env::var("BOGDY_HOLD_WORKERS").map_or(true, |v| v.trim() != "0");
+    let (workers, while_held) = match asked {
+        Some(n) => (n, n),
+        None => {
+            let steady = default_workers_for(logical, ram_gib);
+            (steady, if hold_extra { hold_workers_for(logical, ram_gib) } else { steady })
+        }
+    };
+    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    (workers, while_held)
 }
+
+/// Default pipeline compiler worker count: scaled to CPU threads and capped
+/// by physical RAM so concurrent driver compiles (~400-600 MB working set
+/// each) do not exhaust system memory on 16-32 GiB PCs (larp e168b47).
+fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+    let cpu_target = (logical * 3 / 4).clamp(2, 24);
+    cpu_target.min(memory_cap(ram_gib)).max(2)
+}
+
+/// The most workers a PC's memory lets compile at once.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    // (A PC sold with n GiB reports a little under it: 31 for 32.)
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+/// How many workers make pipelines while the title is held at its menu
+/// ([`holding_input`]): one for each logical processor, up to 24 and to what
+/// the memory lets ([`memory_cap`]).
+fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+}
+
+/// Whether worker `index` leaves: one of those only the hold has
+/// ([`hold_workers_for`]), once the hold is over.
+fn leaves(index: usize, steady: usize, holding: bool) -> bool {
+    index >= steady && !holding
+}
+
+/// Set once the hold at the menu has ended (or never started for good):
+/// until then the hold-only workers stay, even before the hold begins.
+static HOLD_ENDED: AtomicBool = AtomicBool::new(false);
 
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count();
-        for i in 0..workers {
+        let (steady, while_held) = worker_count();
+        for i in 0..while_held {
             let spawned = std::thread::Builder::new()
                 .name(format!("bogdy-pipelines-{i}"))
-                .spawn(|| {
-                    // Below the title's own threads (loading, recording).
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
+                .spawn(move || {
+                    let mut raised: Option<bool> = None;
                     loop {
+                        let holding = holding_input() || !HOLD_ENDED.load(Ordering::Relaxed);
+                        if leaves(i, steady, holding) {
+                            WORKERS.fetch_sub(1, Ordering::Relaxed);
+                            tracing::debug!(worker = i, "host pipeline workers: a hold-only worker left");
+                            return;
+                        }
                         let asked = Instant::now();
                         let (p, counted) = next();
+                        // Below the title's own threads (loading, recording),
+                        // but at normal while it is held at its menu if asked
+                        // ([`raise_in_hold`]).
+                        let raise = raised_now(holding_input(), raise_in_hold());
+                        if raised != Some(raise) {
+                            raised = Some(raise);
+                            // SAFETY: a plain call on our own thread.
+                            unsafe {
+                                use windows::Win32::System::Threading::*;
+                                let priority =
+                                    if raise { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+                                let _ = SetThreadPriority(GetCurrentThread(), priority);
+                            }
+                        }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
@@ -1441,7 +1769,7 @@ fn workers() -> bool {
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
                         if counted {
-                            finished();
+                            finished(&p);
                         } else if IDLE_MADE.fetch_add(1, Ordering::Relaxed) + 1 == IDLE_QUEUED.load(Ordering::Relaxed) {
                             tracing::info!(
                                 made = IDLE_QUEUED.load(Ordering::Relaxed),
@@ -1459,6 +1787,29 @@ fn workers() -> bool {
         }
         running
     })
+}
+
+/// Whether the workers run at normal priority while the title is held at
+/// its menu ([`holding_input`]), and below normal only from then on.
+/// `BOGDY_PIPELINE_HOLD_PRIORITY=normal|below`.
+fn raise_in_hold() -> bool {
+    static RAISE: OnceLock<bool> = OnceLock::new();
+    *RAISE.get_or_init(|| parse_raise_in_hold(std::env::var("BOGDY_PIPELINE_HOLD_PRIORITY").ok().as_deref()))
+}
+
+fn parse_raise_in_hold(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("normal" | "1") => true,
+        Some("below" | "below_normal" | "0") => false,
+        _ => RAISE_IN_HOLD_DEFAULT,
+    }
+}
+
+const RAISE_IN_HOLD_DEFAULT: bool = false;
+
+/// Whether a worker runs at normal priority for the pipeline it makes next.
+fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
+    holding && raise_in_hold
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
@@ -1595,6 +1946,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn should_skip_wait_only_for_quad_variants_unless_quad_wait_set() {
+        assert!(skips_wait(true, false));
+        assert!(!skips_wait(true, true));
+        assert!(!skips_wait(false, false));
+        assert!(!skips_wait(false, true));
+        assert!(!parse_quad_wait(None));
+        assert!(parse_quad_wait(Some(" 1 ")));
+        assert!(!parse_quad_wait(Some("0")));
+        assert!(!parse_quad_wait(Some("yes")));
+    }
+
+    #[test]
     fn should_leave_rdna4_culls_out_only_on_rdna4_unless_asked() {
         assert!(rdna4_cull_skip(None, Some((0x1002, 0x7590))));
         assert!(rdna4_cull_skip(None, Some((0x1002, 0x7550))));
@@ -1633,7 +1996,20 @@ mod tests {
             None,
         ));
         assert_eq!(q.push(&lone, IDLE), Some(false));
-        let (last, counted) = q.pop().unwrap();
+        // Idle entries wait while the listed ones hold the title's input
+        // (HOLD): a test in this process that creates pipelines (the
+        // catalog's) starts the listed queue, which sets it once. Released
+        // here, again if that start comes after.
+        let mut popped = None;
+        for _ in 0..200 {
+            HOLD.store(false, Ordering::Relaxed);
+            popped = q.pop();
+            if popped.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (last, counted) = popped.unwrap();
         assert!(Arc::ptr_eq(&last, &lone) && !counted);
     }
 
@@ -1647,5 +2023,100 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
+        // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
+        assert_eq!(default_workers_for(12, Some(31)), 9);
+        assert_eq!(default_workers_for(12, Some(32)), 9);
+        assert_eq!(default_workers_for(24, Some(31)), 12);
+        assert_eq!(default_workers_for(12, Some(15)), 4);
+        assert_eq!(default_workers_for(12, Some(23)), 6);
+        assert_eq!(default_workers_for(12, Some(63)), 9);
+        assert_eq!(default_workers_for(12, None), 8);
+        // A large PC keeps what it had without the cap.
+        assert_eq!(default_workers_for(32, Some(63)), 16);
+        assert_eq!(default_workers_for(32, Some(127)), 24);
+        assert_eq!(default_workers_for(64, Some(255)), 24);
+        // Never fewer than 2, and memory never raises the count.
+        assert_eq!(default_workers_for(1, Some(7)), 2);
+        assert_eq!(default_workers_for(4, Some(127)), 3);
+    }
+
+    fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
+        let shader = Arc::new(Shader {
+            stage,
+            hash: name.to_owned(),
+            container: Default::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        });
+        Arc::new(Pending::new(vec![shader], None))
+    }
+
+    fn drained(queue: &mut Queue) -> Vec<String> {
+        std::iter::from_fn(|| queue.pop()).map(|(p, _)| p.shaders[0].hash.clone()).collect()
+    }
+
+    #[test]
+    fn queue_makes_asked_first_then_compute_then_graphics() {
+        let mut queue = Queue::new();
+        let [v1, c1, v2, c2] =
+            [pending("vertex", "v1"), pending("compute", "c1"), pending("vertex", "v2"), pending("compute", "c2")];
+        for p in [&v1, &c1, &v2, &c2] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        // Queued again changes nothing; asked for, it goes ahead of all.
+        assert_eq!(queue.push(&v1, QUEUED), None);
+        assert_eq!(queue.push(&v2, REQUESTED), Some(false));
+        assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
+        assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn queue_passes_over_one_a_title_thread_claimed() {
+        let mut queue = Queue::new();
+        let [a, b] = [pending("compute", "a"), pending("compute", "b")];
+        queue.push(&a, QUEUED);
+        queue.push(&b, QUEUED);
+        a.queue_state.store(MAKING, Ordering::Relaxed);
+        assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    #[test]
+    fn hold_priority_switch_parses() {
+        assert!(parse_raise_in_hold(Some("normal")));
+        assert!(parse_raise_in_hold(Some(" 1 ")));
+        assert_eq!(parse_raise_in_hold(Some("other")), RAISE_IN_HOLD_DEFAULT);
+        assert!(!parse_raise_in_hold(Some("Below")));
+        assert_eq!(parse_raise_in_hold(None), RAISE_IN_HOLD_DEFAULT);
+    }
+
+    #[test]
+    fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
+        assert_eq!(hold_workers_for(12, Some(31)), 12);
+        assert_eq!(hold_workers_for(12, Some(15)), 4);
+        assert_eq!(hold_workers_for(12, Some(23)), 6);
+        assert_eq!(hold_workers_for(16, Some(31)), 12);
+        assert_eq!(hold_workers_for(32, Some(63)), 16);
+        assert_eq!(hold_workers_for(64, Some(255)), 24);
+        assert_eq!(hold_workers_for(1, None), 2);
+        for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
+            assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
+        }
+        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
+        assert!(!leaves(8, 9, false));
+        assert!(!leaves(9, 9, true));
+        assert!(leaves(9, 9, false));
+        assert!(leaves(11, 9, false));
+    }
+
+    #[test]
+    fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
+        assert!(raised_now(true, true));
+        assert!(!raised_now(false, true));
+        assert!(!raised_now(true, false));
+        assert!(!raised_now(false, false));
     }
 }
