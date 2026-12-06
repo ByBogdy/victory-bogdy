@@ -1,5 +1,7 @@
 # Cómo arrancar beta.22, paso a paso
 
+> **La V1 (1.0.0) es ahora la versión recomendada:** mira el [README](../README.es.md) y las [notas de la V1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.0). Esta guía es para la beta.22.
+
 Necesitas Windows x64, PowerShell 7, hardware compatible, tu instalación local autorizada del juego y sus datos externos requeridos. Esta descarga contiene el runtime experimental; no incluye el juego, tablas BCPack ni el SDK de AMD. Funcionar en el PC del autor no garantiza compatibilidad con todos los equipos.
 
 > **Lo más fácil:** el [VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md) ([0.3.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.3.0)) hace por ti los pasos 1, 4 y 5, comprueba el SHA-256 de cada descarga, prepara los shaders en la primera partida de cada modo y te recomienda ajustes para tu PC («Mi PC»). Lo de abajo es la forma manual.

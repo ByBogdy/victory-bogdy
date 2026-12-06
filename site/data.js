@@ -5,6 +5,7 @@ const MODES = [
   { es: 'Primeras betas', en: 'First betas' },
   { es: '1080p a 1440p', en: '1080p to 1440p' },
   { es: 'Series S + AMD FSR', en: 'Series S + AMD FSR' },
+  { es: 'Series X', en: 'Series X' },
 ];
 const FPS = [
   { v: '1', m: 0, lo: 13, hi: 15, es: 'Primera jugable.', en: 'First playable one.' },
@@ -29,6 +30,7 @@ const FPS = [
   { v: '20', m: 2, lo: 17.1, hi: 23.1, es: 'Sin generación de fotogramas. Estimación de 23,1 y 17,1 FPS a 2.500 y 4.000 llamadas de dibujo por fotograma en una sesión de 3,5 minutos.', en: 'Frame generation off. Estimated 23.1 and 17.1 FPS at 2,500 and 4,000 draw calls per frame in a 3.5-minute session.' },
   { v: '21', m: 2, lo: 19.2, hi: 20.4, es: 'FSR Calidad y generación 2×. Medianas de FPS reales por carga: 20,4 con 2.000–4.000 llamadas de dibujo y 19,2 con 4.000–6.000. En el recorrido completo: 19,8 frente a 18,4 en la beta 20.', en: 'FSR Quality and 2× frame generation. Median real FPS by load: 20.4 at 2,000–4,000 draw calls and 19.2 at 4,000–6,000. Full-route median: 19.8 versus 18.4 on beta 20.' },
   { v: '22', m: 2, lo: 13.6, hi: 23, es: 'FSR Calidad y generación 2×. Medianas de FPS reales por carga: 23,0 / 18,4 / 15,4 / 13,6 con 1.000–3.000 / 3.000–5.000 / 5.000–8.000 / más de 8.000 llamadas de dibujo, frente a 23,8 / 18,7 / 14,1 / 9,3 en la beta 21. Unos 3 minutos por prueba; orientativo.', en: 'FSR Quality and 2× frame generation. Median real FPS by load: 23.0 / 18.4 / 15.4 / 13.6 at 1,000–3,000 / 3,000–5,000 / 5,000–8,000 / 8,000+ draw calls, versus 23.8 / 18.7 / 14.1 / 9.3 on beta 21. About 3 minutes per run; an indication.' },
+  { v: 'V1', m: 3, lo: 19, hi: 21, es: 'Series X por defecto. Mediana de unos 19–21 FPS reales frente a unos 12,7 de la beta 22 en su imagen más nítida. Pruebas cortas, 0 errores; orientativo.', en: 'Series X by default. Median of about 19–21 real FPS against about 12.7 on beta 22 in its sharpest picture. Short runs, 0 errors; an indication.' },
 ];
 const TIMELINE = [
   { d: '2026-11-28', es: ['Primera alpha y betas 1 a 7', 'En un solo día: de la primera versión jugable, a 13–15 FPS y con texturas incompletas, a la beta 7, con unos 19–20 FPS en zonas normales y texturas mucho mejores.'], en: ['First alpha and betas 1 to 7', 'In one day: from the first playable version, at 13–15 FPS with incomplete textures, to beta 7, at about 19–20 FPS in normal areas with much better textures.'] },
@@ -41,6 +43,7 @@ const TIMELINE = [
   { d: '2026-12-04', es: ['Beta 21, versión recomendada', 'Menos CPU por fotograma: 19,8 FPS reales de mediana frente a 18,4 de la beta 20 (19,2 frente a 16,3 en escenas cargadas; 20,7 en la prueba de confirmación), audio y DirectStorage fuera de los hilos del juego y cámara con ratón. Un PC y pruebas cortas.'], en: ['Beta 21, recommended release', 'Less CPU per frame: 19.8 real FPS median against 18.4 in beta 20 (19.2 against 16.3 in busy scenes; 20.7 in the confirmation run), audio and DirectStorage off the game threads and a mouse camera. One PC and short runs.'] },
   { d: '2026-12-05', es: ['Launcher 0.3.0', 'Importa partidas desde una carpeta o un .zip y juega con ellas en un clic (antes guarda copia de las tuyas), comprobaciones antes de jugar y los FPS de tu última sesión.'], en: ['Launcher 0.3.0', 'Import saved games from a folder or a .zip and play them in one click (your own are backed up first), checks before you play and your last session’s FPS.'] },
   { d: '2026-12-05', es: ['Beta 22, versión recomendada', 'Árboles lejanos más nítidos y más FPS en las escenas más cargadas: 13,6 FPS reales frente a 9,3 de la beta 21 con más de 8.000 llamadas de dibujo; en las ligeras, más o menos igual. Limitador de FPS y luz en interiores en el menú F1. Un PC y pruebas cortas.'], en: ['Beta 22, recommended release', 'Sharper far trees and more FPS in the busiest scenes: 13.6 real FPS against 9.3 in beta 21 above 8,000 draw calls; about the same in light ones. An FPS limit and interior light in the F1 menu. One PC and short runs.'] },
+  { d: '2026-12-06', es: ['V1 (1.0.0), primera versión estable', 'Nueva base de motor, Series X por defecto (Series S a elegir) y unos 19–21 FPS reales frente a unos 12,7. Ajustes F1 por defecto en el primer inicio: FSR 4, generación de fotogramas FSR y límite de 60 fps. Prepara los pipelines antes de jugar; el primer inicio de todos compila en el juego.'], en: ['V1 (1.0.0), first stable version', 'A new engine base, Series X by default (Series S selectable) and about 19–21 real FPS against about 12.7. Default F1 settings on the first start: FSR 4, FSR frame generation and a 60 fps cap. Prepare the pipelines before play; the first-ever start compiles in the game.'] },
 ];
 const FEATURES = [
   [['Pensado para AMD', 'Traducción de shaders y compilación znver2 para Ryzen (Zen 2 o posterior) y Radeon; hay otra compilación genérica.'], ['Made for AMD', 'Shader translation and a znver2 build for Ryzen (Zen 2 or newer) and Radeon; there is a generic build too.']],
@@ -56,7 +59,7 @@ const FEATURES = [
 const STEPS = [
   ['Descarga VIctory-Bogdy-Launcher.exe de nuestras versiones y ábrelo.', 'Download VIctory-Bogdy-Launcher.exe from our releases and open it.'],
   ['En Ajustes, elige la carpeta del juego y tu archivo de tablas BCPack.', 'In Settings, choose the game folder and your BCPack tables file.'],
-  ['En Versiones, instala la última beta. El launcher comprueba la descarga.', 'In Versions, install the latest beta. The launcher checks the download.'],
+  ['En Versiones, instala la V1 (1.0.0), la versión estable. El launcher comprueba la descarga.', 'In Versions, install V1 (1.0.0), the stable version. The launcher checks the download.'],
   ['En Mi PC, revisa los ajustes recomendados y aplícalos.', 'In My PC, review the recommended settings and apply them.'],
   ['Pulsa Jugar y deja terminar la primera preparación de shaders.', 'Press Play and let the first shader preparation finish.'],
 ];
@@ -93,7 +96,7 @@ const PC_SETUP = [
   [['En el port', 'In the port'], ['Series S + AMD FSR Calidad, generación 2X, texturas al 80 %', 'Series S + AMD FSR Quality, 2X frame generation, texture room 80 %']],
 ];
 // The recommended version on the downloads list: the one that runs best, until a newer one runs better.
-const RECOMMENDED = 'v0.2.0-beta.22';
+const RECOMMENDED = 'v1.0.0';
 const FAQ = [
   [['¿Incluye el juego?', 'No. El proyecto no incluye ni enlaza archivos del juego, tablas BCPack ni SDK de consola. Tienes que aportar tu copia autorizada.'], ['Does it include the game?', 'No. The project neither includes nor links game files, BCPack tables or console SDKs. You supply your authorized copy.']],
   [['¿Qué ZIP elijo: znver2 o generic?', 'znver2 es para AMD Zen 2 o posterior. generic es para Intel y AMD anteriores, incluidos el Ryzen 3 3200G y el Ryzen 5 3400G, que son Zen+. El genérico aún no se ha probado jugando.'], ['Which ZIP: znver2 or generic?', 'znver2 is for AMD Zen 2 or newer. generic is for Intel and older AMD, including the Ryzen 3 3200G and Ryzen 5 3400G, which are Zen+. The generic one has not been played yet.']],
