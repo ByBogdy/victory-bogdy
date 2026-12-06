@@ -74,7 +74,7 @@ const STRINGS = {
 // Launcher 0.1.5: profiles, auto-preparation, PC analysis, FPS summary and comparison, report, free space.
 Object.assign(STRINGS.es, {
   'nav.pc': 'Mi PC', 'nav.perf': 'Rendimiento', close: 'Cerrar', yes: 'Sí', no: 'No', unknown: 'No se sabe',
-  'profile.label': 'Perfil', 'profile.apply': 'Aplicar', 'profile.save': 'Guardar actual…', 'profile.delete': 'Borrar',
+  'profile.label': 'Perfil', 'profile.apply': 'Aplicar', 'profile.save': 'Guardar actual…', 'profile.ok': 'Guardar', 'profile.delete': 'Borrar',
   'prof.quality': 'Calidad', 'prof.performance': 'Rendimiento', 'prof.rt-pretty': 'RT bonito', 'profile.ask': 'Nombre del perfil (guarda imagen, FSR, generación, filtrado, texturas y ray tracing):',
   'profile.applied': 'Perfil aplicado', 'profile.builtin': 'Los perfiles del launcher no se borran.', rollback: '↩ Jugar la anterior: ',
   'nav.saves': 'Partidas', 'prep.compiling': 'Compilando pipelines (la parte larga): ', 'prep.cancel': 'Cancelar', 'prep.skip': 'Jugar sin esperar',
@@ -136,7 +136,7 @@ Object.assign(STRINGS.es, {
 });
 Object.assign(STRINGS.en, {
   'nav.pc': 'My PC', 'nav.perf': 'Performance', close: 'Close', yes: 'Yes', no: 'No', unknown: 'Unknown',
-  'profile.label': 'Profile', 'profile.apply': 'Apply', 'profile.save': 'Save current…', 'profile.delete': 'Delete',
+  'profile.label': 'Profile', 'profile.apply': 'Apply', 'profile.save': 'Save current…', 'profile.ok': 'Save', 'profile.delete': 'Delete',
   'prof.quality': 'Quality', 'prof.performance': 'Performance', 'prof.rt-pretty': 'Pretty RT', 'profile.ask': 'Profile name (keeps picture, FSR, frame generation, filtering, textures and ray tracing):',
   'profile.applied': 'Profile applied', 'profile.builtin': "The launcher's own profiles cannot be deleted.", rollback: '↩ Play the previous one: ',
   'nav.saves': 'Saved games', 'prep.compiling': 'Compiling pipelines (the long part): ', 'prep.cancel': 'Cancel', 'prep.skip': 'Play without waiting',
@@ -251,6 +251,26 @@ function toast(msg, kind = '') {
   const el = $('#toast');
   el.textContent = msg; el.className = `toast ${kind}`; el.hidden = false;
   clearTimeout(toast.timer); toast.timer = setTimeout(() => { el.hidden = true; }, 4500);
+}
+
+// Yes/No question in a native window. Never use window.confirm/alert/prompt here: the dialog plugin
+// turns them into promises (a bare `if (!confirm(...))` never stops), and prompt() has no Tauri side.
+// A failed dialog counts as "No", so nothing destructive happens without an answer.
+async function ask(message) {
+  try {
+    return await T.dialog.confirm(String(message), { title: 'VIctory Bogdy', kind: 'warning', okLabel: t('yes'), cancelLabel: t('no') });
+  } catch (e) { toast(String(e), 'err'); return false; }
+}
+
+// A short text asked for inside the launcher's own window; null when cancelled.
+function askText(label) {
+  const dlg = $('#text-dialog'); const input = $('#text-dialog-input');
+  $('#text-dialog-label').textContent = label; input.value = '';
+  return new Promise((resolve) => {
+    dlg.onclose = () => resolve(dlg.returnValue === 'ok' ? input.value : null);
+    dlg.returnValue = '';
+    try { dlg.showModal(); input.focus(); } catch { resolve(null); }
+  });
 }
 
 function show(view) {
@@ -412,7 +432,7 @@ function renderReleases() {
     const actions = document.createElement('div'); actions.className = 'actions';
     if (inst) {
       const rm = document.createElement('button'); rm.className = 'ghost'; rm.textContent = t('remove');
-      rm.onclick = async () => { if (!confirm(t('removeAsk'))) return; try { state = await invoke('uninstall_release', { tag: r.tag }); renderChecks(); renderReleases(); } catch (e) { toast(String(e), 'err'); } };
+      rm.onclick = async () => { if (!await ask(t('removeAsk'))) return; try { state = await invoke('uninstall_release', { tag: r.tag }); renderChecks(); renderReleases(); } catch (e) { toast(String(e), 'err'); } };
       const pl = document.createElement('button'); pl.className = 'ghost'; pl.textContent = t('play.button');
       pl.onclick = () => { $('#play-version').value = r.tag; saveConfig({ selected: r.tag }); show('play'); };
       actions.append(rm, pl);
@@ -527,7 +547,7 @@ function wire() {
   $$('[data-folder]').forEach((b) => { b.onclick = () => invoke('open_folder', { which: b.dataset.folder }).catch((e) => toast(String(e), 'err')); });
   $('#btn-reset').onclick = async () => {
     // As the F1 menu's "RESET ALL TO RECOMMENDED": every setting the version takes, asked first.
-    if (!confirm(t('reset.ask'))) return;
+    if (!await ask(t('reset.ask'))) return;
     try {
       const all = Object.fromEntries(Object.entries(RECOMMENDED).filter(([k, v]) => allowedOf(k).includes(v)));
       state = await invoke('save_settings', { settings: all });
@@ -541,7 +561,7 @@ function wire() {
     catch (e) { toast(String(e), 'err'); }
   };
   $('#profile-save').onclick = async () => {
-    const name = (prompt(t('profile.ask')) || '').trim(); if (!name) return;
+    const name = (await askText(t('profile.ask')) || '').trim(); if (!name) return;
     try { state = await invoke('save_profile', { name }); renderProfiles(name); toast(t('saved'), 'ok'); } catch (e) { toast(String(e), 'err'); }
   };
   $('#profile-delete').onclick = async () => {
@@ -622,19 +642,19 @@ T.event.listen('prepare-failed', ({ payload: f }) => {
 // "No" to those starts without them, as before; false stops the start.
 async function settle(tag, why) {
   if (why === 'fsr' || why === 'd3d12') {
-    if (!confirm(t(`pre.${why}`))) return why === 'fsr' || confirm(t('pre.d3d12.no'));
+    if (!await ask(t(`pre.${why}`))) return why === 'fsr' || await ask(t('pre.d3d12.no'));
     toast(t('pre.fetching'), 'ok');
     try { await invoke('install_provider', { tag, which: why }); toast(t('pre.fetched'), 'ok'); return true; }
-    catch (e) { return confirm(t('pre.fetchfail') + errText(e)); }
+    catch (e) { return await ask(t('pre.fetchfail') + errText(e)); }
   }
   if (why === 'fgpic') {
-    if (confirm(t('pre.fgpic'))) {
+    if (await ask(t('pre.fgpic'))) {
       await saveSettings({ VICTORY_MENU_PICTURE: 'series-s-fsr' });
       for (const next of await invoke('preflight', { tag })) if (next === 'fsr' && !(await settle(tag, next))) return false;
     }
     return true;
   }
-  return confirm(t(`pre.${why}`));
+  return await ask(t(`pre.${why}`));
 }
 
 let skipPrep = false;
@@ -684,8 +704,8 @@ async function loadSaves() {
   try { saves = await invoke('list_saves'); renderSaves(); } catch (e) { toast(errText(e), 'err'); }
 }
 
-async function changeSaves(action, id, ask) {
-  if (ask && !confirm(t(ask))) return;
+async function changeSaves(action, id, question) {
+  if (question && !await ask(t(question))) return;
   try { saves = await invoke('change_saves', { action, id }); toast(t('saves.done'), 'ok'); } catch (e) { toast(errText(e), 'err'); }
   renderSaves();
 }
@@ -714,8 +734,8 @@ function renderSaves() {
 }
 
 // Puts a copy in the game and starts the chosen version with it.
-async function playCopy(id, ask) {
-  if (!confirm(t(ask))) return;
+async function playCopy(id, question) {
+  if (!await ask(t(question))) return;
   try { saves = await invoke('change_saves', { action: 'restore', id }); renderSaves(); }
   catch (e) { toast(errText(e), 'err'); return; }
   const tag = $('#play-version').value;
@@ -897,7 +917,7 @@ async function scanClean() {
 
 async function deleteClean() {
   const ids = $$('#clean-list input:checked').map((b) => b.value);
-  if (!ids.length || !confirm(t('clean.ask'))) return;
+  if (!ids.length || !await ask(t('clean.ask'))) return;
   try { const freed = await invoke('cleanup_delete', { ids }); toast(t('clean.freed') + mb(freed), 'ok'); state = await invoke('get_state'); renderChecks(); }
   catch (e) { toast(errText(e), 'err'); }
   scanClean();

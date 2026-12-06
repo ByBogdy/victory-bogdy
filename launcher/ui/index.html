@@ -361,6 +361,17 @@
     <div class="row-buttons"><button class="ghost" id="fps-close" data-i18n="close">Cerrar</button></div>
   </dialog>
 
+  <dialog id="text-dialog" class="panel">
+    <form method="dialog">
+      <label id="text-dialog-label" for="text-dialog-input"></label>
+      <input id="text-dialog-input" type="text" maxlength="64" autocomplete="off">
+      <div class="row-buttons">
+        <button class="ghost" value="cancel" formnovalidate data-i18n="prep.cancel">Cancelar</button>
+        <button value="ok" data-i18n="profile.ok">Guardar</button>
+      </div>
+    </form>
+  </dialog>
+
   <div class="toast" id="toast" hidden></div>
   <script src="app.js"></script>
 </body>

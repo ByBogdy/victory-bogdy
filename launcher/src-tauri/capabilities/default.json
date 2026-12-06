@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "description": "The launcher window: its own commands, folder/file pickers and window controls only.",
+  "description": "The launcher window: its own commands, folder/file pickers, yes/no questions and window controls only.",
   "windows": ["main"],
   "permissions": [
     "core:default",
@@ -8,6 +8,7 @@
     "core:window:allow-close",
     "core:window:allow-toggle-maximize",
     "core:window:allow-start-dragging",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "dialog:allow-message"
   ]
 }
