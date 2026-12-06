@@ -15,7 +15,7 @@ use std::path::Path;
 const SUNSHINE_API: &str = "https://127.0.0.1:47990";
 const SUNSHINE_PORT: u16 = 47990;
 /// The entry the phone shows in Moonlight.
-pub const APP_NAME: &str = "GTA 6 BY BOGDY";
+pub const APP_NAME: &str = "BY BOGDY AMD PORT PC EDITION";
 
 #[derive(Serialize)]
 pub struct MobileState {
@@ -103,7 +103,7 @@ fn answer_error(status: reqwest::StatusCode) -> String {
     }
 }
 
-/// Adds (or updates) the "GTA 6 BY BOGDY" entry in Sunshine.
+/// Adds (or updates) the "BY BOGDY AMD PORT PC EDITION" entry in Sunshine.
 pub async fn add_to_sunshine(user: &str, pass: &str, command: &str) -> Result<(), String> {
     if !login_ok(user, pass) {
         return Err("mobile.noLogin".into());

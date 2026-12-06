@@ -35,6 +35,30 @@ pub struct Facts {
     pub prepare_first: bool,
     /// The game files the engine reads at its start; `None`: no game folder to look in.
     pub game_files: Option<GameFiles>,
+    /// Whether the graphics card can run the engine (see [`gpu_supported`]); `None`: no answer (no line).
+    pub gpu: Option<bool>,
+}
+
+/// Whether a graphics card can run the engine: it needs mesh shaders, so RDNA2 (Radeon RX 6000) or newer on
+/// AMD. RDNA1 (Radeon RX 5000 / Pro W5000) is named outright, any card Direct3D 12 says has no mesh shaders too.
+/// `None`: nothing known (no warning).
+pub fn gpu_supported(name: &str, vendor: u32, mesh_shaders: Option<bool>) -> Option<bool> {
+    if vendor == 0x1002 && is_rdna1(name) {
+        return Some(false);
+    }
+    mesh_shaders
+}
+
+/// "AMD Radeon RX 5700 XT", "Radeon RX 5500M", "Radeon Pro W5700": RDNA1. "RX 580" (Polaris) is not this name
+/// (and has no mesh shaders either).
+fn is_rdna1(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["rx 5", "pro w5"].iter().any(|key| {
+        n.match_indices(key).any(|(at, k)| {
+            let rest = &n[at + k.len()..];
+            rest.len() >= 3 && rest.as_bytes()[..3].iter().all(u8::is_ascii_digit) && !rest.as_bytes().get(3).is_some_and(u8::is_ascii_digit)
+        })
+    })
 }
 
 /// The size of `data\ttdb\graphics\ttdb_graphics.ttpf` in the game the engine runs (1.0.2.1).
@@ -102,6 +126,10 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         out.push(line("ttpf", if ttpf_ok { "ok" } else { "warn" }, files.ttpf_bytes.filter(|_| !ttpf_ok)));
         out.push(line("appdata0", if files.appdata0 { "ok" } else { "warn" }, None));
     }
+    // A card without mesh shaders (RX 5000 / RDNA1 and older): warned before PLAY, the player may still try.
+    if let Some(ok) = f.gpu {
+        out.push(line("gpu", if ok { "ok" } else { "warn" }, None));
+    }
     // Said, never in the way: the program may run without it.
     if let Some(present) = f.sdl3 {
         out.push(line("sdl3", if present { "ok" } else { "info" }, None));
@@ -127,6 +155,7 @@ mod tests {
             sdl3: None,
             prepare_first: false,
             game_files: None,
+            gpu: None,
         }
     }
 
@@ -164,8 +193,10 @@ mod tests {
             sdl3: None,
             prepare_first: false,
             game_files: None,
+            gpu: Some(false),
         });
         assert!(!blocked(&bad));
+        assert_eq!(level_of(&bad, "gpu"), "warn");
         for code in ["folder", "disk", "ram", "commit", "driver"] {
             assert_eq!(level_of(&bad, code), "warn", "{code}");
         }
@@ -223,6 +254,24 @@ mod tests {
         // The size the page names.
         assert_eq!(other.iter().find(|c| c.code == "ttpf").and_then(|c| c.value), Some(1234));
         assert_eq!(TTPF_BYTES, 34_411_776);
+    }
+
+    #[test]
+    fn should_warn_about_rdna1_and_cards_without_mesh_shaders_but_never_block() {
+        assert_eq!(gpu_supported("AMD Radeon RX 5700 XT", 0x1002, Some(true)), Some(false), "RDNA1 by name");
+        assert_eq!(gpu_supported("AMD Radeon RX 5500M", 0x1002, None), Some(false));
+        assert_eq!(gpu_supported("AMD Radeon Pro W5700", 0x1002, None), Some(false));
+        assert_eq!(gpu_supported("AMD Radeon RX 6600", 0x1002, Some(true)), Some(true));
+        assert_eq!(gpu_supported("AMD Radeon RX 9060 XT", 0x1002, Some(true)), Some(true));
+        assert_eq!(gpu_supported("Radeon RX 580 Series", 0x1002, Some(false)), Some(false), "Polaris: no mesh shaders");
+        assert_eq!(gpu_supported("Radeon RX 580 Series", 0x1002, None), None, "not RDNA1 by name, nothing known");
+        assert_eq!(gpu_supported("NVIDIA GeForce RTX 3060", 0x10DE, Some(true)), Some(true));
+        assert_eq!(gpu_supported("NVIDIA GeForce GTX 1080", 0x10DE, Some(false)), Some(false));
+        let warned = checks(&Facts { gpu: Some(false), ..fine() });
+        assert_eq!(level_of(&warned, "gpu"), "warn");
+        assert!(!blocked(&warned), "the player may still play");
+        assert_eq!(level_of(&checks(&Facts { gpu: Some(true), ..fine() }), "gpu"), "ok");
+        assert!(checks(&fine()).iter().all(|c| c.code != "gpu"), "no answer, no line");
     }
 
     #[test]
