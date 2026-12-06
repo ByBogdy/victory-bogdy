@@ -2,7 +2,13 @@
 
 [Español](TROUBLESHOOTING.es.md)
 
-Known faults of the betas, with what to do about each. "Known" does not mean fixed.
+Known faults of V1 and the betas, with what to do about each. "Known" does not mean fixed.
+
+## Supported graphics cards
+
+V1 needs an **AMD Radeon RX 6000 (RDNA 2) or newer** card. RX 7000 (RDNA 3) and RX 9000 (RDNA 4) cards are supported too. On RX 6000 cards the game detects RDNA 2 by itself and applies fixes for it. They are not tested on our PC yet, and they share the in-world crash described below.
+
+**RX 5000 cards (RDNA 1: RX 5500, 5600, 5700) are not supported.** They lack two things the game needs: mesh shaders, which draw part of the world, and D3D12 enhanced barriers. On these cards the game stops at startup with `the host device has no D3D12 enhanced barriers`, or parts of the world are missing. A settings change cannot fix this. Older cards (RX 500, Vega) are not supported either.
 
 ## Starting the game
 
@@ -33,6 +39,32 @@ Known faults of the betas, with what to do about each. "Known" does not mean fix
 | The controller works, the keyboard does not | Being investigated; the cause is not confirmed. | Press F1 to check that the settings menu is closed: the game gets no keys while it is open. Click the game window. Then report the beta and what you changed. |
 | Which keys stand in for the controller? | The keyboard also works as a controller. | WASD left stick, IJKL right stick, Enter A, Backspace B, X and Y, arrows D-pad, Q and E shoulders, Z and C triggers, Esc menu, Tab view. |
 
+## Crashes and exit codes (V1)
+
+When V1 closes on its own, the reason is in the last lines of `%LOCALAPPDATA%\VIctoryBogdy\data\7952987A\crashes.log`. The full logs of each start are in `%LOCALAPPDATA%\VIctoryBogdy\amd-preload-v1\logs`. Paste the path into the File Explorer address bar to open it.
+
+| What you see | Why | What to do |
+| --- | --- | --- |
+| `device removed` / `device hung` (`0x887A0005` or `0x887A0006`, exit `-2005270523`) | The graphics card stopped responding. Seen on RDNA 4 (RX 9060 XT, RX 9070) and RDNA 2 (RX 6750 XT) cards after 8 to 20 minutes in the world. Other AMD ports report it too, and none has a confirmed fix yet. | Use the newest version: v1.0.1 includes several fixes for this case and is still under test. Update the AMD Adrenalin driver and remove any GPU overclock or undervolt while you test. If it happens again, report it with the last lines of `crashes.log`. |
+| Access violation in `amdxc64.dll` (`0xC0000005`, exit `-1073741819`) while shaders are prepared | The AMD shader compiler crashes on some shaders on RX 9060 XT, 9070 and 9070 XT. | **Fixed in V1:** shader translation is corrected, and the broken-glass shader `cad3ecfdcdcf2a7d` is skipped on AMD. If a new driver crashes again, delete `%LOCALAPPDATA%\VIctoryBogdy\bogdy-cache` and report the shader name from the log. `BOGDY_LEAVE_OUT=<16-character hash>` skips a single shader. |
+| `WaterTarget: no host copy of the texture; stopping` (`0xC0000409`, exit `-1073740791`) | The game is running on the wrong graphics card (a laptop's integrated GPU), or the card is out of video memory. | Open **Windows Settings → System → Display → Graphics** and set `victory-amd.exe` to **High performance**. On 6 to 8 GB cards, choose the Series S picture mode. From v1.0.1 the log says if the card was lost first, and 6 to 8 GB cards get a smaller texture budget automatically. |
+| Stops at startup with `0x80000003` (exit `-2147483645`) | An engine check failed. The address after `.dll+` in `crashes.log` tells you which one. | See the table below. |
+| The window turns white and shows **Not responding** while entering the world | Many pipelines are prepared the first time you enter the world. | Wait: it is not frozen. v1.0.1 keeps the loading screen visible. The launcher prepares the pipelines in the background after each download. |
+
+### Crash address in `crashes.log` (`0x80000003`)
+
+The line looks like `unhandled exception 0x80000003 at ...dll+0x3e42541`. Match the `+0x...` part:
+
+| Address | When | Cause | What to do |
+| --- | --- | --- | --- |
+| `+0x3e42541` | Seconds after the title screen | The game folder is missing `data\ttdb\graphics\ttdb_graphics.ttpf` (34,411,776 bytes). | Restore the file from your complete game copy. |
+| `+0x2237178` / `+0x2237320` | Within 1 second of starting | `appdata0.rpf` is missing, renamed or damaged, or `game_scarlett_master.exe` is not in the same folder as the `.rpf` files. | Keep the executable next to `appdata0.rpf` and the other `.rpf` files, then select that folder again in the launcher. |
+| `+0x1ce6e13` / `+0x29defb1` | During startup or 1 to 4 minutes into loading | Incomplete or damaged `.rpf` files, even when their size looks right. | Verify or restore your game files. |
+| `+0x247af2d` | First frame, after changing the output resolution | The game's interface memory was too small for that resolution. | **Fixed in V1** for the retail game executable. With another executable, go back to the default resolution. From v1.0.1 the log warns about this. |
+| `+0x2219650` | Boot screens, Series S picture mode | Series S mode does not support native resolution without upscaling. | Choose an FSR quality below *Native* in F1, or use the Series X picture mode. |
+| `+0x2215c35` / `+0x23cf683` | After a freeze of about 30 seconds | The game's own hang check fired while shaders or the disk were busy. | Start again: prepared pipelines are kept, so the next start goes further. |
+| `+0x19f4f58` | At startup, mostly RX 9060 XT | The AMD shader cache uses the low memory the game needs. | Delete `%LOCALAPPDATA%\AMD\DxcCache` and start again. |
+
 ## Still failing?
 
-[Open an issue](https://github.com/ByBogdy/victory-bogdy/issues) with the beta, CPU, GPU, driver and the exact error text. Never post raw logs, saves, game files or personal paths.
+[Open an issue](https://github.com/ByBogdy/victory-bogdy/issues) with the version, CPU, GPU, driver version, picture mode and the exact error text. Add the last 10 to 20 lines of `crashes.log`, with your user name removed from any path. Never post saves, game files or full personal paths.
