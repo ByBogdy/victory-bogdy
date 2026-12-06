@@ -2174,7 +2174,6 @@ fn open_link(app: AppHandle, which: String) -> Result<(), String> {
         "vicehook" => "https://github.com/0x000NULL/vicehook".into(),
         "minhook" => "https://github.com/TsudaKageyu/minhook".into(),
         "nativedb" => "https://github.com/modpapi/scripthook-vi".into(),
-        "gtadb" => "https://map.gtadb.org".into(),
         "cc-by" => "https://creativecommons.org/licenses/by/4.0/".into(),
         _ => return Err("unknown link".into()),
     };

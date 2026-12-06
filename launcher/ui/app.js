@@ -1392,7 +1392,7 @@ Object.assign(STRINGS.es, {
   'mods.credits.p': 'Bogdy Menu — basado en Kerosene de ACDevkit (MIT). Gracias a sus autores y a los proyectos que usan:',
   'mods.c.bogdy': 'Bogdy Menu (ByBogdy):', 'mods.c.kerosene': 'Kerosene (ACDevkit, © 2026 the Kerosene authors):',
   'mods.c.vicehook': 'ViceHook (Ethan Aldrich):', 'mods.c.minhook': 'MinHook (Tsuda Kageyu), dentro de ViceHook.dll:',
-  'mods.c.nativedb': 'NativeDB de ScriptHook VI (adaptada):', 'mods.c.gtadb': 'Posiciones de lugares de GTADB.ORG (adaptadas):',
+  'mods.c.nativedb': 'NativeDB de ScriptHook VI (adaptada):',
   'mods.lic.bogdy': 'Ver licencias (Bogdy Menu)', 'mods.lic.kerosene': 'Ver licencias (Kerosene)',
 });
 Object.assign(STRINGS.en, {
@@ -1412,7 +1412,7 @@ Object.assign(STRINGS.en, {
   'mods.credits.p': 'Bogdy Menu — based on Kerosene by ACDevkit (MIT). Thanks to its authors and to the projects they use:',
   'mods.c.bogdy': 'Bogdy Menu (ByBogdy):', 'mods.c.kerosene': 'Kerosene (ACDevkit, © 2026 the Kerosene authors):',
   'mods.c.vicehook': 'ViceHook (Ethan Aldrich):', 'mods.c.minhook': 'MinHook (Tsuda Kageyu), inside ViceHook.dll:',
-  'mods.c.nativedb': 'NativeDB from ScriptHook VI (adapted):', 'mods.c.gtadb': 'Place positions from GTADB.ORG (adapted):',
+  'mods.c.nativedb': 'NativeDB from ScriptHook VI (adapted):',
   'mods.lic.bogdy': 'View licences (Bogdy Menu)', 'mods.lic.kerosene': 'View licences (Kerosene)',
 });
 let modsState = null;
