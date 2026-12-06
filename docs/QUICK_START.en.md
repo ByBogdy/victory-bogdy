@@ -33,7 +33,7 @@ The separate `victory-amd.exe` asset is a command-line runtime. With no argument
 Keep the original executable and its name. Your existing installation can stay where it is, for example:
 
 ```text
-D:\Games\GTA6\
+D:\Games\Title\
     game_scarlett_master.exe
     ... all other original game files and folders ...
 ```
@@ -70,7 +70,7 @@ This setting belongs to that terminal and its child process. Repeat these two co
 At `Folder containing your authorized local game installation`, enter the directory containing the original executable:
 
 ```text
-D:\Games\GTA6
+D:\Games\Title
 ```
 
 Press Enter. Enter the folder containing `game_scarlett_master.exe`, rather than the EXE file itself or `C:\VIctory-Bogdy`.
@@ -91,4 +91,4 @@ Beta.19 is experimental and targets `znver2`. Startup and performance on every C
 
 ## Optional Discord presence
 
-With Discord desktop open, title execution automatically requests JUGANDO EN PC - GTA 6 BY BOGDY and the logo asset. No bot, token or application setup is required for players. Discord privacy/activity settings apply. [Details](DISCORD_RICH_PRESENCE.md).
+With Discord desktop open, title execution automatically requests BY BOGDY 6 PC EDITION and the logo asset. No bot, token or application setup is required for players. Discord privacy/activity settings apply. [Details](DISCORD_RICH_PRESENCE.md).

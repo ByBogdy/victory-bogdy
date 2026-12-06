@@ -14,7 +14,7 @@ Future runtime testing must use files the operator is authorized to access. The 
 
 ## Independent project
 
-VIctory Bogdy is a community development project. It is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microsoft, AMD, NVIDIA, DexNom or stellarr-studio. Product names identify the relevant hardware, APIs or compatibility target; ownership of those names remains with their respective holders.
+VIctory Bogdy is a community development project. It is not affiliated with or endorsed by any game publisher, Microsoft, AMD, NVIDIA, DexNom or stellarr-studio; all trademarks belong to their owners. Product names identify the relevant hardware, APIs or compatibility target; ownership of those names remains with their respective holders.
 
 ## Reporting
 
