@@ -97,7 +97,7 @@ Object.assign(STRINGS.es, {
   'saves.askPlay': '¿Jugar con esta copia? Sustituye a las partidas actuales (antes se guardan) y arranca el juego.',
   'saves.askSlot': '¿Borrar esta partida? Antes se guarda una copia automática.', 'saves.askUse': '¿Jugar con esta copia? Sustituye a las partidas actuales, que antes se guardan.', 'saves.askCopy': '¿Borrar esta copia para siempre? No se puede deshacer.',
   'prep.start': 'Preparando shaders y pipelines de este modo (solo la primera vez)…', 'prep.shaders': 'Preparando shaders: ', 'prep.pipelines': 'Preparando pipelines: ',
-  'prep.of': ' de ', 'prep.eta': ' · quedan ~', 'prep.done': 'Preparado. Arrancando…', 'prep.fail': 'La preparación falló: ',
+  'prep.making': 'Preparando los pipelines de esta versión (los que ya creó el juego): ', 'prep.of': ' de ', 'prep.eta': ' · quedan ~', 'prep.done': 'Preparado. Arrancando…', 'prep.fail': 'La preparación falló: ',
   'pc.title': 'Analizar mi PC', 'pc.analyse': 'Analizar', 'pc.note': 'Se lee con las herramientas de Windows (DXGI, D3D12, registro). Nada sale de tu PC.',
   'pc.hw': 'Tu equipo', 'pc.rec': 'Recomendado para tu PC', 'pc.check': 'Comprobación del sistema', 'pc.none': 'Pulsa «Analizar».', 'pc.apply': 'Aplicar',
   'pc.analysing': 'Analizando…', 'pc.applied': 'Recomendación aplicada (el ray tracing queda como lo tenías).',
@@ -159,7 +159,7 @@ Object.assign(STRINGS.en, {
   'saves.askPlay': 'Play with this copy? It replaces the current saved games (kept first) and starts the game.',
   'saves.askSlot': 'Delete this saved game? An automatic copy is kept first.', 'saves.askUse': 'Play with this copy? It replaces the current saved games, which are kept first.', 'saves.askCopy': 'Delete this copy for good? This cannot be undone.',
   'prep.start': "Preparing this mode's shaders and pipelines (first time only)…", 'prep.shaders': 'Preparing shaders: ', 'prep.pipelines': 'Preparing pipelines: ',
-  'prep.of': ' of ', 'prep.eta': ' · about ', 'prep.done': 'Prepared. Starting…', 'prep.fail': 'The preparation failed: ',
+  'prep.making': "Preparing this version's pipelines (the ones the game made before): ", 'prep.of': ' of ', 'prep.eta': ' · about ', 'prep.done': 'Prepared. Starting…', 'prep.fail': 'The preparation failed: ',
   'pc.title': 'Analyse my PC', 'pc.analyse': 'Analyse', 'pc.note': "Read with Windows' own tools (DXGI, D3D12, registry). Nothing leaves your PC.",
   'pc.hw': 'Your PC', 'pc.rec': 'Recommended for your PC', 'pc.check': 'System check', 'pc.none': 'Press Analyse.', 'pc.apply': 'Apply',
   'pc.analysing': 'Analysing…', 'pc.applied': 'Recommendation applied (ray tracing stays as you had it).',
@@ -262,15 +262,20 @@ function show(view) {
   if (view === 'pc' && !analysis) analyse();
   if (view === 'perf') loadPerf();
   if (view === 'mobile') loadMobile();
+  if (view === 'mods') loadMods();
 }
 
 function renderChecks() {
   if (!state) return;
   const box = $('#checks'); box.replaceChildren();
+  // The table file is asked for only by versions before beta.23 (later ones carry it).
   const items = [
-    [state.game_ok, 'chk.game', 'settings'], [state.tables_ok, 'chk.tables', 'settings'],
+    [state.game_ok, 'chk.game', 'settings'], ...(state.tables_needed ? [[state.tables_ok, 'chk.tables', 'settings']] : []),
     [state.pwsh_ok, 'chk.pwsh', null], [state.installed.length > 0, 'chk.version', 'versions'],
   ];
+  const note = $('#own-note');
+  if (note) { note.hidden = !state.self_contained; note.textContent = t('own.note'); }
+  const tf = $('#tables-field'); if (tf) tf.hidden = !state.tables_needed;
   for (const [ok, key, go] of items) {
     const c = document.createElement('div');
     c.className = `chip ${ok ? 'ok' : 'bad'}`;
@@ -289,7 +294,9 @@ function renderChecks() {
 
 function renderSettings() {
   const s = state.settings;
-  $('#play-picture').value = s.VICTORY_MENU_PICTURE || 'series-s-fsr';
+  // From beta23 the version keeps its own picture (Series X, the engine's own, until chosen);
+  // the earlier ones the F1 menu's.
+  $('#play-picture').value = state.self_contained ? (state.config.own_picture || 'series-x') : (s.VICTORY_MENU_PICTURE || 'series-s-fsr');
   // Only what the chosen version takes (its own table): the rest is hidden, never saved.
   $$('select[data-key]').forEach((el) => {
     const takes = allowedOf(el.dataset.key);
@@ -309,6 +316,7 @@ function renderSettings() {
   if (note) { note.hidden = !state.config.selected; note.textContent = t('settings.version') + state.config.selected; }
   $('#game-dir').value = state.config.game_dir; $('#tables-path').value = state.config.tables_path;
   $('#skip-prep').checked = state.config.skip_preparation;
+  $('#skip-intro').checked = !!state.config.skip_intro;
   $('#cpu-build').value = state.config.cpu_build || '';
   $('#ray-tracing').checked = state.config.ray_tracing;
   renderRtNotes();
@@ -489,7 +497,11 @@ function wire() {
   $$('.lang button').forEach((b) => { b.onclick = () => { lang = b.dataset.lang; try { localStorage.setItem('lang', lang); } catch {} applyLang(); }; });
   $$('.tab').forEach((b) => { b.onclick = () => { filter = b.dataset.filter; $$('.tab').forEach((x) => x.classList.toggle('active', x === b)); renderReleases(); }; });
   $('#btn-refresh').onclick = loadReleases;
-  $('#play-picture').onchange = (e) => saveSettings({ VICTORY_MENU_PICTURE: e.target.value });
+  $('#play-picture').onchange = async (e) => {
+    if (!state?.self_contained) return saveSettings({ VICTORY_MENU_PICTURE: e.target.value });
+    try { state = await invoke('set_own_picture', { picture: e.target.value }); renderSettings(); renderChecks(); }
+    catch (err) { toast(String(err), 'err'); }
+  };
   $$('select[data-key], input[type=checkbox][data-key]').forEach((el) => { el.onchange = () => saveSettings({ [el.dataset.key]: valueOf(el) }); });
   $('#play-version').onchange = async (e) => { await saveConfig({ selected: e.target.value }); loadExperiments(); loadCache(); loadPreplay(); };
   window.addEventListener('focus', refreshState);
@@ -497,6 +509,7 @@ function wire() {
   $('#experiment').onchange = (e) => saveConfig({ experiment: e.target.value });
   $('#cpu-build').onchange = async (e) => { await saveConfig({ cpu_build: e.target.value }); toast(t('build.again'), 'ok'); loadReleases(); };
   $('#skip-prep').onchange = (e) => saveConfig({ skip_preparation: e.target.checked });
+  $('#skip-intro').onchange = (e) => saveConfig({ skip_intro: e.target.checked });
   $('#ray-tracing').onchange = (e) => saveConfig({ ray_tracing: e.target.checked });
   $('#texture-room').oninput = (e) => { $('#texture-room-v').textContent = `${e.target.value} %`; };
   $('#texture-room').onchange = (e) => saveConfig({ texture_room: Number(e.target.value) });
@@ -591,7 +604,16 @@ T.event.listen('prepare-progress', ({ payload: p }) => {
   else if (p.stage === 'shaders') showPrep(`${t('prep.shaders')}${p.done}`, 10);
   else if (p.stage === 'compiling') showPrep(`${t('prep.compiling')}${p.done}${t('prep.of')}${p.total}${etaText(p.eta_s)}`, 10 + (80 * p.done) / Math.max(1, p.total));
   else if (p.stage === 'pipelines') showPrep(`${t('prep.pipelines')}${p.done}${t('prep.of')}${p.total}${etaText(p.eta_s)}`, 90 + (10 * p.done) / Math.max(1, p.total));
+  // From beta23: the version's own preparation (its program makes the pipelines earlier starts listed).
+  else if (p.stage === 'making') showPrep(`${t('prep.making')}${p.done}${t('prep.of')}${p.total}${etaText(p.eta_s)}`, 2 + (96 * p.done) / Math.max(1, p.total));
   else if (p.stage === 'done') showPrep(t('prep.done'), 100);
+});
+
+// A version's own preparation failed: the end of what it wrote, under the reason.
+T.event.listen('prepare-failed', ({ payload: f }) => {
+  const lines = [];
+  for (const part of f.parts || []) lines.push(`— ${t(`fail.src.${part.source}`)} —`, ...part.lines);
+  const pre = $('#prep-tail'); pre.textContent = lines.join('\n'); pre.hidden = !lines.length;
 });
 
 // Prepares the version for this mode the first time (with progress), then starts it.
@@ -620,6 +642,8 @@ async function startGame(tag, skip = false) {
   if (!tag || preparing) return;
   const btn = $('#btn-play'); btn.disabled = true;
   try {
+    // A preparation the launcher started after a download never holds a start.
+    await invoke('stop_background_prepare').catch(() => {});
     // The file as it is now (the F1 menu may have saved since this page was drawn): nothing is written here.
     await refreshState();
     // The checks before a start: all warnings (shown above the button), except a game already running.
@@ -627,7 +651,7 @@ async function startGame(tag, skip = false) {
     for (const why of await invoke('preflight', { tag })) if (!(await settle(tag, why))) return;
     let prepared = skip;
     if (!skip && !(await invoke('prepare_status', { tag })).prepared) {
-      preparing = true; skipPrep = false; renderRollback(); $('#prep-cancel').hidden = false; showPrep(t('prep.start'), 2);
+      preparing = true; skipPrep = false; renderRollback(); $('#prep-cancel').hidden = false; $('#prep-tail').hidden = true; showPrep(t('prep.start'), 2);
       try { await invoke('prepare_version', { tag }); prepared = true; }
       catch (e) {
         if (!skipPrep) {
@@ -641,7 +665,7 @@ async function startGame(tag, skip = false) {
       }
       finally { preparing = false; }
     }
-    $('#prep').hidden = true;
+    $('#prep').hidden = true; $('#prep-tail').hidden = true;
     const rtPrep = await invoke('play', { tag, prepared });
     toast(rtPrep ? t('rtPreparing') : t('started'), 'ok');
   } catch (e) { toast(errText(e), 'err'); }
@@ -720,6 +744,26 @@ T.event.listen('game-closed', ({ payload }) => {
   showLastRun(payload);
   loadPerf();
   // What the F1 menu saved in that game, and the pipelines it recorded.
+  refreshState();
+});
+
+// A start that ended with an error before the game was played: its console closed with it, so
+// the reason and the end of what it wrote are shown here.
+T.event.listen('game-failed', ({ payload }) => {
+  const f = payload;
+  const body = $('#fps-body'); body.replaceChildren();
+  const code = f.code == null ? '?' : `${f.code} (0x${(f.code >>> 0).toString(16).toUpperCase().padStart(8, '0')})`;
+  const head = el('div', 'item warn');
+  head.append(el('b', '', `⚠ ${fill(t('fail.title'), { tag: f.tag })}`), el('p', '', `${t(`fail.${f.why}`)} ${fill(t('fail.code'), { code })}`));
+  body.append(head);
+  if (!f.parts.length) body.append(el('p', 'muted small', t('fail.nothing')));
+  for (const part of f.parts) {
+    body.append(el('b', 'small', t(`fail.src.${part.source}`)));
+    const pre = el('pre', 'fail-tail', part.lines.join('\n'));
+    body.append(pre);
+  }
+  body.append(el('p', 'muted small', t('fail.help')));
+  try { $('#fps-dialog').showModal(); } catch { /* already open */ }
   refreshState();
 });
 
@@ -875,7 +919,7 @@ async function findTables(loud) {
   const gave = await invoke('give_default_picture').catch(() => false);
   wire();
   state = await invoke('get_state');
-  if (!state.tables_ok) await findTables(false);
+  if (state.tables_needed && !state.tables_ok) await findTables(false);
   renderSettings(); applyLang();
   if (gave) toast(t('defaults.given'), 'ok');
   checkUpdate();
@@ -1044,6 +1088,12 @@ function renderCache() {
   const n = (v) => Number(v).toLocaleString(lang);
   const c = cacheState; const p = c.last;
   box.replaceChildren(el('b', '', t('cache.title')));
+  // Versions that make their pipelines in the game: that cache's file, or what the first start does.
+  if (c.in_game) {
+    if (c.library_bytes) box.append(el('p', 'small', fill(t('cache.ingame'), { mb: mb(c.library_bytes), when: when(c.library_when) })));
+    box.append(el('p', 'muted small', `${c.library_bytes ? '' : `${t('cache.ingame.first')} `}${t('cache.kept')}`));
+    return;
+  }
   if (!p) { box.append(el('p', 'muted small', t('cache.first'))); return; }
   const parts = [fill(t('cache.shaders'), { n: n(p.shaders) })];
   if (p.pipelines_known) parts.push(`${fill(t('cache.pipes'), { ready: n(p.pipelines_ready), known: n(p.pipelines_known) })}${p.library ? ` (${fill(t('cache.lib'), { n: n(p.library) })})` : ''}`);
@@ -1238,3 +1288,101 @@ function renderSizes() {
   }
   list.append(el('dt', '', t('size.total')), el('dd', '', mb(sizes.reduce((a, p) => a + p.bytes, 0))));
 }
+// Launcher 0.4.0: versions from beta.23 (their program carries the BCPack tables and makes its
+// pipelines in the game at the first start) and the screen of a start that failed early.
+Object.assign(STRINGS.es, {
+  'own.note': 'Esta versión lleva las tablas de texturas dentro y crea sus pipelines en el juego. Las opciones de imagen (FSR, DLSS, generación de fotogramas, límite de FPS) están en el menú del propio juego y se guardan junto a tus partidas; aquí cuenta la consola (Series S o X) de la imagen elegida.',
+  'cache.ingame': 'Pipelines creados y guardados por el juego: {mb} (última vez: {when})',
+  'cache.ingame.first': 'Todavía no hay pipelines guardados: la primera partida los crea todos antes de que el juego responda (espera a que termine la cuenta de arriba; tarda unos minutos y se hace una sola vez).',
+  'size.engine': 'Shaders y pipelines (beta23 en adelante)',
+  'pp.firststart': 'Pipelines creados', 'pp.firststart.info': 'La primera partida con esta versión crea todos los pipelines antes de que el juego responda: espera a que termine la cuenta de arriba (unos minutos, una sola vez).',
+  'pp.sdl3': 'SDL3.dll junto al programa', 'pp.sdl3.info': 'Falta SDL3.dll en la carpeta de esta versión. Puede arrancar igual; si no arranca, reinstala la versión.',
+  'fail.title': 'La partida con {tag} se cerró con un error antes de empezar',
+  'fail.code': '(código {code})',
+  'fail.dll': 'Falta una DLL: instala Microsoft Visual C++ 2015-2022 x64 y vuelve a probar.',
+  'fail.olddll': 'Una DLL del sistema es demasiado antigua: actualiza Windows y el driver de la gráfica.',
+  'fail.cpu': 'Este procesador no tiene una instrucción que usa esta versión: elige la compilación para tu procesador.',
+  'fail.crash': 'El programa se cerró de golpe (a menudo el driver de la gráfica): actualiza el driver y vuelve a probar.',
+  'fail.memory': 'Windows se quedó sin memoria: cierra programas o agranda el archivo de paginación.',
+  'fail.internal': 'El programa se detuvo tras un error interno.',
+  'fail.error': 'El arranque informó de un error: las líneas de abajo dicen cuál.',
+  'fail.other': 'El arranque terminó con un error: las líneas de abajo dicen cuál.',
+  'fail.nothing': 'El arranque no dejó nada escrito.',
+  'fail.src.script': 'Arranque', 'fail.src.log': 'Registro del juego (final)', 'fail.src.console': 'Consola del juego (final)',
+  'fail.help': 'Si no sabes qué hacer, copia estas líneas y pásalas en Discord.',
+  's.intro': 'Saltar intro', 's.intronote': 'Desde la beta23: el juego empieza sin la intro. Apagado por defecto.',
+});
+Object.assign(STRINGS.en, {
+  'own.note': "This version carries the texture tables inside it and makes its pipelines in the game. The picture options (FSR, DLSS, frame generation, FPS cap) are in the game's own menu and are kept beside your saved games; here the console (Series S or X) of the chosen picture is what counts.",
+  'cache.ingame': 'Pipelines made and kept by the game: {mb} (last time: {when})',
+  'cache.ingame.first': 'No pipelines kept yet: the first session makes them all before the game takes input (wait for the count at the top to finish; it takes a few minutes and is done once).',
+  'size.engine': 'Shaders and pipelines (beta23 on)',
+  'pp.firststart': 'Pipelines made', 'pp.firststart.info': 'The first session with this version makes every pipeline before the game takes input: wait for the count at the top to finish (a few minutes, once).',
+  'pp.sdl3': 'SDL3.dll beside the program', 'pp.sdl3.info': "SDL3.dll is missing from this version's folder. It may start anyway; if it does not, install the version again.",
+  'fail.title': 'The session with {tag} closed with an error before it began',
+  'fail.code': '(code {code})',
+  'fail.dll': 'A DLL is missing: install Microsoft Visual C++ 2015-2022 x64 and try again.',
+  'fail.olddll': 'A system DLL is too old: update Windows and the graphics driver.',
+  'fail.cpu': 'This processor lacks an instruction this version uses: choose the build for your processor.',
+  'fail.crash': 'The program closed suddenly (often the graphics driver): update the driver and try again.',
+  'fail.memory': 'Windows ran out of memory: close programs or enlarge the page file.',
+  'fail.internal': 'The program stopped itself after an internal error.',
+  'fail.error': 'The start reported an error: the lines below say which.',
+  'fail.other': 'The start ended with an error: the lines below say which.',
+  'fail.nothing': 'The start left nothing written.',
+  'fail.src.script': 'Start', 'fail.src.log': "Game log (end)", 'fail.src.console': "Game console (end)",
+  'fail.help': 'If you do not know what to do, copy these lines and share them on Discord.',
+  's.intro': 'Skip intro', 's.intronote': 'From beta23: the game starts without the intro. Off by default.',
+});
+
+Object.assign(STRINGS.es, {
+  'nav.mods': 'Mods', 'mods.title': 'Mods',
+  'mods.intro': 'Menú de mods para el modo historia (MIT, de ACDevkit). Opcional y apagado por defecto: el launcher descarga la versión oficial de GitHub, comprueba su SHA-256 y lo pone en el juego al pulsar Jugar. Se abre con F2.',
+  'mods.warn': 'Aviso: un trainer puede afectar a tus partidas guardadas. Haz una copia de seguridad de tus partidas (página Partidas) antes de usarlo.',
+  'mods.install': 'Instalar / actualizar', 'mods.enabled': 'Activado', 'mods.uninstall': 'Desinstalar',
+  'mods.none': 'No instalado.', 'mods.state': 'Kerosene {tag} instalado (SHA-256 {sha}…). {on}',
+  'mods.on': 'Activado: se abre con {key}.', 'mods.off': 'Desactivado: el juego empieza sin él.',
+  'mods.working': 'Descargando y comprobando…', 'mods.done': 'Kerosene instalado y comprobado.',
+});
+Object.assign(STRINGS.en, {
+  'nav.mods': 'Mods', 'mods.title': 'Mods',
+  'mods.intro': "A story-mode mod menu (MIT, by ACDevkit). Optional and off by default: the launcher downloads the official release from GitHub, checks its SHA-256 and puts it in the game when you press Play. Opens with F2.",
+  'mods.warn': 'Warning: a trainer can affect your saved games. Back up your saves (Saves page) before using it.',
+  'mods.install': 'Install / update', 'mods.enabled': 'On', 'mods.uninstall': 'Uninstall',
+  'mods.none': 'Not installed.', 'mods.state': 'Kerosene {tag} installed (SHA-256 {sha}…). {on}',
+  'mods.on': 'On: opens with {key}.', 'mods.off': 'Off: the game starts without it.',
+  'mods.working': 'Downloading and checking…', 'mods.done': 'Kerosene installed and checked.',
+});
+function renderMods(s) {
+  const st = $('#mods-status');
+  $('#mods-enabled').checked = !!s.enabled;
+  $('#mods-enabled').disabled = !s.installed;
+  $('#mods-uninstall').disabled = !s.installed;
+  st.textContent = s.installed
+    ? t('mods.state').replace('{tag}', s.tag).replace('{sha}', (s.sha256 || '').slice(0, 12)).replace('{on}', (s.enabled ? t('mods.on') : t('mods.off')).replace('{key}', s.menu_key))
+    : t('mods.none');
+}
+async function loadMods() {
+  try { renderMods(await invoke('mods_state')); } catch (e) { toast(String(e), 'err'); }
+}
+$('#mods-install').onclick = async () => {
+  const b = $('#mods-install'); b.disabled = true; $('#mods-status').textContent = t('mods.working');
+  try { renderMods(await invoke('mods_install')); toast(t('mods.done'), 'ok'); } catch (e) { toast(String(e), 'err'); loadMods(); }
+  b.disabled = false;
+};
+$('#mods-enabled').onchange = async (e) => {
+  try { renderMods(await invoke('mods_enable', { on: e.target.checked })); } catch (err) { toast(String(err), 'err'); loadMods(); }
+};
+$('#mods-uninstall').onclick = async () => {
+  try { renderMods(await invoke('mods_uninstall')); } catch (e) { toast(String(e), 'err'); }
+};
+// After a download: the new version's pipelines made in the background (Play stops it).
+Object.assign(STRINGS.es, { 'bg.making': 'Preparando {tag} en segundo plano: {done} de {total} (puedes jugar ya)', 'bg.done': 'Pipelines de la nueva versión preparados.' });
+Object.assign(STRINGS.en, { 'bg.making': 'Preparing {tag} in the background: {done} of {total} (you can play now)', 'bg.done': "The new version's pipelines are ready." });
+let bgShown = 0;
+T.event.listen('bg-prepare-progress', ({ payload: p }) => {
+  if (p.stage !== 'making' || Date.now() - bgShown < 15000) return;
+  bgShown = Date.now();
+  toast(t('bg.making').replace('{tag}', p.tag).replace('{done}', p.done).replace('{total}', p.total), 'ok');
+});
+T.event.listen('bg-prepare-end', ({ payload: why }) => { if (why == null) toast(t('bg.done'), 'ok'); });

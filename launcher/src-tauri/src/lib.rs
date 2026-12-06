@@ -22,7 +22,9 @@ mod selfupdate;
 mod settings;
 mod cachestate;
 mod cachesize;
+mod engineprep;
 mod preplay;
+mod kerosene;
 
 const REPO: &str = "ByBogdy/victory-bogdy";
 const DISCORD: &str = "https://discord.gg/Q2qbVBvW9c";
@@ -98,6 +100,59 @@ fn default_tables() -> Result<PathBuf, String> {
     Ok(local_app_data()?.join("VIctoryBogdy").join("providers").join("format-tables").join("bcpack-tables.bin"))
 }
 
+/// The first version whose program carries the BCPack tables inside it and makes its own
+/// pipelines in the game at its first start: no table file, no preparation by the launcher.
+const SELF_CONTAINED_FROM: &str = "v0.2.0-beta.23";
+
+/// Whether a version is of that kind: by its number, or by what its folder holds (the
+/// replacement shaders beside the program, or a start script that gives the program its own
+/// data folder), so a test package under another name is told apart too.
+fn self_contained_by(tag: &str, has_shader_replace: bool, script: &str) -> bool {
+    // BOGDY_DATA_DIR: the engine's switches since its rename; LARP_DATA_DIR: the first beta.23 packages.
+    version_key(tag) >= version_key(SELF_CONTAINED_FROM) || has_shader_replace || script.contains("BOGDY_DATA_DIR") || script.contains("LARP_DATA_DIR")
+}
+
+fn self_contained(tag: &str, dir: &Path, script: &str) -> bool {
+    self_contained_by(tag, dir.join("shader-replace").is_dir(), script)
+}
+
+/// The pipeline cache of the versions that make their pipelines in the game (see
+/// [`cachesize::engine_cache_in`]).
+fn engine_cache_dir() -> Result<PathBuf, String> {
+    Ok(cachesize::engine_cache_in(&local_app_data()?.join("VIctoryBogdy")))
+}
+
+/// Whether a version that makes its pipelines in the game should run its own preparation before
+/// this start (see [`engineprep`]): never when the player turned preparation off.
+fn engine_prepare_needed(config: &Config, dir: &Path, mode: &str) -> bool {
+    if config.skip_preparation {
+        return false;
+    }
+    let Ok(cache) = engine_cache_dir() else { return false };
+    let has_script = engineprep::script_of(dir).is_some();
+    let has_list = engineprep::has_list(&cache);
+    // The program is hashed only when there is something to prepare.
+    let marked = || engineprep::sha256_of(&dir.join("victory-amd.exe")).is_some_and(|sha| engineprep::prepared_when(&cache, &sha, mode).is_some());
+    engineprep::needed(has_script, has_list, has_script && has_list && marked())
+}
+
+/// The version the Play page shows: the chosen one when it is installed, else the newest.
+fn shown_tag(config: &Config) -> Option<String> {
+    let installed = installed_tags();
+    if installed.contains(&config.selected) {
+        Some(config.selected.clone())
+    } else {
+        installed.last().cloned()
+    }
+}
+
+/// Of the version the Play page shows: `Some(true)` when it is self-contained, `None` when
+/// none is installed.
+fn shown_self_contained(config: &Config) -> Option<bool> {
+    let tag = shown_tag(config)?;
+    start_script(&tag).ok().map(|(dir, script)| self_contained(&tag, &dir, &script))
+}
+
 /// A release tag such as `v0.2.0-beta.9`: digits, dots, one dash part of letters, digits and dots.
 fn valid_tag(tag: &str) -> bool {
     let Some(rest) = tag.strip_prefix('v') else { return false };
@@ -136,6 +191,41 @@ pub struct Config {
     cpu_build: String,
     /// Which default picture was already given (kept by the launcher): [`DEFAULTS_ROUND`].
     defaults_round: u32,
+    /// Skip the intro (versions from beta.23: `VICTORY_SKIP_INTRO=1`); off by default.
+    skip_intro: bool,
+    /// The picture the player chose for the versions from beta.23 (kept by the launcher);
+    /// empty: not chosen, so [`OWN_DEFAULT_PICTURE`].
+    own_picture: String,
+}
+
+/// The switches of the versions from beta.23 a start hands on from the launcher's own
+/// environment as they are: neither the launcher nor that version's script clears them.
+const PASSED_THROUGH: &[&str] = &[
+    "VICTORY_SKIP_INTRO",
+    "VICTORY_MIMALLOC",
+    "VICTORY_TITLE_USED_MB",
+    "VICTORY_TITLE_DEFAULTS",
+    "VICTORY_RDNA4_CULL_SKIP",
+    "VICTORY_BC_HISTORY_REUSE",
+    "VICTORY_SAMPLER_IN_VIEWS",
+    "VICTORY_ANTILAG2",
+    "VICTORY_AUDIO_WORKER",
+    "VICTORY_INTERIOR_LIGHT",
+];
+
+/// The environment a start of a version from beta.23 gets on top of the launcher's own: the
+/// switches above as `parent` has them, and the intro skipped when the player asked for it
+/// (that choice wins over the environment's).
+fn own_start_env(skip_intro: bool, parent: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = PASSED_THROUGH
+        .iter()
+        .filter_map(|k| parent(k).filter(|v| !v.is_empty()).map(|v| (k.to_string(), v)))
+        .filter(|(k, _)| !(skip_intro && k == "VICTORY_SKIP_INTRO"))
+        .collect();
+    if skip_intro {
+        out.push(("VICTORY_SKIP_INTRO".into(), "1".into()));
+    }
+    out
 }
 
 /// The picture a player starts with: Series S + AMD FSR with 2X frame generation.
@@ -143,6 +233,36 @@ const DEFAULT_PICTURE: &str = "series-s-fsr";
 const DEFAULT_FRAMEGEN: &str = "2";
 /// Raised when the defaults change, to give them once to the players who have the old ones.
 const DEFAULTS_ROUND: u32 = 1;
+/// The picture the versions from beta.23 start with until the player chooses another for them:
+/// the engine's own Series X, without PC FSR (what their PLAY_AMD.ps1 does by default too).
+const OWN_DEFAULT_PICTURE: &str = "series-x";
+
+/// The picture a start uses: for a version from beta.23 its own choice (or [`OWN_DEFAULT_PICTURE`]),
+/// for the earlier ones the F1 menu's (or [`DEFAULT_PICTURE`]).
+fn start_picture(own: bool, own_picture: &str, menu_picture: Option<&str>) -> String {
+    if own {
+        if own_picture.is_empty() { OWN_DEFAULT_PICTURE } else { own_picture }.to_string()
+    } else {
+        menu_picture.filter(|p| !p.is_empty()).unwrap_or(DEFAULT_PICTURE).to_string()
+    }
+}
+
+/// Whether a picture is one the launcher knows (the F1 menu's list).
+fn known_picture(picture: &str) -> bool {
+    MENU_ALLOWED.iter().any(|(k, v)| *k == "VICTORY_MENU_PICTURE" && v.contains(&picture))
+}
+
+/// Saves the picture chosen for the versions from beta.23 (the earlier ones keep the F1 menu's).
+#[tauri::command]
+fn set_own_picture(picture: String) -> Result<State, String> {
+    if !known_picture(&picture) {
+        return Err("invalid picture".into());
+    }
+    let mut c = read_config();
+    c.own_picture = picture;
+    write_config(&c)?;
+    Ok(get_state())
+}
 
 /// The settings with the default picture given once: to new players, to those on the old
 /// default (1080p to 1440p) and, as 2X, to those whose picture has FSR. Another picture is
@@ -340,6 +460,11 @@ pub struct State {
     installed: Vec<String>,
     game_ok: bool,
     tables_ok: bool,
+    /// The version the Play page shows needs the player's table file (versions before beta.23).
+    tables_needed: bool,
+    /// That version keeps its picture options in the game's own menu and makes its pipelines
+    /// in the game (beta.23 on).
+    self_contained: bool,
     pwsh_ok: bool,
     discord: &'static str,
     github: &'static str,
@@ -505,10 +630,13 @@ fn pwsh() -> Option<PathBuf> {
 #[tauri::command]
 fn get_state() -> State {
     let config = read_config();
+    let own = shown_self_contained(&config);
     State {
         launcher_version: LAUNCHER_VERSION,
         game_ok: game_ok(&config.game_dir),
         tables_ok: tables_path(&config).is_some_and(|p| tables_file_valid(&p)),
+        tables_needed: own == Some(false),
+        self_contained: own == Some(true),
         pwsh_ok: pwsh().is_some(),
         settings: read_settings(),
         allowed: shown_table().into_iter().collect(),
@@ -538,6 +666,7 @@ fn save_config(config: Config) -> Result<State, String> {
     c.rt_prepared = saved.rt_prepared;
     c.profiles = saved.profiles;
     c.defaults_round = saved.defaults_round;
+    c.own_picture = saved.own_picture;
     write_config(&c)?;
     Ok(get_state())
 }
@@ -764,7 +893,8 @@ fn zip_asset_for(r: &GhRelease, znver2: bool) -> Option<&GhAsset> {
 /// (2X with a picture without FSR).
 #[tauri::command]
 fn preflight(tag: String) -> Result<Vec<&'static str>, String> {
-    let (dir, _) = start_script(&tag)?;
+    let (dir, script) = start_script(&tag)?;
+    let own = self_contained(&tag, &dir, &script);
     let mut out = Vec::new();
     if let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
         let system = root.join("System32");
@@ -778,6 +908,14 @@ fn preflight(tag: String) -> Result<Vec<&'static str>, String> {
     if providers::needs_d3d12(pcinfo::windows_build(), pcinfo::shader_model_66(), &dir) {
         out.push("d3d12");
     }
+    if own {
+        // AMD's libraries come in the version's own `fsr` folder, and the picture options are
+        // the game's own menu's: only a package that lost those libraries is said.
+        if providers::fsr_missing(&dir.join("fsr")) {
+            out.push("fsr");
+        }
+        return Ok(out);
+    }
     let settings = read_settings();
     let get = |k: &str, or: &str| settings.get(k).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| or.into());
     let sdk_missing = local_app_data().is_ok_and(|l| providers::fsr_missing(&providers::fsr_dir(&l)));
@@ -789,8 +927,11 @@ fn preflight(tag: String) -> Result<Vec<&'static str>, String> {
 /// script) or "d3d12" (Microsoft's runtime, beside the version's program). See [`providers`].
 #[tauri::command]
 async fn install_provider(tag: String, which: String) -> Result<(), String> {
-    let (dir, _) = start_script(&tag)?;
+    let (dir, script) = start_script(&tag)?;
     match which.as_str() {
+        "fsr" if self_contained(&tag, &dir, &script) => {
+            Err("AMD's FSR files are missing from this version's folder: uninstall it and install it again".into())
+        }
         "fsr" => {
             let script = dir.join("scripts").join("INSTALL_AMD_FSR.ps1");
             if !script.is_file() {
@@ -921,7 +1062,66 @@ async fn install_release(app: AppHandle, tag: String) -> Result<State, String> {
     }
     std::fs::rename(&staging, &final_dir).map_err(|e| e.to_string())?;
     let _ = app.emit("install-progress", Progress { tag: tag.clone(), stage: "done", done: 1, total: 1 });
+    start_background_prepare(app.clone(), tag.clone());
     Ok(get_state())
+}
+
+/// A preparation the launcher started on its own after a download (see [`start_background_prepare`]).
+static BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a background preparation is for: a version that makes its own pipelines, with a list
+/// from earlier starts (the previous version's) not yet made for this program in its start mode.
+fn background_job(tag: &str) -> Option<(PathBuf, String)> {
+    let (dir, script) = start_script(tag).ok()?;
+    if !self_contained(tag, &dir, &script) {
+        return None;
+    }
+    let config = read_config();
+    let mode = start_mode(&config, &script);
+    engine_prepare_needed(&config, &dir, &mode).then_some((dir, mode))
+}
+
+/// Right after a new version is downloaded: its pipelines made in the background from the list
+/// earlier versions left ("bg-prepare-progress" events). Cancelled by Play ([`stop_background`]).
+fn start_background_prepare(app: AppHandle, tag: String) {
+    if prepare::running() || prepare::game_running() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let Some((dir, mode)) = background_job(&tag) else { return };
+        let Ok(logs) = runtime_logs_dir() else { return };
+        if BACKGROUND.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let emit = |p| drop(app.emit("bg-prepare-progress", p));
+        let result = engineprep::run(&tag, &dir, &mode, &logs, &emit);
+        if result.is_ok() {
+            if let (Ok(cache), Some(sha)) = (engine_cache_dir(), engineprep::sha256_of(&dir.join("victory-amd.exe"))) {
+                let _ = engineprep::mark(&cache, &sha, &mode, now_secs());
+            }
+        }
+        BACKGROUND.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = app.emit("bg-prepare-end", result.err().map(|f| f.why));
+    });
+}
+
+/// Stops a background preparation and waits (up to 15 s) for it to leave, so a start is never held.
+fn stop_background() {
+    if !BACKGROUND.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    prepare::cancel();
+    for _ in 0..60 {
+        if !BACKGROUND.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+#[tauri::command]
+async fn stop_background_prepare() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(stop_background).await.map_err(|e| e.to_string())
 }
 
 /// Extracts every entry under `to`; a name that would leave the folder is refused.
@@ -1010,16 +1210,127 @@ fn now_secs() -> u64 {
 /// The newest runtime log written since `since` (its tracing file or the stdout file next to it,
 /// whichever holds more frame-time windows), summarized.
 fn newest_summary(since: std::time::SystemTime) -> Option<perf::Summary> {
-    let logs = runtime_logs_dir().ok()?;
-    let newest = std::fs::read_dir(&logs)
+    Some(summary_of_log(&newest_log_since(&runtime_logs_dir().ok()?, since)?))
+}
+
+/// The newest runtime log of `logs` written since `since`.
+fn newest_log_since(logs: &Path, since: std::time::SystemTime) -> Option<PathBuf> {
+    std::fs::read_dir(logs)
         .ok()?
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().ends_with("-runtime.log"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .filter(|(m, _)| *m >= since)
-        .max_by_key(|(m, _)| *m)?
-        .1;
-    Some(summary_of_log(&newest))
+        .max_by_key(|(m, _)| *m)
+        .map(|(_, p)| p)
+}
+
+/// A start that ended with an error before it played: what the page shows (the console the
+/// start had closes with it, and its words with it).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct StartFailure {
+    tag: String,
+    code: Option<i32>,
+    /// "dll", "olddll", "cpu", "crash", "memory", "internal", "error" or "other" (the page words it).
+    why: &'static str,
+    /// The end of what the start wrote: its script's errors, the log, the console's copy.
+    parts: Vec<TailPart>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct TailPart {
+    /// "script", "log" or "console".
+    source: &'static str,
+    lines: Vec<String>,
+}
+
+/// A start that ran for less than this and ended with an error code is shown as failed even
+/// if it drew a few frames.
+const EARLY_EXIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Lines of each file shown, and how much of its end is read.
+const TAIL_LINES: usize = 30;
+const TAIL_BYTES: u64 = 64 << 10;
+
+/// Whether a start that ended with `code` after `elapsed` failed before the game was played.
+fn failed_early(code: Option<i32>, elapsed: std::time::Duration, played: bool) -> bool {
+    code != Some(0) && (!played || elapsed < EARLY_EXIT)
+}
+
+/// What an exit code says, as a word the page translates.
+fn exit_why(code: Option<i32>) -> &'static str {
+    match code.map(|c| c as u32) {
+        Some(0xC000_0135) => "dll",
+        Some(0xC000_0139) => "olddll",
+        Some(0xC000_001D) => "cpu",
+        Some(0xC000_0005) => "crash",
+        Some(0xC000_0017 | 0xC000_012D) => "memory",
+        Some(0xC000_0409) => "internal",
+        Some(1 | 101) => "error",
+        _ => "other",
+    }
+}
+
+/// The last `n` lines of `text` that say something, without the console's colour codes, each
+/// at most 400 characters.
+fn tail_lines(text: &str, n: usize) -> Vec<String> {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for x in chars.by_ref() {
+                    if x.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '\r' || (c.is_control() && c != '\n' && c != '\t') {
+            continue;
+        }
+        plain.push(c);
+    }
+    let lines: Vec<String> = plain.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).map(|l| l.chars().take(400).collect()).collect();
+    let skip = lines.len().saturating_sub(n);
+    lines.into_iter().skip(skip).collect()
+}
+
+/// The end of a file (at most [`TAIL_BYTES`]), as lines.
+fn file_tail(path: &Path) -> Vec<String> {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let from = len.saturating_sub(TAIL_BYTES);
+    if f.seek(SeekFrom::Start(from)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if f.take(TAIL_BYTES).read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    // A cut line at the start is dropped.
+    let text = if from > 0 { text.split_once('\n').map_or("", |(_, rest)| rest) } else { &text };
+    tail_lines(text, TAIL_LINES)
+}
+
+/// What a failed start left: its script's error file and the newest runtime log since `since`
+/// with its console copy, the files that hold anything.
+fn failure_parts(script_err: Option<&Path>, logs: &Path, since: std::time::SystemTime) -> Vec<TailPart> {
+    let mut parts = Vec::new();
+    if let Some(p) = script_err {
+        parts.push(TailPart { source: "script", lines: file_tail(p) });
+    }
+    if let Some(log) = newest_log_since(logs, since) {
+        let mut console = log.clone().into_os_string();
+        console.push(".stdout.log");
+        parts.push(TailPart { source: "log", lines: file_tail(&log) });
+        parts.push(TailPart { source: "console", lines: file_tail(Path::new(&console)) });
+    }
+    parts.retain(|p| !p.lines.is_empty());
+    parts
 }
 
 /// A runtime log summarized, streamed: its tracing file or the console's copy next to it
@@ -1152,7 +1463,8 @@ fn pc_file() -> Result<PathBuf, String> {
 async fn analyse_pc() -> Result<Analysis, String> {
     let pc = tauri::async_runtime::spawn_blocking(pcinfo::read).await.map_err(|e| e.to_string())?;
     let c = read_config();
-    let tables_ok = tables_path(&c).is_some_and(|p| tables_file_valid(&p));
+    // A version that carries its own tables (or none installed yet) has nothing to check here.
+    let tables_ok = (shown_self_contained(&c) == Some(false)).then(|| tables_path(&c).is_some_and(|p| tables_file_valid(&p)));
     if let Ok(p) = pc_file() {
         let _ = serde_json::to_string_pretty(&pc).map(|t| write_atomic(&p, t.as_bytes()));
     }
@@ -1181,8 +1493,21 @@ async fn preplay_checks(tag: String) -> Result<Vec<preplay::Check>, String> {
         // The caches' own folder when it exists, else the drive it will be made on.
         let cache_drive = private.as_ref().map(|p| p.join("amd-preload-v1")).filter(|p| p.is_dir()).or_else(|| local_app_data().ok());
         let memory = pcinfo::memory_now();
-        let prepared = start_script(&tag).ok().map(|(dir, script)| prepare::is_prepared(&dir, &start_mode(&c, &script)));
+        let found = start_script(&tag).ok();
+        let own = found.as_ref().is_some_and(|(dir, script)| self_contained(&tag, dir, script));
+        let prepare_first = own && found.as_ref().is_some_and(|(dir, script)| engine_prepare_needed(&c, dir, &start_mode(&c, script)));
+        let prepared = match &found {
+            // Made in the game at the first start, and kept: the pipelines' file says whether that start has been.
+            // A new program with pipelines listed by earlier starts waits for its own preparation.
+            Some(_) if own => Some(engine_cache_dir().is_ok_and(|d| cachestate::read_engine(&d).library_bytes > 0) && !prepare_first),
+            Some((dir, script)) => Some(prepare::is_prepared(dir, &start_mode(&c, script))),
+            None => None,
+        };
+        let sdl3 = found.as_ref().filter(|_| own).map(|(dir, _)| dir.join("SDL3.dll").is_file());
         preplay::checks(&preplay::Facts {
+            pipelines_in_game: own,
+            sdl3,
+            prepare_first,
             game_running: prepare::game_running(),
             game_folder_ok: game_ok(&c.game_dir),
             free_disk_gb: cache_drive.and_then(|p| pcinfo::free_gb(&p)),
@@ -1276,7 +1601,10 @@ fn start_script(tag: &str) -> Result<(PathBuf, String), String> {
 fn prepare_status(tag: String) -> Result<PrepareStatus, String> {
     let (dir, script) = start_script(&tag)?;
     let mode = start_mode(&read_config(), &script);
-    Ok(PrepareStatus { prepared: prepare::is_prepared(&dir, &mode), mode })
+    // A version that makes its pipelines in the game is prepared by its own script, when it has one
+    // and the game has listed pipelines already; else it starts directly.
+    let prepared = if self_contained(&tag, &dir, &script) { !engine_prepare_needed(&read_config(), &dir, &mode) } else { prepare::is_prepared(&dir, &mode) };
+    Ok(PrepareStatus { prepared, mode })
 }
 
 /// What is kept of the shaders and pipelines, for the Play page.
@@ -1288,12 +1616,30 @@ pub struct CacheReport {
     prepared: bool,
     prepared_when: u64,
     mode: String,
+    /// The version makes its pipelines in the game at its first start (beta.23 on): the
+    /// state is that cache's.
+    in_game: bool,
 }
 
 /// Reads the cache's state (nothing is written): the newest finished preparation's own
 /// numbers, the pipeline library's file and the launcher's marker for `tag` (may be empty).
 #[tauri::command]
 async fn cache_state(tag: String) -> Result<CacheReport, String> {
+    if let Ok((dir, script)) = start_script(&tag) {
+        if self_contained(&tag, &dir, &script) {
+            let cache = engine_cache_dir()?;
+            let config = read_config();
+            let mode = start_mode(&config, &script);
+            let (state, waiting) = {
+                let mode = mode.clone();
+                tauri::async_runtime::spawn_blocking(move || (cachestate::read_engine(&cache), engine_prepare_needed(&config, &dir, &mode)))
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            let made = state.library_bytes > 0 && !waiting;
+            return Ok(CacheReport { prepared: made, prepared_when: state.library_when, mode, in_game: true, state });
+        }
+    }
     let home = local_app_data()?.join("VIctoryBogdy").join("amd-preload-v1");
     let state = tauri::async_runtime::spawn_blocking(move || cachestate::read(&home)).await.map_err(|e| e.to_string())?;
     let (mode, when) = match start_script(&tag) {
@@ -1304,13 +1650,38 @@ async fn cache_state(tag: String) -> Result<CacheReport, String> {
         }
         Err(_) => (String::new(), None),
     };
-    Ok(CacheReport { state, prepared: when.is_some(), prepared_when: when.unwrap_or(0), mode })
+    Ok(CacheReport { state, prepared: when.is_some(), prepared_when: when.unwrap_or(0), mode, in_game: false })
 }
 
 /// Prepares the version for the mode it would start in now ("prepare-progress" events).
 #[tauri::command]
 async fn prepare_version(app: AppHandle, tag: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(stop_background).await.map_err(|e| e.to_string())?;
     let (dir, script) = start_script(&tag)?;
+    if self_contained(&tag, &dir, &script) {
+        // The package's own preparation (engineprep): "prepare-failed" with the end of its logs when it fails.
+        let mode = start_mode(&read_config(), &script);
+        let logs = runtime_logs_dir()?;
+        return tauri::async_runtime::spawn_blocking(move || {
+            let emit = |p| drop(app.emit("prepare-progress", p));
+            match engineprep::run(&tag, &dir, &mode, &logs, &emit) {
+                Ok(()) => {
+                    // Marked where the script left the cache (it renames the engine's earlier one).
+                    let cache = engine_cache_dir()?;
+                    let sha = engineprep::sha256_of(&dir.join("victory-amd.exe")).ok_or("this version is not installed")?;
+                    engineprep::mark(&cache, &sha, &mode, now_secs())
+                }
+                Err(f) if f.why == prepare::CANCELLED => Err(f.why),
+                Err(f) => {
+                    let why = f.why.clone();
+                    let _ = app.emit("prepare-failed", f);
+                    Err(why)
+                }
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
     let c = read_config();
     if !game_ok(&c.game_dir) {
         return Err("choose the folder that holds game_scarlett_master.exe first".into());
@@ -1506,6 +1877,23 @@ struct StartPlan {
     marker_counts: bool,
     session_mode: String,
     picture: String,
+    /// Where the start script's own errors go (versions from beta.23, whose script does not
+    /// wait for a key on a failure): read when the start fails early.
+    script_err: Option<PathBuf>,
+}
+
+/// The last start's script errors, kept for the failure screen.
+fn script_err_file() -> Result<PathBuf, String> {
+    Ok(launcher_dir()?.join("last-start-errors.txt"))
+}
+
+/// The table file the start hands to the program: only for versions that do not carry it.
+fn tables_for_start(own: bool, found: Option<PathBuf>) -> Option<PathBuf> {
+    if own {
+        None
+    } else {
+        found
+    }
 }
 
 /// Builds the start of the version with the player's settings.
@@ -1535,7 +1923,8 @@ fn start_plan(tag: &str, prepared: Option<bool>) -> Result<StartPlan, String> {
         let done = completed_preparations(&dir.join("prepared-sets.txt"), RT_SET);
         config.rt_prepared.insert(tag.clone(), done);
     }
-    let picture = read_settings().get("VICTORY_MENU_PICTURE").cloned().unwrap_or_else(|| DEFAULT_PICTURE.into());
+    let own = self_contained(&tag, &dir, &script_text);
+    let picture = start_picture(own, &config.own_picture, read_settings().get("VICTORY_MENU_PICTURE").map(String::as_str));
     let mut args: Vec<String> = vec![
         "-NoProfile".into(),
         "-ExecutionPolicy".into(),
@@ -1559,14 +1948,34 @@ fn start_plan(tag: &str, prepared: Option<bool>) -> Result<StartPlan, String> {
     args.extend(mode);
     let mut cmd = std::process::Command::new(shell);
     cmd.args(&args).current_dir(&dir).env("NoDefaultCurrentDirectoryInExePath", "1");
-    if let Some(t) = tables_path(&config) {
+    // From beta.23 the program carries its BCPack tables: the player's file is neither needed nor handed on.
+    if let Some(t) = tables_for_start(own, tables_path(&config)) {
         cmd.env("VICTORY_BCPACK_TABLES", t);
+    } else {
+        cmd.env_remove("VICTORY_BCPACK_TABLES");
+    }
+    if own {
+        cmd.envs(own_start_env(config.skip_intro, |k| std::env::var(k).ok()));
     }
     // A console of its own, as the release's .cmd launchers have: what the start says stays readable.
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
     cmd.creation_flags(CREATE_NEW_CONSOLE);
+    // That console closes with the start: a script that does not wait for a key on a failure
+    // has its errors kept in a file, for the failure screen (what it writes to the console stays there).
+    let mut script_err = None;
+    if own {
+        if let Ok(path) = script_err_file() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(file) = std::fs::File::create(&path) {
+                cmd.stderr(file);
+                script_err = Some(path);
+            }
+        }
+    }
     let session_mode = start_mode(&config, &script_text);
-    Ok(StartPlan { cmd, tag, rt_prepare, marker_counts, session_mode, picture })
+    Ok(StartPlan { cmd, tag, rt_prepare, marker_counts, session_mode, picture, script_err })
 }
 
 /// A ray tracing start that prepares, counted here when the script does not note it itself.
@@ -1583,6 +1992,7 @@ fn note_rt_start(plan: &StartPlan) -> Result<(), String> {
 /// `prepared`: the launcher has just prepared it, so this start does not prepare again.
 #[tauri::command]
 fn play(app: AppHandle, tag: String, prepared: Option<bool>) -> Result<bool, String> {
+    stop_background();
     // The one check that stops a start: a second game over the first one's caches and saved games.
     // A preparation that has just ended or been cancelled may take a moment to leave: asked
     // again for up to three seconds before the start is refused.
@@ -1596,21 +2006,60 @@ fn play(app: AppHandle, tag: String, prepared: Option<bool>) -> Result<bool, Str
         return Err("the game is already running".into());
     }
     let mut plan = start_plan(&tag, prepared)?;
+    sync_mods(&plan.tag)?;
     // A start that fails keeps its console until Enter, with the reason in it (PLAY_AMD.ps1 from
     // beta.22 on; older versions' scripts ignore the variable). Not for the start without a
     // window (`play_headless`): nobody is there to press the key.
     plan.cmd.env("VICTORY_PAUSE_ON_FAILURE", "1");
     let mut child = plan.cmd.spawn().map_err(|e| e.to_string())?;
-    // When the start ends (the game closed), its FPS summary from the runtime's own log.
+    // When the start ends (the game closed), its FPS summary from the runtime's own log; a start
+    // that ended with an error before the game was played shows the end of what it wrote instead.
     let started = std::time::SystemTime::now();
-    let (app2, tag2, mode2, picture2) = (app.clone(), plan.tag.clone(), plan.session_mode.clone(), plan.picture.clone());
+    let clock = std::time::Instant::now();
+    let (app2, tag2, mode2, picture2, err2) = (app.clone(), plan.tag.clone(), plan.session_mode.clone(), plan.picture.clone(), plan.script_err.clone());
     std::thread::spawn(move || {
-        let _ = child.wait();
+        let code = child.wait().ok().and_then(|s| s.code());
         let session = finish_session(&tag2, &mode2, &picture2, started);
-        let _ = app2.emit("game-closed", session);
+        if failed_early(code, clock.elapsed(), session.summary.windows > 0) {
+            let since = started.checked_sub(std::time::Duration::from_secs(5)).unwrap_or(started);
+            let parts = runtime_logs_dir().map(|logs| failure_parts(err2.as_deref(), &logs, since)).unwrap_or_default();
+            let _ = app2.emit("game-failed", StartFailure { tag: tag2, code, why: exit_why(code), parts });
+        } else {
+            let _ = app2.emit("game-closed", session);
+        }
     });
     note_rt_start(&plan)?;
     Ok(plan.rt_prepare)
+}
+
+/// The Kerosene menu into the version's `mods` folder when it is on, out when it is off.
+fn sync_mods(tag: &str) -> Result<(), String> {
+    let dir = versions_dir()?.join(tag);
+    kerosene::sync_into(&kerosene::store()?, &dir).map_err(|e| format!("Kerosene: {e}"))
+}
+
+#[tauri::command]
+fn mods_state() -> Result<kerosene::State, String> {
+    kerosene::state()
+}
+
+#[tauri::command]
+async fn mods_install() -> Result<kerosene::State, String> {
+    kerosene::install(&client()?).await
+}
+
+#[tauri::command]
+fn mods_enable(on: bool) -> Result<kerosene::State, String> {
+    kerosene::set_enabled(on)
+}
+
+#[tauri::command]
+fn mods_uninstall() -> Result<kerosene::State, String> {
+    if prepare::game_running() {
+        return Err("close the game first".into());
+    }
+    let dirs: Vec<PathBuf> = versions_dir().map(|d| installed_tags().iter().map(|t| d.join(t)).collect()).unwrap_or_default();
+    kerosene::uninstall(&dirs)
 }
 
 /// The version `--play` starts: the one given, or the one chosen in the launcher.
@@ -1627,8 +2076,10 @@ fn play_headless(given: Option<&str>) -> i32 {
         if prepare::game_running() {
             return Err("the game is already running".into());
         }
+        stop_background();
         let tag = headless_tag(given, &read_config().selected).ok_or("no version chosen in the launcher")?;
         let mut plan = start_plan(&tag, None)?;
+        sync_mods(&plan.tag)?;
         let started = std::time::SystemTime::now();
         let mut child = plan.cmd.spawn().map_err(|e| e.to_string())?;
         note_rt_start(&plan)?;
@@ -1685,6 +2136,7 @@ fn open_link(app: AppHandle, which: String) -> Result<(), String> {
         "sunshine-web" => "https://localhost:47990".into(),
         "sunshine-gamepad" => "https://docs.lizardbyte.dev/projects/sunshine/latest/md_docs_2getting__started.html".into(),
         "moonlight" => "https://moonlight-stream.org".into(),
+        "kerosene" => "https://github.com/ACDevkit/Kerosene".into(),
         _ => return Err("unknown link".into()),
     };
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
@@ -1841,6 +2293,11 @@ pub fn run() {
             play,
             mobile_state,
             mobile_add,
+            mods_state,
+            mods_install,
+            mods_enable,
+            mods_uninstall,
+            stop_background_prepare,
             open_link,
             open_folder,
             experiments,
@@ -1863,6 +2320,7 @@ pub fn run() {
             preflight,
             install_provider,
             give_default_picture,
+            set_own_picture,
             list_saves,
             change_saves,
             import_saves,
@@ -2303,6 +2761,240 @@ mod tests {
         std::fs::write(&marker, "\u{feff}rt-lite\r\nrt\r\nrt-lite\r\n").unwrap();
         assert_eq!(completed_preparations(&marker, RT_SET), 2);
         assert_eq!(completed_preparations(&marker, "rt"), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const BETA23_SCRIPT: &str = include_str!("testdata/play_amd_beta23.ps1");
+    /// The first beta.23 packages' script, before the engine's rename (LARP_ switches, larp-cache).
+    const BETA23_LARP_SCRIPT: &str = include_str!("testdata/play_amd_beta23_larp.ps1");
+
+    #[test]
+    fn should_tell_a_beta23_package_by_its_number_or_its_folder_when_it_is_installed() {
+        let old = include_str!("../../../scripts/PLAY_AMD.ps1");
+        // By number: beta.23 and every later version.
+        for tag in ["v0.2.0-beta.23", "v0.2.0-beta.24", "v0.2.0-beta.23.1", "v0.2.0", "v0.3.0-beta.1"] {
+            assert!(self_contained_by(tag, false, old), "{tag}");
+        }
+        // Earlier ones keep the tables and the launcher's preparation.
+        for tag in ["v0.2.0-beta.22", "v0.2.0-beta.9", "v0.2.0-beta.22.9", "v0.1.0-alpha.1"] {
+            assert!(!self_contained_by(tag, false, old), "{tag}");
+        }
+        // By the folder, whatever its name says: the replacement shaders beside the program, or its start script.
+        assert!(self_contained_by("v0.2.0-beta.22", true, old));
+        assert!(self_contained_by("v0.2.0-beta.22", false, BETA23_SCRIPT));
+        assert!(self_contained_by("v0.2.0-beta.22", false, BETA23_LARP_SCRIPT), "the engine's earlier switches");
+        assert!(BETA23_SCRIPT.contains("BOGDY_DATA_DIR") && !BETA23_SCRIPT.contains("LARP_DATA_DIR"));
+    }
+
+    #[test]
+    fn should_never_hold_a_start_when_a_background_preparation_runs() {
+        let t = std::time::Instant::now();
+        stop_background();
+        assert!(t.elapsed().as_millis() < 100, "nothing running: no wait");
+    }
+
+    const V1_PLAY: &str = include_str!("testdata/play_amd_v1.ps1");
+    const V1_PREPARE: &str = include_str!("testdata/prepare_amd_v1.ps1");
+
+    #[test]
+    fn should_treat_v1_releases_as_newer_and_self_contained_when_numbered_v1() {
+        let old = include_str!("../../../scripts/PLAY_AMD.ps1");
+        for tag in ["v1.0.0", "v1.0.0-rc1", "v1.0.0-rc.1", "v1.0.1", "v1.1.0", "v2.0.0"] {
+            assert!(valid_tag(tag), "{tag}");
+            assert!(self_contained_by(tag, false, old), "{tag}");
+            assert!(version_key(tag) > version_key("v0.2.0-beta.23"), "{tag}");
+        }
+        assert!(version_key("v1.0.0-rc1") < version_key("v1.0.0"));
+        assert!(version_key("v1.0.0") < version_key("v1.0.1"));
+        let mut tags = vec!["v1.0.1", "v0.2.0-beta.23", "v1.0.0", "v1.0.0-rc1", "v0.2.0-beta.9"];
+        tags.sort_by_key(|t| version_key(t));
+        assert_eq!(tags, ["v0.2.0-beta.9", "v0.2.0-beta.23", "v1.0.0-rc1", "v1.0.0", "v1.0.1"]);
+    }
+
+    #[test]
+    fn should_play_and_prepare_the_v1_package_with_its_own_scripts() {
+        assert!(self_contained_by("v1.0.0", false, V1_PLAY));
+        assert!(V1_PLAY.contains("BOGDY_DATA_DIR") && V1_PLAY.contains("'bogdy-cache'"));
+        assert!(V1_PLAY.contains("[string]$Console='series-x'"));
+        assert_eq!(experiments_of(V1_PLAY), ["wave64", "threads-default"]);
+        assert_eq!(picture_args("1080p-fsr", V1_PLAY)[..4], ["-Console", "series-x", "-Picture", "1080p-fsr"]);
+        // V1's program prepares with `prepare` (not the old `preload`), through its script.
+        assert!(V1_PREPARE.contains("-ArgumentList @('prepare')") && !V1_PREPARE.contains("'preload'"));
+        assert!(V1_PREPARE.contains("Write-Host \"Preparing shaders and pipelines into $CacheDirectory (log: $log)\""));
+        assert!(V1_PREPARE.contains("-RedirectStandardOutput ($log + '.stdout.log')"));
+        assert!(V1_PREPARE.contains(r"'pipelines\created-pipelines.bin'"));
+        let (script, exe, logs) = (Path::new(r"D:\v\scripts\PREPARE_AMD.ps1"), Path::new(r"D:\v\victory-amd.exe"), Path::new(r"D:\l"));
+        assert_eq!(engineprep::script_args(script, exe, logs, "wave64", V1_PREPARE)[9..], ["-Experiment", "wave64"]);
+        assert_eq!(engineprep::script_args(script, exe, logs, "normal", V1_PREPARE).len(), 9);
+    }
+
+    #[test]
+    fn should_tell_a_package_apart_by_the_files_of_its_folder() {
+        let dir = std::env::temp_dir().join(format!("victory-launcher-b23-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = include_str!("../../../scripts/PLAY_AMD.ps1");
+        assert!(!self_contained("v0.2.0-beta.22", &dir, old));
+        std::fs::create_dir_all(dir.join("shader-replace")).unwrap();
+        assert!(self_contained("v0.2.0-beta.22", &dir, old));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn should_hand_on_the_beta23_switches_and_skip_the_intro_only_when_asked() {
+        let parent = |k: &str| match k {
+            "VICTORY_MIMALLOC" => Some("1".to_string()),
+            "VICTORY_ANTILAG2" => Some("0".to_string()),
+            "VICTORY_SKIP_INTRO" => Some("0".to_string()),
+            "VICTORY_TITLE_USED_MB" => Some(String::new()),
+            "VICTORY_SOMETHING_ELSE" => Some("1".to_string()),
+            _ => None,
+        };
+        let get = |env: &[(String, String)], k: &str| env.iter().find(|(e, _)| e == k).map(|(_, v)| v.clone());
+        // Off by default: the switches as the launcher's environment has them, nothing added.
+        let off = own_start_env(false, parent);
+        assert_eq!(off.len(), 3, "{off:?}");
+        assert_eq!((get(&off, "VICTORY_MIMALLOC"), get(&off, "VICTORY_ANTILAG2"), get(&off, "VICTORY_SKIP_INTRO")), (Some("1".into()), Some("0".into()), Some("0".into())));
+        assert_eq!(get(&off, "VICTORY_SOMETHING_ELSE"), None);
+        // The player's choice wins.
+        let on = own_start_env(true, parent);
+        assert_eq!(on.iter().filter(|(k, _)| k == "VICTORY_SKIP_INTRO").count(), 1);
+        assert_eq!(get(&on, "VICTORY_SKIP_INTRO"), Some("1".into()));
+        assert_eq!(own_start_env(true, |_| None), [("VICTORY_SKIP_INTRO".to_string(), "1".to_string())]);
+        assert!(!Config::default().skip_intro);
+        // The beta23 script clears only its engine's own switches, never these.
+        assert!(BETA23_SCRIPT.contains("Get-ChildItem env:BOGDY_*"));
+        assert!(BETA23_LARP_SCRIPT.contains("Get-ChildItem env:LARP_*"));
+        assert!(!BETA23_SCRIPT.contains("env:VICTORY_*") && !BETA23_SCRIPT.contains("'VICTORY_*'"));
+        for k in PASSED_THROUGH {
+            assert!(!BETA23_SCRIPT.contains(&format!("Remove-Item env:{k}")), "{k} cleared by the beta23 script");
+        }
+    }
+
+    #[test]
+    fn should_not_hand_on_the_table_file_when_the_version_carries_its_own() {
+        let found = Some(PathBuf::from(r"C:\x\bcpack-tables.bin"));
+        assert_eq!(tables_for_start(true, found.clone()), None);
+        assert_eq!(tables_for_start(false, found.clone()), found);
+        assert_eq!(tables_for_start(false, None), None);
+    }
+
+    #[test]
+    fn should_start_beta23_with_arguments_its_script_takes() {
+        // Every argument the launcher passes must be a parameter of the beta23 script.
+        for p in ["$GameDirectory", "$Executable", "$PerformanceProfile", "$TextureRoomPercent", "$TextureTargetReserveMB", "$NoConsole", "$SkipPreparation", "$Console", "$Picture", "$FsrFrameGeneration", "$FrameGenerationStartOff", "$FsrFallback", "$Experiment"] {
+            assert!(BETA23_SCRIPT.contains(p), "{p} missing from the beta23 script");
+        }
+        assert_eq!(picture_args("series-s-fsr", BETA23_SCRIPT), ["-Console", "series-s", "-FsrFrameGeneration", "-FrameGenerationStartOff", "-FsrFallback"]);
+        assert_eq!(picture_args("1080p-fsr", BETA23_SCRIPT)[..4], ["-Console", "series-x", "-Picture", "1080p-fsr"]);
+        assert_eq!(experiments_of(BETA23_SCRIPT), ["wave64", "threads-default"]);
+        // Its logs go where the launcher reads them, with the start's note beside each.
+        assert!(BETA23_SCRIPT.contains(r"amd-preload-v1\logs") && BETA23_SCRIPT.contains("-runtime.log") && BETA23_SCRIPT.contains(".launch.json") && BETA23_SCRIPT.contains(".stdout.log"));
+        assert!(BETA23_SCRIPT.contains("'bogdy-cache'"), "the pipeline cache the launcher reads");
+        // It renames the cache of the engine's earlier name in place; the launcher falls back to that one until then.
+        assert!(BETA23_SCRIPT.contains("('la' + 'rp-cache')") && BETA23_SCRIPT.contains("Rename-Item -LiteralPath $oldCache"));
+        assert!(BETA23_LARP_SCRIPT.contains("'larp-cache'"));
+        // The earlier script took the same arguments.
+        assert_eq!(experiments_of(BETA23_LARP_SCRIPT), experiments_of(BETA23_SCRIPT));
+    }
+
+    #[test]
+    fn should_start_beta23_in_series_x_without_fsr_when_no_picture_was_chosen_for_it() {
+        // Whatever the F1 menu of the earlier betas holds, beta23 starts in the engine's Series X.
+        for menu in [None, Some(""), Some("series-s-fsr"), Some("1080p-fsr")] {
+            assert_eq!(start_picture(true, "", menu), "series-x", "{menu:?}");
+        }
+        let args = picture_args(&start_picture(true, "", Some("series-s-fsr")), BETA23_SCRIPT);
+        assert_eq!(args, ["-Console", "series-x"]);
+        assert!(!args.iter().any(|a| a.starts_with("-Fsr") || a == "-FrameGenerationStartOff" || a == "-Picture"));
+        // The script's own default is the same console.
+        assert!(BETA23_SCRIPT.contains("[string]$Console='series-x'"));
+    }
+
+    #[test]
+    fn should_start_beta23_with_the_picture_chosen_for_it() {
+        assert_eq!(start_picture(true, "series-s", Some("series-x")), "series-s");
+        assert_eq!(picture_args(&start_picture(true, "series-s-fsr", None), BETA23_SCRIPT)[..3], ["-Console", "series-s", "-FsrFrameGeneration"]);
+    }
+
+    #[test]
+    fn should_keep_the_old_default_picture_for_beta22_and_earlier() {
+        assert_eq!(start_picture(false, "series-x", None), DEFAULT_PICTURE);
+        assert_eq!(start_picture(false, "series-x", Some("")), DEFAULT_PICTURE);
+        assert_eq!(start_picture(false, "", Some("native-1440p")), "native-1440p");
+        assert_eq!(DEFAULT_PICTURE, "series-s-fsr");
+    }
+
+    #[test]
+    fn should_accept_only_known_pictures_for_beta23() {
+        for p in ["series-x", "series-s", "series-s-fsr", "1080p-fsr", "native-1440p", "1080p-to-1440p"] {
+            assert!(known_picture(p), "{p}");
+        }
+        for p in ["", "8k", "Series-X", "series-x "] {
+            assert!(!known_picture(p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn should_read_an_old_config_without_a_beta23_picture_as_not_chosen() {
+        let c: Config = serde_json::from_str(r#"{"selected":"v0.2.0-beta.22","defaults_round":1}"#).unwrap();
+        assert!(c.own_picture.is_empty());
+    }
+
+    #[test]
+    fn should_read_a_beta23_sessions_fps_from_its_log() {
+        let dir = std::env::temp_dir().join(format!("victory-launcher-b23-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The engine's log target since its rename (bogdy_gpu), and before it (larp_gpu) in the same log.
+        let line = |s: u32| format!("2026-12-05T21:00:{s:02}.000000Z  INFO {}_gpu::host: frame times: 300 frames, median 33.3 ms, p95 40.0, p99 45.0, longest 60.0; 2 over 50 ms, 0 over 100 ms,\n", if s % 10 == 0 { "bogdy" } else { "larp" });
+        let log = dir.join("20261205-210000-000-abcdef12-runtime.log");
+        std::fs::write(&log, "2026-12-05T21:00:00.000000Z  INFO bogdy: started\n").unwrap();
+        std::fs::write(dir.join("20261205-210000-000-abcdef12-runtime.log.stdout.log"), (0..12).map(|i| line(i * 5)).collect::<String>()).unwrap();
+        std::fs::write(dir.join("20261205-210000-000-abcdef12-runtime.log.launch.json"), "\u{feff}{\"Engine\":\"bogdy\",\"Console\":\"series-s\",\"Picture\":\"series-s\",\"Experiment\":\"none\"}").unwrap();
+        let run = last_runs(&dir);
+        let last = run.last.expect("the run");
+        assert_eq!(last.summary.windows, 12);
+        assert_eq!((last.picture.as_str(), last.mode.as_str()), ("series-s", "normal"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn should_show_a_start_as_failed_only_when_it_ended_with_an_error_before_it_played() {
+        let s = std::time::Duration::from_secs;
+        assert!(failed_early(Some(1), s(3), false));
+        assert!(failed_early(Some(-1_073_741_515), s(600), false), "a missing DLL during the first start's pipelines");
+        assert!(failed_early(Some(1), s(20), true), "a few frames, then the error");
+        assert!(!failed_early(Some(0), s(3), false));
+        assert!(!failed_early(Some(1), s(1800), true), "closed after a session");
+        assert_eq!(exit_why(Some(0xC000_0135_u32 as i32)), "dll");
+        assert_eq!(exit_why(Some(0xC000_0005_u32 as i32)), "crash");
+        assert_eq!(exit_why(Some(1)), "error");
+        assert_eq!(exit_why(None), "other");
+    }
+
+    #[test]
+    fn should_keep_the_last_plain_lines_of_what_a_failed_start_wrote() {
+        let text = "\x1b[2m2026\x1b[0m \x1b[31mERROR\x1b[0m one\r\n\r\n   \ntwo\nthree\n";
+        assert_eq!(tail_lines(text, 2), ["two", "three"]);
+        assert_eq!(tail_lines(text, 10), ["2026 ERROR one", "two", "three"]);
+        assert_eq!(tail_lines(&"y".repeat(1000), 1)[0].len(), 400);
+        let dir = std::env::temp_dir().join(format!("victory-launcher-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let since = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        let err = dir.join("errors.txt");
+        std::fs::write(&err, "game_scarlett_master.exe is not in C:\\nowhere\n").unwrap();
+        // No log yet: the script's own words only.
+        let parts = failure_parts(Some(&err), &dir, since);
+        assert_eq!(parts.len(), 1);
+        assert_eq!((parts[0].source, parts[0].lines[0].as_str()), ("script", "game_scarlett_master.exe is not in C:\\nowhere"));
+        std::fs::write(dir.join("a-runtime.log"), "x\n".repeat(100) + "the end\n").unwrap();
+        std::fs::write(dir.join("a-runtime.log.stdout.log"), "").unwrap();
+        let parts = failure_parts(None, &dir, since);
+        assert_eq!(parts.iter().map(|p| p.source).collect::<Vec<_>>(), ["log"]);
+        assert_eq!(parts[0].lines.len(), TAIL_LINES);
+        assert_eq!(parts[0].lines.last().map(String::as_str), Some("the end"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

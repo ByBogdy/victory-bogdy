@@ -222,7 +222,15 @@ pub fn running() -> bool {
 }
 
 /// Says "not running" again however [`run`] ends.
-struct Running;
+pub(crate) struct Running;
+impl Running {
+    /// A preparation starts (this one or the package's own, `engineprep`): not cancelled yet.
+    pub(crate) fn start() -> Self {
+        CANCEL.store(false, Ordering::Relaxed);
+        RUNNING.store(true, Ordering::Relaxed);
+        Self
+    }
+}
 impl Drop for Running {
     fn drop(&mut self) {
         RUNNING.store(false, Ordering::Relaxed);
@@ -230,7 +238,7 @@ impl Drop for Running {
 }
 
 /// The player asked the running preparation to stop.
-static CANCEL: AtomicBool = AtomicBool::new(false);
+pub(crate) static CANCEL: AtomicBool = AtomicBool::new(false);
 pub const CANCELLED: &str = "cancelled";
 
 pub fn cancel() {
@@ -238,7 +246,7 @@ pub fn cancel() {
 }
 
 /// Ends the preparation and the processes it compiles in.
-fn end_tree(child: &mut std::process::Child) {
+pub(crate) fn end_tree(child: &mut std::process::Child) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
@@ -281,9 +289,7 @@ pub fn reason(code: Option<i32>) -> String {
 pub fn run(tag: &str, version_dir: &Path, game_dir: &Path, mode: &str, switches: &[(String, String)], emit: &dyn Fn(Progress)) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    CANCEL.store(false, Ordering::Relaxed);
-    RUNNING.store(true, Ordering::Relaxed);
-    let _running = Running;
+    let _running = Running::start();
     let exe = version_dir.join("victory-amd.exe");
     if !exe.is_file() {
         return Err("this version is not installed".into());
