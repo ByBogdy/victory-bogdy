@@ -24,7 +24,7 @@ mod cachestate;
 mod cachesize;
 mod engineprep;
 mod preplay;
-mod kerosene;
+mod menus;
 #[cfg(test)]
 mod uiacl;
 
@@ -787,18 +787,30 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Pages of 100 releases read at most: enough for years of betas, few calls against GitHub's limit.
+const RELEASE_PAGES: u32 = 5;
+
 async fn fetch_releases() -> Result<Vec<GhRelease>, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
-    let r = client()?
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !r.status().is_success() {
-        return Err(format!("GitHub answered {}", r.status()));
+    let client = client()?;
+    let mut all = Vec::new();
+    for page in 1..=RELEASE_PAGES {
+        let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100&page={page}");
+        let r = client.get(url).header("Accept", "application/vnd.github+json").send().await.map_err(|e| e.to_string())?;
+        if !r.status().is_success() {
+            // A later page that fails keeps what the earlier ones gave.
+            if page > 1 {
+                break;
+            }
+            return Err(format!("GitHub answered {}", r.status()));
+        }
+        let got: Vec<GhRelease> = r.json().await.map_err(|e| e.to_string())?;
+        let last = got.len() < 100;
+        all.extend(got);
+        if last {
+            break;
+        }
     }
-    r.json().await.map_err(|e| e.to_string())
+    Ok(all)
 }
 
 /// Whether this processor is one the znver2 builds are made for: they hold SSE4a, which Intel
@@ -1518,6 +1530,7 @@ async fn preplay_checks(tag: String) -> Result<Vec<preplay::Check>, String> {
             commit_free_mb: memory.map(|m| m.1),
             prepared,
             driver: pcinfo::driver_present(),
+            gpu: pcinfo::gpu_support().and_then(|g| preplay::gpu_supported(&g.name, g.vendor, g.mesh_shaders)),
         })
     })
     .await
@@ -2035,34 +2048,43 @@ fn play(app: AppHandle, tag: String, prepared: Option<bool>) -> Result<bool, Str
     Ok(plan.rt_prepare)
 }
 
-/// The Kerosene menu into the version's `mods` folder when it is on, out when it is off.
+/// The chosen mod menu (Off / Kerosene / Bogdy Menu) into the version's `mods` folder, the other one out.
 fn sync_mods(tag: &str) -> Result<(), String> {
     let dir = versions_dir()?.join(tag);
-    kerosene::sync_into(&kerosene::store()?, &dir).map_err(|e| format!("Kerosene: {e}"))
+    menus::sync_into(&menus::store()?, &dir).map_err(|e| format!("mod menu: {e}"))
 }
 
 #[tauri::command]
-fn mods_state() -> Result<kerosene::State, String> {
-    kerosene::state()
+fn mods_state() -> Result<menus::State, String> {
+    menus::state()
 }
 
 #[tauri::command]
-async fn mods_install() -> Result<kerosene::State, String> {
-    kerosene::install(&client()?).await
+async fn mods_install(id: String) -> Result<menus::State, String> {
+    menus::install(&client()?, &id).await
+}
+
+/// "off", "kerosene" or "bogdy" (installed): the menu the next start puts in the game.
+#[tauri::command]
+fn mods_choose(choice: String) -> Result<menus::State, String> {
+    menus::choose(&choice)
 }
 
 #[tauri::command]
-fn mods_enable(on: bool) -> Result<kerosene::State, String> {
-    kerosene::set_enabled(on)
-}
-
-#[tauri::command]
-fn mods_uninstall() -> Result<kerosene::State, String> {
+fn mods_uninstall(id: String) -> Result<menus::State, String> {
     if prepare::game_running() {
         return Err("close the game first".into());
     }
     let dirs: Vec<PathBuf> = versions_dir().map(|d| installed_tags().iter().map(|t| d.join(t)).collect()).unwrap_or_default();
-    kerosene::uninstall(&dirs)
+    menus::uninstall(&id, &dirs)
+}
+
+/// The licence texts that came in a menu's zip.
+#[tauri::command]
+fn mods_licences(app: AppHandle, id: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = menus::licences_dir(&id)?;
+    app.opener().open_path(dir.display().to_string(), None::<&str>).map_err(|e| e.to_string())
 }
 
 /// The version `--play` starts: the one given, or the one chosen in the launcher.
@@ -2140,6 +2162,16 @@ fn open_link(app: AppHandle, which: String) -> Result<(), String> {
         "sunshine-gamepad" => "https://docs.lizardbyte.dev/projects/sunshine/latest/md_docs_2getting__started.html".into(),
         "moonlight" => "https://moonlight-stream.org".into(),
         "kerosene" => "https://github.com/ACDevkit/Kerosene".into(),
+        // The mod menus' credits: projects and licences.
+        "bogdy-menu" => "https://github.com/ByBogdy/bogdy-menu".into(),
+        "kerosene-licence" => "https://github.com/ACDevkit/Kerosene/blob/main/LICENSE".into(),
+        "bogdy-menu-licence" => "https://github.com/ByBogdy/bogdy-menu/blob/main/LICENSE".into(),
+        "bogdy-menu-credits" => "https://github.com/ByBogdy/bogdy-menu/blob/main/CREDITS.md".into(),
+        "vicehook" => "https://github.com/0x000NULL/vicehook".into(),
+        "minhook" => "https://github.com/TsudaKageyu/minhook".into(),
+        "nativedb" => "https://github.com/modpapi/scripthook-vi".into(),
+        "gtadb" => "https://map.gtadb.org".into(),
+        "cc-by" => "https://creativecommons.org/licenses/by/4.0/".into(),
         _ => return Err("unknown link".into()),
     };
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
@@ -2298,8 +2330,9 @@ pub fn run() {
             mobile_add,
             mods_state,
             mods_install,
-            mods_enable,
+            mods_choose,
             mods_uninstall,
+            mods_licences,
             stop_background_prepare,
             open_link,
             open_folder,

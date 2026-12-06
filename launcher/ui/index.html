@@ -337,13 +337,42 @@
       <section class="view" id="view-mods">
         <div class="view-head"><h2 data-i18n="mods.title">Mods</h2></div>
         <div class="panel rec">
-          <div class="item warn"><b>Kerosene</b><p data-i18n="mods.intro"></p><p data-i18n="mods.warn"></p></div>
-          <div class="item"><p id="mods-status" class="muted small"></p>
+          <div class="item warn"><b data-i18n="mods.menu"></b><p data-i18n="mods.intro"></p><p data-i18n="mods.warn"></p></div>
+          <div class="item"><b data-i18n="mods.choice"></b>
+            <div class="row-buttons" role="radiogroup" id="mods-choice">
+              <label><input type="radio" name="mods-choice" value="off"> <span data-i18n="mods.off.name"></span></label>
+              <label><input type="radio" name="mods-choice" value="kerosene"> Kerosene</label>
+              <label><input type="radio" name="mods-choice" value="bogdy"> Bogdy Menu</label>
+            </div>
+            <p id="mods-status" class="muted small"></p>
+          </div>
+          <div class="item"><b>Kerosene</b> <span class="muted small" data-i18n="mods.kerosene.by"></span><p id="mods-kerosene" class="muted small"></p>
             <div class="row-buttons">
-              <button class="ghost" id="mods-install" data-i18n="mods.install"></button>
-              <label class="switch"><input type="checkbox" id="mods-enabled"><span></span><b data-i18n="mods.enabled"></b></label>
-              <button class="ghost" id="mods-uninstall" data-i18n="mods.uninstall"></button>
-              <button class="ghost" data-link="kerosene" id="mods-site">GitHub</button>
+              <button class="ghost" id="mods-install-kerosene" data-i18n="mods.install"></button>
+              <button class="ghost" id="mods-uninstall-kerosene" data-i18n="mods.uninstall"></button>
+              <button class="ghost" data-link="kerosene">GitHub</button>
+            </div>
+          </div>
+          <div class="item"><b>Bogdy Menu</b> <span class="muted small" data-i18n="mods.bogdy.by"></span><p id="mods-bogdy" class="muted small"></p>
+            <div class="row-buttons">
+              <button class="ghost" id="mods-install-bogdy" data-i18n="mods.install"></button>
+              <button class="ghost" id="mods-uninstall-bogdy" data-i18n="mods.uninstall"></button>
+              <button class="ghost" data-link="bogdy-menu">GitHub</button>
+            </div>
+          </div>
+          <div class="item"><b data-i18n="mods.credits"></b>
+            <p class="small" data-i18n="mods.credits.p"></p>
+            <ul class="small">
+              <li><span data-i18n="mods.c.bogdy"></span> <a href="#" data-link="bogdy-menu-licence">MIT</a> · <a href="#" data-link="bogdy-menu-credits">CREDITS.md</a></li>
+              <li><span data-i18n="mods.c.kerosene"></span> <a href="#" data-link="kerosene-licence">MIT</a></li>
+              <li><span data-i18n="mods.c.vicehook"></span> <a href="#" data-link="vicehook">MIT</a></li>
+              <li><span data-i18n="mods.c.minhook"></span> <a href="#" data-link="minhook">BSD-2-Clause</a></li>
+              <li><span data-i18n="mods.c.nativedb"></span> <a href="#" data-link="nativedb">GitHub</a> · <a href="#" data-link="cc-by">CC BY 4.0</a></li>
+              <li><span data-i18n="mods.c.gtadb"></span> <a href="#" data-link="gtadb">map.gtadb.org</a> · <a href="#" data-link="cc-by">CC BY 4.0</a></li>
+            </ul>
+            <div class="row-buttons">
+              <button class="ghost" id="mods-lic-bogdy" data-i18n="mods.lic.bogdy"></button>
+              <button class="ghost" id="mods-lic-kerosene" data-i18n="mods.lic.kerosene"></button>
             </div>
           </div>
         </div>
