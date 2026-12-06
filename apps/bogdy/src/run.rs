@@ -22,6 +22,9 @@ pub fn run(
     // 32-bit graphics heap (`BOGDY_LOW_WINDOW_MB`).
     if execute {
         bogdy_hle::modules::xmem::reserve_low_window();
+        // An unsupported card (RDNA1 and older) ends the run with a message
+        // and exit code 78 (`bogdy_gpu::unsupported`).
+        bogdy_hle::unsupported::arm();
     }
     // A title that relaunched itself: the old process must be gone first.
     bogdy_hle::modules::lifecycle::wait_for_previous();

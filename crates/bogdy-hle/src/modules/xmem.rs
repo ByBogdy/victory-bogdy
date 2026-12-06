@@ -213,8 +213,8 @@ fn low_window_bytes() -> usize {
 }
 
 /// Keeps a stretch of address space below 4 GiB for the title's 32-bit
-/// graphics heap (one placeholder reservation of 185 MB in Grand Theft Auto
-/// VI, asked for once, after the title, its DLLs, the graphics driver and
+/// graphics heap (one placeholder reservation of 185 MB in the supported
+/// title, asked for once, after the title, its DLLs, the graphics driver and
 /// whatever else the process loads are in place): called first thing on a
 /// run. The heap must be one free stretch below 4 GiB when the title asks;
 /// what lands below 4 GiB before then (DLLs with low preferred bases,

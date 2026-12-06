@@ -214,6 +214,9 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+            crate::host::name(&allocator, || {
+                format!("host {} allocator", if kind == COPY { "copy" } else { "command" })
+            });
             COUNTS[ALIVE].fetch_add(1, Relaxed);
             Arc::new(Pooled { allocator, kind, state: Mutex::default() })
         }
@@ -236,7 +239,11 @@ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::co
 pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) })
+    let made = open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) });
+    if let Ok((_, list)) = &made {
+        crate::host::name(list, || format!("host {} list", if kind == COPY { "copy" } else { "command" }));
+    }
+    made
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).

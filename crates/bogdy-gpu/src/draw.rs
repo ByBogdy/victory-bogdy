@@ -343,6 +343,30 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// Whether a host list is told each pipeline's name once
+/// (`State::named_pipelines`): `BOGDY_PIPELINE_NAME_ONCE=0` tells it at
+/// every change of pipeline, as before.
+fn name_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_PIPELINE_NAME_ONCE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether a bind that returns to a pipeline the list already holds skips
+/// holding it again (`State::bind`): `BOGDY_BIND_LEAN=0` holds it at every
+/// change of pipeline, as before.
+fn bind_lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_BIND_LEAN").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether a table with one selecting constant takes its entries from the
+/// plan's sorted ones by insertion, not by sorting a list made at every
+/// bind (`State::stage_lists`): `BOGDY_STAGE_MEMO=0` sorts, as before.
+fn stage_memo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_STAGE_MEMO").map_or(true, |v| v.trim() != "0"))
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -410,6 +434,11 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// The host list ([`HostList::id`]) and the host pipelines already told
+    /// to it by [`HostList::used_pipeline`] (its set of names, kept while
+    /// the id stands): a pipeline set again tells it nothing, and takes no
+    /// lock of the list's (larp PR #923 f0f3279).
+    named_pipelines: (u64, std::collections::HashSet<usize>),
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -448,7 +477,10 @@ pub(crate) struct State {
     /// its array (`crate::tablefill`): a persistent table is bound again
     /// at whatever slot with no fill, and its list stands while nothing
     /// wrote into it.
-    persistent: Vec<Box<Built>>,
+    persistent: crate::host::FastMap<u32, Box<Built>>,
+    /// Recycled [`Built`] allocations for [`State::persistent`], capped so
+    /// idle lists do not retain per-table scratch buffers indefinitely.
+    built_pool: Vec<Box<Built>>,
     /// What stands in a list's place while [`State::stand`] has it: a list
     /// is taken out and put back by its pointer, at every bind of a table.
     lent: Option<Box<Built>>,
@@ -826,8 +858,14 @@ impl State {
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(|s| s.built.made = false);
-        self.persistent.iter_mut().for_each(|b| b.made = false);
+        self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
+        for (_, mut b) in self.persistent.drain() {
+            b.reuse();
+            if self.built_pool.len() < BUILT_POOL_MOST {
+                self.built_pool.push(b);
+            }
+        }
+        crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
         self.tables_gone = true;
@@ -994,11 +1032,43 @@ struct SlotTable {
     built: Box<Built>,
 }
 
+/// Max capacity kept per vector inside a [`Built`] across list resets.
+const BUILT_KEEP_BYTES: usize = 4 << 10;
+/// Max recycled [`Built`] boxes kept per idle [`State`].
+const BUILT_POOL_MOST: usize = 8;
+
+fn reuse_built_vec<T>(v: &mut Vec<T>) {
+    if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
+        *v = Vec::new();
+    } else {
+        v.clear();
+    }
+}
+
+impl Built {
+    /// Empties the built list and drops oversized per-vector capacities so
+    /// idle command lists do not retain megabytes of descriptor-table scratch.
+    fn reuse(&mut self) {
+        self.made = false;
+        self.prior = false;
+        self.owed = 0;
+        reuse_built_vec(&mut self.entries);
+        reuse_built_vec(&mut self.owing);
+        reuse_built_vec(&mut self.at);
+        reuse_built_vec(&mut self.words);
+        reuse_built_vec(&mut self.bytes);
+        reuse_built_vec(&mut self.records);
+        reuse_built_vec(&mut self.before);
+        reuse_built_vec(&mut self.before_bytes);
+        reuse_built_vec(&mut self.found);
+    }
+}
+
 impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
-        self.built.made = false;
+        self.built.reuse();
     }
 }
 
@@ -2047,6 +2117,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            named_pipelines,
             host_roots,
             sent: _,
             host_heaps,
@@ -2058,7 +2129,8 @@ impl State {
             root_uav_slots,
             table_slots,
             persistent,
-            lent: _,
+            built_pool,
+            lent,
             singles,
             list_views,
             tables_gone,
@@ -2106,6 +2178,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *named_pipelines = Default::default();
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, 0); 2];
@@ -2114,9 +2187,18 @@ impl State {
         live.end();
         seen.clear();
         root_uav_slots.reuse();
-        // (Kept with their vectors' room: a list reset forgets them.)
+        // (Kept with bounded vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        persistent.iter_mut().for_each(|b| b.made = false);
+        for (_, mut b) in persistent.drain() {
+            b.reuse();
+            if built_pool.len() < BUILT_POOL_MOST {
+                built_pool.push(b);
+            }
+        }
+        persistent.reuse();
+        if let Some(b) = lent.as_mut() {
+            b.reuse();
+        }
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
@@ -2127,7 +2209,7 @@ impl State {
         memo.clear();
         *input_vertex = None;
         *input_index = None;
-        input_copies.clear();
+        input_copies.reuse();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2983,10 +3065,31 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
+            // `first`: the list's first bind of this pipeline since its
+            // reset. Where the names are told once, a later bind of the same
+            // pipeline has had it kept already (the same pipeline address,
+            // held by the list since: its root signature is the pipeline's
+            // own), so the two holds (a lock and a hash each) are skipped.
+            let mut first = true;
+            if name_once() {
+                let named = &mut self.named_pipelines;
+                if named.0 != list.id() {
+                    named.0 = list.id();
+                    named.1.clear();
+                }
+                if named.1.insert(self.host_pipeline) {
+                    list.used_pipeline(&p.name);
+                } else {
+                    first = !bind_lean();
+                }
+            } else {
+                list.used_pipeline(&p.name);
+            }
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            if first {
+                list.keep(&p.pso);
+                list.keep(&p.root);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -4974,14 +5077,32 @@ impl State {
                 &table_plan.halves
             } else {
                 selected.clear();
-                selected.extend(table_plan.indexed.iter().map(|index| {
+                if let &[index] = table_plan.indexed.as_slice()
+                    && stage_memo()
+                {
+                    // One selecting constant: the plan's entries are sorted
+                    // and distinct (`Plan` build), so the one is inserted at
+                    // its place, the list the sort and dedup would make.
                     let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                }));
-                selected.extend_from_slice(&table_plan.halves);
-                selected.sort_unstable();
-                selected.dedup();
+                    let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                    let halves = &table_plan.halves;
+                    let at = halves.partition_point(|&h| h < k);
+                    selected.reserve(halves.len() + 1);
+                    selected.extend_from_slice(&halves[..at]);
+                    if halves.get(at) != Some(&k) {
+                        selected.push(k);
+                    }
+                    selected.extend_from_slice(&halves[at..]);
+                } else {
+                    selected.extend(table_plan.indexed.iter().map(|index| {
+                        let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                        // The shader adds i32 byte offsets and shifts by 5.
+                        index.byte_offset.wrapping_add(constant << index.shift) / 32
+                    }));
+                    selected.extend_from_slice(&table_plan.halves);
+                    selected.sort_unstable();
+                    selected.dedup();
+                }
                 if selected.last().is_some_and(|&k| k >= LIST_MOST) {
                     once!(slot, "table entry: one selected past the most a list holds is not written");
                     selected.retain(|&k| k < LIST_MOST);
@@ -5545,11 +5666,8 @@ impl State {
         match at {
             At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
             At::Persistent(i) => {
-                let i = i as usize;
-                if self.persistent.len() <= i {
-                    self.persistent.resize_with(i + 1, Box::default);
-                }
-                &mut self.persistent[i]
+                let pool = &mut self.built_pool;
+                self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
             }
         }
     }
@@ -5558,7 +5676,7 @@ impl State {
     fn built_ref(&self, compute: bool, at: At) -> &Built {
         match at {
             At::Slot(slot) => &self.table_slots[usize::from(compute)][usize::from(slot)].built,
-            At::Persistent(i) => &self.persistent[i as usize],
+            At::Persistent(i) => &self.persistent[&i],
         }
     }
 

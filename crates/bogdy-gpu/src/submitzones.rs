@@ -143,6 +143,8 @@ pub(crate) fn enter(place: Place) -> Opened {
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    // `BOGDY_CORES=lane` (off by default): the first thread here gets a core to itself.
+    crate::cores::lane_here();
     if !bogdy_tracy::ON {
         return Opened { zone: None, outer: None };
     }

@@ -1,6 +1,6 @@
-# VIctory Bogdy V1 (1.0.0) — AMD, primera versión estable
+# BY BOGDY 6 PC EDITION — V1.1 (1.1.0), AMD
 
-GRAND THEFT AUTO 6 - BY BOGDY. Una capa de compatibilidad que ejecuta la
+BY BOGDY 6 PC EDITION. Una capa de compatibilidad que ejecuta la
 versión de Xbox Series del juego de forma nativa en Windows, a partir de
 archivos que aportas tú. Ajustada para AMD Radeon y Ryzen.
 

@@ -698,7 +698,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "discord_presence",
         page: Page::Picture,
         label: "Discord Rich Presence",
-        about: "Shows on your Discord profile that you play GTA 6 by Bogdy. Local only: it speaks to the Discord app on this PC through its pipe (needs PowerShell 7), no other network.",
+        about: "Shows on your Discord profile that you play BY BOGDY 6 PC EDITION. Local only: it speaks to the Discord app on this PC through its pipe (needs PowerShell 7), no other network.",
         target: Target::DiscordPresence,
         choices: SWITCH,
         when: When::Now,

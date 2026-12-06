@@ -108,6 +108,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        // Bogdy Menu's handshake (`src/menu_exports.rs`), looked up by name
+        // in the program's export table.
+        println!("cargo:rustc-link-arg-bins=/EXPORT:bogdy_engine_menu_open");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:bogdy_menu_hold");
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
         // not while Windows starts the process: mods that read the host's
         // name then see `BOGDY_HOST_NAME` (`src/host_name.rs`).

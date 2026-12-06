@@ -341,12 +341,43 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
             }
         }
     }
+    // Bogdy Menu holds the input: the layer's menu does not open over it
+    // (it can still be closed if it was open).
+    if crate::menu_hold::active() && !menu::is_open_relaxed() {
+        held &= !menu::TOGGLE;
+    }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
     if menu::input(held, anything) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
     }
+}
+
+/// Bogdy Menu's hold (`crate::menu_hold`): the pad buttons it names are
+/// released and, with its keyboard bit, the navigation keys taken away,
+/// before the layer's menu and the title see the poll.
+fn bogdy_menu_hold((mut pads, mut keys): ([Option<PadState>; PADS], Vec<KeyState>)) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+    use crate::menu_hold as hold;
+    const BITS: [(u32, u32); 7] = [
+        (hold::XINPUT_DPAD_UP, UP),
+        (hold::XINPUT_DPAD_DOWN, DOWN),
+        (hold::XINPUT_DPAD_LEFT, LEFT),
+        (hold::XINPUT_DPAD_RIGHT, RIGHT),
+        (hold::XINPUT_A, A),
+        (hold::XINPUT_B, B),
+        (hold::XINPUT_RIGHT_SHOULDER, RIGHT_SHOULDER),
+    ];
+    let mask = hold::current();
+    if mask == 0 {
+        return (pads, keys);
+    }
+    let held = hold::pad_bits(mask, &BITS);
+    for pad in pads.iter_mut().flatten() {
+        pad.buttons &= !held;
+    }
+    keys.retain(|k| !hold::hides_key(mask, k.virtual_key));
+    (pads, keys)
 }
 
 /// While the layer makes the title's pipelines the title gets pads at
@@ -680,7 +711,11 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (mut pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let (mut pads, keys) = {
+            let (pads, keys) = bogdy_menu_hold((pads, perf_key(keys)));
+            let (pads, keys) = menu_input(pads, keys);
+            held_at_menu((pads, keys))
+        };
         // The gamepad remaps (`padmap`): the host pads (XInput, SDL's, the
         // PlayStation HID pads) as the title gets them. After the menu over
         // the game, which reads the buttons as they are, and before the

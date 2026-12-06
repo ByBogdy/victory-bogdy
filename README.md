@@ -1,7 +1,7 @@
-# VIctory Bogdy V1 (1.0.0) — AMD, first stable version
+# BY BOGDY 6 PC EDITION — V1.1 (1.1.0), AMD
 
-GRAND THEFT AUTO 6 - BY BOGDY. A compatibility layer that runs the Xbox
-Series version of the game natively on Windows, from files you supply.
+BY BOGDY 6 PC EDITION. A compatibility layer that runs the Xbox
+Series version of the supported title natively on Windows, from files you supply.
 Tuned for AMD Radeon and Ryzen.
 
 **This repository contains no game files, code or assets.** You need your

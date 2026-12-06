@@ -1152,6 +1152,10 @@ pub(crate) struct HostTexture {
     /// A view in one of [`HostTexture::casts`] was made of it
     /// ([`cast_at`]): counted while it lives.
     cast_viewed: std::sync::atomic::AtomicBool,
+    /// Whether it lies in a heap of the alias pool (`crate::poolheap`
+    /// `placed`), asked once at its first use out of UNDEFINED
+    /// ([`HostTexture::pool_placed`]).
+    pool_placed: std::sync::OnceLock<bool>,
     /// For a texture of the layer's own, which no barrier of the title's
     /// is passed to: the legacy state it is in whenever no command of a
     /// list is using it otherwise. A list that needs another state for a
@@ -1865,6 +1869,11 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 }
 
 impl HostTexture {
+    /// Whether the texture lies in a heap of the alias pool (asked once).
+    pub(crate) fn pool_placed(&self) -> bool {
+        *self.pool_placed.get_or_init(|| crate::poolheap::placed(&self.texture))
+    }
+
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1885,6 +1894,7 @@ impl HostTexture {
             list_wrote: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
+            pool_placed: std::sync::OnceLock::new(),
             rest: None,
         }
     }
@@ -2350,6 +2360,11 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                // A committed render target or depth texture (`d.flags`:
+                // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, _DEPTH_STENCIL).
+                if d.flags & 0x3 != 0 {
+                    crate::residency::high(&t);
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
