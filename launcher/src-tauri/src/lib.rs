@@ -2135,7 +2135,7 @@ async fn mobile_state() -> Result<mobile::MobileState, String> {
     Ok(mobile::state(&std::env::current_exe().map_err(|e| e.to_string())?))
 }
 
-/// Adds "GTA 6 BY BOGDY" to Sunshine with the login the player typed (never saved).
+/// Adds "BY BOGDY AMD PORT PC EDITION" to Sunshine with the login the player typed (never saved).
 #[tauri::command]
 async fn mobile_add(user: String, pass: String) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
