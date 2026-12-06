@@ -1,5 +1,25 @@
 # Changelog
 
+## V1.1 (v1.1.0) — 2026-12-06
+
+Improvement update on v1.0.1. Test results: Test PC (Ryzen 5 3600X + RX 9060 XT, 16 GB): one 14-minute session in the world, no GPU hang, median 21.6 FPS and p10 15.5 (v1.0.1: 20.0 and 13.8). One session on one PC: not proven.
+
+### Added
+
+- Bogdy Menu 0.1.1 bundled in `mods\`; launcher 0.5.0 installs it from the version, with no download.
+- Clear message and exit code 78 on graphics cards without mesh shaders or enhanced barriers (RDNA 1); set `BOGDY_ALLOW_UNSUPPORTED_GPU=1` to bypass.
+- New default settings when no `settings.ini` exists: 2560x1440, full screen, FSR quality, sharpening 1, 60 FPS cap.
+
+### Changed
+
+- GPU residency priority is opt-in (`LARP_RESIDENCY_PRIORITY=1`); on by default it stopped the start on an RX 9060 XT. Placed-resource discard is opt-in too (`BOGDY_PLACED_DISCARD=1`).
+- Product name BY BOGDY 6 PC EDITION in the window, F1 menu and launch banner.
+- Ported fixes (credits in `docs/PROVENANCE.md`): particle interpolation, send-once per submission, views table lock, DStorage handles and staging, thread priorities, placed-view rebuild, kept-mips cap.
+
+### Known
+
+- The first start takes long again: shaders are translated again.
+
 ## v1.0.1 — 2026-12-06
 
 Fix update for V1. Test results: Test PC (Ryzen 5 3600X + RX 9060 XT, 16 GB): one 23-minute session (about 18-20 min in the world), no GPU hang, normal exit, median 22.9 FPS. The in-world hang is not yet proven fixed with longer sessions. ZIP: victory-bogdy-v1.0.1-windows-x64-znver2.zip, SHA-256 64d040937742751065d91d8b2f4ba721cbf3e71911e53df2eda4c7dae396aec9.
