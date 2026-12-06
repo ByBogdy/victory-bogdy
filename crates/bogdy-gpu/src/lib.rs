@@ -31,6 +31,8 @@ mod byteviews;
 mod pix;
 mod residency;
 pub mod unsupported;
+/// v1.2: the resolved switches and the counters of the new paths, as log lines.
+pub mod v12;
 mod made;
 mod heaps;
 mod sparse;
@@ -69,7 +71,7 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
-// VIctory Bogdy: the release heap, Windows' or mimalloc (`VICTORY_MIMALLOC=1`).
+// VIctory Bogdy: the release heap, mimalloc, or Windows' (`VICTORY_MIMALLOC=0`).
 #[cfg(all(windows, not(feature = "diagnostics")))]
 mod own_heap;
 pub mod descriptor;
@@ -138,7 +140,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, device_removed_summary, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{alt_enter, device_removed_summary, on_every_report, on_failure, on_frame_thread, on_report, on_submit_thread};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`bogdy-hle` xmem): `f`, a call

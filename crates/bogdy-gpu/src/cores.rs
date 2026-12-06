@@ -43,7 +43,7 @@ struct Set {
 }
 
 /// Whether `BOGDY_CORES` asks for the lane.
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("BOGDY_CORES").is_ok_and(|v| matches!(v.trim(), "lane" | "1"))

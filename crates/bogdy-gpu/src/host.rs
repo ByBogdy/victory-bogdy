@@ -1364,6 +1364,28 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// What the thread that submits the title's lists calls once, the first time
+/// it does (`bogdy-hle`'s placement, `BOGDY_RECORD_PRIORITY`).
+static ON_SUBMIT_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what a thread calls the first time it submits lists.
+pub fn on_submit_thread(start: fn()) {
+    let _ = ON_SUBMIT_THREAD.get_or_init(|| start);
+}
+
+/// Called at the start of every submission: the first one of a thread calls
+/// [`on_submit_thread`]'s function (one thread-local flag read afterwards).
+fn submit_thread() {
+    thread_local! {
+        static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !SEEN.with(|seen| seen.replace(true))
+        && let Some(start) = ON_SUBMIT_THREAD.get()
+    {
+        start();
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`BOGDY_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -1831,6 +1853,8 @@ fn create() -> windows::core::Result<Host> {
             }
             None => tracing::info!("host device: D3D12 device made"),
         }
+        // The state of every v1.2 switch, said at the start (again at each change).
+        crate::v12::report_switches();
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -1956,6 +1980,10 @@ pub(crate) struct HostList {
     /// this list ends, copying the textures read through readback buffers
     /// that it wrote, made when it is first needed.
     behind: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    /// The same list as `ID3D12GraphicsCommandList1`, for its depth bounds
+    /// (`crate::draw::depth_bounds`): asked of the list once, at the first
+    /// call (`BOGDY_FF_DEDUPE`).
+    list1: OnceLock<Option<ID3D12GraphicsCommandList1>>,
     /// The leases of the allocators the list, its prelude and its list
     /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
     /// [`LEASE_BEHIND`]), held until that recording is done with: the list
@@ -4707,8 +4735,67 @@ thread_local! {
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static PLANNED: std::cell::RefCell<PlanMap> = std::cell::RefCell::new(PlanMap::default());
+}
+
+/// The submission plan's map: steps by address ([`PLANNED`]). Looked up for
+/// each copy, fill and refresh step of a submission (14,000 a frame in one
+/// run) on the submitting thread, so its hash is the layer's own mixer for
+/// pointer keys (`FastHash`) and not SipHash; `BOGDY_PLANNED_FASTHASH=0`
+/// hashes as before. What the map holds, and what it answers, is the same
+/// whichever hashes it (its order is not used).
+type PlanMap = std::collections::HashMap<usize, Planned, PlanHash>;
+
+#[derive(Clone, Copy)]
+struct PlanHash(bool);
+
+/// Whether BOGDY_PLANNED_FASTHASH leaves the plan's map on the layer's mixer (on unless 0/off).
+pub(crate) fn planned_fasthash() -> bool {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| std::env::var("BOGDY_PLANNED_FASTHASH").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
+}
+
+impl Default for PlanHash {
+    fn default() -> Self {
+        PlanHash(planned_fasthash())
+    }
+}
+
+enum PlanHasher {
+    Fast(crate::descriptor::stage::KeyHasher),
+    Sip(std::hash::DefaultHasher),
+}
+
+impl std::hash::Hasher for PlanHasher {
+    fn finish(&self) -> u64 {
+        match self {
+            PlanHasher::Fast(h) => h.finish(),
+            PlanHasher::Sip(h) => h.finish(),
+        }
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        match self {
+            PlanHasher::Fast(h) => h.write(bytes),
+            PlanHasher::Sip(h) => h.write(bytes),
+        }
+    }
+    fn write_usize(&mut self, x: usize) {
+        match self {
+            PlanHasher::Fast(h) => h.write_usize(x),
+            PlanHasher::Sip(h) => h.write_usize(x),
+        }
+    }
+}
+
+impl std::hash::BuildHasher for PlanHash {
+    type Hasher = PlanHasher;
+    fn build_hasher(&self) -> PlanHasher {
+        if self.0 {
+            PlanHasher::Fast(Default::default())
+        } else {
+            PlanHasher::Sip(std::hash::DefaultHasher::new())
+        }
+    }
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -4831,7 +4918,7 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
+    let mut plan = PlanMap::default();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
     let mut reads: Vec<usize> = Vec::new();
@@ -6273,6 +6360,7 @@ impl Host {
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
                 behind: OnceLock::new(),
+                list1: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
@@ -8855,6 +8943,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        submit_thread();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -10228,6 +10317,18 @@ impl HostList {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
     }
 
+    /// [`HostList::pass_state_left`] without taking it: the list holds the
+    /// pass's state now (`BOGDY_FF_DEDUPE` skips no call meanwhile).
+    pub(crate) fn pass_state_pending(&self) -> bool {
+        self.pass_state.load(Ordering::Relaxed)
+    }
+
+    /// Tests: the list holds a pass's state, as after [`HostList::twin_out`].
+    #[cfg(test)]
+    pub(crate) fn leave_pass_state_for_test(&self) {
+        self.pass_state.store(true, Ordering::Relaxed);
+    }
+
     /// At submission: the list that runs just before this one with the
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.
@@ -11112,6 +11213,11 @@ impl HostList {
     /// The title's occlusion queries on the list (`crate::query`).
     pub(crate) fn queries(&self) -> &crate::query::OnList {
         &self.queries
+    }
+
+    /// The list as `ID3D12GraphicsCommandList1`, found on the first ask.
+    pub(crate) fn list1(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        self.list1.get_or_init(|| self.list.cast().ok()).as_ref()
     }
 
     /// The list's number since its last reset ([`HostList::id`]).
@@ -12601,6 +12707,7 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
+            crate::v12::report();
             crate::reflex::line();
             crate::antilag::line();
             #[cfg(feature = "diagnostics")]
@@ -13685,6 +13792,36 @@ impl Host {
         }
     }
 
+    /// [`Host::uav_buffer`] for the host copy of a buffer object
+    /// (`Shadow::uploaded_copy`), counted in the copies' pool: with
+    /// `BOGDY_COPY_SLAB=1` a piece of a heap of ours (`crate::heaps`), which
+    /// makes nothing on the card's memory manager (a committed buffer takes
+    /// 350-450 us on this thread, ~100 of them a frame while streaming), not
+    /// zeroed (the first upload writes the whole of it, zero tail included:
+    /// `Shadow::upload_len`); a committed one where the switch is off, the
+    /// buffer is too large for a piece or no heap can be made. The idea is
+    /// larp PR 604's (GPL-3.0), here on this tree's own heaps.
+    #[track_caller]
+    pub(crate) fn uav_buffer_copy(&self, size: u64) -> Option<ID3D12Resource> {
+        use crate::v12::{COPY_SLAB_COMMITTED, COPY_SLAB_TAKEN};
+        if crate::shadow::copy_slab_on() {
+            if let Some(buffer) = crate::heaps::buffer(
+                &self.device,
+                crate::heaps::Kind::Card,
+                Pool::Copies,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ) {
+                note_buffer("unordered access, in a heap of ours", &buffer, size);
+                COPY_SLAB_TAKEN.fetch_add(1, Ordering::Relaxed);
+                return Some(buffer);
+            }
+            // The slab was asked for and gave nothing: a committed buffer, as before.
+            COPY_SLAB_COMMITTED.fetch_add(1, Ordering::Relaxed);
+        }
+        self.uav_buffer(Pool::Copies, size)
+    }
     /// Title memory synchronized with enhanced barriers. Creating the buffer
     /// with an initial layout keeps copies and shader accesses in the same
     /// barrier model, including when a copy destination becomes a source in
@@ -14131,3 +14268,26 @@ mod removal_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+#[cfg(test)]
+mod plan_hash_tests {
+    use super::{PlanHash, PlanMap, Planned};
+
+    #[test]
+    fn should_answer_the_same_with_either_hash() {
+        for fast in [false, true] {
+            let mut map = PlanMap::with_hasher(PlanHash(fast));
+            for k in (0..5000usize).map(|i| 0x1000 + i * 48) {
+                map.insert(k, Planned::Wait(k, k + 1, k + 2));
+            }
+            assert_eq!(map.len(), 5000);
+            for k in (0..5000usize).map(|i| 0x1000 + i * 48) {
+                assert!(matches!(map.get(&k), Some(&Planned::Wait(a, b, c)) if a == k && b == k + 1 && c == k + 2), "fast {fast} key {k}");
+                assert!(map.get(&(k + 1)).is_none(), "fast {fast} key {}", k + 1);
+            }
+            map.retain(|k, _| (k - 0x1000) % 96 == 0);
+            assert_eq!(map.len(), 2500);
+            assert!(map.contains_key(&0x1000) && !map.contains_key(&(0x1000 + 48)));
+        }
+    }
+}

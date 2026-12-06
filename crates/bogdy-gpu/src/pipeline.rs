@@ -646,6 +646,16 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
+/// The resolved state of the pipeline switches ([crate::v12]).
+pub(crate) fn switches(out: &mut Vec<(&'static str, String)>) {
+    use crate::v12::{on_off, ms};
+    out.push(("COMPILE_BOOST", on_off(boost::on())));
+    out.push(("QUAD_HOLD", ms(make::quad_hold_budget())));
+    out.push(("QUAD_WAIT", on_off(make::quad_waits())));
+    out.push(("KEEP_WORLD_LOAD", on_off(make::keep_world_load())));
+    out.push(("QUAD_PREWARM", on_off(make::quad_prewarm())));
+}
+
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
@@ -1063,6 +1073,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+mod boost;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;

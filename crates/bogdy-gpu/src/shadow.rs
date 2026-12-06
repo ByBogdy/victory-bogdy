@@ -2002,10 +2002,19 @@ impl Shadow {
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
-    fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+    ///
+    /// Under `BOGDY_COPY_SLAB` (`committed` false) the buffer is a piece of a
+    /// heap of ours, not zeroed: the first upload writes all of it
+    /// ([`Shadow::upload_len`]), and [`lookup`] makes `committed` (zeroed)
+    /// instead where that upload cannot be made.
+    fn uploaded_copy(object: Arc<crate::bufobj::Object>, committed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let buffer = if committed {
+            host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?
+        } else {
+            host()?.uav_buffer_copy(size)?
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2016,6 +2025,18 @@ impl Shadow {
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
+    }
+
+    /// The bytes of the copy's first upload (`first`: [`Upload::First`]): the
+    /// copy's bytes, or for a buffer object's copy under `BOGDY_COPY_SLAB`
+    /// all of its buffer (its length on 64 KiB), the bytes past the object
+    /// zeros: a placed buffer is not zeroed as a committed one is.
+    fn upload_len(&self, first: bool) -> u64 {
+        if first && self.uploaded.is_some() && copy_slab_on() {
+            self.len.next_multiple_of(1 << 16).max(1)
+        } else {
+            self.len
+        }
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -3716,9 +3737,13 @@ fn owned_upload_held(
     why: Upload,
 ) {
     let len = shadow.len;
+    // A first upload of a placed copy goes up whole ([`Shadow::upload_len`]).
+    let total = shadow.upload_len(matches!(why, Upload::First));
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    // SAFETY: the upload memory's mapping, `total` bytes at least (`len`
+    // where `total` is not more: `lookup` and `owned_upload` cut that).
+    let (into, tail) = unsafe { std::slice::from_raw_parts_mut(data, total.max(len) as usize) }.split_at_mut(len as usize);
+    tail.fill(0);
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -3765,7 +3790,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: total.max(len), arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4320,8 +4345,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+        let mut copy = match plan {
+            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, false)?),
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
@@ -4361,7 +4386,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(copy.upload_len(true), &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
@@ -4369,7 +4394,18 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         drop(upload.take());
                         match want.make() {
                             Some(made) => upload = Some(made),
-                            None => no_memory = true,
+                            None => {
+                                no_memory = true;
+                                // Its first upload cannot go up, so a placed
+                                // (not zeroed) copy would hold what another
+                                // buffer left: a committed one instead.
+                                if let Some(object) = copy.uploaded.clone()
+                                    && copy_slab_on()
+                                {
+                                    let committed = Shadow::uploaded_copy(object, true)?;
+                                    lost(std::mem::replace(&mut copy, Arc::new(committed)));
+                                }
+                            }
                         }
                         continue;
                     }
@@ -4407,6 +4443,16 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             return Some(copy);
         }
     }
+}
+
+/// `BOGDY_COPY_SLAB=1` (default off): the host copies of buffer objects are
+/// pieces of heaps of ours (`crate::heaps`) instead of committed buffers, a
+/// committed buffer being 350-450 us of the card's memory manager each. Idea
+/// of larp PR 604 (`LARP_COPY_SLAB`, GPL-3.0), on this tree's own heaps; see
+/// [`Shadow::uploaded_copy`] and [`Shadow::upload_len`].
+pub(crate) fn copy_slab_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_COPY_SLAB").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
 }
 
 /// A copy [`lookup`] made and did not store, let go with no lock of the
@@ -4578,13 +4624,41 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
     covered
 }
 
+/// `BOGDY_ROOT_REACH_KB=<KiB>` (v1.2 batch 2, unset or 0: off): a root view
+/// asked for without a length reads from its address to the end of its
+/// window, and the window ends on the 4 MiB line, so a mesh or vertex read
+/// that starts within this many KiB of the line and runs across it reads
+/// past the copy (zeros). With a reach the window of such an ask runs on
+/// into the next 4 MiB cell (8 MiB in all). The idea of the "root reach" of
+/// bymsec/victory-rx580 (black truck panels), from its description only.
+fn root_reach() -> u64 {
+    static REACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        std::env::var("BOGDY_ROOT_REACH_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |kb| kb.min(WINDOW >> 10) << 10)
+    })
+}
+
+/// The reach in KiB, for the switches line; none when off.
+pub(crate) fn root_reach_kb() -> Option<u64> {
+    Some(root_reach() >> 10).filter(|&kb| kb > 0)
+}
+
+/// The end of the window an ask makes: `end`, or for an ask without a length
+/// (`unsized_ask`) with a `reach`, `reach` bytes on from `address`.
+fn reached_end(address: u64, end: u64, unsized_ask: bool, reach: u64) -> u64 {
+    if unsized_ask && reach > 0 { end.max(address.saturating_add(reach)) } else { end }
+}
+
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = crate::lockwait::lock(crate::lockwait::Site::Loose, &LOOSE);
-    let (start, len) = window_of(address, end, WINDOW);
+    let (start, len) = window_of(address, reached_end(address, end, unsized_ask, root_reach()), WINDOW);
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -4697,4 +4771,43 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod root_reach_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn should_run_the_window_on_into_the_next_cell_only_near_the_line_for_an_unsized_ask() {
+        let reach = MIB;
+        let cell = 3 * WINDOW;
+        // 100 KiB below the line: 1 MiB of reach crosses it, 8 MiB window.
+        let near = cell + WINDOW - (100 << 10);
+        let end = reached_end(near, near + 1, true, reach);
+        assert_eq!(window_of(near, end, WINDOW), (cell, 2 * WINDOW));
+        // 2 MiB below the line: the cell as before.
+        let far = cell + WINDOW - 2 * MIB;
+        let end = reached_end(far, far + 1, true, reach);
+        assert_eq!(window_of(far, end, WINDOW), (cell, WINDOW));
+    }
+
+    #[test]
+    fn should_leave_sized_asks_and_a_reach_of_zero_alone() {
+        let near = 3 * WINDOW + WINDOW - 4096;
+        assert_eq!(reached_end(near, near + 64, false, MIB), near + 64);
+        assert_eq!(reached_end(near, near + 1, true, 0), near + 1);
+        // An ask already longer than the reach keeps its end.
+        assert_eq!(reached_end(near, near + 2 * MIB, true, MIB), near + 2 * MIB);
+        // Never beyond the address space.
+        assert_eq!(reached_end(u64::MAX - 10, u64::MAX - 9, true, MIB), u64::MAX);
+    }
+
+    #[test]
+    fn should_keep_the_reach_off_unless_asked_and_within_one_window() {
+        if std::env::var_os("BOGDY_ROOT_REACH_KB").is_none() {
+            assert_eq!(root_reach(), 0);
+        }
+    }
 }

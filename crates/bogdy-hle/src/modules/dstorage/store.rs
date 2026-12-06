@@ -173,6 +173,8 @@ fn identity() -> [u8; 32] {
         hash.update(&(part.len() as u64).to_le_bytes());
         hash.update(part);
     }
+    // BOGDY_BC7_DICT_FIX changes the bytes the decoder gives.
+    hash.update(&[u8::from(bogdy_formats::bcpack::bc7_dict_fix())]);
     *hash.finalize().as_bytes()
 }
 

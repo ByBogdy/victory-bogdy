@@ -1,9 +1,10 @@
 //! VIctory Bogdy (beta18, ported for beta23): the heap our own code allocates from in builds
-//! without diagnostics: Windows' own, or mimalloc (MIT) with `VICTORY_MIMALLOC=1`. Our threads
+//! without diagnostics: mimalloc (MIT), or Windows' own with `VICTORY_MIMALLOC=0`. Our threads
 //! make and free many small blocks a frame. The idea is HotScarlett's, as Darner carries it
 //! (codefloe TrustNo1/Darner, GPL-3.0); here both heaps are in one executable and the switch is
-//! read once, at the first allocation of the process. Off by default: a synthetic test was 3x
-//! faster than Windows' heap, frames a second were never measured with it alone.
+//! read once, at the first allocation of the process. On by default since V1.2: a synthetic test
+//! was 3x faster than Windows' heap; frames a second were measured only together with the V1.2
+//! thread priorities, never with it alone.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -16,7 +17,7 @@ struct Switched;
 /// back to the heap it came from.
 static MODE: AtomicU8 = AtomicU8::new(0);
 
-/// Whether the environment asks for mimalloc. Allocates nothing: it runs inside the allocator.
+/// Whether mimalloc is wanted (unless the environment says `0`). Allocates nothing: it runs inside the allocator.
 #[cold]
 fn asked() -> bool {
     use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
@@ -25,7 +26,7 @@ fn asked() -> bool {
     let len = unsafe {
         GetEnvironmentVariableW(windows_sys::w!("VICTORY_MIMALLOC"), value.as_mut_ptr(), 4)
     };
-    len == 1 && value[0] == u16::from(b'1')
+    !(len == 1 && value[0] == u16::from(b'0'))
 }
 
 #[inline]
@@ -148,8 +149,8 @@ mod tests {
     }
 
     #[test]
-    fn should_use_windows_heap_unless_asked() {
-        assert!(std::env::var_os("VICTORY_MIMALLOC").is_some() || !mimalloc());
+    fn should_use_mimalloc_unless_turned_off() {
+        assert!(std::env::var_os("VICTORY_MIMALLOC").is_some() || mimalloc());
     }
 
     /// The two heaps under the same work (run with --ignored, optimized).

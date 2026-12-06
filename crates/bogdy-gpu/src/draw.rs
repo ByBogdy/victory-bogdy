@@ -351,6 +351,21 @@ fn name_once() -> bool {
     *ON.get_or_init(|| std::env::var("BOGDY_PIPELINE_NAME_ONCE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Whether a draw's uses of a kept host copy are by reference (`Memo::with`):
+/// `BOGDY_MEMO_BORROW=0` takes a reference of its own, as before.
+pub(crate) fn memo_borrow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_MEMO_BORROW").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether an indirect execution borrows the host command signature and the
+/// arguments' buffer (`State::execute_indirect`): `BOGDY_INDIRECT_LEAN=0`
+/// takes a reference of its own to each for the execution, as before.
+pub(crate) fn indirect_lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_INDIRECT_LEAN").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Whether a bind that returns to a pipeline the list already holds skips
 /// holding it again (`State::bind`): `BOGDY_BIND_LEAN=0` holds it at every
 /// change of pipeline, as before.
@@ -365,6 +380,80 @@ fn bind_lean() -> bool {
 fn stage_memo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BOGDY_STAGE_MEMO").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether a fixed-function call the host list already holds is skipped
+/// (`State::set_viewports` and its kin: the title sets the same viewport,
+/// scissor, blend factor, stencil reference, depth bounds and topology again
+/// before most draws) and the depth-bounds call finds its command list
+/// interface once for the list (`HostList::list1`): `BOGDY_FF_DEDUPE=0`
+/// makes every call and asks for the interface at each, as before. Only a
+/// call that repeats what was set on this host list, with nothing set on it
+/// since by anything but the title, is skipped: the host list's state at
+/// every draw is the same either way (`ff_dedupe_tests`).
+pub(crate) fn ff_dedupe() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FF_FORCE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_FF_DEDUPE").map_or(true, |v| v.trim() != "0"))
+}
+
+// Tests: the switch's value for this thread, over the environment's.
+#[cfg(test)]
+thread_local! {
+    static FF_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where each fixed-function state stands in [`State::ff_known`].
+const FF_VIEWPORTS: u8 = 1;
+const FF_SCISSORS: u8 = 2;
+const FF_BLEND: u8 = 4;
+const FF_STENCIL: u8 = 8;
+const FF_BOUNDS: u8 = 16;
+const FF_TOPOLOGY: u8 = 32;
+
+/// Fixed-function calls skipped, and made, since the last counter line
+/// (`crate::v12`): the same striped counters as the draws'.
+static FF_SKIPPED: Striped = Striped::new();
+static FF_MADE: Striped = Striped::new();
+
+/// The two counts, emptied: skipped, made.
+pub(crate) fn ff_counts_take() -> (u64, u64) {
+    (FF_SKIPPED.take(), FF_MADE.take())
+}
+
+/// Whether a call is skipped: the host list is known to hold the title's last
+/// value for the state (`known`) and `same` says the new value is that one.
+/// `known` is `None` with the switch off. Counted.
+fn ff_skip(known: Option<bool>, same: impl FnOnce() -> bool) -> bool {
+    match known {
+        None => false,
+        Some(known) if known && same() => {
+            FF_SKIPPED.add(1);
+            true
+        }
+        Some(_) => {
+            FF_MADE.add(1);
+            false
+        }
+    }
+}
+
+/// Viewports that are the same bit for bit.
+fn same_viewports(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    let bits = |v: &D3D12_VIEWPORT| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits);
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| bits(x) == bits(y))
+}
+
+/// Both none, or the same floats bit for bit.
+fn same_bits(a: Option<&[f32]>, b: Option<&[f32]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+        _ => false,
+    }
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -412,6 +501,12 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// `BOGDY_FF_DEDUPE`: which of the fixed-function states above the host
+    /// list known as `ff_list` ([`HostList::id`]) is known to hold as kept
+    /// here (`FF_*` bits): set by a call made on it, none for another list,
+    /// and none after [`State::set_again`] told it the state afresh.
+    ff_known: u8,
+    ff_list: u64,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -614,6 +709,40 @@ impl Memo {
     /// found and kept.
     #[track_caller]
     fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        self.resolve(address, len, asker, std::sync::Arc::clone)
+    }
+
+    /// [`Memo::find`] for an answer used and let go inside `f`, which is
+    /// given it by reference where it is kept (the fed heap's one copy, a
+    /// slot): no count of the copy moves, the count that every recording
+    /// thread of a draw's copies moves twice an ask, on the line they
+    /// share. `BOGDY_MEMO_BORROW=0` takes a reference of its own for `f`, as
+    /// `find` does. `f` runs where `find` would have returned; it cannot use
+    /// the memo (it is borrowed).
+    #[track_caller]
+    fn with<R>(
+        &mut self,
+        address: u64,
+        len: u64,
+        asker: Asker,
+        f: impl FnOnce(&std::sync::Arc<crate::shadow::Shadow>) -> R,
+    ) -> Option<R> {
+        if memo_borrow() {
+            self.resolve(address, len, asker, f)
+        } else {
+            self.find(address, len, asker).map(|shadow| f(&shadow))
+        }
+    }
+
+    /// The answer of [`Memo::find`] as `f` makes it from the kept copy.
+    #[track_caller]
+    fn resolve<R>(
+        &mut self,
+        address: u64,
+        len: u64,
+        asker: Asker,
+        f: impl FnOnce(&std::sync::Arc<crate::shadow::Shadow>) -> R,
+    ) -> Option<R> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -638,7 +767,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(f(fed));
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -673,7 +802,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(f(shadow));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -690,7 +819,7 @@ impl Memo {
             }
             self.slots[i] = Some((address, len, shadow.clone()));
         }
-        found
+        found.map(|shadow| f(&shadow))
     }
 }
 
@@ -1491,27 +1620,32 @@ fn table_constants(
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
     if crate::heapfeed::holds(address, u64::from(size))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
-        && shadow.fed()
-    {
-        if let Some(units) = host.heap_view(address, size) {
-            shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+        && let Some(Some(constants)) = memo.with(address, u64::from(size), Asker::Constants, |shadow| {
+            if !shadow.fed() {
+                return None;
+            }
+            if let Some(units) = host.heap_view(address, size) {
+                shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+                crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
+                return Some(Constants::InHeap(units));
+            }
+            // No heap view: on 256 bytes with the view's room, bound in the card
+            // buffer where it is, as a root view is; else filled from title
+            // memory below.
+            if shadow.room(address) >= u64::from(size).next_multiple_of(256)
+                && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
+            {
+                shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+                return Some(Constants::At(shadow.buffer.clone(), offset));
+            }
             #[cfg(feature = "diagnostics")]
-            drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
-            return Some(Constants::InHeap(units));
-        }
-        // No heap view: on 256 bytes with the view's room, bound in the card
-        // buffer where it is, as a root view is; else filled from title
-        // memory below.
-        if shadow.room(address) >= u64::from(size).next_multiple_of(256)
-            && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
-        {
-            shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            return Some(Constants::At(shadow.buffer.clone(), offset));
-        }
-        #[cfg(feature = "diagnostics")]
-        drawstat::add(drawstat::CONSTANTS_NOT_VIEWED, 1);
+            drawstat::add(drawstat::CONSTANTS_NOT_VIEWED, 1);
+            None
+        })
+    {
+        return Some(constants);
     }
     // Memory whose bytes are in a buffer on the card (what flights' shaders
     // write, or memory the GPU owns): read there. On 256 bytes with the
@@ -1521,7 +1655,7 @@ fn table_constants(
     // into the list's constants buffer, a copy between two transitions
     // behind a wait for every earlier store; or, inside a piece no program
     // writes, read on the CPU from its system copy.
-    let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
+    let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| -> Option<Constants> {
         shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
         let gpu = shadow.gpu(address);
         let reason = if !gpu.is_multiple_of(256) {
@@ -1567,17 +1701,21 @@ fn table_constants(
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
-        && !shadow.writes_stay()
-        && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
-        && let Some(at) = on_card(&shadow, 0)
+        && let Some(Some(at)) = memo.with(address, u64::from(size), Asker::Constants, |shadow| {
+            if !shadow.writes_stay()
+                && crate::host::flights_write_only(shadow, address as usize, address as usize + size as usize)
+            {
+                on_card(shadow, 0)
+            } else {
+                None
+            }
+        })
     {
         return Some(at);
     }
     if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
-        && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
+        && let Some(Some(at)) =
+            memo.with(address, u64::from(size), Asker::Constants, |shadow| if shadow.owned() { on_card(shadow, 3) } else { None })
     {
         return Some(at);
     }
@@ -1599,12 +1737,69 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
+/// A count every recording thread adds to once per draw or dispatch: one
+/// counter of its own cache line per stripe, a thread adding to the stripe
+/// it was given at its first add, so the threads do not take one line from
+/// each other (a locked add on a line another core holds costs ~100 ns
+/// across the CCXs of a Zen 2 part). The count is the sum of the stripes.
+/// `BOGDY_DRAW_COUNTERS=shared` adds every thread's to the first stripe, as
+/// the one counter was.
+struct Striped([StripeSlot; STRIPES]);
+
+#[repr(align(64))]
+struct StripeSlot(AtomicU64);
+
+const STRIPES: usize = 16;
+
+impl Striped {
+    const fn new() -> Self {
+        Striped([const { StripeSlot(AtomicU64::new(0)) }; STRIPES])
+    }
+
+    fn add(&self, n: u64) {
+        self.0[stripe()].0.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> u64 {
+        self.0.iter().map(|s| s.0.load(Ordering::Relaxed)).sum()
+    }
+
+    /// The count, and the stripes emptied (an add that runs meanwhile is in
+    /// this count or the next, never lost).
+    fn take(&self) -> u64 {
+        self.0.iter().map(|s| s.0.swap(0, Ordering::Relaxed)).sum()
+    }
+}
+
+/// Whether BOGDY_DRAW_COUNTERS=shared puts every thread's adds on one stripe.
+pub(crate) fn counters_shared() -> bool {
+    static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHARED.get_or_init(|| std::env::var("BOGDY_DRAW_COUNTERS").is_ok_and(|v| v.trim() == "shared"))
+}
+
+/// The stripe of this thread's adds.
+fn stripe() -> usize {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    if counters_shared() {
+        return 0;
+    }
+    MINE.with(|m| {
+        if m.get() == usize::MAX {
+            m.set(NEXT.fetch_add(1, Ordering::Relaxed) as usize % STRIPES);
+        }
+        m.get()
+    })
+}
+
 /// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+static DRAWN: Striped = Striped::new();
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    DRAWN.load()
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -1621,12 +1816,12 @@ pub(crate) fn take_frame() -> Vec<String> {
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
 /// (no host pipeline) since the last call.
 pub(crate) fn take_dropped() -> u64 {
-    DROPPED.swap(0, Ordering::Relaxed)
+    DROPPED.take()
 }
 
 /// Draws and dispatches dropped since the last [`take_dropped`].
 pub(crate) fn dropped_now() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
+    DROPPED.load()
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
@@ -1815,7 +2010,7 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     let k = joined.partition_point(|r| r.1 <= start);
     joined.get(k).is_some_and(|r| r.0 < end)
 }
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+static DROPPED: Striped = Striped::new();
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -1827,10 +2022,10 @@ fn dropped(pipeline: usize) {
 }
 
 /// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+static DISPATCHED: Striped = Striped::new();
 
 pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
+    DISPATCHED.load()
 }
 
 /// The host address of a root constant buffer view: its buffer's host
@@ -1846,7 +2041,11 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     if crate::shadow::in_null_page(address) {
         return crate::shadow::zeros();
     }
-    let shadow = memo.find(address, 1, Asker::RootCbv)?;
+    memo.with(address, 1, Asker::RootCbv, |shadow| root_view_of(list, shadow, address, size)).flatten()
+}
+
+/// [`root_view`] for the host copy `shadow` of the view's buffer.
+fn root_view_of(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64) -> Option<u64> {
     let len = shadow.left(address).min(1 << 16);
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
@@ -1859,7 +2058,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     // stands.
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
-        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+        if let Some(gpu) = list.card_constants(shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
         }
@@ -2109,6 +2308,8 @@ impl State {
             blend,
             stencil,
             depth_bounds,
+            ff_known,
+            ff_list,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2168,6 +2369,8 @@ impl State {
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
+        *ff_known = 0;
+        *ff_list = 0;
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -2250,8 +2453,13 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        let known = self.ff_known_for(list, FF_TOPOLOGY);
+        if ff_skip(known, || self.topology_set && self.topology == topology) {
+            return;
+        }
         self.topology = topology;
         self.topology_set = true;
+        self.ff_known |= FF_TOPOLOGY;
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -2260,6 +2468,8 @@ impl State {
             }
             t => t,
         };
+        #[cfg(test)]
+        ff_sent(|| format!("topology {host}"));
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -2579,30 +2789,75 @@ impl State {
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        let known = self.ff_known_for(list, FF_VIEWPORTS);
+        if ff_skip(known, || same_viewports(&self.viewports, viewports)) {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
+        self.ff_known |= FF_VIEWPORTS;
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        let known = self.ff_known_for(list, FF_SCISSORS);
+        if ff_skip(known, || self.scissors == rects) {
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
+        self.ff_known |= FF_SCISSORS;
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        let known = self.ff_known_for(list, FF_BLEND);
+        if ff_skip(known, || same_bits(self.blend.as_ref().map(|f| &f[..]), factor.map(|f| &f[..]))) {
+            return;
+        }
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
+        self.ff_known |= FF_BLEND;
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        let known = self.ff_known_for(list, FF_STENCIL);
+        if ff_skip(known, || self.stencil == Some(reference)) {
+            return;
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
+        self.ff_known |= FF_STENCIL;
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        let known = self.ff_known_for(list, FF_BOUNDS);
+        if ff_skip(known, || same_bits(self.depth_bounds.as_ref().map(|b| &b[..]), Some(&[min, max][..]))) {
+            return;
+        }
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
+        self.ff_known |= FF_BOUNDS;
+    }
+
+    /// With `BOGDY_FF_DEDUPE` on (the default): whether the host list is
+    /// known to hold what the title set last for the state at `bit` of
+    /// [`State::ff_known`] (set only by a call made on this host list since
+    /// it was opened or told the title's state again); `None` with the switch
+    /// off.
+    fn ff_known_for(&mut self, list: &HostList, bit: u8) -> Option<bool> {
+        if !ff_dedupe() {
+            return None;
+        }
+        // A host list opened again, or another one: nothing is known of it.
+        let id = list.id();
+        if self.ff_list != id {
+            self.ff_list = id;
+            self.ff_known = 0;
+        }
+        // A pass of the layer's own left its state on the list, and the next
+        // bind sets the title's again: until then every call is made.
+        Some(self.ff_known & bit != 0 && !list.pass_state_pending())
     }
 
     /// Work of the layer's recorded on the host list set its own compute root signature and
@@ -2630,6 +2885,12 @@ impl State {
         self.set_again(list);
     }
 
+    /// Tests: what [`State::replay`] tells the new host list of the state.
+    #[cfg(test)]
+    fn replay_for_test(&mut self, list: &HostList) {
+        self.set_again(list);
+    }
+
     /// Something not of ours recorded into `list` and left it in a state of
     /// its own (NGX, `crate::dlss`): as for a new list ([`Self::replay`]),
     /// the next draw or dispatch sets the heaps, root signatures and
@@ -2646,6 +2907,10 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        // Nothing is known of what the host list holds now (the pieces below
+        // that set it again say so for themselves).
+        self.ff_known = 0;
+        self.ff_list = list.id();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2659,6 +2924,7 @@ impl State {
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
+            self.ff_known |= FF_VIEWPORTS;
         }
         if !self.scissors.is_empty() {
             let rects = std::mem::take(&mut self.scissors);
@@ -2666,12 +2932,15 @@ impl State {
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
+            self.ff_known |= FF_BLEND;
         }
         if let Some(reference) = self.stencil {
             crate::draw::stencil_ref(list, reference);
+            self.ff_known |= FF_STENCIL;
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+            self.ff_known |= FF_BOUNDS;
         }
     }
 
@@ -3466,15 +3735,17 @@ impl State {
             };
             (gpu, offset)
         } else {
-            let Some(s) = self.memo.find(address, 1, Asker::RootSrv) else {
+            let Some(found) = self.memo.with(address, 1, Asker::RootSrv, |s| {
+                refresh_root_srv(list, s, address, size, s.left(address));
+                // SAFETY: a live buffer.
+                let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                (s.gpu(address), s.gpu(address) - base)
+            }) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
             };
-            refresh_root_srv(list, &s, address, size, s.left(address));
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            found
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -3951,7 +4222,7 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         crate::pipeline::name_after_refused_view(self.pipeline as This, "dispatch");
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED.add(1);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -3959,7 +4230,7 @@ impl State {
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED.add(1);
             once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why_of(
@@ -3973,7 +4244,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED.add(1);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -3986,7 +4257,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED.add(1);
             return;
         }
         let asked = [x, y, z];
@@ -4025,7 +4296,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        DISPATCHED.add(1);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -4844,14 +5115,14 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    DRAWN.add(1);
                     true
                 }
                 Err(_) => false,
             };
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED.add(1);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6236,11 +6507,11 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED.add(1);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6410,11 +6681,11 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED.add(1);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6514,6 +6785,14 @@ impl State {
             why("no host signature");
             return false;
         };
+        // `BOGDY_INDIRECT_LEAN=0` holds a reference of its own to the
+        // signature and to the arguments' buffer for the execution, as it did
+        // (a locked count on a COM object every thread's draws share, twice
+        // a record): both are kept alive by others meanwhile, the signature
+        // by its cache and the buffer by `args`, which the list holds.
+        let lean = indirect_lean();
+        let held_signature = (!lean).then(|| signature.clone());
+        let signature = held_signature.as_ref().unwrap_or(signature);
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -6530,7 +6809,7 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let (bounded, at) = {
+        let bounded_at = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
@@ -6548,15 +6827,20 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+            // The scratch buffer of a clamp in parts; else the arguments'
+            // own buffer, by reference.
+            let (clamped, at) = if parts.is_some() {
+                let Some((clamped, at)) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
+                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    return false;
+                };
+                (Some(clamped), at)
             } else {
-                Some((args.buffer.clone(), offset))
+                (None, offset)
             };
-            let Some((bounded, at)) = bounded else {
-                why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
-            };
+            let held_buffer = (!lean && clamped.is_none()).then(|| args.buffer.clone());
+            #[cfg(feature = "diagnostics")]
+            let bounded = clamped.as_ref().or(held_buffer.as_ref()).unwrap_or(&args.buffer);
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
             // Diagnostics: whether a record executed as made by its count's
@@ -6564,7 +6848,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (bounded, at), tag.unwrap_or(u32::MAX))
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -6575,8 +6859,10 @@ impl State {
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (bounded, at)
+            (clamped, held_buffer, at)
         };
+        let (clamped, held_buffer, at) = bounded_at;
+        let bounded = clamped.as_ref().or(held_buffer.as_ref()).unwrap_or(&args.buffer);
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -6621,15 +6907,15 @@ impl State {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list.ExecuteIndirect(*signature, 1, bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
                 list.list.ExecuteIndirect(
-                    &signature,
+                    signature,
                     max,
-                    &bounded,
+                    bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
@@ -6643,9 +6929,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            DISPATCHED.add(1);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         true
     }
@@ -6740,19 +7026,21 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    type Made = Vec<((u32, u32), &'static ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.
     thread_local! {
         static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
+    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| *s));
     if mine.is_some() {
         return mine;
     }
-    let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
+    // Kept for the run, as the shared ones are: a reference each thread
+    // keeps of its own, handed out without a count (a few a thread).
+    let signature: &'static ID3D12CommandSignature = Box::leak(Box::new(host_signature_made(kind, stride)?));
+    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature)));
     Some(signature)
 }
 
@@ -7278,18 +7566,36 @@ impl CastUse {
     }
 }
 
+// Tests: the fixed-function calls sent to host lists on this thread, as
+// text, in order.
+#[cfg(test)]
+thread_local! {
+    static FF_SENT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn ff_sent(text: impl FnOnce() -> String) {
+    FF_SENT.with(|log| log.borrow_mut().push(text()));
+}
+
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    #[cfg(test)]
+    ff_sent(|| format!("viewports {:?}", viewports.iter().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits)).collect::<Vec<_>>()));
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    #[cfg(test)]
+    ff_sent(|| format!("scissors {:?}", rects.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect::<Vec<_>>()));
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
+    #[cfg(test)]
+    ff_sent(|| format!("blend {:?}", factor.map(|f| f.map(f32::to_bits))));
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
@@ -7297,6 +7603,8 @@ pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
+    #[cfg(test)]
+    ff_sent(|| format!("stencil {reference}"));
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
 }
@@ -7306,10 +7614,191 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
+    if !crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        return;
+    }
+    // The list's interface for depth bounds: found once for the list
+    // (`BOGDY_FF_DEDUPE`), not by a query at every call.
+    #[cfg(test)]
+    ff_sent(|| format!("bounds {} {}", min.to_bits(), max.to_bits()));
+    if ff_dedupe() {
+        if let Some(l1) = list.list1() {
+            // SAFETY: an open list on a device that supports depth bounds.
+            unsafe { l1.OMSetDepthBounds(min, max) };
+        }
+    } else if let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+/// `BOGDY_FF_DEDUPE`: the host list holds the same fixed-function state at
+/// every draw with the switch on as off, over runs of random sets, cuts to a
+/// new host list, passes of the layer's own that leave their state behind,
+/// and resets; and the switch on makes fewer calls.
+#[cfg(test)]
+mod ff_dedupe_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    type Model = BTreeMap<String, String>;
+
+    fn viewport(w: f32) -> D3D12_VIEWPORT {
+        D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w, Height: w / 2.0, MinDepth: 0.0, MaxDepth: 1.0 }
+    }
+
+    fn rect(r: i32) -> RECT {
+        RECT { left: 0, top: 0, right: r, bottom: r }
+    }
+
+    /// What the host list holds after each draw of one run, and the calls made.
+    fn run(seed: u64, dedupe: bool, steps: usize) -> (Vec<Model>, usize) {
+        FF_FORCE.with(|f| f.set(Some(dedupe)));
+        FF_SENT.with(|log| log.borrow_mut().clear());
+        let host = crate::host::host().unwrap();
+        let lists = [host.new_list().unwrap(), host.new_list().unwrap()];
+        let viewports = [vec![], vec![viewport(1920.0)], vec![viewport(1920.0), viewport(640.0)], vec![viewport(1280.0)]];
+        let scissors = [vec![], vec![rect(1920)], vec![rect(640), rect(320)]];
+        let blends = [Some([0.5, 0.5, 0.5, 0.5]), Some([1.0, 1.0, 1.0, 1.0]), Some([0.0, 0.0, 0.0, 1.0]), Some([-0.0, 0.0, 0.0, 1.0])];
+        let stencils = [0u32, 1, 0x80];
+        let bounds = [(0.0f32, 1.0f32), (0.25, 0.75), (-0.0, 1.0)];
+        let topologies = [4u32, 5, 2, QUADS];
+        let mut state = Box::<State>::default();
+        let (mut at, mut seen) = (0usize, 0usize);
+        let (mut model, mut snapshots) = (Model::new(), Vec::new());
+        let mut rng = seed;
+        let mut next = move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 33) as usize
+        };
+        for _ in 0..steps {
+            let list = &lists[at];
+            match next() % 16 {
+                0 | 1 => state.set_viewports(list, &viewports[next() % viewports.len()]),
+                2 | 3 => state.set_scissors(list, &scissors[next() % scissors.len()]),
+                4 => state.set_blend_factor(list, blends[next() % blends.len()].as_ref()),
+                5 | 6 => state.set_stencil_ref(list, stencils[next() % stencils.len()]),
+                7 => {
+                    let (min, max) = bounds[next() % bounds.len()];
+                    state.set_depth_bounds(list, min, max);
+                }
+                8 | 9 => state.set_topology(list, topologies[next() % topologies.len()]),
+                // A pass of the layer's own leaves its viewport, scissor and topology.
+                10 => {
+                    list.leave_pass_state_for_test();
+                    for kind in ["viewports", "scissors", "topology"] {
+                        model.insert(kind.to_owned(), "foreign".to_owned());
+                    }
+                }
+                // The title's list is cut: a new host list continues it.
+                11 => {
+                    at ^= 1;
+                    model.clear();
+                    state.replay_for_test(&lists[at]);
+                }
+                // The title's list is reset (the host list reopened).
+                12 => {
+                    list.close();
+                    list.reset();
+                    state.clear();
+                    model.clear();
+                }
+                // A draw: what the bind does first, then what the list holds is noted.
+                _ => {
+                    if list.pass_state_left() {
+                        state.set_again(list);
+                    }
+                    FF_SENT.with(|log| {
+                        for line in &log.borrow()[seen..] {
+                            let kind = line.split(' ').next().unwrap().to_owned();
+                            model.insert(kind, line.clone());
+                        }
+                        seen = log.borrow().len();
+                    });
+                    snapshots.push(model.clone());
+                    continue;
+                }
+            }
+            FF_SENT.with(|log| {
+                for line in &log.borrow()[seen..] {
+                    let kind = line.split(' ').next().unwrap().to_owned();
+                    model.insert(kind, line.clone());
+                }
+                seen = log.borrow().len();
+            });
+        }
+        let made = FF_SENT.with(|log| log.borrow().len());
+        for list in &lists {
+            list.close();
+            list.release();
+        }
+        FF_FORCE.with(|f| f.set(None));
+        (snapshots, made)
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; real host lists, no title"]
+    fn the_host_list_holds_the_same_state_at_every_draw_with_the_switch_on_or_off() {
+        for seed in 1..=6 {
+            let (off, made_off) = run(seed, false, 3000);
+            let (on, made_on) = run(seed, true, 3000);
+            assert_eq!(off.len(), on.len());
+            for (i, (a, b)) in off.iter().zip(&on).enumerate() {
+                assert_eq!(a, b, "seed {seed}, draw {i}");
+            }
+            assert!(!off.is_empty());
+            assert!(made_on < made_off, "seed {seed}: {made_on} calls with the switch on, {made_off} off");
+        }
+    }
+
+    #[test]
+    fn should_compare_floats_by_their_bits() {
+        assert!(same_bits(Some(&[0.0, 1.0]), Some(&[0.0, 1.0])));
+        assert!(!same_bits(Some(&[0.0]), Some(&[-0.0])));
+        assert!(!same_bits(Some(&[f32::NAN]), Some(&[1.0])));
+        assert!(same_bits(Some(&[f32::NAN]), Some(&[f32::NAN])));
+        assert!(same_bits(None, None));
+        assert!(!same_bits(None, Some(&[1.0])));
+        assert!(same_viewports(&[viewport(10.0)], &[viewport(10.0)]));
+        assert!(!same_viewports(&[viewport(10.0)], &[viewport(11.0)]));
+        assert!(!same_viewports(&[viewport(10.0)], &[]));
+    }
+
+    #[test]
+    fn should_skip_only_where_the_list_is_known_to_hold_the_value() {
+        // Switch off: never skipped, nothing counted.
+        assert!(!ff_skip(None, || true));
+        // Not known to be held: made, whatever the value.
+        assert!(!ff_skip(Some(false), || true));
+        // Known and the same: skipped; known and different: made.
+        assert!(ff_skip(Some(true), || true));
+        assert!(!ff_skip(Some(true), || false));
+    }
+}
+
+#[cfg(test)]
+mod striped_tests {
+    use super::Striped;
+
+    #[test]
+    fn should_sum_every_threads_adds_and_empty_on_take() {
+        static COUNT: Striped = Striped::new();
+        let threads: Vec<_> = (0..24)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    for _ in 0..1000 {
+                        COUNT.add(1);
+                    }
+                    COUNT.add(i);
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let extra: u64 = (0..24).sum();
+        assert_eq!(COUNT.load(), 24_000 + extra);
+        assert_eq!(COUNT.take(), 24_000 + extra);
+        assert_eq!(COUNT.load(), 0);
+        COUNT.add(5);
+        assert_eq!(COUNT.take(), 5);
     }
 }

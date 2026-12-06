@@ -69,6 +69,7 @@ pub use bogdy_gpu::slotfree;
 pub use bogdy_gpu::tableslots;
 pub use bogdy_gpu::rootsize;
 pub use bogdy_gpu::pager;
+pub use bogdy_gpu::v12;
 pub use bogdy_gpu::pieces;
 pub use bogdy_gpu::streamed;
 pub use bogdy_gpu::tablefill;

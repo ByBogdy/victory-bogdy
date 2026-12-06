@@ -90,6 +90,21 @@ impl Seed {
 const DEFAULT_SEEDS: &str = "small_cull_threshold=1.35,vehicle_lod_bias=0.5,shadow_grass_shadows=0,\
                              texture_quality>=2,tree_quality>=2,imposter_quality>=2";
 
+/// `BOGDY_TAA_BYPASS=1` (v1.2 experiment, default off): the title's own
+/// temporal anti-aliasing is seeded to 0 where the file and the menu leave it
+/// at default, so a picture that DLSS or FSR already smooths in time is not
+/// smoothed twice (a suspected cause of smear behind fast objects, the rear of
+/// a car). A value the user sets (file, menu) always
+/// wins over a seed, as with every seed. Idea: larp b76c36ce / larp-amd
+/// 798bcfd4 (GPL-3.0, "TAA bypass under an external upscaler"), here as a
+/// plain seed of the settings field, not tied to the upscaler being on.
+fn with_taa_bypass(mut seeds: Vec<(&'static str, Seed)>, on: bool) -> Vec<(&'static str, Seed)> {
+    if on && !seeds.iter().any(|(k, _)| *k == "taa") {
+        seeds.push(("taa", Seed { value: 0.0, floor: false }));
+    }
+    seeds
+}
+
 /// The title fields VIctory Bogdy sets where the file leaves them at default:
 /// `VICTORY_TITLE_DEFAULTS=key=value,key>=value,...` (keys of the file; `>=`
 /// keeps a higher value of the title's), unset: [`DEFAULT_SEEDS`]; `0`,
@@ -670,7 +685,9 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
-    let seeded = seeds(std::env::var("VICTORY_TITLE_DEFAULTS").ok().as_deref());
+    let taa_bypass = std::env::var("BOGDY_TAA_BYPASS").is_ok_and(|v| v.trim() == "1");
+    bogdy_gpu::v12::note("TAA_BYPASS", bogdy_gpu::v12::on_off(taa_bypass));
+    let seeded = with_taa_bypass(seeds(std::env::var("VICTORY_TITLE_DEFAULTS").ok().as_deref()), taa_bypass);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -1331,5 +1348,25 @@ mod picture_mode_tests {
         assert_eq!(parse(def, "1080p-to-1440p"), Some(Some(2)));
         assert_eq!(parse(def, "default"), Some(None));
         assert_eq!(parse(def, "series-z"), None);
+    }
+}
+
+#[cfg(test)]
+mod taa_bypass_tests {
+    use super::*;
+
+    #[test]
+    fn should_seed_taa_to_zero_only_when_on_and_not_already_seeded() {
+        let base = seeds(None);
+        assert!(!with_taa_bypass(base.clone(), false).iter().any(|(k, _)| *k == "taa"));
+        let on = with_taa_bypass(base.clone(), true);
+        let taa: Vec<_> = on.iter().filter(|(k, _)| *k == "taa").collect();
+        assert_eq!(taa.len(), 1);
+        assert_eq!(taa[0].1, Seed { value: 0.0, floor: false });
+        assert_eq!(on.len(), base.len() + 1);
+        // A seed the user named keeps its value.
+        let named = with_taa_bypass(seeds(Some("taa=1")), true);
+        assert_eq!(named.iter().filter(|(k, _)| *k == "taa").count(), 1);
+        assert_eq!(named[0].1.value, 1.0);
     }
 }
