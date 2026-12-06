@@ -1512,6 +1512,7 @@ async fn preplay_checks(tag: String) -> Result<Vec<preplay::Check>, String> {
             prepare_first,
             game_running: prepare::game_running(),
             game_folder_ok: game_ok(&c.game_dir),
+            game_files: game_ok(&c.game_dir).then(|| preplay::GameFiles::read(Path::new(&c.game_dir))),
             free_disk_gb: cache_drive.and_then(|p| pcinfo::free_gb(&p)),
             free_ram_mb: memory.map(|m| m.0),
             commit_free_mb: memory.map(|m| m.1),

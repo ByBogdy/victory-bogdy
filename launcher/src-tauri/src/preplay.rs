@@ -33,6 +33,31 @@ pub struct Facts {
     /// Such a version runs its own preparation before this start (a new program, pipelines listed by
     /// earlier starts): said as the launcher's preparation is.
     pub prepare_first: bool,
+    /// The game files the engine reads at its start; `None`: no game folder to look in.
+    pub game_files: Option<GameFiles>,
+}
+
+/// The size of `data\ttdb\graphics\ttdb_graphics.ttpf` in the game the engine runs (1.0.2.1).
+pub const TTPF_BYTES: u64 = 34_411_776;
+
+/// What the game folder holds of the files a start needs besides the program.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameFiles {
+    /// The size of `data\ttdb\graphics\ttdb_graphics.ttpf`; `None`: not there.
+    pub ttpf_bytes: Option<u64>,
+    /// `appdata0.rpf` beside `game_scarlett_master.exe`.
+    pub appdata0: bool,
+}
+
+impl GameFiles {
+    /// Reads them in the game folder `dir`.
+    pub fn read(dir: &std::path::Path) -> GameFiles {
+        let ttpf = dir.join("data").join("ttdb").join("graphics").join("ttdb_graphics.ttpf");
+        GameFiles {
+            ttpf_bytes: std::fs::metadata(ttpf).ok().filter(|m| m.is_file()).map(|m| m.len()),
+            appdata0: dir.join("appdata0.rpf").is_file(),
+        }
+    }
 }
 
 /// One line: `level` is "ok", "info" (said, nothing wrong), "warn" or "block"; `value` is the
@@ -70,6 +95,13 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         line(if f.pipelines_in_game && !f.prepare_first { "firststart" } else { "prepared" }, level(f.prepared, "info"), None),
         line("driver", level(f.driver, "warn"), None),
     ];
+    // A game folder missing a file or with another graphics table: warned (the game then
+    // stops early or draws wrong), never in the way.
+    if let Some(files) = &f.game_files {
+        let ttpf_ok = files.ttpf_bytes == Some(TTPF_BYTES);
+        out.push(line("ttpf", if ttpf_ok { "ok" } else { "warn" }, files.ttpf_bytes.filter(|_| !ttpf_ok)));
+        out.push(line("appdata0", if files.appdata0 { "ok" } else { "warn" }, None));
+    }
     // Said, never in the way: the program may run without it.
     if let Some(present) = f.sdl3 {
         out.push(line("sdl3", if present { "ok" } else { "info" }, None));
@@ -94,6 +126,7 @@ mod tests {
             pipelines_in_game: false,
             sdl3: None,
             prepare_first: false,
+            game_files: None,
         }
     }
 
@@ -130,6 +163,7 @@ mod tests {
             pipelines_in_game: false,
             sdl3: None,
             prepare_first: false,
+            game_files: None,
         });
         assert!(!blocked(&bad));
         for code in ["folder", "disk", "ram", "commit", "driver"] {
@@ -173,5 +207,33 @@ mod tests {
             assert_eq!(level_of(&list, code), "unknown", "{code}");
         }
         assert!(!blocked(&list));
+    }
+
+    #[test]
+    fn should_warn_when_the_graphics_table_is_missing_or_of_another_size_or_appdata0_is_missing() {
+        let good = GameFiles { ttpf_bytes: Some(TTPF_BYTES), appdata0: true };
+        let ok = checks(&Facts { game_files: Some(good.clone()), ..fine() });
+        assert_eq!((level_of(&ok, "ttpf"), level_of(&ok, "appdata0")), ("ok", "ok"));
+        assert_eq!(ok.len(), 9);
+        let missing = checks(&Facts { game_files: Some(GameFiles { ttpf_bytes: None, appdata0: false }), ..fine() });
+        assert_eq!((level_of(&missing, "ttpf"), level_of(&missing, "appdata0")), ("warn", "warn"));
+        assert!(!blocked(&missing));
+        let other = checks(&Facts { game_files: Some(GameFiles { ttpf_bytes: Some(1234), ..good }), ..fine() });
+        assert_eq!(level_of(&other, "ttpf"), "warn");
+        // The size the page names.
+        assert_eq!(other.iter().find(|c| c.code == "ttpf").and_then(|c| c.value), Some(1234));
+        assert_eq!(TTPF_BYTES, 34_411_776);
+    }
+
+    #[test]
+    fn should_read_the_game_files_from_the_folder() {
+        let dir = std::env::temp_dir().join(format!("launcher-gamefiles-{}", std::process::id()));
+        let graphics = dir.join("data").join("ttdb").join("graphics");
+        std::fs::create_dir_all(&graphics).unwrap();
+        assert_eq!(GameFiles::read(&dir), GameFiles { ttpf_bytes: None, appdata0: false });
+        std::fs::write(graphics.join("ttdb_graphics.ttpf"), [0u8; 16]).unwrap();
+        std::fs::write(dir.join("appdata0.rpf"), b"x").unwrap();
+        assert_eq!(GameFiles::read(&dir), GameFiles { ttpf_bytes: Some(16), appdata0: true });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
