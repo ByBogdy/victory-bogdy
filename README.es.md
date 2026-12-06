@@ -10,8 +10,9 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 
 | Descarga | Cuándo elegirla |
 | --- | --- |
-| [VIctory Bogdy Launcher 0.4.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.4.1) | Recomendado para la primera instalación. Verifica las descargas, instala cada versión por separado y recuerda tus ajustes. La 0.4.1 arregla el error «not allowed by ACL»: las preguntas (quitar, restablecer, liberar espacio, comprobaciones antes de jugar) vuelven a funcionar. Nuevo en la 0.4: arregla el «código 2» al arrancar la V1, prepara los pipelines de una versión nueva en segundo plano nada más descargarla (JUGAR nunca espera) y una página «Mods» opcional con el menú Kerosene (F2), descargado de su release oficial y comprobado por SHA-256. |
-| [**Recomendada** · **v1.0.1** · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.0.1/victory-bogdy-v1.0.1-windows-x64-znver2.zip) | Actualización de arreglos de la V1: trabajo sobre el cuelgue de GPU en el mundo en RDNA 4 y RDNA 2 (una partida de prueba de 23 minutos sin cuelgue; aún sin demostrar en partidas largas). Para instalar a mano en AMD Zen 2 o posterior (`znver2`). SHA-256 `64d040937742751065d91d8b2f4ba721cbf3e71911e53df2eda4c7dae396aec9`. |
+| [BY BOGDY AMD PORT PC EDITION Launcher 0.5.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.5.0) | Recomendado para la primera instalación. Verifica las descargas, instala cada versión por separado y recuerda tus ajustes. Nuevo en la 0.5: **Bogdy Menu** (F2) es el único menú de mods opcional y se instala desde el zip que trae la versión (la V1.1 lo incluye), sin descargar nada; aviso antes de JUGAR para gráficas que no pueden ejecutar el motor (RDNA 1) y para una tabla gráfica equivocada o un `appdata0.rpf` que falta; la lista de versiones ya pagina más allá de 50. |
+| [**Recomendada** · **V1.1** · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.1.0/victory-bogdy-v1.1.0-windows-x64-znver2.zip) | Actualización de mejoras sobre la v1.0.1: un poco más de FPS (una partida de 14 minutos: mediana 21,6 frente a 20,0; sin demostrar), arreglos de partículas, prioridad de residencia de la GPU opcional, ajustes por defecto nuevos y Bogdy Menu incluido. Para instalar a mano en AMD Zen 2 o posterior (`znver2`). SHA-256 `43cfe4faa3db54f9840a6f21128dfd0342652f537cb8fff741a2d48d2f11a0b5`. |
+| [Anterior · **v1.0.1** · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.0.1/victory-bogdy-v1.0.1-windows-x64-znver2.zip) | La actualización de arreglos de la V1. SHA-256 `64d040937742751065d91d8b2f4ba721cbf3e71911e53df2eda4c7dae396aec9`. |
 | [Anterior · **V1 (1.0.0)** · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.0.0/victory-bogdy-v1.0.0-windows-x64-znver2.zip) | La primera versión estable. Imagen Series X por defecto (Series S se elige en el launcher o en el modo de imagen del menú F1). Para instalar a mano en AMD Zen 2 o posterior (`znver2`). |
 | [Beta 22 · ZIP · **AMD** Ryzen Zen 2 o posterior](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-znver2.zip) | Para instalar a mano en AMD Zen 2 o posterior. Incluye el ejecutable, los scripts de inicio y el manifiesto. |
 | [Beta 22 · ZIP · **Intel** y AMD antiguos](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-generic.zip) | El lanzador 0.2.0 elige según el procesador. La V1 aún no tiene compilación genérica. La variante genérica aún no se ha probado jugando. |
@@ -82,6 +83,15 @@ El mantenedor probó el ejecutable publicado de la beta 16 con un Ryzen 5 3600X,
 | Sesión comparativa independiente con `b16-normal` | Mediana de 24,1 FPS reales, con 41,5 ms por fotograma de mediana y 70,9 ms en el percentil 95 |
 
 La escena y los ajustes influyen en cada sesión. Queda por verificar la estabilidad en partidas largas, el guardado y la carga de partidas, y alcanzar 30 FPS reales sostenidos.
+
+## Novedades de la V1.1
+
+- **Un poco más de FPS.** PC de prueba (Ryzen 5 3600X + RX 9060 XT, 16 GB): una sesión de 14 minutos en el mundo, mediana 21,6 FPS y p10 15,5 frente a 20,0 y 13,8 de la v1.0.1. Una sesión en un PC: sin demostrar.
+- **Efectos de partículas** (lluvia, humo) y arreglos de texturas.
+- **La prioridad de residencia de la GPU ahora es opcional** (apagada por defecto): impedía arrancar en una RX 9060 XT.
+- **Ajustes por defecto nuevos** si no tienes `settings.ini`: 2560x1440, pantalla completa, FSR calidad, nitidez 1 y límite de 60 FPS.
+- **Bogdy Menu 0.1.1 incluido** (F2, opcional): el launcher 0.5.0 lo instala desde la versión, sin descargar nada.
+- El primer inicio vuelve a tardar: los shaders se traducen otra vez para esta versión. Solo pasa una vez. [Notas](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.1.0)
 
 ## Novedades de la v1.0.1
 
