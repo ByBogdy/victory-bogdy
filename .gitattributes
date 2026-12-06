@@ -1,7 +1,4 @@
-* text=auto
-*.rs text eol=lf
-*.toml text eol=lf
-*.md text eol=lf
-*.ps1 text eol=lf
-*.yml text eol=lf
-.githooks/* text eol=lf
+# The translated shader cache hashes these sources verbatim.
+# Keep cache keys stable across Git checkout settings.
+crates/bogdy-shader/src/**/*.rs text eol=lf
+crates/bogdy-gpu/src/shader_cache.rs text eol=lf

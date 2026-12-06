@@ -1,0 +1,45 @@
+# Notice and credits
+
+VIctory Bogdy beta23 and later are built on the work of other people, under
+the GNU General Public License, version 3 or later (see `LICENSE`).
+
+## Upstream projects
+
+- **larp**, by gamingwithhomie and its contributors:
+  <https://github.com/gamingwithhomie/larp> (GPL-3.0-or-later).
+  The runtime of VIctory Bogdy beta23 starts from larp's `amd-test` branch
+  at commit `f0d4e50` (v1.1.0-amd). Its crates, files and settings were
+  renamed to `bogdy`. The original `LARP_*` environment switches are still
+  accepted.
+- **VIctory**, by Marvisak and its contributors:
+  <https://github.com/Marvisak/VIctory> (GPL-3.0-or-later), which larp
+  itself modifies.
+
+## Changes in VIctory Bogdy
+
+VIctory Bogdy adds its own layer on top: the F1 settings menu and its
+palette, the window title and icon, the launcher integration, its AMD
+build profile and tuning, and the improvements carried over from VIctory
+Bogdy betas 9 to 22. The git history of this repository records each
+change and its date.
+
+The full source of every published build is available in this repository,
+as the GPL requires.
+
+## Third-party files shipped with the package
+
+- `SDL3.dll`: Simple DirectMedia Layer 3, zlib license,
+  <https://github.com/libsdl-org/SDL>.
+- AMD FidelityFX (FSR) and NVIDIA DLSS runtime files, under their vendors'
+  own licenses.
+- Microsoft Visual C++ runtime files, under Microsoft's redistribution
+  terms.
+
+## Third-party code in the source
+
+- AMD Radeon Anti-Lag 2 SDK (`ffx_antilag2_dx12.h`), Copyright (c) 2024
+  Advanced Micro Devices, Inc., MIT license,
+  <https://github.com/GPUOpen-LibrariesAndSDKs/AntiLag2-SDK>: its interface
+  id, structures and calls are rewritten in Rust in the GPU crate's
+  `antilag.rs`. No AMD library is shipped for it; the driver's own
+  `amdxc64.dll` provides it.

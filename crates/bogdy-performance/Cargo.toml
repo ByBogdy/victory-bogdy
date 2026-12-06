@@ -1,8 +1,0 @@
-[package]
-name = "bogdy-performance"
-description = "Measured frame statistics, CPU-aware resolution control and benchmark promotion gates"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-publish.workspace = true
