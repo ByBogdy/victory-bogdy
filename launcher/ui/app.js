@@ -658,6 +658,8 @@ async function settle(tag, why) {
 }
 
 let skipPrep = false;
+// The unsupported-GPU question is asked once per launcher session; the answer lets the player go on.
+let gpuAccepted = false;
 async function startGame(tag, skip = false) {
   if (!tag || preparing) return;
   const btn = $('#btn-play'); btn.disabled = true;
@@ -668,6 +670,10 @@ async function startGame(tag, skip = false) {
     await refreshState();
     // The checks before a start: all warnings (shown above the button), except a game already running.
     if ((await loadPreplay()).some((c) => c.level === 'block')) { toast(t('pp.running.block'), 'err'); return; }
+    if (preplay.some((c) => c.code === 'gpu' && c.level === 'warn') && !gpuAccepted) {
+      if (!(await ask(t('pp.gpu.ask')))) return;
+      gpuAccepted = true;
+    }
     for (const why of await invoke('preflight', { tag })) if (!(await settle(tag, why))) return;
     let prepared = skip;
     if (!skip && !(await invoke('prepare_status', { tag })).prepared) {
@@ -973,14 +979,14 @@ Object.assign(STRINGS.es, {
   "m.pin.p": "Con el móvil en la misma wifi, abre Moonlight y toca tu PC: te dará un PIN de 4 cifras. Pulsa «Poner el PIN» y escríbelo en la pestaña «PIN» de la página de Sunshine (si el navegador avisa del certificado, es normal: es tu propio PC).",
   "m.pin.b": "Poner el PIN",
   "m.go.h": "¡A jugar!",
-  "m.go.p": "En Moonlight toca «GTA 6 BY BOGDY». El juego se abre solo en el PC, con la versión y los ajustes de «Jugar». Al cerrar el juego, la conexión se corta. Antes, juega una vez en el PC con esa versión para que prepare sus shaders.",
+  "m.go.p": "En Moonlight toca «BY BOGDY AMD PORT PC EDITION». El juego se abre solo en el PC, con la versión y los ajustes de «Jugar». Al cerrar el juego, la conexión se corta. Antes, juega una vez en el PC con esa versión para que prepare sus shaders.",
   "m.fps.h": "¿Quita FPS?",
   "m.fps.p": "Solo mientras juegas en el móvil: enviar el vídeo cuesta algo. Si no lo usas, el juego va exactamente igual.",
   "m.touch.h": "Pantalla táctil",
   "m.touch.p": "Moonlight puede mostrar botones en la pantalla. Sirven para pasear y para los menús; para conducir o apuntar, mejor un mando Bluetooth.",
   "m.away.h": "Fuera de casa",
   "m.away.p": "Empieza probando en tu wifi. Para jugar desde fuera hace falta una VPN como Tailscale; no abras puertos del router.",
-  "m.added": "Listo: «GTA 6 BY BOGDY» ya está en Sunshine.",
+  "m.added": "Listo: «BY BOGDY AMD PORT PC EDITION» ya está en Sunshine.",
   "mobile.badLogin": "Usuario o contraseña de Sunshine incorrectos.",
   "mobile.noLogin": "Escribe el usuario y la contraseña de Sunshine.",
   "mobile.notRunning": "Sunshine no está abierto en este PC (paso 1).",
@@ -1008,14 +1014,14 @@ Object.assign(STRINGS.en, {
   "m.pin.p": "With the phone on the same Wi-Fi, open Moonlight and tap your PC: it shows a 4-digit PIN. Press “Enter the PIN” and type it in the “PIN” tab of Sunshine’s page (a certificate warning in the browser is normal: it is your own PC).",
   "m.pin.b": "Enter the PIN",
   "m.go.h": "Play!",
-  "m.go.p": "In Moonlight, tap “GTA 6 BY BOGDY”. The game opens on the PC by itself, with the version and settings of “Play”. Closing the game ends the connection. Play that version once on the PC first, so it prepares its shaders.",
+  "m.go.p": "In Moonlight, tap “BY BOGDY AMD PORT PC EDITION”. The game opens on the PC by itself, with the version and settings of “Play”. Closing the game ends the connection. Play that version once on the PC first, so it prepares its shaders.",
   "m.fps.h": "Does it cost FPS?",
   "m.fps.p": "Only while you play on the phone: sending the video costs something. When you do not use it, the game runs exactly the same.",
   "m.touch.h": "Touch screen",
   "m.touch.p": "Moonlight can show buttons on the screen. They work for walking around and menus; for driving or aiming, a Bluetooth gamepad is better.",
   "m.away.h": "Away from home",
   "m.away.p": "Start on your own Wi-Fi. Playing from elsewhere needs a VPN such as Tailscale; do not open router ports.",
-  "m.added": "Done: “GTA 6 BY BOGDY” is now in Sunshine.",
+  "m.added": "Done: “BY BOGDY AMD PORT PC EDITION” is now in Sunshine.",
   "mobile.badLogin": "Wrong Sunshine user name or password.",
   "mobile.noLogin": "Type your Sunshine user name and password.",
   "mobile.notRunning": "Sunshine is not open on this PC (step 1).",
@@ -1129,6 +1135,8 @@ Object.assign(STRINGS.es, {
   'pp.title': 'Antes de jugar', 'pp.allok': 'Todo listo para jugar.',
   'pp.running': 'El juego no está abierto', 'pp.running.block': 'El juego (o una preparación) ya está abierto: ciérralo antes de arrancarlo otra vez.',
   'pp.folder': 'Carpeta del juego', 'pp.folder.warn': 'La carpeta del juego ya no tiene game_scarlett_master.exe: elígela otra vez en Ajustes.',
+  'pp.ttpf': 'Tabla gráfica del juego (ttdb_graphics.ttpf)', 'pp.ttpf.warn': 'data\\ttdb\\graphics\\ttdb_graphics.ttpf falta o no mide 34.411.776 bytes (bytes: {n}): no es la versión 1.0.2.1 del juego o está incompleta; el juego puede cerrarse o verse mal.',
+  'pp.appdata0': 'appdata0.rpf junto al juego', 'pp.appdata0.warn': 'Falta appdata0.rpf junto a game_scarlett_master.exe: la carpeta del juego está incompleta y el juego puede cerrarse al arrancar.',
   'pp.disk': 'Espacio libre en el disco de las cachés: {n} GB', 'pp.disk.warn': 'Quedan {n} GB libres en el disco de las cachés (menos de 10): la preparación de shaders y la memoria virtual de Windows necesitan sitio. Libera espacio.',
   'pp.ram': 'Memoria RAM libre: {n} GB', 'pp.ram.warn': 'Solo hay {n} GB de RAM libres (menos de 6): el juego reserva entre 9 y 12 GB. Cierra el navegador y otros programas antes de jugar.',
   'pp.commit': 'Memoria que Windows aún puede reservar: {n} GB', 'pp.commit.warn': 'Windows solo puede reservar {n} GB más (menos de 8) y el juego reserva entre 9 y 12 GB: puede cerrarse por falta de memoria. Cierra programas o deja que Windows gestione el archivo de paginación.',
@@ -1169,6 +1177,8 @@ Object.assign(STRINGS.en, {
   'pp.title': 'Before you play', 'pp.allok': 'Everything is ready to play.',
   'pp.running': 'The game is not open', 'pp.running.block': 'The game (or a preparation) is already running: close it before starting it again.',
   'pp.folder': 'Game folder', 'pp.folder.warn': 'The game folder no longer has game_scarlett_master.exe: choose it again in Settings.',
+  'pp.ttpf': 'Game graphics table (ttdb_graphics.ttpf)', 'pp.ttpf.warn': 'data\\ttdb\\graphics\\ttdb_graphics.ttpf is missing or is not 34,411,776 bytes (bytes: {n}): not version 1.0.2.1 of the game, or incomplete; the game may close or look wrong.',
+  'pp.appdata0': 'appdata0.rpf beside the game', 'pp.appdata0.warn': 'appdata0.rpf is missing beside game_scarlett_master.exe: the game folder is incomplete and the game may close at its start.',
   'pp.disk': "Free space on the caches' drive: {n} GB", 'pp.disk.warn': "{n} GB are free on the caches' drive (under 10): the shader preparation and Windows' virtual memory need room. Free some space.",
   'pp.ram': 'Free RAM: {n} GB', 'pp.ram.warn': 'Only {n} GB of RAM are free (under 6): the game commits 9 to 12 GB. Close the browser and other programs before playing.',
   'pp.commit': 'Memory Windows can still commit: {n} GB', 'pp.commit.warn': 'Windows can commit only {n} GB more (under 8) and the game commits 9 to 12 GB: it may close for lack of memory. Close programs or let Windows manage the page file.',
@@ -1356,46 +1366,99 @@ Object.assign(STRINGS.en, {
 });
 
 Object.assign(STRINGS.es, {
-  'nav.mods': 'Mods', 'mods.title': 'Mods',
-  'mods.intro': 'Menú de mods para el modo historia (MIT, de ACDevkit). Opcional y apagado por defecto: el launcher descarga la versión oficial de GitHub, comprueba su SHA-256 y lo pone en el juego al pulsar Jugar. Se abre con F2.',
-  'mods.warn': 'Aviso: un trainer puede afectar a tus partidas guardadas. Haz una copia de seguridad de tus partidas (página Partidas) antes de usarlo.',
-  'mods.install': 'Instalar / actualizar', 'mods.enabled': 'Activado', 'mods.uninstall': 'Desinstalar',
-  'mods.none': 'No instalado.', 'mods.state': 'Kerosene {tag} instalado (SHA-256 {sha}…). {on}',
-  'mods.on': 'Activado: se abre con {key}.', 'mods.off': 'Desactivado: el juego empieza sin él.',
-  'mods.working': 'Descargando y comprobando…', 'mods.done': 'Kerosene instalado y comprobado.',
+  'pp.gpu': 'Tarjeta gráfica compatible (shaders de malla)',
+  'pp.gpu.warn': 'Tu GPU no es compatible: mínimo RX 6000 (RDNA2). Las RX 5000 (RDNA1) y las tarjetas sin mesh shaders no pueden mover este motor; el juego puede no arrancar o cerrarse.',
+  'pp.gpu.ask': 'Tu GPU no es compatible: mínimo RX 6000 (RDNA2). El juego puede no arrancar o cerrarse. ¿Jugar de todos modos?',
 });
 Object.assign(STRINGS.en, {
-  'nav.mods': 'Mods', 'mods.title': 'Mods',
-  'mods.intro': "A story-mode mod menu (MIT, by ACDevkit). Optional and off by default: the launcher downloads the official release from GitHub, checks its SHA-256 and puts it in the game when you press Play. Opens with F2.",
-  'mods.warn': 'Warning: a trainer can affect your saved games. Back up your saves (Saves page) before using it.',
-  'mods.install': 'Install / update', 'mods.enabled': 'On', 'mods.uninstall': 'Uninstall',
-  'mods.none': 'Not installed.', 'mods.state': 'Kerosene {tag} installed (SHA-256 {sha}…). {on}',
-  'mods.on': 'On: opens with {key}.', 'mods.off': 'Off: the game starts without it.',
-  'mods.working': 'Downloading and checking…', 'mods.done': 'Kerosene installed and checked.',
+  'pp.gpu': 'Supported graphics card (mesh shaders)',
+  'pp.gpu.warn': 'Your GPU is not supported: RX 6000 (RDNA2) minimum. RX 5000 (RDNA1) and cards without mesh shaders cannot run this engine; the game may not start or may close.',
+  'pp.gpu.ask': 'Your GPU is not supported: RX 6000 (RDNA2) minimum. The game may not start or may close. Play anyway?',
 });
+Object.assign(STRINGS.es, {
+  'nav.mods': 'Mods', 'mods.title': 'Mods', 'mods.menu': 'Menú de mods (modo historia)',
+  'mods.intro': 'Opcional y apagado por defecto. Bogdy Menu (basado en Kerosene de ACDevkit, con estilo VIctory-AMD, español/inglés y teclas que no chocan con el motor). El launcher descarga la versión oficial de GitHub, comprueba su SHA-256 y pone en el juego solo el elegido al pulsar Jugar. Se abre con F2.',
+  'mods.warn': 'Aviso: solo modo historia, bajo tu responsabilidad, nunca online. Un trainer puede afectar a tus partidas guardadas: haz una copia (página Partidas) antes de usarlo.',
+  'mods.choice': 'Menú en el juego', 'mods.off.name': 'Apagado',
+  'mods.install': 'Instalar / actualizar', 'mods.uninstall': 'Desinstalar',
+  'mods.none': 'No instalado.', 'mods.state': '{tag} instalado (SHA-256 {sha}…).',
+  'mods.on': 'En el juego: {name}, se abre con {key}.', 'mods.offnow': 'Apagado: el juego empieza sin menú de mods.',
+  'mods.local': 'Prueba local: Bogdy Menu se instala desde el zip de VICTORY_BOGDY_MENU_ZIP.',
+  'mods.ready': 'Listo para instalar: {ver} viene con tu versión del juego (sin internet).',
+  'mods.working': 'Descargando y comprobando…', 'mods.done': '{name} instalado, comprobado y elegido.',
+  'mods.needinstall': 'Instala {name} primero.',
+  'mods.kerosene.by': 'de ACDevkit (MIT)', 'mods.bogdy.by': 'basado en Kerosene de ACDevkit (MIT)',
+  'mods.credits': 'Créditos y licencias',
+  'mods.credits.p': 'Bogdy Menu — basado en Kerosene de ACDevkit (MIT). Gracias a sus autores y a los proyectos que usan:',
+  'mods.c.bogdy': 'Bogdy Menu (ByBogdy):', 'mods.c.kerosene': 'Kerosene (ACDevkit, © 2026 the Kerosene authors):',
+  'mods.c.vicehook': 'ViceHook (Ethan Aldrich):', 'mods.c.minhook': 'MinHook (Tsuda Kageyu), dentro de ViceHook.dll:',
+  'mods.c.nativedb': 'NativeDB de ScriptHook VI (adaptada):', 'mods.c.gtadb': 'Posiciones de lugares de GTADB.ORG (adaptadas):',
+  'mods.lic.bogdy': 'Ver licencias (Bogdy Menu)', 'mods.lic.kerosene': 'Ver licencias (Kerosene)',
+});
+Object.assign(STRINGS.en, {
+  'nav.mods': 'Mods', 'mods.title': 'Mods', 'mods.menu': 'Mod menu (story mode)',
+  'mods.intro': "Optional and off by default. Bogdy Menu (based on Kerosene by ACDevkit, with the VIctory-AMD look, Spanish/English and keys that don't clash with the engine). The launcher downloads the official release from GitHub, checks its SHA-256 and puts only the chosen one in the game when you press Play. Opens with F2.",
+  'mods.warn': 'Warning: story mode only, at your own risk, never online. A trainer can affect your saved games: back them up (Saves page) before using it.',
+  'mods.choice': 'Menu in the game', 'mods.off.name': 'Off',
+  'mods.install': 'Install / update', 'mods.uninstall': 'Uninstall',
+  'mods.none': 'Not installed.', 'mods.state': '{tag} installed (SHA-256 {sha}…).',
+  'mods.on': 'In the game: {name}, opens with {key}.', 'mods.offnow': 'Off: the game starts without a mod menu.',
+  'mods.local': 'Local test: Bogdy Menu installs from the zip in VICTORY_BOGDY_MENU_ZIP.',
+  'mods.ready': 'Ready to install: {ver} came with your game version (works offline).',
+  'mods.working': 'Downloading and checking…', 'mods.done': '{name} installed, checked and chosen.',
+  'mods.needinstall': 'Install {name} first.',
+  'mods.kerosene.by': 'by ACDevkit (MIT)', 'mods.bogdy.by': 'based on Kerosene by ACDevkit (MIT)',
+  'mods.credits': 'Credits and licences',
+  'mods.credits.p': 'Bogdy Menu — based on Kerosene by ACDevkit (MIT). Thanks to its authors and to the projects they use:',
+  'mods.c.bogdy': 'Bogdy Menu (ByBogdy):', 'mods.c.kerosene': 'Kerosene (ACDevkit, © 2026 the Kerosene authors):',
+  'mods.c.vicehook': 'ViceHook (Ethan Aldrich):', 'mods.c.minhook': 'MinHook (Tsuda Kageyu), inside ViceHook.dll:',
+  'mods.c.nativedb': 'NativeDB from ScriptHook VI (adapted):', 'mods.c.gtadb': 'Place positions from GTADB.ORG (adapted):',
+  'mods.lic.bogdy': 'View licences (Bogdy Menu)', 'mods.lic.kerosene': 'View licences (Kerosene)',
+});
+let modsState = null;
 function renderMods(s) {
-  const st = $('#mods-status');
-  $('#mods-enabled').checked = !!s.enabled;
-  $('#mods-enabled').disabled = !s.installed;
-  $('#mods-uninstall').disabled = !s.installed;
-  st.textContent = s.installed
-    ? t('mods.state').replace('{tag}', s.tag).replace('{sha}', (s.sha256 || '').slice(0, 12)).replace('{on}', (s.enabled ? t('mods.on') : t('mods.off')).replace('{key}', s.menu_key))
-    : t('mods.none');
+  modsState = s;
+  const byId = Object.fromEntries((s.menus || []).map((m) => [m.id, m]));
+  for (const r of document.querySelectorAll('input[name="mods-choice"]')) {
+    r.checked = r.value === s.choice;
+    r.disabled = r.value !== 'off' && !(byId[r.value] && byId[r.value].installed);
+  }
+  for (const id of ['bogdy']) {
+    const m = byId[id] || {};
+    $(`#mods-${id}`).textContent = m.installed ? t('mods.state').replace('{tag}', m.tag).replace('{sha}', (m.sha256 || '').slice(0, 12)) : (m.bundled ? t('mods.ready').replace('{ver}', m.bundled) : t('mods.none'));
+    $(`#mods-uninstall-${id}`).disabled = !m.installed;
+    $(`#mods-lic-${id}`).disabled = !m.installed;
+  }
+  const on = byId[s.choice];
+  let status = on ? t('mods.on').replace('{name}', on.name).replace('{key}', on.menu_key) : t('mods.offnow');
+  if (s.local_test) status += ' ' + t('mods.local');
+  $('#mods-status').textContent = status;
 }
 async function loadMods() {
   try { renderMods(await invoke('mods_state')); } catch (e) { toast(String(e), 'err'); }
 }
-$('#mods-install').onclick = async () => {
-  const b = $('#mods-install'); b.disabled = true; $('#mods-status').textContent = t('mods.working');
-  try { renderMods(await invoke('mods_install')); toast(t('mods.done'), 'ok'); } catch (e) { toast(String(e), 'err'); loadMods(); }
-  b.disabled = false;
-};
-$('#mods-enabled').onchange = async (e) => {
-  try { renderMods(await invoke('mods_enable', { on: e.target.checked })); } catch (err) { toast(String(err), 'err'); loadMods(); }
-};
-$('#mods-uninstall').onclick = async () => {
-  try { renderMods(await invoke('mods_uninstall')); } catch (e) { toast(String(e), 'err'); }
-};
+for (const id of ['bogdy']) {
+  $(`#mods-install-${id}`).onclick = async () => {
+    const b = $(`#mods-install-${id}`); b.disabled = true; $(`#mods-${id}`).textContent = t('mods.working');
+    try {
+      const s = await invoke('mods_install', { id }); renderMods(s);
+      toast(t('mods.done').replace('{name}', (s.menus.find((m) => m.id === id) || {}).name || id), 'ok');
+    } catch (e) { toast(String(e), 'err'); loadMods(); }
+    b.disabled = false;
+  };
+  $(`#mods-uninstall-${id}`).onclick = async () => {
+    try { renderMods(await invoke('mods_uninstall', { id })); } catch (e) { toast(String(e), 'err'); }
+  };
+  $(`#mods-lic-${id}`).onclick = async () => {
+    try { await invoke('mods_licences', { id }); } catch (e) { toast(String(e), 'err'); }
+  };
+}
+for (const r of document.querySelectorAll('input[name="mods-choice"]')) {
+  r.onchange = async () => {
+    try { renderMods(await invoke('mods_choose', { choice: r.value })); }
+    catch (e) { toast(String(e), 'err'); loadMods(); }
+  };
+}
 // After a download: the new version's pipelines made in the background (Play stops it).
 Object.assign(STRINGS.es, { 'bg.making': 'Preparando {tag} en segundo plano: {done} de {total} (puedes jugar ya)', 'bg.done': 'Pipelines de la nueva versión preparados.' });
 Object.assign(STRINGS.en, { 'bg.making': 'Preparing {tag} in the background: {done} of {total} (you can play now)', 'bg.done': "The new version's pipelines are ready." });

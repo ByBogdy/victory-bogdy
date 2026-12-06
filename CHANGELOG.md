@@ -1,5 +1,13 @@
 # Changelog
 
+## Launcher 0.5.0 — not released yet (to be tested in game first)
+
+- **Mod menu choice:** the Mods page offers one of **Off** (default), **Kerosene** (the original by ACDevkit, MIT) or **Bogdy Menu** (our fork, based on Kerosene by ACDevkit, MIT; github.com/ByBogdy/bogdy-menu). Each is installed from its own repo's latest release only, checked against the SHA-256 GitHub publishes for the asset (only that repo's release URLs, 64 MiB at most), and only its `mods\` and `licenses\` folders are unpacked. Each start puts the chosen menu in the version's `mods` folder and takes the other one out (its settings are kept in the launcher's copy); the player's own mods are never touched. A Kerosene install from launcher 0.4.x is moved over and stays chosen. For a local test, `VICTORY_BOGDY_MENU_ZIP` may name a Bogdy Menu zip with its `.sha256` beside it.
+- **Credits and licences** of the menus (Kerosene, Bogdy Menu, ViceHook, MinHook, NativeDB, GTADB) on the Mods page in Spanish and English, with links and "View licences" for the texts that came in the zip.
+- **Unsupported graphics card:** a Radeon RX 5000 / RDNA1, or any card Direct3D 12 says has no mesh shaders, is warned before PLAY ("Your GPU is not supported: RX 6000 (RDNA2) minimum"); the player may still play.
+- **From 0.4.1+:** warnings before PLAY for a missing or wrong-size `ttdb_graphics.ttpf` and a missing `appdata0.rpf`.
+- **Releases:** the list reads up to 500 releases (pages of 100) instead of the first 50.
+
 ## Launcher 0.4.1 — 2026-12-06
 
 - **Fixed:** the launcher's questions (remove a version, reset settings, clean-up, restore saved games, the checks before PLAY) failed with "Command plugin:dialog|message not allowed by ACL", and, being promises, never stopped what they asked about. They are now awaited Yes/No windows (`dialog:allow-message` granted); a failed one counts as No. The profile name is asked in the launcher's own window instead of `prompt()`.
