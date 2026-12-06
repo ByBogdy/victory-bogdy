@@ -10,6 +10,19 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
+      # A broken site/data.js once emptied the live website: fail fast on any JavaScript syntax error.
+      - name: Check website JavaScript syntax
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -LiteralPath site -Filter '*.js' -File)
+          if ($files.Count -eq 0) { throw 'No site/*.js files found.' }
+          $failed = 0
+          foreach ($file in $files) {
+            node --check $file.FullName
+            if ($LASTEXITCODE -ne 0) { $failed++; Write-Error "Syntax error in site/$($file.Name)" -ErrorAction Continue }
+            else { Write-Output "OK site/$($file.Name)" }
+          }
+          if ($failed) { exit 1 }
       - name: Install pinned Rust components
         shell: pwsh
         run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
