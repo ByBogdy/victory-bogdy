@@ -25,6 +25,8 @@ mod cachesize;
 mod engineprep;
 mod preplay;
 mod kerosene;
+#[cfg(test)]
+mod uiacl;
 
 const REPO: &str = "ByBogdy/victory-bogdy";
 const DISCORD: &str = "https://discord.gg/Q2qbVBvW9c";
