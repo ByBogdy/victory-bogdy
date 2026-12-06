@@ -11,11 +11,12 @@ Independent community project under GPL-3.0-or-later. Rockstar Games, Take-Two, 
 | Download | When to use it |
 | --- | --- |
 | [VIctory Bogdy Launcher 0.3.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.3.0) | Recommended for a first install. It verifies downloads, keeps installed betas separate and remembers your settings. New: import saved games from a folder or a .zip and play them, a checks panel before you play and your last session’s FPS. |
-| [**Recommended** · Beta 22 · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-znver2.zip) | The recommended build for the tested AMD configuration. For manual setup on a modern AMD processor (`znver2`). Includes the runtime, launch scripts and build manifest. |
-| [**Recommended** · Beta 22 · ZIP · **Intel** and older AMD](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-generic.zip) | For manual setup on an Intel or older AMD processor (`generic`). Not played yet, nor tried on an Intel PC. The processor counts, not the graphics card; launcher 0.2.0 chooses by itself. |
+| [**Recommended** · **V1 (1.0.0)** · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.0.0/victory-bogdy-v1.0.0-windows-x64-znver2.zip) | The first stable version. Series X picture by default (Series S selectable in the launcher or the F1 picture mode). For manual setup on a modern AMD processor (`znver2`). |
+| [Beta 22 · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-znver2.zip) | The previous release. For manual setup on a modern AMD processor (`znver2`). Includes the runtime, launch scripts and build manifest. |
+| [Beta 22 · ZIP · **Intel** and older AMD](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-generic.zip) | For manual setup on an Intel or older AMD processor (`generic`). V1 has no generic build yet. Not played yet, nor tried on an Intel PC. The processor counts, not the graphics card; launcher 0.2.0 chooses by itself. |
 | [Beta 21](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.21) · [Beta 20](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.20) | Earlier betas, for comparison or to go back. |
 
-The runtime and launcher have separate version numbers. The beta 22 runtime was built from [`14a8204`](https://github.com/ByBogdy/victory-bogdy/commit/14a8204). Use this repository’s releases for official downloads. [Release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.22) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
+The runtime and launcher have separate version numbers. V1 lives on the [`engine/v1`](https://github.com/ByBogdy/victory-bogdy/tree/engine/v1) branch; beta 22 was built from [`14a8204`](https://github.com/ByBogdy/victory-bogdy/commit/14a8204). Use this repository’s releases for official downloads. [V1 release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.0) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
 
 ## Before you start
 
@@ -26,12 +27,14 @@ The runtime and launcher have separate version numbers. The beta 22 runtime was 
 ### First run with the launcher
 
 1. Open `VIctory-Bogdy-Launcher.exe`. Under **Settings**, select the folder containing `game_scarlett_master.exe` and your BCPack tables file.
-2. Under **Versions → Betas**, install beta 22. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
+2. Under **Versions → Betas**, install V1. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
 3. Open **My PC** to review the suggested picture mode, FSR quality and texture settings. Select **Apply** to use them.
-4. Open **Play**, select beta 22 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
+4. Open **Play**, select V1 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
 5. Press **F1** in game to adjust the picture or frame generation. Save your game before choosing **Save and restart**. After exiting, open **Performance** to compare sessions or return to an earlier beta.
 
 ### Manual setup with the ZIP
+
+**V1:** extract the complete ZIP to a new folder, then from PowerShell 7 run `pwsh -NoProfile -File .\scripts\PREPARE_AMD.ps1` once and `pwsh -NoProfile -File .\scripts\PLAY_AMD.ps1` to play. The steps below are for the beta 22 ZIP.
 
 Extract the complete archive to a new folder. Keep the executable, `build-info.json`, the `.cmd` files and `scripts` together. From that folder, open PowerShell 7 and run the following commands, replacing the example path with your tables file.
 
@@ -43,15 +46,17 @@ $env:VICTORY_BCPACK_TABLES = 'D:\BCPack\bcpack-tables.bin'
 
 Enter the game folder when prompted. The environment variable applies to this terminal session. For 2560×1440 output with a 1920×1080 scene, you can start `PLAY_AMD_1440P.cmd` instead. Opening `victory-amd.exe` by itself displays command-line help.
 
-To verify the beta 22 archive manually, run the command below in your download folder and compare the result with the published SHA-256.
+To verify the V1 archive manually, run the command below in your download folder and compare the result with the published SHA-256.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v0.2.0-beta.22-windows-x64-znver2.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v1.0.0-windows-x64-znver2.zip -Algorithm SHA256
 ```
 
-AMD (`znver2`): `c8626db31b115a94c9d92a58f53da69f5efe6283d842e5698b9ac4981b35d287`
+V1 AMD (`znver2`): `00b7e5b9c731eb86977a2e38f71baa7da3dc0c761e2a38b1de6a401f969bba8d`
 
-Intel and older AMD (`generic`): `ee4309f5a5cc4a3788d8ab8ed09d5512a9e92a4b1c9eb7d1610adbd9382cd402`
+Beta 22 AMD (`znver2`): `c8626db31b115a94c9d92a58f53da69f5efe6283d842e5698b9ac4981b35d287`
+
+Beta 22 Intel and older AMD (`generic`): `ee4309f5a5cc4a3788d8ab8ed09d5512a9e92a4b1c9eb7d1610adbd9382cd402`
 
 ## Performance on the test PC
 
@@ -77,7 +82,16 @@ The maintainer tested the beta 16 release executable on a Ryzen 5 3600X, Radeon 
 
 Scene and settings affect each run. Sustained 30 base FPS, long-session stability and save/reload reliability remain open test goals.
 
-## What's new in beta.22
+## What's new in V1 (1.0.0)
+
+- **V1 is the new recommended release**, the first stable one (developed as beta 23), in place of beta 22. New engine base (credits in `NOTICE.md` on `engine/v1`) with the VIctory Bogdy layer on top.
+- **Series X by default**; **Series S** can be chosen in the launcher or in the F1 menu's picture mode.
+- **Default F1 settings:** AMD FSR 4 upscaler, FSR frame generation and a 60 fps cap. Applied on the first start only, never over your own settings.
+- **Much higher FPS:** on Series X, a median of about 19-21 real FPS against about 12.7 on beta 22 (one PC, short runs; an indication). 0 errors in the test runs.
+- **Prepare the pipelines before you play** (launcher preparation step or `scripts\PREPARE_AMD.ps1`). The **first-ever start compiles in the game**: a black screen counts down; let it finish. Later starts are fast.
+- AMD RDNA 4 fixes, PlayStation pads through SDL3, optional AMD Anti-Lag 2 and intro skip. Only a `znver2` build: Intel and older AMD stay on beta 22 generic. [Notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.0)
+
+## What was new in beta.22
 
 - **Beta 22 is the new recommended release** (marked *Release* in the launcher), in place of beta 21.
 - **Sharper far trees (default):** the world detail distance now really reaches the game, at the game's own value, and the Series S texture and tree quality levels go up to 2.
