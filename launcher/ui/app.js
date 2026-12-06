@@ -1377,7 +1377,7 @@ Object.assign(STRINGS.en, {
 });
 Object.assign(STRINGS.es, {
   'nav.mods': 'Mods', 'mods.title': 'Mods', 'mods.menu': 'Menú de mods (modo historia)',
-  'mods.intro': 'Opcional y apagado por defecto. Elige uno: Kerosene (el original de ACDevkit) o Bogdy Menu (nuestra versión basada en Kerosene, con estilo VIctory-AMD, español/inglés y teclas que no chocan con el motor). El launcher descarga la versión oficial de GitHub, comprueba su SHA-256 y pone en el juego solo el elegido al pulsar Jugar. Se abre con F2.',
+  'mods.intro': 'Opcional y apagado por defecto. Bogdy Menu (basado en Kerosene de ACDevkit, con estilo VIctory-AMD, español/inglés y teclas que no chocan con el motor). El launcher descarga la versión oficial de GitHub, comprueba su SHA-256 y pone en el juego solo el elegido al pulsar Jugar. Se abre con F2.',
   'mods.warn': 'Aviso: solo modo historia, bajo tu responsabilidad, nunca online. Un trainer puede afectar a tus partidas guardadas: haz una copia (página Partidas) antes de usarlo.',
   'mods.choice': 'Menú en el juego', 'mods.off.name': 'Apagado',
   'mods.install': 'Instalar / actualizar', 'mods.uninstall': 'Desinstalar',
@@ -1396,7 +1396,7 @@ Object.assign(STRINGS.es, {
 });
 Object.assign(STRINGS.en, {
   'nav.mods': 'Mods', 'mods.title': 'Mods', 'mods.menu': 'Mod menu (story mode)',
-  'mods.intro': "Optional and off by default. Pick one: Kerosene (the original by ACDevkit) or Bogdy Menu (our version based on Kerosene, with the VIctory-AMD look, Spanish/English and keys that don't clash with the engine). The launcher downloads the official release from GitHub, checks its SHA-256 and puts only the chosen one in the game when you press Play. Opens with F2.",
+  'mods.intro': "Optional and off by default. Bogdy Menu (based on Kerosene by ACDevkit, with the VIctory-AMD look, Spanish/English and keys that don't clash with the engine). The launcher downloads the official release from GitHub, checks its SHA-256 and puts only the chosen one in the game when you press Play. Opens with F2.",
   'mods.warn': 'Warning: story mode only, at your own risk, never online. A trainer can affect your saved games: back them up (Saves page) before using it.',
   'mods.choice': 'Menu in the game', 'mods.off.name': 'Off',
   'mods.install': 'Install / update', 'mods.uninstall': 'Uninstall',
@@ -1421,7 +1421,7 @@ function renderMods(s) {
     r.checked = r.value === s.choice;
     r.disabled = r.value !== 'off' && !(byId[r.value] && byId[r.value].installed);
   }
-  for (const id of ['kerosene', 'bogdy']) {
+  for (const id of ['bogdy']) {
     const m = byId[id] || {};
     $(`#mods-${id}`).textContent = m.installed ? t('mods.state').replace('{tag}', m.tag).replace('{sha}', (m.sha256 || '').slice(0, 12)) : t('mods.none');
     $(`#mods-uninstall-${id}`).disabled = !m.installed;
@@ -1435,7 +1435,7 @@ function renderMods(s) {
 async function loadMods() {
   try { renderMods(await invoke('mods_state')); } catch (e) { toast(String(e), 'err'); }
 }
-for (const id of ['kerosene', 'bogdy']) {
+for (const id of ['bogdy']) {
   $(`#mods-install-${id}`).onclick = async () => {
     const b = $(`#mods-install-${id}`); b.disabled = true; $(`#mods-${id}`).textContent = t('mods.working');
     try {
