@@ -212,6 +212,64 @@ fn low_window_bytes() -> usize {
     mb.min(2048) * MIB
 }
 
+/// `BOGDY_LOW4G_CUSHION` (v1.2 batch 2): on unless `0`. On, a stretch that
+/// cannot be reserved whole is tried again smaller (never below what the
+/// title's heap needs), so a low address space already crowded at the start
+/// still keeps room for the heap; off, one try, as in v1.2 test 2. Only a
+/// reservation (no commit): nothing is taken from memory either way.
+fn low_cushion_ladder() -> bool {
+    !matches!(std::env::var("BOGDY_LOW4G_CUSHION").ok().as_deref().map(str::trim), Some("0" | "off" | "false"))
+}
+
+/// What the title's 32-bit graphics heap needs of a kept stretch: its 185 MB
+/// rounded up to whole MiB, a little more (192 MiB). A stretch kept for it is
+/// not tried smaller than this.
+const LOW_HEAP_FLOOR: usize = 192 * MIB;
+
+/// The sizes to try for the kept stretch, biggest first: `bytes`, then three
+/// quarters and a half of it, those that still hold the title's heap
+/// ([`LOW_HEAP_FLOOR`]), in whole 64 KiB. `ladder` off (or a stretch
+/// already at the floor): `bytes` only.
+fn low_window_sizes(bytes: usize, ladder: bool) -> Vec<usize> {
+    const K64: usize = 64 << 10;
+    let mut sizes = vec![bytes];
+    if ladder {
+        for (num, den) in [(3usize, 4usize), (1, 2)] {
+            let smaller = bytes / den * num / K64 * K64;
+            if smaller >= LOW_HEAP_FLOOR && smaller < *sizes.last().unwrap_or(&bytes) {
+                sizes.push(smaller);
+            }
+        }
+    }
+    sizes
+}
+
+/// One placeholder reservation of `bytes` below 4 GiB at an address of the
+/// host's choice (no commit); null if there is no room.
+fn reserve_low_placeholder(bytes: usize) -> *mut c_void {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: std::ptr::null_mut(),
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a new placeholder at an address of the host's choice; the
+    // parameter points at `requirements`, which outlives the call.
+    unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            bytes,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    }
+}
+
 /// Keeps a stretch of address space below 4 GiB for the title's 32-bit
 /// graphics heap (one placeholder reservation of 185 MB in the supported
 /// title, asked for once, after the title, its DLLs, the graphics driver and
@@ -223,40 +281,33 @@ fn low_window_bytes() -> usize {
 /// gigabytes of it are free in pieces. Kept as one placeholder, the
 /// stretch is split off for the title's heap ([`take_low_window`]).
 pub fn reserve_low_window() {
-    let bytes = low_window_bytes();
-    if bytes == 0 {
+    let asked = low_window_bytes();
+    let ladder = low_cushion_ladder();
+    if asked == 0 {
+        bogdy_gpu::v12::note("LOW4G_CUSHION", "none (BOGDY_LOW_WINDOW_MB=0)");
         return;
     }
-    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
-        LowestStartingAddress: std::ptr::null_mut(),
-        HighestEndingAddress: u32::MAX as usize as *mut c_void,
-        Alignment: 0,
-    };
-    let mut parameter = MEM_EXTENDED_PARAMETER::default();
-    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    // SAFETY: a new placeholder at an address of the host's choice; the
-    // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            std::ptr::null(),
-            bytes,
-            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
-            PAGE_NOACCESS,
-            &mut parameter,
-            1,
-        )
-    };
-    if at.is_null() {
+    let mut kept: Option<(*mut c_void, usize)> = None;
+    for bytes in low_window_sizes(asked, ladder) {
+        let at = reserve_low_placeholder(bytes);
+        if !at.is_null() {
+            kept = Some((at, bytes));
+            break;
+        }
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             mb = bytes / MIB,
             %error,
             below_4_gib = %low_map(),
-            "no stretch below 4 GiB kept for the title's 32-bit graphics heap (BOGDY_LOW_WINDOW_MB)"
+            "no stretch of this size below 4 GiB for the title's 32-bit graphics heap (BOGDY_LOW_WINDOW_MB)"
         );
+    }
+    let Some((at, bytes)) = kept else {
+        bogdy_gpu::v12::note("LOW4G_CUSHION", format!("{} (none could be kept)", if ladder { "on" } else { "off" }));
         return;
+    };
+    if bytes < asked {
+        tracing::warn!(asked_mb = asked / MIB, kept_mb = bytes / MIB, "the stretch kept below 4 GiB is smaller than asked (BOGDY_LOW4G_CUSHION fell back)");
     }
     tracing::info!(
         at = format_args!("{:#x}", at as usize),
@@ -264,7 +315,64 @@ pub fn reserve_low_window() {
         below_4_gib = %low_map(),
         "a stretch below 4 GiB kept for the title's 32-bit graphics heap (BOGDY_LOW_WINDOW_MB)"
     );
+    bogdy_gpu::v12::note("LOW4G_CUSHION", format!("{} ({} MB kept)", if ladder { "on" } else { "off" }, bytes / MIB));
     *LOW_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((at as usize, bytes));
+}
+
+/// The AMD driver's shader cache folder: `%LOCALAPPDATA%\AMD\DxcCache`.
+fn dxc_cache_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::Path::new(&base).join("AMD").join("DxcCache"))
+}
+
+/// Files and bytes under `dir`, down `depth` levels of folders (what a plain
+/// look at its metadata says; nothing is opened or read).
+fn folder_size(dir: &std::path::Path, depth: u32) -> (u64, u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let (mut files, mut bytes) = (0u64, 0u64);
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() {
+            files += 1;
+            bytes += meta.len();
+        } else if meta.is_dir() && depth > 0 {
+            let (f, b) = folder_size(&entry.path(), depth - 1);
+            files += f;
+            bytes += b;
+        }
+    }
+    (files, bytes)
+}
+
+/// The size of the AMD driver's DxcCache folder above which a launcher might
+/// clear it: the driver maps its files, and where they land below 4 GiB they
+/// can leave the title's 32-bit heap no room (larp #1451, #713). Our kept
+/// stretch ([`reserve_low_window`]) covers the heap; this says when the
+/// folder is the likely cause of a boot that stops.
+pub const DXC_CACHE_WARN_BYTES: u64 = 1536 * MIB as u64;
+
+/// One info line with the size of the AMD DxcCache folder, at the start of a
+/// run (`BOGDY_DXC_CACHE_LOG=0` off). Only the folder's metadata is read.
+pub fn log_dxc_cache() {
+    if matches!(std::env::var("BOGDY_DXC_CACHE_LOG").ok().as_deref().map(str::trim), Some("0" | "off")) {
+        return;
+    }
+    let Some(dir) = dxc_cache_dir() else { return };
+    if !dir.is_dir() {
+        tracing::info!(dir = %dir.display(), "AMD DxcCache: no folder");
+        return;
+    }
+    let (files, bytes) = folder_size(&dir, 3);
+    tracing::info!(
+        dir = %dir.display(),
+        files,
+        mb = bytes / MIB as u64,
+        large = bytes > DXC_CACHE_WARN_BYTES,
+        "AMD DxcCache: size at start (the driver maps these files; over {} MB it can fill the address space below 4 GiB; renaming the folder was the workaround reported upstream)",
+        DXC_CACHE_WARN_BYTES / MIB as u64
+    );
 }
 
 /// The title's first 32-bit placeholder reservation of `size` bytes: split
@@ -300,6 +408,7 @@ fn take_low_window(size: usize, align: usize) -> *mut c_void {
         tracing::info!(
             at = format_args!("{at:#x}"),
             size,
+            below_4_gib = %low_map(),
             "the title's 32-bit graphics heap placed in the stretch kept for it at the start"
         );
         at as *mut c_void
@@ -1771,5 +1880,49 @@ mod low_window_tests {
         assert!(let_go_low_window());
         assert!(!let_go_low_window());
         assert_eq!(region(base).State, MEM_FREE);
+    }
+
+    #[test]
+    fn should_try_smaller_stretches_only_down_to_what_the_heap_needs() {
+        // 256 MiB: three quarters (192) still holds the heap, a half (128) does not.
+        assert_eq!(low_window_sizes(256 * MIB, true), [256 * MIB, 192 * MIB]);
+        // 512 MiB: 512, 384, 256.
+        assert_eq!(low_window_sizes(512 * MIB, true), [512 * MIB, 384 * MIB, 256 * MIB]);
+        // Off, or already at or under the floor: the one size asked.
+        assert_eq!(low_window_sizes(512 * MIB, false), [512 * MIB]);
+        assert_eq!(low_window_sizes(192 * MIB, true), [192 * MIB]);
+        assert_eq!(low_window_sizes(64 * MIB, true), [64 * MIB]);
+        // Every size a whole number of 64 KiB.
+        for size in low_window_sizes(333 * MIB + (64 << 10), true) {
+            assert_eq!(size % (64 << 10), 0);
+        }
+    }
+
+    #[test]
+    fn should_read_the_cushion_switch_as_on_unless_zero() {
+        // SAFETY: the test binary's own environment, set and read in this test only.
+        unsafe {
+            std::env::remove_var("BOGDY_LOW4G_CUSHION");
+            assert!(low_cushion_ladder());
+            std::env::set_var("BOGDY_LOW4G_CUSHION", "0");
+            assert!(!low_cushion_ladder());
+            std::env::set_var("BOGDY_LOW4G_CUSHION", "1");
+            assert!(low_cushion_ladder());
+            std::env::remove_var("BOGDY_LOW4G_CUSHION");
+        }
+    }
+
+    #[test]
+    fn should_add_up_the_files_of_a_folder_tree_by_metadata() {
+        let dir = std::env::temp_dir().join(format!("bogdy-dxc-test-{}", std::process::id()));
+        let inner = dir.join("a").join("b");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(dir.join("one.bin"), vec![0u8; 1000]).unwrap();
+        std::fs::write(inner.join("two.bin"), vec![0u8; 24]).unwrap();
+        assert_eq!(folder_size(&dir, 3), (2, 1024));
+        // Not deeper than asked.
+        assert_eq!(folder_size(&dir, 0), (1, 1000));
+        assert_eq!(folder_size(&dir.join("missing"), 3), (0, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

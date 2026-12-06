@@ -47,6 +47,35 @@ fn history_reuse() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BC_HISTORY_REUSE").is_none_or(|v| v != "0"))
 }
 
+/// VIctory Bogdy v1.2: how the BC7 dictionary's index words are read.
+/// `BOGDY_BC7_DICT_FIX=1` reads the 32 words after the widths as the entry's
+/// indices (pixel 0 first); `0` is the older reading that skipped the first
+/// word and so held every dictionary index one pixel early. Default: see
+/// [`DICT_FIX_DEFAULT`]. The decoded store's identity includes the choice.
+/// Idea from larp (GPL-3.0-or-later) PR 218 / larp-amd 7d850ae9, rewritten
+/// here from its public description.
+pub fn bc7_dict_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("BOGDY_BC7_DICT_FIX") {
+        Some(v) if v == "0" => false,
+        Some(v) if v == "1" => true,
+        _ => DICT_FIX_DEFAULT,
+    })
+}
+
+/// Whether [`bc7_dict_fix`] is on when the variable is unset.
+const DICT_FIX_DEFAULT: bool = false;
+
+/// BC7 blocks whose indices came from the dictionary (a reference past the
+/// block's own history), counted once per call of the BC7 decoder.
+static DICT_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The BC7 blocks decoded through the dictionary since the last call (the
+/// blocks `BOGDY_BC7_DICT_FIX` changes the decoding of).
+pub fn dict_blocks_take() -> u64 {
+    DICT_BLOCKS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A history ring of [`HISTORY`] entries: the thread's own, given back when
 /// dropped, under [`history_reuse`] (and when the thread's is not in use),
 /// else a new one.
@@ -208,6 +237,12 @@ impl Tables {
     /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
     /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        Self::parse_with(bytes, bc7_dict_fix())
+    }
+
+    /// [`Tables::parse`] with the BC7 dictionary reading chosen by the
+    /// caller (`dict_fix`: see [`bc7_dict_fix`]).
+    pub fn parse_with(bytes: &[u8], dict_fix: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -298,11 +333,21 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
-                    *v = r.u16() as i16;
+                if dict_fix {
+                    // Two sets of 16 indices follow the widths directly; the
+                    // first word is pixel 0's index (the entry is a
+                    // `{ u8 bits[2]; i16 ix[2][16]; }` struct).
+                    for v in ix.ix.as_flattened_mut() {
+                        *v = r.u16() as i16;
+                    }
+                } else {
+                    // The reading before BOGDY_BC7_DICT_FIX: the word after
+                    // the widths skipped, every index one pixel early.
+                    r.u16();
+                    // Only 15 slots for set 1, which no entry uses (0 bits).
+                    for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        *v = r.u16() as i16;
+                    }
                 }
                 (ep, ix)
             })
@@ -840,8 +885,10 @@ fn bc7<'a>(
 ) -> Result<(), Error> {
     let mut history = Ring::take(&BC7_HISTORY);
     let zero = (Bc7Ep::default(), Bc7Ix::default());
+    let mut through_dictionary = 0u64;
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
+        through_dictionary += u64::from(ix_ref > i);
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
         if ctrl == 0 {
             return Err(Error("unused BC7 control code"));
@@ -920,6 +967,7 @@ fn bc7<'a>(
         history[i % HISTORY] = (ep, ix);
         bc7_pack(&ep, &ix, prec, block);
     }
+    DICT_BLOCKS.fetch_add(through_dictionary, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -1258,5 +1306,119 @@ mod ring_tests {
         let inner = Ring::take(&BC7_HISTORY);
         assert_eq!(inner.len(), HISTORY);
         assert_ne!(inner.as_ptr(), outer.as_ptr());
+    }
+}
+#[cfg(test)]
+mod dict_tests {
+    use super::*;
+
+    fn tables(fix: bool) -> Tables {
+        Tables::parse_with(BUILTIN, fix).expect("the built-in tables parse")
+    }
+
+    fn flat(e: &(Bc7Ep, Bc7Ix)) -> [i16; 32] {
+        let mut out = [0i16; 32];
+        out.copy_from_slice(e.1.ix.as_flattened());
+        out
+    }
+
+    /// A mode 6 record that has no residuals and points both references at
+    /// dictionary entry `k`; the block it unpacks to.
+    fn block_of_entry(t: &Tables, k: usize) -> u128 {
+        let reference = k + 1;
+        let (a, b) = (0..16u8)
+            .flat_map(|a| (0..16u8).map(move |b| (a, b)))
+            .find(|&(a, b)| usize::from(interleave(a, b)) == reference)
+            .expect("every reference below 256 has two nibbles");
+        let code = (0..512)
+            .find(|&c| t.ctrl7[c] != 0 && t.ctrl7[c] & 7 == 6)
+            .expect("the tables have a mode 6 control code");
+        let mut s = [0u8; 32];
+        (s[2], s[3]) = (a, b);
+        (s[30], s[31]) = ((code & 31) as u8, (code >> 5) as u8);
+        let mut block = [0u8; 16];
+        bc7(
+            std::iter::once(&s[..]),
+            std::iter::once(&mut block[..]),
+            t,
+        )
+        .expect("the record decodes");
+        u128::from_le_bytes(block)
+    }
+
+    /// Mode 6 index of `pixel` (pixel 0 is the anchor, 3 bits).
+    fn mode6_index(block: u128, pixel: usize) -> u16 {
+        let (at, bits) = if pixel == 0 { (65, 3) } else { (68 + 4 * (pixel - 1), 4) };
+        (block >> at) as u16 & ((1 << bits) - 1)
+    }
+
+    #[test]
+    fn should_only_move_the_index_words_when_the_dictionary_fix_is_on() {
+        let (old, new) = (tables(false), tables(true));
+        for (k, (o, n)) in old.bc7.iter().zip(&new.bc7).enumerate() {
+            assert_eq!(o.0.ctrl, n.0.ctrl, "entry {k}");
+            assert_eq!(o.0.rows, n.0.rows, "entry {k}");
+            assert_eq!(o.1.bits, n.1.bits, "entry {k}");
+            let (fo, fn_) = (flat(o), flat(n));
+            // The old reading held pixel p + 1's word at pixel p.
+            assert_eq!(&fn_[1..], &fo[..31], "entry {k}");
+        }
+        assert_eq!(old.bc1.len(), new.bc1.len());
+    }
+
+    #[test]
+    fn should_keep_the_word_after_the_widths_equal_to_them_in_all_but_the_first_entry() {
+        let t = tables(true);
+        for (k, e) in t.bc7.iter().enumerate().skip(1) {
+            let widths = i16::from(e.1.bits[0]) | i16::from(e.1.bits[1]) << 8;
+            assert_eq!(e.1.ix[0][0], widths, "entry {k}");
+        }
+    }
+
+    #[test]
+    fn should_leave_set_one_empty_but_for_the_spilled_word_where_its_width_is_zero() {
+        for (k, e) in tables(true).bc7.iter().enumerate() {
+            if e.1.bits[1] == 0 {
+                assert!(e.1.ix[1][1..].iter().all(|&v| v == 0), "entry {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn should_unpack_dictionary_words_pixel_for_pixel_with_the_fix() {
+        let t = tables(true);
+        for k in [2usize, 7, 100, 254] {
+            assert_eq!(t.bc7[k].1.bits[0], 4, "entry {k} is a 4 bit set");
+            let block = block_of_entry(&t, k);
+            let words = flat(&t.bc7[k]);
+            for p in 0..16 {
+                let want = words[p] as u16 & if p == 0 { 7 } else { 15 };
+                assert_eq!(mode6_index(block, p), want, "entry {k} pixel {p}");
+            }
+        }
+    }
+
+    /// A record whose index reference points past the block's own history is counted
+    /// (other tests decode in parallel: the count only goes up between two looks).
+    #[test]
+    fn should_count_a_block_that_is_read_through_the_dictionary() {
+        let t = tables(true);
+        let before = DICT_BLOCKS.load(std::sync::atomic::Ordering::Relaxed);
+        block_of_entry(&t, 7);
+        assert!(DICT_BLOCKS.load(std::sync::atomic::Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn should_unpack_dictionary_words_one_pixel_early_without_the_fix() {
+        let (old, new) = (tables(false), tables(true));
+        for k in [2usize, 7, 100, 254] {
+            let block = block_of_entry(&old, k);
+            let words = flat(&new.bc7[k]);
+            for p in 0..15 {
+                // The word the fix puts at pixel p + 1 lands on pixel p.
+                let want = words[p + 1] as u16 & if p == 0 { 7 } else { 15 };
+                assert_eq!(mode6_index(block, p), want, "entry {k} pixel {p}");
+            }
+        }
     }
 }

@@ -159,7 +159,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
+#ifdef MESH_X_ONLY
+        // BOGDY_MESH_INDIRECT_FIX: a record means x groups whatever its y and z hold.
+        g = uint3(g.x, 1u, 1u);
+#else
         g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
+#endif
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -305,20 +310,39 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+    let fix = mesh_indirect_fix();
+    if fix {
+        tracing::info!("indirect clamp: a mesh record means x groups whatever its y and z hold (BOGDY_MESH_INDIRECT_FIX)");
+    }
+    make_from(device, SOURCE, fix)
 }
 
-/// The clamp compiled from `source`.
-fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+/// `BOGDY_MESH_INDIRECT_FIX=1` (v1.2 batch 2, off by default): the clamp
+/// turns a mesh dispatch record `(x, 0, 0)` into `x` groups, as the title's
+/// own mesh programs read it (they read x alone; see the note at
+/// `bogdy-shader` `by_hash/code.rs`, CalcChunkOffsets), instead of a record
+/// of no groups. Off: `min(y, 1)` and `min(z, 1)`, as before.
+pub(crate) fn mesh_indirect_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_MESH_INDIRECT_FIX").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The clamp's shader code compiled from `source`, with the mesh fix's
+/// macro defined or not.
+fn compile(source: &str, mesh_fix: bool) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
+    let defines = [
+        windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO { Name: s!("MESH_X_ONLY"), Definition: s!("1") },
+        windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO::default(),
+    ];
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
             s!("clamp"),
-            None,
+            mesh_fix.then_some(defines.as_ptr()),
             None,
             s!("main"),
             s!("cs_5_1"),
@@ -341,7 +365,12 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         }
         return Err(e);
     }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
+    code.ok_or_else(windows::core::Error::empty)
+}
+
+/// The clamp compiled from `source`.
+fn make_from(device: &ID3D12Device, source: &str, mesh_fix: bool) -> windows::core::Result<Clamp> {
+    let code = compile(source, mesh_fix)?;
     let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
     unsafe {
@@ -757,4 +786,27 @@ fn should_compile_clamp_shader_when_built_with_fxc() {
         String::from_utf8_lossy(bytes).into_owned()
     });
     assert!(compiled.is_ok() && code.is_some(), "clamp shader: {text:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn should_compile_the_clamp_with_and_without_the_mesh_fix_and_differ_only_there() {
+    let bytes = |b: &ID3DBlob| unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) }.to_vec();
+    let old = bytes(&compile(SOURCE, false).expect("the clamp without the fix"));
+    let fixed = bytes(&compile(SOURCE, true).expect("the clamp with the fix"));
+    assert_ne!(old, fixed, "the macro changes the mesh record's groups");
+    // Off is the source as it was: the same bytes as a build with no macros at all.
+    let mut code: Option<ID3DBlob> = None;
+    // SAFETY: the source and names live through the call; out pointers ours.
+    unsafe { D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("clamp"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None) }.unwrap();
+    assert_eq!(old, bytes(&code.unwrap()));
+}
+
+#[cfg(test)]
+#[test]
+fn should_keep_the_mesh_fix_off_unless_asked() {
+    // The environment of the test run has no BOGDY_MESH_INDIRECT_FIX.
+    if std::env::var_os("BOGDY_MESH_INDIRECT_FIX").is_none() {
+        assert!(!mesh_indirect_fix());
+    }
 }

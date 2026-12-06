@@ -985,7 +985,18 @@ pub(crate) fn line(frames: f64) {
     if ARENA[1].load(Relaxed) == 0 {
         return;
     }
-    let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+    let raw: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
+    let c: [f64; COUNTS] = std::array::from_fn(|i| raw[i] as f64 / frames);
+    // The v1.2 line (crate::v12) sums these every five seconds, at any log level:
+    // loads the title's budget refused, and how full its pool stands.
+    {
+        let t = title();
+        // SAFETY: the title's counters, eight bytes each in its image; read
+        // without its lock, for the log (as below).
+        let (used, budget) =
+            unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
+        crate::v12::pager_second(raw[REFUSED_BUDGET], raw[REFUSED_ROOM], used, budget);
+    }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }

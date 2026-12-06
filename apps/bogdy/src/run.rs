@@ -22,6 +22,9 @@ pub fn run(
     // 32-bit graphics heap (`BOGDY_LOW_WINDOW_MB`).
     if execute {
         bogdy_hle::modules::xmem::reserve_low_window();
+        // The AMD driver's shader cache folder size, for a boot that stops
+        // with the address space below 4 GiB full (`BOGDY_DXC_CACHE_LOG`).
+        bogdy_hle::modules::xmem::log_dxc_cache();
         // An unsupported card (RDNA1 and older) ends the run with a message
         // and exit code 78 (`bogdy_gpu::unsupported`).
         bogdy_hle::unsupported::arm();

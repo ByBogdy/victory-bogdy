@@ -230,9 +230,151 @@ fn mode() -> Mode {
 /// once, before any title code runs.
 pub fn start() {
     if bound_to().is_some() {
-        bogdy_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         bogdy_gpu::on_report(report);
+    }
+    // The frame threads call back for their binding and, with
+    // `BOGDY_RECORD_PRIORITY`, their priority.
+    if bound_to().is_some() || record_priority().level().is_some() {
+        bogdy_gpu::on_frame_thread(frame_thread);
+    }
+    if record_priority().level().is_some() {
+        bogdy_gpu::on_submit_thread(submit_thread);
+    }
+}
+
+/// `BOGDY_RECORD_PRIORITY` (v1.2 batch 2; larp-amd PR #248's finding that the
+/// recording threads sat ready without a processor a quarter of the time):
+/// the priority of the title's recording threads (the ones it places on
+/// console processors 8 to 12), of the layer's frame threads and of the
+/// thread that submits the lists. Above normal by default since V1.2 (`0` or
+/// `off`: not raised); a thread is only raised,
+/// never lowered, and the title's own later `SetThreadPriority` for a
+/// raised thread cannot take it below the level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordPriority {
+    Off,
+    /// `above`: above normal.
+    Above,
+    /// `highest`.
+    Highest,
+}
+
+impl RecordPriority {
+    fn from_switch(asked: Option<&str>) -> Self {
+        match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "off") => Self::Off,
+            Some("highest") => Self::Highest,
+            _ => Self::Above,
+        }
+    }
+
+    /// The Windows thread priority, if raised.
+    fn level(self) -> Option<i32> {
+        match self {
+            Self::Off => None,
+            Self::Above => Some(1),
+            Self::Highest => Some(2),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Above => "above normal",
+            Self::Highest => "highest",
+        }
+    }
+}
+
+/// [`RecordPriority`] from `BOGDY_RECORD_PRIORITY`, read once.
+fn record_priority() -> RecordPriority {
+    static MODE: OnceLock<RecordPriority> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = RecordPriority::from_switch(std::env::var("BOGDY_RECORD_PRIORITY").ok().as_deref());
+        bogdy_gpu::v12::note("RECORD_PRIORITY", mode.name());
+        mode
+    })
+}
+
+/// The console processors the title's recording threads share (8 to 12; no
+/// other thread of the title has this mask).
+const RECORDING_MASK: u64 = 0b1_1111 << 8;
+
+/// Whether a title thread placed on `mask` is a recording thread.
+fn is_recording_mask(mask: u64) -> bool {
+    mask == RECORDING_MASK
+}
+
+/// The priority to pass on for a thread raised to `level`: never below it.
+fn at_least(asked: i32, level: i32) -> i32 {
+    asked.max(level)
+}
+
+/// Threads raised so far: the title's recording threads, the layer's frame
+/// threads, the submitting thread; and the ids of the recording threads.
+static RAISED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static RECORDING_THREADS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Tells the switch line how many threads were raised.
+fn note_raised() {
+    let n = |i: usize| RAISED[i].load(Relaxed);
+    bogdy_gpu::v12::note(
+        "RECORD_PRIORITY",
+        format!(
+            "{} ({} recording threads, {} frame threads, {} submitting)",
+            record_priority().name(),
+            n(0),
+            n(1),
+            n(2)
+        ),
+    );
+}
+
+/// Raises `thread` to at least `level`; false if the host refused.
+fn raise(thread: *mut c_void, level: i32) -> bool {
+    let get = host!("kernel32.dll", "GetThreadPriority": extern "system" fn(*mut c_void) -> i32);
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let now = get(thread);
+    // (0x7fffffff: the host would not say; the level is set as it is.)
+    let wanted = if now == i32::MAX { level } else { at_least(now, level) };
+    wanted == now || set(thread, wanted) != 0
+}
+
+/// A recording thread of the title: raised, and remembered by id so that its
+/// own `SetThreadPriority` cannot lower it ([`SetThreadPriority`]).
+fn recording_thread(thread: *mut c_void, level: i32) {
+    let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+    let mut known = RECORDING_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    if id == 0 || known.contains(&id) {
+        return;
+    }
+    known.push(id);
+    drop(known);
+    if raise(thread, level) {
+        RAISED[0].fetch_add(1, Relaxed);
+        note_raised();
+    }
+}
+
+/// The level a thread of the title is held at: that of a recording thread.
+fn held_level(thread: *mut c_void) -> Option<i32> {
+    let level = record_priority().level()?;
+    let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+    RECORDING_THREADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&id)
+        .then_some(level)
+}
+
+/// The calling thread submits the title's lists: raised.
+fn submit_thread() {
+    if let Some(level) = record_priority().level()
+        && raise(current_thread(), level)
+    {
+        RAISED[2].fetch_add(1, Relaxed);
+        note_raised();
     }
 }
 
@@ -317,6 +459,12 @@ pub fn title_thread() {
 /// (`bogdy_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+    if let Some(level) = record_priority().level()
+        && raise(current_thread(), level)
+    {
+        RAISED[1].fetch_add(1, Relaxed);
+        note_raised();
+    }
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -393,22 +541,87 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
 /// and by the layer's own workers (up to 24 when pipelines are made): with
 /// every processor busy such a thread runs once in a few seconds, when the
 /// host's scheduler takes pity, and the loading that waits for it with it.
-/// `BOGDY_TITLE_PRIORITIES=0`: as the title sets them.
+/// `BOGDY_TITLE_PRIORITIES=0`: as the title sets them. `normal` (v1.2, to A/B
+/// the pop-in of streamed objects): its idle and lowest threads run at normal
+/// priority, as the recording threads do, so the streaming pager is not the
+/// last thread a saturated processor serves.
 fn title_priority(asked: i32) -> i32 {
+    title_priority_by(TitlePriorities::BelowNormal, asked)
+}
+
+/// What the layer does with the priorities the title asks for
+/// (`BOGDY_TITLE_PRIORITIES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TitlePriorities {
+    /// Passed on as the title sets them (`0`).
+    AsSet,
+    /// Its idle and lowest threads at below normal (`below`; the default up to V1.1).
+    BelowNormal,
+    /// Its idle and lowest threads at normal (`normal`).
+    Normal,
+    /// Its idle and lowest threads at highest (the default since V1.2: the
+    /// streaming pager and the other threads it keeps idle win every
+    /// processor).
+    Highest,
+    /// As `below`, and the threads it sets to highest or above held at
+    /// normal (`cap`, v1.2 batch 2: the idea of a cap on the title's busy
+    /// polling job threads on a CPU with few cores).
+    Cap,
+}
+
+impl TitlePriorities {
+    fn from_switch(asked: Option<&str>) -> Self {
+        match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("0") => Self::AsSet,
+            Some("below") => Self::BelowNormal,
+            Some("normal") => Self::Normal,
+            Some("cap") => Self::Cap,
+            _ => Self::Highest,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::AsSet => "as the title sets them",
+            Self::BelowNormal => "idle and lowest at below normal",
+            Self::Normal => "idle and lowest at normal",
+            Self::Highest => "idle and lowest at highest",
+            Self::Cap => "idle and lowest at below normal, highest and above at normal",
+        }
+    }
+}
+
+/// The priority passed on for the one the title asked for, in `mode`.
+fn title_priority_by(mode: TitlePriorities, asked: i32) -> i32 {
     const IDLE: i32 = -15;
     const LOWEST: i32 = -2;
     const BELOW_NORMAL: i32 = -1;
-    match asked {
-        IDLE..=LOWEST => BELOW_NORMAL,
-        other => other,
+    const NORMAL: i32 = 0;
+    const HIGHEST: i32 = 2;
+    match (mode, asked) {
+        (TitlePriorities::AsSet, other) => other,
+        (TitlePriorities::BelowNormal | TitlePriorities::Cap, IDLE..=LOWEST) => BELOW_NORMAL,
+        (TitlePriorities::Normal, IDLE..=LOWEST) => NORMAL,
+        (TitlePriorities::Highest, IDLE..=LOWEST) => HIGHEST,
+        // Highest (2) and time critical (15); what lies between stays.
+        (TitlePriorities::Cap, HIGHEST..=i32::MAX) => NORMAL,
+        (_, other) => other,
     }
 }
 
 /// [`title_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("BOGDY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    static MODE: std::sync::OnceLock<TitlePriorities> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = TitlePriorities::from_switch(std::env::var("BOGDY_TITLE_PRIORITIES").ok().as_deref());
+        bogdy_gpu::v12::note("TITLE_PRIORITIES", mode.name());
+        mode
+    });
+    let mut priority = title_priority_by(mode, priority);
+    // A raised recording thread keeps its level (`BOGDY_RECORD_PRIORITY`).
+    if let Some(level) = held_level(thread) {
+        priority = at_least(priority, level);
+    }
     host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, priority)
 }
 
@@ -502,6 +715,11 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
+    if let Some(level) = record_priority().level()
+        && is_recording_mask(asked.mask as u64)
+    {
+        recording_thread(thread, level);
+    }
     let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
@@ -552,5 +770,83 @@ mod priority_tests {
     fn no_title_thread_waits_for_idle_processors() {
         let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
         assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
+    }
+
+    #[test]
+    fn should_read_the_switch_words() {
+        assert_eq!(TitlePriorities::from_switch(None), TitlePriorities::Highest);
+        assert_eq!(TitlePriorities::from_switch(Some("")), TitlePriorities::Highest);
+        assert_eq!(TitlePriorities::from_switch(Some("1")), TitlePriorities::Highest);
+        assert_eq!(TitlePriorities::from_switch(Some(" 0 ")), TitlePriorities::AsSet);
+        assert_eq!(TitlePriorities::from_switch(Some("Normal")), TitlePriorities::Normal);
+    }
+
+    /// `normal` lifts the idle and lowest threads to normal and touches no other; `0` touches none.
+    #[test]
+    fn should_pass_priorities_on_by_mode() {
+        let all = [-15, -2, -1, 0, 1, 2, 15];
+        let by = |mode| all.map(|p| title_priority_by(mode, p));
+        assert_eq!(by(TitlePriorities::Normal), [0, 0, -1, 0, 1, 2, 15]);
+        assert_eq!(by(TitlePriorities::AsSet), all);
+        assert_eq!(by(TitlePriorities::BelowNormal), [-1, -1, -1, 0, 1, 2, 15]);
+        // v1.2 batch 2: highest lifts idle and lowest to 2; cap holds 2 and 15 at normal.
+        assert_eq!(by(TitlePriorities::Highest), [2, 2, -1, 0, 1, 2, 15]);
+        assert_eq!(by(TitlePriorities::Cap), [-1, -1, -1, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn should_read_the_new_title_priority_words() {
+        assert_eq!(TitlePriorities::from_switch(Some("highest")), TitlePriorities::Highest);
+        assert_eq!(TitlePriorities::from_switch(Some(" Cap ")), TitlePriorities::Cap);
+    }
+
+    #[test]
+    fn should_read_the_record_priority_words_and_raise_by_default() {
+        assert_eq!(RecordPriority::from_switch(Some("0")), RecordPriority::Off);
+        assert_eq!(RecordPriority::from_switch(Some("off")), RecordPriority::Off);
+        assert_eq!(TitlePriorities::from_switch(Some("below")), TitlePriorities::BelowNormal);
+        assert_eq!(RecordPriority::from_switch(None), RecordPriority::Above);
+        assert_eq!(RecordPriority::from_switch(Some("")), RecordPriority::Above);
+        assert_eq!(RecordPriority::from_switch(Some("1")), RecordPriority::Above);
+        assert_eq!(RecordPriority::from_switch(Some("Above")), RecordPriority::Above);
+        assert_eq!(RecordPriority::from_switch(Some("above_normal")), RecordPriority::Above);
+        assert_eq!(RecordPriority::from_switch(Some(" highest ")), RecordPriority::Highest);
+        assert_eq!(RecordPriority::Off.level(), None);
+        assert_eq!(RecordPriority::Above.level(), Some(1));
+        assert_eq!(RecordPriority::Highest.level(), Some(2));
+    }
+
+    /// Only the mask of console processors 8 to 12 marks a recording thread; a level is only a floor.
+    #[test]
+    fn should_pick_out_recording_threads_by_mask_and_never_lower_a_priority() {
+        assert!(is_recording_mask(0x1F00));
+        assert!(!is_recording_mask(0x3FFF));
+        assert!(!is_recording_mask(0x0F00));
+        assert!(!is_recording_mask(0x1F01));
+        assert!(!is_recording_mask(0));
+        assert_eq!(at_least(0, 1), 1);
+        assert_eq!(at_least(2, 1), 2);
+        assert_eq!(at_least(-1, 2), 2);
+        assert_eq!(at_least(15, 2), 15);
+    }
+
+    /// A real thread of this process is raised to the level and no further, then left alone when it is already above it.
+    #[test]
+    fn should_raise_a_thread_to_the_level_and_not_lower_it() {
+        let thread = std::thread::spawn(|| {
+            let me = current_thread();
+            let get = host!("kernel32.dll", "GetThreadPriority": extern "system" fn(*mut c_void) -> i32);
+            let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+            assert_eq!(get(me), 0);
+            assert!(raise(me, 1));
+            assert_eq!(get(me), 1);
+            // Already at or above the level: untouched.
+            assert!(raise(me, 1));
+            assert_eq!(get(me), 1);
+            set(me, 2);
+            assert!(raise(me, 1));
+            assert_eq!(get(me), 2);
+        });
+        thread.join().unwrap();
     }
 }

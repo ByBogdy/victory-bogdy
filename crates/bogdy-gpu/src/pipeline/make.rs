@@ -381,6 +381,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // (v1.0.1: two variants took 129 s in the driver on the
             // loading screen). Its blob is kept as any other's.
             quad_hold(p, frame);
+            if p.made.get().is_none() {
+                crate::v12::QUAD_WHOLE.fetch_add(1, Ordering::Relaxed);
+            }
             return p.made.get()?.as_ref();
         }
         if !p.lasting()
@@ -417,7 +420,7 @@ fn parse_quad_wait(raw: Option<&str>) -> bool {
 
 /// `BOGDY_QUAD_WAIT=1`: draws wait for quad mask variants being made, as
 /// up to v1.0.0. Default: they draw with the base pipeline meanwhile.
-fn quad_waits() -> bool {
+pub(super) fn quad_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_quad_wait(std::env::var("BOGDY_QUAD_WAIT").ok().as_deref());
@@ -438,7 +441,7 @@ fn quad_waits() -> bool {
 /// but only in the first [`QUAD_HOLD_FRAMES`] frames after the variant was
 /// first asked for: a variant that takes seconds in the driver costs at most
 /// that many frames of the budget, then draws go whole as before.
-fn quad_hold_budget() -> Option<Duration> {
+pub(super) fn quad_hold_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let budget = parse_wait_budget(std::env::var("BOGDY_QUAD_HOLD").ok().as_deref());
@@ -624,6 +627,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         let (lock, done) = &DONE;
+        let _boost = super::boost::waiting_for_pipeline();
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
         // The window's own thread waits in short slices and tells Windows it
@@ -984,6 +988,7 @@ const WINDOW_SLICE: Duration = Duration::from_millis(100);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
+    let _boost = super::boost::waiting_for_pipeline();
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1124,7 +1129,7 @@ fn parse_on_unless_zero(value: Option<&str>) -> bool {
     value.is_none_or(|v| v.trim() != "0")
 }
 
-fn keep_world_load() -> bool {
+pub(super) fn keep_world_load() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_on_unless_zero(std::env::var("BOGDY_KEEP_WORLD_LOAD").ok().as_deref()))
 }
@@ -1133,7 +1138,7 @@ fn keep_world_load() -> bool {
 /// prewarm the quad mask variant of every pipeline that can take the mask
 /// (`GraphicsState::takes_quad_mask`), not only those a draw asked for in
 /// an earlier run. Costs a longer first preparation and more blobs.
-fn quad_prewarm() -> bool {
+pub(super) fn quad_prewarm() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_on_unless_zero(std::env::var("BOGDY_QUAD_PREWARM").ok().as_deref());
@@ -2030,16 +2035,21 @@ fn workers() -> bool {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         let world = world_workers(steady, physical_cores().map(|c| c.min(logical)));
         tracing::info!(world, steady, "host pipeline workers: in world past the load (BOGDY_WORLD_WORKERS)");
+        crate::v12::note("WORLD_WORKERS", format!("{world} in world of {steady}"));
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("bogdy-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
-                    let mut raised: Option<bool> = None;
+                    // (Its handle is in `boost::WORKERS` for a waiting draw to
+                    // raise it, `BOGDY_COMPILE_BOOST`.)
+                    let registered = super::boost::WORKERS.add_current(i);
+                    let mut raised: Option<i32> = None;
                     loop {
                         let holding = holding_input() || !HOLD_ENDED.load(Ordering::Relaxed);
                         if leaves(i, steady, holding) {
+                            super::boost::WORKERS.remove(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             tracing::debug!(worker = i, "host pipeline workers: a hold-only worker left");
                             return;
@@ -2053,20 +2063,15 @@ fn workers() -> bool {
                         // Below the title's own threads (loading, recording),
                         // but at normal while it is held at its menu if asked
                         // ([`raise_in_hold`]).
-                        let raise = raised_now(holding_input(), raise_in_hold());
-                        if raised != Some(raise) {
-                            raised = Some(raise);
+                        let want = want_priority();
+                        if registered {
+                            apply_priorities();
+                        } else if raised != Some(want) {
+                            raised = Some(want);
                             // SAFETY: a plain call on our own thread.
                             unsafe {
                                 use windows::Win32::System::Threading::*;
-                                let priority = if raise {
-                                    THREAD_PRIORITY_NORMAL
-                                } else if pipelines_lowest() {
-                                    THREAD_PRIORITY_LOWEST
-                                } else {
-                                    THREAD_PRIORITY_BELOW_NORMAL
-                                };
-                                let _ = SetThreadPriority(GetCurrentThread(), priority);
+                                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(want));
                             }
                         }
                         let began = Instant::now();
@@ -2114,6 +2119,18 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
 }
 
 const RAISE_IN_HOLD_DEFAULT: bool = false;
+
+/// The priority the workers run at now: normal while the title is held at its
+/// menu (if asked) or a draw waits for a pipeline (`super::boost`), else
+/// lowest (below normal with `BOGDY_PIPELINE_LOWEST=0`).
+fn want_priority() -> i32 {
+    super::boost::priority(raised_now(holding_input(), raise_in_hold()), super::boost::boosted(), pipelines_lowest())
+}
+
+/// Sets every registered worker to [`want_priority`].
+pub(super) fn apply_priorities() {
+    super::boost::WORKERS.apply(want_priority());
+}
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
 fn raised_now(holding: bool, raise_in_hold: bool) -> bool {

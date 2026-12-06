@@ -1732,6 +1732,7 @@ impl Store {
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
+        crate::v12::KEPT_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
@@ -1740,7 +1741,7 @@ impl Store {
 
 /// `BOGDY_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set (or
 /// not a number), as much as the card's budget leaves ([`Store::trim`]).
-fn kept_cap() -> Option<u64> {
+pub(crate) fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let cap = parse_kept_cap(std::env::var("BOGDY_KEPT_MIPS_MB").ok().as_deref());

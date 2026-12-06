@@ -370,6 +370,9 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         defs: &defs,
         phis: &phis,
     };
+    // `BOGDY_IO_HALF_FIX`: first halves seen, with their attribute and result.
+    let half_fix = io_half_fix();
+    let mut lone: Vec<(Site, Attribute, Option<Value>)> = Vec::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let site = (b, i);
@@ -383,7 +386,11 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                             io.interps
                                 .push((site, Interp::Vertex { attribute, vertex }));
                         }
-                        ("v_interp_p1_f32", _) => {}
+                        ("v_interp_p1_f32", _) => {
+                            if half_fix && let Operand::Vector { reg: d, .. } = *dst {
+                                lone.push((site, attribute, inst.write(Reg::V(d))));
+                            }
+                        }
                         ("v_interp_p2_f32", Operand::Vector { reg, .. }) => {
                             let Operand::Vector { reg: d, .. } = *dst else {
                                 return Err(unsupported(at, "an interpolation operand"));
@@ -403,7 +410,14 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                     }
                 }
                 Fields::Valu(v) if name.starts_with("v_interp_") => match name {
-                    "v_interp_p1ll_f16" => {}
+                    "v_interp_p1ll_f16" => {
+                        if half_fix
+                            && let Ok(attribute) = attribute(inst, &v.src[0])
+                            && let Some(Operand::Vector { reg: d, .. }) = v.dst
+                        {
+                            lone.push((site, attribute, inst.write(Reg::V(d))));
+                        }
+                    }
                     "v_interp_p2_f16" => {
                         let attribute = attribute(inst, &v.src[0])?;
                         let read = |k: usize| match v.src.get(k) {
@@ -461,7 +475,85 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             }
         }
     }
+    if half_fix {
+        let taken: std::collections::HashSet<Site> = io
+            .interps
+            .iter()
+            .flat_map(|(s, i)| {
+                let firsts = match i {
+                    Interp::Interpolated { first, .. } => first.clone(),
+                    _ => Vec::new(),
+                };
+                std::iter::once(*s).chain(firsts)
+            })
+            .collect();
+        let read: std::collections::HashSet<Value> = p
+            .blocks
+            .iter()
+            .flat_map(|block| {
+                let insts = block.insts.iter().flat_map(|inst| inst.reads.iter().map(|r| r.1));
+                let phis = block.phis.iter().flat_map(|phi| phi.args.iter().copied());
+                insts.chain(phis)
+            })
+            .collect();
+        for (site, attribute) in lone_halves(&lone, &taken, &read) {
+            io.interps.push((site, Interp::Weighted { attribute }));
+        }
+    }
     Ok(io)
+}
+
+/// `BOGDY_IO_HALF_FIX=1` (off by default; in `SWITCHES`, so a kept
+/// translation made with it is another one): a first half of an
+/// interpolation (`v_interp_p1_f32`, `v_interp_p1ll_f16`) that no second half
+/// completes and whose result the program reads as data is lowered on its own
+/// (P0 + i P10 on the console) instead of failing the translation as "the
+/// first half of an interpolation". The idea of larp PR #1353 (a half that
+/// is also read as data is no longer dropped); own code.
+pub fn io_half_fix() -> bool {
+    std::env::var("BOGDY_IO_HALF_FIX").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The first halves in `lone` (site, attribute, result) that no pair took
+/// (`taken`: the sites already given an interpolation, and the first halves
+/// of the pairs) and whose result is read (`read`).
+fn lone_halves<A: Copy>(
+    lone: &[(Site, A, Option<Value>)],
+    taken: &std::collections::HashSet<Site>,
+    read: &std::collections::HashSet<Value>,
+) -> Vec<(Site, A)> {
+    lone.iter()
+        .filter(|(site, _, result)| !taken.contains(site) && result.is_some_and(|v| read.contains(&v)))
+        .map(|&(site, attribute, _)| (site, attribute))
+        .collect()
+}
+
+#[cfg(test)]
+mod half_fix_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn should_take_only_unpaired_first_halves_whose_result_is_read() {
+        let lone = [
+            ((0, 1), 10u8, Some(Value(5))), // read, unpaired: taken
+            ((0, 2), 11, Some(Value(6))),   // paired already
+            ((0, 3), 12, Some(Value(7))),   // result never read
+            ((1, 0), 13, None),             // no result known
+            ((1, 1), 14, Some(Value(8))),   // read by a phi (in `read`), unpaired: taken
+        ];
+        let taken: HashSet<Site> = [(0, 2)].into_iter().collect();
+        let read: HashSet<Value> = [Value(5), Value(6), Value(8)].into_iter().collect();
+        assert_eq!(lone_halves(&lone, &taken, &read), [((0, 1), 10), ((1, 1), 14)]);
+        assert!(lone_halves(&lone, &HashSet::new(), &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn should_keep_the_fix_off_unless_asked() {
+        if std::env::var_os("BOGDY_IO_HALF_FIX").is_none() {
+            assert!(!io_half_fix());
+        }
+    }
 }
 
 /// The pixel input VGPRs that `addr` enables, with their meaning.

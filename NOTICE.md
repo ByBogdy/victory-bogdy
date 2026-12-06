@@ -37,6 +37,9 @@ as the GPL requires.
 
 ## Third-party code in the source
 
+- mimalloc, Copyright (c) Microsoft Corporation, Daan Leijen, MIT license,
+  <https://github.com/microsoft/mimalloc>: built into the program as its own
+  code's heap since V1.2, through the `mimalloc` Rust crate (MIT).
 - AMD Radeon Anti-Lag 2 SDK (`ffx_antilag2_dx12.h`), Copyright (c) 2024
   Advanced Micro Devices, Inc., MIT license,
   <https://github.com/GPUOpen-LibrariesAndSDKs/AntiLag2-SDK>: its interface
