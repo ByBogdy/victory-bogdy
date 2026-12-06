@@ -205,6 +205,50 @@ pub(crate) struct Texture {
     flags: u32,
 }
 
+/// `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`.
+const FLAG_DISCARD: u32 = 1;
+
+/// Title barriers given the discard flag by [`discard_first_use`] since
+/// the start.
+pub(crate) static DISCARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the discard flags are added ([`discard_first_use`]):
+/// Off by default (it removed the device with INVALID_CALL at start on an RX 9060 XT, v1.0.2 test): `BOGDY_PLACED_DISCARD=1` turns them on.
+fn placed_discard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_PLACED_DISCARD").map_or(false, |v| v == "1"))
+}
+
+/// Whether a title texture barrier with `flags` of its own, from the
+/// title's layout `layouts[0]` to the host layout `layouts[1]`, on a host
+/// texture with resource flags `resource` gets the discard flag: a
+/// texture placed in a heap of the alias pool (`placed`, asked last) that
+/// the barrier takes out of no layout (UNDEFINED) into a target, depth
+/// write or unordered-access layout its flags allow, without a discard of
+/// the title's own. D3D12
+/// asks that such a texture's memory be initialized (a clear, a copy or a
+/// discard) before its first use: its compression metadata is whatever
+/// the resource that lay there last left (AMD's RDNA guide: uninitialized
+/// placed resources can hang the card). The contents out of UNDEFINED are
+/// undefined anyway, so the discard changes no picture; a clear the title
+/// records behind it still clears.
+fn discard_first_use(layouts: [u32; 2], flags: u32, resource: u32, placed: impl FnOnce() -> bool) -> bool {
+    // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, _DEPTH_STENCIL, _UNORDERED_ACCESS.
+    const TARGET: u32 = 0x1;
+    const DEPTH: u32 = 0x2;
+    const UNORDERED: u32 = 0x4;
+    // D3D12_BARRIER_LAYOUT_RENDER_TARGET, _UNORDERED_ACCESS,
+    // _DEPTH_STENCIL_WRITE, _DIRECT_QUEUE_UNORDERED_ACCESS,
+    // _COMPUTE_QUEUE_UNORDERED_ACCESS.
+    let allowed = match layouts[1] {
+        2 => resource & TARGET != 0,
+        3 | 20 | 26 => resource & UNORDERED != 0,
+        4 => resource & DEPTH != 0,
+        _ => false,
+    };
+    layouts[0] == LAYOUT_UNDEFINED && flags & FLAG_DISCARD == 0 && allowed && placed()
+}
+
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
@@ -773,13 +817,20 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        let first = [r.layout[0], after.0];
+        let flags = if placed_discard() && discard_first_use(first, r.flags, copy.flags(), || copy.pool_placed()) {
+            DISCARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            r.flags | FLAG_DISCARD
+        } else {
+            r.flags
+        };
         self.textures.push(Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
             sub: r.sub,
-            flags: r.flags,
+            flags,
         });
         self.says.push((at, written_layout(r.layout[1])));
     }
@@ -1602,5 +1653,29 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::*;
+
+    #[test]
+    fn should_discard_placed_target_on_first_use_from_undefined() {
+        assert!(discard_first_use([LAYOUT_UNDEFINED, 2], 0, 0x1, || true));
+        assert!(discard_first_use([LAYOUT_UNDEFINED, 4], 0, 0x2, || true));
+        assert!(discard_first_use([LAYOUT_UNDEFINED, 3], 0, 0x4, || true));
+    }
+
+    #[test]
+    fn should_not_discard_when_not_needed_or_not_allowed() {
+        // Not from UNDEFINED, already discarding, not placed in the pool.
+        assert!(!discard_first_use([2, 2], 0, 0x1, || true));
+        assert!(!discard_first_use([LAYOUT_UNDEFINED, 2], FLAG_DISCARD, 0x1, || true));
+        assert!(!discard_first_use([LAYOUT_UNDEFINED, 2], 0, 0x1, || false));
+        // A layout the resource's flags do not allow, or a read/copy layout.
+        assert!(!discard_first_use([LAYOUT_UNDEFINED, 2], 0, 0x4, || true));
+        assert!(!discard_first_use([LAYOUT_UNDEFINED, 8], 0, 0x1, || true));
+        assert!(!discard_first_use([LAYOUT_UNDEFINED, 0], 0, 0x7, || true));
     }
 }

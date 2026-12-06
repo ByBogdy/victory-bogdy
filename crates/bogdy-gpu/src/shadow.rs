@@ -783,6 +783,9 @@ const PIECE: usize = 64 << 10;
 // own copies write title memory and not the copy, and the card runs the
 // lists only afterwards).
 
+mod wide_small;
+pub(crate) use wide_small::Work;
+
 type Job = Box<dyn FnOnce() + Send>;
 
 /// Threads kept for [`wide`]: what they are to do, a batch to each call
@@ -831,6 +834,12 @@ fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
     job
 }
 
+/// How many threads [`wide`] keeps: a quarter of the processors, 2 to 6.
+fn wide_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -839,8 +848,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
-        for i in 0..n {
+        for i in 0..wide_threads() {
             let _ = std::thread::Builder::new().name(format!("bogdy-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
@@ -864,16 +872,28 @@ fn workers() -> &'static Workers {
     workers
 }
 
-/// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
+/// Runs `jobs` (about `work` in all) on the kept threads and on this one,
+/// and returns when all of them are done. The jobs copy and compare
+/// memory; they do not panic. With `BOGDY_WIDE_SMALL` (on by default) the
+/// work sets how many kept threads are woken, none under the fan-out's
+/// price ([`wide_small`]).
+fn wide(work: Work, jobs: Vec<Job>) {
+    wide_with(wide_small::on(), work, jobs);
+}
+
+/// [`wide`], the switch `small` as the call read it. Off: every kept thread
+/// woken, as before. On: as many as the work pays for. Either way this
+/// thread takes from the queue what no kept thread took, and waits for the
+/// rest, so every job has run when it returns.
+fn wide_with(small: bool, work: Work, jobs: Vec<Job>) {
     let _zone = bogdy_tracy::zone!("refreshes spread over threads");
-    if jobs.len() < 2 {
+    let threads = wide_threads();
+    let wide_small::Plan::Wake(wake) = wide_small::plan(small, work, jobs.len(), threads) else {
         for job in jobs {
             job();
         }
         return;
-    }
+    };
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let id = CALLS.fetch_add(1, Ordering::Relaxed);
     let behind = WIDE_BEHIND.with(|b| b.get());
@@ -898,7 +918,11 @@ fn wide(jobs: Vec<Job>) {
             .collect();
         queue.push(WideBatch { id, jobs });
     }
-    workers.more.notify_all();
+    if !small || wake >= threads {
+        workers.more.notify_all();
+    } else {
+        (0..wake).for_each(|_| workers.more.notify_one());
+    }
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -933,8 +957,8 @@ fn wide(jobs: Vec<Job>) {
 
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
-pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
-    wide(jobs);
+pub(crate) fn wide_run(work: Work, jobs: Vec<Box<dyn FnOnce() + Send>>) {
+    wide(work, jobs);
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -957,7 +981,8 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    wide(copy_jobs(snaps));
+    let work = Work::bytes(snaps.len(), snaps.iter().map(|s| s.2).sum());
+    wide(work, copy_jobs(snaps));
 }
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared
@@ -1097,6 +1122,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     // A job's part of a scan: the scan, then which and place.
     type Part = (usize, usize, usize, usize, usize, usize, usize);
     let found: Arc<Mutex<Found>> = Arc::default();
+    let work = Work::bytes(scans.len(), scans.iter().map(|s| s.4.saturating_sub(s.3)).sum());
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
     let mut bytes = 0;
@@ -1157,7 +1183,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }
     }
     flush(&mut group, &mut jobs);
-    wide(jobs);
+    wide(work, jobs);
     let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
@@ -1318,7 +1344,7 @@ pub(crate) fn owned_in(from: u64, to: u64) -> Vec<(u64, u64, bool)> {
             add(s);
         }
     }
-    for s in LOOSE.lock().unwrap_or_else(|e| e.into_inner()).range((from, 0)..(to, 0)) {
+    for s in crate::lockwait::lock(crate::lockwait::Site::Loose, &LOOSE).range((from, 0)..(to, 0)) {
         add(s.1);
     }
     out
@@ -1412,7 +1438,7 @@ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
-        let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let loose = crate::lockwait::lock(crate::lockwait::Site::Loose, &LOOSE);
         loose
             .values()
             .map(|s| {
@@ -1435,7 +1461,7 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 7] {
     let mut out = [0u64; 7];
-    let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let loose = crate::lockwait::lock(crate::lockwait::Site::Loose, &LOOSE);
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
@@ -1475,7 +1501,7 @@ pub(crate) fn let_go_idle() {
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = crate::lockwait::lock(crate::lockwait::Site::Loose, &LOOSE);
         if map.is_empty() {
             return;
         }
@@ -1515,7 +1541,7 @@ pub(crate) fn let_go_idle() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
-        let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let loose = crate::lockwait::lock(crate::lockwait::Site::Loose, &LOOSE);
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -3407,7 +3433,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     }
     if take.is_some() {
         let windows = {
-            let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            let loose = crate::lockwait::lock(crate::lockwait::Site::Loose, &LOOSE);
             loose.range((start.saturating_sub(WINDOW), 0)..(end, 0)).filter(|(k, _)| k.0 + k.1 > start).count()
         };
         for _ in 0..windows {
@@ -4137,7 +4163,7 @@ pub(crate) fn padded_report(frames: f64) {
 /// the two heaps, and their bytes.
 #[cfg(feature = "diagnostics")]
 fn windows_in_heaps() -> (u64, u64) {
-    let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let loose = crate::lockwait::lock(crate::lockwait::Site::Loose, &LOOSE);
     loose
         .values()
         .filter(|s| crate::bufobj::counts_miss(s.asked[0].load(Ordering::Relaxed) as usize))
@@ -4533,7 +4559,7 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let loose = crate::lockwait::lock(crate::lockwait::Site::Loose, &LOOSE);
     cover(loose.keys().copied())
 }
 
@@ -4557,7 +4583,7 @@ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::ne
 
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
-    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::lockwait::lock(crate::lockwait::Site::Loose, &LOOSE);
     let (start, len) = window_of(address, end, WINDOW);
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below

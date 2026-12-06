@@ -209,4 +209,23 @@ pub fn use_console_timers() {
         );
         timeBeginPeriod(1);
     }
+    ahead_of_other_programs();
+}
+
+/// The title's streaming thread runs below normal priority (on the console
+/// nobody else wants its core) and does all of the title's loading: a
+/// program that keeps the processors busy at normal priority (a build, a
+/// virus scan) starves it. With `BOGDY_PROCESS_PRIORITY=above` the process
+/// runs above normal, as long as it runs (larp PR #996 has it on by
+/// default; here opt-in until an A/B shows it does not starve OBS or
+/// Discord sharing the processors). Unset, `normal` or `0`: as started.
+#[cfg(windows)]
+fn ahead_of_other_programs() {
+    use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+    if !std::env::var("BOGDY_PROCESS_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("above")) {
+        return;
+    }
+    // SAFETY: a plain process setting.
+    let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
+    tracing::info!(set, "the process runs above normal priority (BOGDY_PROCESS_PRIORITY=above)");
 }

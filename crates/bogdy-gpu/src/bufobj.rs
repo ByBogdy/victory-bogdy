@@ -273,11 +273,11 @@ static OBJECTS: RwLock<BTreeMap<usize, Arc<Object>>> = RwLock::new(BTreeMap::new
 static ANY: AtomicBool = AtomicBool::new(false);
 
 fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Object>>> {
-    OBJECTS.read().unwrap_or_else(|e| e.into_inner())
+    crate::lockwait::read(crate::lockwait::Site::ObjectsRead, &OBJECTS)
 }
 
 fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Object>>> {
-    OBJECTS.write().unwrap_or_else(|e| e.into_inner())
+    crate::lockwait::write(crate::lockwait::Site::ObjectsWrite, &OBJECTS)
 }
 
 /// Whether any object was registered.

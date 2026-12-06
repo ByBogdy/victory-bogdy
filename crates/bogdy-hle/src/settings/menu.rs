@@ -89,6 +89,16 @@ pub fn is_open() -> bool {
     state().as_ref().is_some_and(|s| s.menu.open)
 }
 
+/// [`is_open`] without taking the settings' lock: a mirror of the flag,
+/// set wherever the menu opens or closes. Read by the program's export
+/// `bogdy_engine_menu_open` (Bogdy Menu asks it from its own thread).
+static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the menu is shown, read without a lock ([`OPEN`]).
+pub fn is_open_relaxed() -> bool {
+    OPEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The menu's share of a poll of the input: `held`, the actions held now,
 /// and whether anything at all is pressed. True if the title is to get no
 /// input from this poll.
@@ -113,6 +123,7 @@ pub fn input(held: u32, anything: bool) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            OPEN.store(true, std::sync::atomic::Ordering::Release);
             s.menu.swallow = false;
             show(s);
         }
@@ -150,6 +161,7 @@ pub fn input(held: u32, anything: bool) -> bool {
 
 fn close(s: &mut State) {
     s.menu.open = false;
+    OPEN.store(false, std::sync::atomic::Ordering::Release);
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
@@ -366,7 +378,7 @@ fn setting_about(def: &bogdy_game::settings::Setting) -> &str {
 }
 
 /// The header band: the VI monogram, the brand, and the menu's name in
-/// capitals (`menu.title` is "VIctory Bogdy · <name>").
+/// capitals (`menu.title` is "BY BOGDY 6 PC EDITION · <name>").
 fn header() -> Row {
     let title = bogdy_core::i18n::text("menu.title");
     let (brand, name) = match title.split_once('·') {

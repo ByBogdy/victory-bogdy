@@ -200,6 +200,9 @@ pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
+    /// What the list's open event is for (`crate::pix::events_on`; 0: no
+    /// event open since the reset).
+    event: AtomicU64,
 }
 
 impl OnList {
@@ -209,6 +212,7 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
+        self.event.store(0, Ordering::Relaxed);
         if !on() {
             return;
         }
@@ -260,13 +264,30 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    let events = crate::pix::events_on();
+    if !on() && !events {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+    let zone = on() && list.zones.key.load(Ordering::Relaxed) != key;
+    let event = events && list.zones.event.load(Ordering::Relaxed) != key;
+    if !zone && !event {
+        return;
+    }
+    let name = name();
+    if event {
+        // One event per stretch of one kind of work: the last one ends.
+        if list.zones.event.swap(key, Ordering::Relaxed) != 0 {
+            crate::pix::end(&list.list);
+        }
+        match scope {
+            Some(scope) => crate::pix::begin(&list.list, &format!("{scope}: {name}")),
+            None => crate::pix::begin(&list.list, &name),
+        }
+    }
+    if zone {
+        marked(&list.list, &list.zones, key, scope, name);
     }
 }
 
@@ -311,6 +332,9 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
+    if crate::pix::events_on() && list.zones.event.swap(0, Ordering::Relaxed) != 0 {
+        crate::pix::end(&list.list);
+    }
     if !on() {
         return;
     }
@@ -392,6 +416,9 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+    if crate::pix::events_on() {
+        crate::pix::begin(list, name);
+    }
     if !on() || !(times() || bogdy_tracy::connected()) {
         return;
     }
@@ -418,6 +445,9 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
+    if crate::pix::events_on() {
+        crate::pix::end(list);
+    }
     if !on() {
         return;
     }

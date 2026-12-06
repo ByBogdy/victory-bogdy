@@ -51,6 +51,10 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Created by the title during its world's load (after the menu's hold,
+    /// before the render phases): made and kept, since the world draws it
+    /// within seconds ([`created`], `BOGDY_KEEP_WORLD_LOAD`).
+    world: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -82,6 +86,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -101,6 +106,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -157,7 +163,11 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // One the title created during its world's load
+        // (`BOGDY_KEEP_WORLD_LOAD`) is made and kept below, as if a draw had
+        // asked for it.
+        let world = self.world.load(Ordering::Relaxed);
+        let warming = !self.computes() && !world && self.asked.load(Ordering::Relaxed) == u64::MAX;
         // Named in the log every 5 s once past 10 s (v1.0.1: quad variants
         // with pixel 134379ec4e54d218 took 129 s in the driver, unnamed).
         let named = format!("{:?}", self.shaders);
@@ -194,7 +204,11 @@ impl Pending {
             );
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let kept_world = made.is_some() && !compute && world;
+        if kept_world {
+            WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+        }
+        let keep = made.is_none() || compute || kept_world || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -366,6 +380,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // be made), and with the variant once a worker has made it
             // (v1.0.1: two variants took 129 s in the driver on the
             // loading screen). Its blob is kept as any other's.
+            quad_hold(p, frame);
             return p.made.get()?.as_ref();
         }
         if !p.lasting()
@@ -413,6 +428,50 @@ fn quad_waits() -> bool {
         );
         on
     })
+}
+
+/// `BOGDY_QUAD_HOLD=<ms>` (VIctory v1.0.2, default 0 = off): a draw that asks
+/// for a quad mask variant still being made waits up to this many
+/// milliseconds per title frame (one budget for all threads, workers only:
+/// never makes it on the title thread) for a worker to finish it, so the
+/// dithered fade-in is drawn with its variant and not whole (a visible pop),
+/// but only in the first [`QUAD_HOLD_FRAMES`] frames after the variant was
+/// first asked for: a variant that takes seconds in the driver costs at most
+/// that many frames of the budget, then draws go whole as before.
+fn quad_hold_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = parse_wait_budget(std::env::var("BOGDY_QUAD_HOLD").ok().as_deref());
+        if let Some(d) = budget {
+            tracing::info!(
+                ms = d.as_millis() as u64,
+                frames = QUAD_HOLD_FRAMES,
+                "pipelines (BOGDY_QUAD_HOLD): draws wait briefly for a quad mask variant being made instead of drawing whole"
+            );
+        }
+        budget
+    })
+}
+
+/// Frames after its first ask in which a quad mask variant is waited for
+/// ([`quad_hold_budget`]).
+const QUAD_HOLD_FRAMES: u64 = 4;
+
+/// Whether a variant first asked for in frame `asked` is still within its
+/// hold window in frame `frame`.
+fn in_hold_window(asked: u64, frame: u64) -> bool {
+    asked != u64::MAX && frame.saturating_sub(asked) < QUAD_HOLD_FRAMES
+}
+
+/// Holds the calling draw for the variant `p` ([`quad_hold_budget`]).
+fn quad_hold(p: &Pending, frame: u64) {
+    let Some(budget) = quad_hold_budget() else { return };
+    if !in_hold_window(p.asked.load(Ordering::Relaxed), frame) {
+        return;
+    }
+    let _zone = bogdy_tracy::zone!("pipeline: quad variant hold");
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    run_with_frame_budget(&SPENT, budget, frame, |left| until_made(p, left));
 }
 
 /// Quad mask variants queued and not made yet (part of [`WAITING`]).
@@ -558,7 +617,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    if claim(p) {
+    let here = claim(p);
+    if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
@@ -584,6 +644,24 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    if long_in_play(waited, holding_input()) && long_wait_log_on() {
+        // Port of gamingwithhomie/larp 5850c546 (#855, GPL-3.0). Said for the
+        // first 16 and then at each power of two: which pipeline a frame of the
+        // world stood for, and whether this thread made it.
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if nth <= 16 || nth.is_power_of_two() {
+            tracing::info!(
+                ms = waited.as_millis() as u64,
+                made_by_this_thread = here,
+                compute = p.computes(),
+                lasting = p.lasting(),
+                shaders = ?p.shaders,
+                nth,
+                "pipeline: a draw or dispatch waited for its pipeline in play"
+            );
+        }
+    }
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
         e.waits += 1;
@@ -593,6 +671,35 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     } else {
         IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A wait for a pipeline long enough to be seen as a hitch.
+const LONG_WAIT: Duration = Duration::from_millis(250);
+
+/// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
+/// once the title has its input (while it is held at its menu every draw
+/// waits for the pipelines being made).
+fn long_in_play(waited: Duration, holding: bool) -> bool {
+    !holding && waited >= LONG_WAIT
+}
+
+/// The log line of [`long_in_play`] waits: on; `BOGDY_PIPELINE_WAIT_LOG=0` turns it off.
+fn long_wait_log_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_PIPELINE_WAIT_LOG").map_or(true, |v| v.trim() != "0"))
+}
+
+#[cfg(test)]
+mod long_wait_tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_is_said_only_when_long_and_in_play() {
+        assert!(long_in_play(LONG_WAIT, false));
+        assert!(long_in_play(Duration::from_secs(5), false));
+        assert!(!long_in_play(LONG_WAIT - Duration::from_millis(1), false));
+        assert!(!long_in_play(Duration::from_secs(5), true));
     }
 }
 
@@ -979,9 +1086,71 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    // The world's load (after the menu's hold, before the render phases):
+    // kept once made (`BOGDY_KEEP_WORLD_LOAD`, larp PR #967). Otherwise these
+    // are made and let go with nothing asking, and the world's first frames
+    // make them again at their draws.
+    if keep_world_load() && !HOLD.load(Ordering::Relaxed) && !PHASES_DONE.load(Ordering::Relaxed) && !p.computes() {
+        p.world.store(true, Ordering::Relaxed);
+    }
     queue(&p);
+    // `BOGDY_QUAD_PREWARM` (larp PR #970): a creation before the render
+    // phases (the menu's set, the world's load) has its quad mask variant
+    // (the title's dithered fade-in) queued with it, so the hold and the
+    // load make both; otherwise a variant was compiled in world, 3-6 s
+    // each, and the object meanwhile drawn whole: a pop instead of a fade.
+    // `shared` hands back the one already queued or made.
+    if quad_prewarm()
+        && !PHASES_DONE.load(Ordering::Relaxed)
+        && let Some(g) = p.graphics.as_deref()
+        && g.takes_quad_mask()
+    {
+        let q = shared(Pending::quad_of(&p));
+        if q.made.get().is_none() {
+            queue(&q);
+            QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     p
 }
+
+/// Pipelines made and kept because the title created them during its
+/// world's load ([`Pending::world`]).
+static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `BOGDY_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
+/// load: on unless it is `0`.
+fn parse_on_unless_zero(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+fn keep_world_load() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_on_unless_zero(std::env::var("BOGDY_KEEP_WORLD_LOAD").ok().as_deref()))
+}
+
+/// `BOGDY_QUAD_PREWARM` (on unless `0`): [`listed`] and [`created`] also
+/// prewarm the quad mask variant of every pipeline that can take the mask
+/// (`GraphicsState::takes_quad_mask`), not only those a draw asked for in
+/// an earlier run. Costs a longer first preparation and more blobs.
+fn quad_prewarm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_on_unless_zero(std::env::var("BOGDY_QUAD_PREWARM").ok().as_deref());
+        if on {
+            tracing::info!("pipelines (BOGDY_QUAD_PREWARM): quad mask variants of every depth-tested triangle pipeline are prewarmed");
+        }
+        on
+    })
+}
+
+/// Quad mask variants queued with their pipeline's creation before the
+/// render phases ([`quad_prewarm`]).
+static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
+
+/// The title's render phases are built ([`wait_until_all_made`] returned):
+/// its creations from then are in play.
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
@@ -1030,7 +1199,9 @@ fn queue_listed() -> [u64; 3] {
         let p = shared(Pending::new(shaders, listed.graphics()));
         queue(&p);
         queued += 1;
-        if p.graphics.is_some() && with_variant.contains(p.key()) {
+        if let Some(g) = p.graphics.as_deref()
+            && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
+        {
             queue(&shared(Pending::quad_of(&p)));
             variants += 1;
         }
@@ -1163,9 +1334,12 @@ pub fn wait_until_all_made() {
         crate::host::keep_window_responsive();
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
+        world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
+        quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
 }
@@ -1313,7 +1487,7 @@ fn progress_card(made: u64, of: u64, eta: Option<u64>) -> crate::overlay::Panel 
         rows: vec![
             Row {
                 band: Band::Plain,
-                spans: vec![span(0, "VI".into(), Tone::Mark), span(4, "VIctory Bogdy".into(), Tone::Caps)],
+                spans: vec![span(0, "VI".into(), Tone::Mark), span(4, crate::branding::PRODUCT_NAME.into(), Tone::Caps)],
             },
             Row {
                 band: Band::Head,
@@ -1663,6 +1837,7 @@ fn next() -> (Arc<Pending>, bool) {
 /// keeps the hold at the steady count.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let physical = physical_cores();
     let ram_gib = crate::host::total_physical_ram().map(|b| b >> 30);
     let env_val = std::env::var("BOGDY_PRELOAD_THREADS")
         .or_else(|_| std::env::var("BOGDY_PRELOAD_CPU"))
@@ -1681,11 +1856,20 @@ fn worker_count() -> (usize, usize) {
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
         None => {
-            let steady = default_workers_for(logical, ram_gib);
-            (steady, if hold_extra { hold_workers_for(logical, ram_gib) } else { steady })
+            let steady = steady_workers_for(logical, physical, ram_gib);
+            let held = if hold_extra { hold_workers_for(logical, ram_gib).max(steady) } else { steady };
+            (steady, held)
         }
     };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(
+        workers,
+        while_held,
+        logical,
+        physical = ?physical,
+        ram_gib = ?ram_gib,
+        stack_mib = WORKER_STACK >> 20,
+        "host pipeline workers: started"
+    );
     (workers, while_held)
 }
 
@@ -1695,6 +1879,106 @@ fn worker_count() -> (usize, usize) {
 fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     let cpu_target = (logical * 3 / 4).clamp(2, 24);
     cpu_target.min(memory_cap(ram_gib)).max(2)
+}
+
+/// Whether the workers wait below the title's streaming thread, which runs
+/// below normal itself (`bogdy_hle` placement lowers the title's idle
+/// threads to it; larp PR #996). `BOGDY_PIPELINE_LOWEST=0`: below normal,
+/// level with it, as before.
+fn pipelines_lowest() -> bool {
+    static LOWEST: OnceLock<bool> = OnceLock::new();
+    *LOWEST.get_or_init(|| std::env::var("BOGDY_PIPELINE_LOWEST").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The workers that take work in world, past the menu's hold and the
+/// world's load (the rest wait parked, [`parked`]): `BOGDY_WORLD_WORKERS`
+/// as a number, or `half` for half the physical cores (AMD's CPU
+/// core-count guidance: the title's own threads want the rest; a 3600X
+/// keeps 3), at least 1 and at most `steady`. Unset or `0`: `steady`, as
+/// before. The menu's hold, the world's load and the preparation keep
+/// every worker (`PLAY_AMD.ps1`'s `max`), so they stay as fast.
+fn world_workers(steady: usize, physical: Option<usize>) -> usize {
+    world_workers_for(std::env::var("BOGDY_WORLD_WORKERS").ok().as_deref(), steady, physical)
+}
+
+/// [`world_workers`] for the switch's value `asked`.
+fn world_workers_for(asked: Option<&str>, steady: usize, physical: Option<usize>) -> usize {
+    let n = match asked.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("half") => physical.map_or(steady, |cores| cores / 2),
+        Some(v) => match v.parse::<usize>() {
+            Ok(0) | Err(_) => steady,
+            Ok(n) => n,
+        },
+        None => steady,
+    };
+    n.clamp(1, steady.max(1))
+}
+
+/// The steady worker count with no count asked: one per physical core
+/// (AMD's CPU core-count guidance: size a pool that runs beside the game
+/// by physical cores, its logical twins being the game's), within the
+/// memory cap; the hold at the menu still takes every logical processor
+/// ([`hold_workers_for`]). `BOGDY_WORKERS_PHYSICAL=0`, or physical cores
+/// not known, keeps three quarters of the logical processors
+/// ([`default_workers_for`]).
+fn steady_workers_for(logical: usize, physical: Option<usize>, ram_gib: Option<u64>) -> usize {
+    let by_cores = std::env::var("BOGDY_WORKERS_PHYSICAL").map_or(true, |v| v.trim() != "0");
+    match physical {
+        Some(cores) if by_cores && cores >= 1 => steady_by_cores(cores.min(logical), ram_gib),
+        _ => default_workers_for(logical, ram_gib),
+    }
+}
+
+/// [`steady_workers_for`] by `cores` physical cores.
+fn steady_by_cores(cores: usize, ram_gib: Option<u64>) -> usize {
+    cores.clamp(2, 24).min(memory_cap(ram_gib)).max(2)
+}
+
+/// The physical processor cores (`GetLogicalProcessorInformationEx`,
+/// one record per core), or `None` where the system does not say.
+fn physical_cores() -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore};
+    let mut size = 0u32;
+    // SAFETY: a size query with no buffer.
+    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut size) };
+    if size == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+    // SAFETY: a buffer of `size` bytes, 8-aligned.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, buffer.as_mut_ptr().cast(), &mut size) };
+    if ok == 0 {
+        return None;
+    }
+    // Each record begins with its relationship and its size in bytes (two u32).
+    let bytes = buffer.as_ptr().cast::<u8>();
+    let (mut at, mut cores) = (0usize, 0usize);
+    while at + 8 <= size as usize {
+        // SAFETY: inside the written part of the buffer.
+        let record = unsafe { bytes.add(at + 4).cast::<u32>().read_unaligned() } as usize;
+        if record == 0 {
+            break;
+        }
+        cores += 1;
+        at += record;
+    }
+    (cores > 0).then_some(cores)
+}
+
+/// The stack each pipeline worker gets: the driver's compiler runs on the
+/// calling thread, and AMD's RDNA guide says not to compile on threads
+/// with small stacks (Rust's default is 2 MiB). `BOGDY_WORKER_STACK_MB`
+/// sets another size (1 to 64; 0 keeps Rust's default).
+const WORKER_STACK: usize = 8 << 20;
+
+/// [`WORKER_STACK`] or the size `BOGDY_WORKER_STACK_MB` asks for; `None`
+/// for Rust's default.
+pub(crate) fn worker_stack() -> Option<usize> {
+    match std::env::var("BOGDY_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => None,
+        Some(mb) => Some(mb.clamp(1, 64) << 20),
+        None => Some(WORKER_STACK),
+    }
 }
 
 /// The most workers a PC's memory lets compile at once.
@@ -1723,6 +2007,13 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
 
+/// Whether worker `index` waits without taking work: one past the count
+/// for the world ([`world_workers`]) while nothing holds the title for
+/// pipelines (`busy`: the menu's hold, the world's load, the preparation).
+fn parked(index: usize, world: usize, busy: bool) -> bool {
+    index >= world && !busy
+}
+
 /// Set once the hold at the menu has ended (or never started for good):
 /// until then the hold-only workers stay, even before the hold begins.
 static HOLD_ENDED: AtomicBool = AtomicBool::new(false);
@@ -1733,10 +2024,18 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
+        // In world, past the load: fewer work, the rest wait parked
+        // ([`world_workers`]); during the world's load (the title held in
+        // [`wait_until_all_made`]) and the preparation all of them work.
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let world = world_workers(steady, physical_cores().map(|c| c.min(logical)));
+        tracing::info!(world, steady, "host pipeline workers: in world past the load (BOGDY_WORLD_WORKERS)");
         for i in 0..while_held {
-            let spawned = std::thread::Builder::new()
-                .name(format!("bogdy-pipelines-{i}"))
-                .spawn(move || {
+            let mut builder = std::thread::Builder::new().name(format!("bogdy-pipelines-{i}"));
+            if let Some(stack) = worker_stack() {
+                builder = builder.stack_size(stack);
+            }
+            let spawned = builder.spawn(move || {
                     let mut raised: Option<bool> = None;
                     loop {
                         let holding = holding_input() || !HOLD_ENDED.load(Ordering::Relaxed);
@@ -1744,6 +2043,10 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             tracing::debug!(worker = i, "host pipeline workers: a hold-only worker left");
                             return;
+                        }
+                        if parked(i, world, holding || AT_PHASES.load(Ordering::Relaxed) || PREPARING.load(Ordering::Relaxed)) {
+                            std::thread::sleep(Duration::from_millis(200));
+                            continue;
                         }
                         let asked = Instant::now();
                         let (p, counted) = next();
@@ -1756,8 +2059,13 @@ fn workers() -> bool {
                             // SAFETY: a plain call on our own thread.
                             unsafe {
                                 use windows::Win32::System::Threading::*;
-                                let priority =
-                                    if raise { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+                                let priority = if raise {
+                                    THREAD_PRIORITY_NORMAL
+                                } else if pipelines_lowest() {
+                                    THREAD_PRIORITY_LOWEST
+                                } else {
+                                    THREAD_PRIORITY_BELOW_NORMAL
+                                };
                                 let _ = SetThreadPriority(GetCurrentThread(), priority);
                             }
                         }
@@ -1958,6 +2266,17 @@ mod tests {
     }
 
     #[test]
+    fn should_hold_quad_variant_only_in_first_frames_after_ask() {
+        assert!(in_hold_window(100, 100));
+        assert!(in_hold_window(100, 103));
+        assert!(!in_hold_window(100, 104));
+        assert!(!in_hold_window(u64::MAX, 5));
+        assert_eq!(parse_wait_budget(Some("3")), Some(Duration::from_millis(3)));
+        assert_eq!(parse_wait_budget(Some("0")), None);
+        assert_eq!(parse_wait_budget(None), None);
+    }
+
+    #[test]
     fn should_leave_rdna4_culls_out_only_on_rdna4_unless_asked() {
         assert!(rdna4_cull_skip(None, Some((0x1002, 0x7590))));
         assert!(rdna4_cull_skip(None, Some((0x1002, 0x7550))));
@@ -2034,6 +2353,24 @@ mod tests {
         assert_eq!(default_workers_for(12, Some(15)), 4);
         assert_eq!(default_workers_for(12, Some(23)), 6);
         assert_eq!(default_workers_for(12, Some(63)), 9);
+        // By physical cores: a 3600X (6 cores) keeps 6, within the memory cap.
+        assert_eq!(steady_by_cores(6, Some(47)), 6);
+        assert_eq!(steady_by_cores(6, Some(15)), 4);
+        assert_eq!(steady_by_cores(1, Some(47)), 2);
+        assert_eq!(steady_by_cores(32, Some(127)), 24);
+        // In world: half the physical cores (3600X: 3), an asked count, or 0 for the held count.
+        assert_eq!(world_workers_for(Some("half"), 12, Some(6)), 3);
+        assert_eq!(world_workers_for(Some("half"), 12, Some(1)), 1);
+        assert_eq!(world_workers_for(None, 12, Some(6)), 12);
+        assert_eq!(world_workers_for(Some("0"), 12, Some(6)), 12);
+        assert_eq!(world_workers_for(Some("5"), 12, Some(6)), 5);
+        assert_eq!(world_workers_for(Some("50"), 12, Some(6)), 12);
+        assert!(parked(3, 3, false));
+        assert!(!parked(3, 3, true));
+        assert!(!parked(2, 3, false));
+        assert!(parse_on_unless_zero(None));
+        assert!(parse_on_unless_zero(Some("1")));
+        assert!(!parse_on_unless_zero(Some(" 0 ")));
         assert_eq!(default_workers_for(12, None), 8);
         // A large PC keeps what it had without the cap.
         assert_eq!(default_workers_for(32, Some(63)), 16);

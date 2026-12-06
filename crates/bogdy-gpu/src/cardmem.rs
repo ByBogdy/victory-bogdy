@@ -117,7 +117,11 @@ impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        let target = self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST));
+        match target_percent() {
+            Some(pct) => target.min(self.budget / 100 * pct),
+            None => target,
+        }
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -127,6 +131,16 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+}
+
+/// A lower target as a share of the budget (`BOGDY_VRAM_TARGET_PCT`, 50 to
+/// 95; AMD advises staying under 80%). Unset: the target above. Opt-in
+/// only: a lower target drops the kept mip textures sooner.
+fn target_percent() -> Option<u64> {
+    static PCT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("BOGDY_VRAM_TARGET_PCT").ok()?.trim().parse::<u64>().ok().map(|p| p.clamp(50, 95))
+    })
 }
 
 /// The least margin between the budget and the target.

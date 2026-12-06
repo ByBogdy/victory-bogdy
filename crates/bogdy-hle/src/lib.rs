@@ -37,6 +37,7 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
+pub mod menu_hold;
 pub mod settings;
 
 pub use host::HostPolicy;
@@ -51,6 +52,7 @@ pub use bogdy_gpu::ffx;
 pub use bogdy_gpu::fsr;
 pub use bogdy_gpu::sharpen;
 pub use bogdy_gpu::console;
+pub use bogdy_gpu::unsupported;
 pub use bogdy_gpu::copyback;
 pub use bogdy_gpu::descriptor::translate_as_host;
 pub use bogdy_gpu::reflex;

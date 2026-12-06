@@ -184,12 +184,24 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+/// The private data under which a resource placed in a pool heap holds
+/// the heap ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether `resource` was placed in a heap of the alias pool ([`hold`]):
+/// its memory may have held another resource, so D3D12 asks that it be
+/// initialized (a clear, a copy or a discard) before its first use.
+pub(crate) fn placed(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a size query on a live object; no data is written.
+    unsafe { resource.GetPrivateData(&KEY, &mut size, None) }.is_ok()
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
@@ -406,6 +418,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
+        // The title's render targets lie in it.
+        crate::residency::high(&heap);
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
@@ -473,7 +487,7 @@ pub(crate) fn report() {
          of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
          {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
          description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
-         pages' table was busy {}, heaps refused {}",
+         pages' table was busy {}, heaps refused {}; first uses given a discard (BOGDY_PLACED_DISCARD) {}",
         u8::from(crate::cardmem::share_pool()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
@@ -486,5 +500,6 @@ pub(crate) fn report() {
         c[REFUSED],
         c[BUSY],
         c[NO_HEAP],
+        crate::barriers::DISCARDS.load(Relaxed),
     );
 }

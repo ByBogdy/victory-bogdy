@@ -12,6 +12,7 @@ mod heap_events;
 mod hooks;
 mod host_name;
 mod inspect;
+mod menu_exports;
 mod mips;
 mod mods;
 #[cfg(windows)]

@@ -321,6 +321,12 @@ impl HostHeap {
             if !sampler {
                 host.log_video_memory("right after that view heap is made");
             }
+            if let Ok(heap) = &heap {
+                crate::residency::high(heap);
+                crate::host::name(heap, || {
+                    format!("host {} heap of {count}", if sampler { "sampler" } else { "view" })
+                });
+            }
             heap
         };
         // A view heap: a null slot, the single slots and the staged views

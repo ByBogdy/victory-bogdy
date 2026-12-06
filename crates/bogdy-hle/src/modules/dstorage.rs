@@ -158,7 +158,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id, readers: Mutex::new(Vec::new()) });
     put(out, file)
 }
 
@@ -241,9 +241,23 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// The staging limit when `BOGDY_DSTORAGE_STAGING_MB` is not set: the
+/// title's own request (32 MiB) raised to [`STAGING_RAISED`], as the
+/// scheduler only gates the bytes of reads running at once and the
+/// workers are as many as the threads (a 32 MiB gate holds a read of a
+/// large texture file alone). `BOGDY_DSTORAGE_STAGING_RAISE=0` keeps the
+/// title's size.
+const STAGING_RAISED: u64 = 128 << 20;
+
+fn staging_wanted(requested: u64) -> u64 {
+    static RAISE: OnceLock<bool> = OnceLock::new();
+    let raise = *RAISE.get_or_init(|| !std::env::var("BOGDY_DSTORAGE_STAGING_RAISE").is_ok_and(|v| matches!(v.trim(), "0" | "off")));
+    staging_override().unwrap_or(if raise { requested.max(STAGING_RAISED) } else { requested })
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let effective = staging_wanted(u64::from(size));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -287,6 +301,48 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// A handle of each worker that read the file ([`File::reader`]),
+    /// closed with the file object.
+    readers: Mutex<Vec<(std::thread::ThreadId, std::sync::Arc<std::fs::File>)>>,
+}
+
+impl File {
+    /// The handle this thread reads the file through: one of its own,
+    /// opened again (`ReOpenFile`) at its first read. Windows runs the
+    /// synchronous reads of one file object one at a time, so with one
+    /// shared handle the workers had a single read in flight per archive
+    /// (iceboerg/larp-amd #134: 93.5k to 158k reads/s on NVMe with a handle
+    /// per worker). `BOGDY_DSTORAGE_SHARED_HANDLE=1`, or a reopen that
+    /// fails (said once), reads through the shared handle as before.
+    fn reader(&self) -> Option<std::sync::Arc<std::fs::File>> {
+        static SHARED: OnceLock<bool> = OnceLock::new();
+        if *SHARED.get_or_init(|| std::env::var("BOGDY_DSTORAGE_SHARED_HANDLE").is_ok_and(|v| v.trim() == "1")) {
+            return None;
+        }
+        let me = std::thread::current().id();
+        let mut readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, file)) = readers.iter().find(|(id, _)| *id == me) {
+            return Some(file.clone());
+        }
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: a live handle of ours; a new handle is returned or an
+        // invalid one.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        if handle.is_null() || handle as isize == -1 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            let error = std::io::Error::last_os_error();
+            SAID.call_once(|| {
+                tracing::warn!(%error, "dstorage: a worker's own read handle could not be opened: the shared one is read (said once)");
+            });
+            return None;
+        }
+        // SAFETY: a handle we just opened and nobody else owns.
+        let file = std::sync::Arc::new(unsafe { std::fs::File::from_raw_handle(handle) });
+        readers.push((me, file.clone()));
+        Some(file)
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -434,7 +490,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: staging_wanted(STAGING),
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -1151,9 +1207,9 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let object = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let own = object.reader();
+    let file: &std::fs::File = own.as_deref().unwrap_or(&object.file);
     let mut done = 0;
     loop {
         if done == out.len() {
@@ -1212,7 +1268,10 @@ fn into_destination(
 
 /// Slots by the 2020 order, which the argument shapes at
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
+/// Spare slots follow, as on the factory: a method a newer interface adds
+/// logs its offset instead of jumping into whatever lies past the table
+/// (port of gamingwithhomie/larp b2e41355, #940, GPL-3.0).
+static QUEUE_VTABLE: Methods<16> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
@@ -1225,6 +1284,10 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<9> as *const (),    // 0x48 (2020: error event)
     missing::<10> as *const (),   // 0x50 (2020: error record)
     missing::<11> as *const (),   // 0x58 (2020: queue info)
+    missing::<12> as *const (),
+    missing::<13> as *const (),
+    missing::<14> as *const (),
+    missing::<15> as *const (),
 ]);
 
 pub(crate) fn module() -> HleModule {

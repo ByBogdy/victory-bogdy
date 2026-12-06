@@ -2432,6 +2432,30 @@ thread_local! {
     static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether `v_interp_p2_f16` honours omod, clamp and the high half (see below).
+pub(super) fn f16_high_interp_on() -> bool {
+    f16_high_interp_value(std::env::var("BOGDY_F16_HIGH_INTERP").ok().as_deref())
+}
+
+/// Bug fix, on by default; `BOGDY_F16_HIGH_INTERP=0` restores the old low-half-only write
+/// of `v_interp_p2_f16` (larp PR #600 / Darner e29391f).
+fn f16_high_interp_value(v: Option<&str>) -> bool {
+    v.map(str::trim) != Some("0")
+}
+
+#[cfg(test)]
+mod f16_high_interp_tests {
+    use super::f16_high_interp_value as on;
+
+    #[test]
+    fn on_unless_zero() {
+        assert!(on(None));
+        assert!(on(Some("1")));
+        assert!(!on(Some("0")));
+        assert!(!on(Some(" 0 ")));
+    }
+}
+
 /// Whether a compute program a 64-lane host refused is tried again (without its early-outs or
 /// skips, then with the 32-lane forms; iceboerg 750aabb). `BOGDY_REFUSED_RETRY=0` turns it off.
 pub(super) fn refused_retry_on() -> bool {
@@ -12524,6 +12548,23 @@ impl<'a> Lower<'a> {
                     // An f32 result from 16-bit vertex values.
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
+                } else if f16 && name == "v_interp_p2_f16" && f16_high_interp_on() && matches!(&inst.fields, Fields::Valu(_)) {
+                    // Port of gamingwithhomie/larp PR #600 / Darner e29391f (GPL-3.0): the
+                    // result honours omod, clamp and the destination half (op_sel bit 3),
+                    // so a value meant for the high 16 bits (V, edge-fade alpha) is not
+                    // written to the low half (ptfx rectangles). BOGDY_F16_HIGH_INTERP=0 = old.
+                    let Fields::Valu(v) = &inst.fields else { unreachable!() };
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    if v.omod != 0 {
+                        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod)];
+                        let k = self.s.m.f32(factor.to_bits());
+                        f = self.s.m.bin(c, Bin::Mul, f, k);
+                    }
+                    if v.clamp {
+                        f = self.unary(7, f);
+                    }
+                    let lo = to_f16(self, f);
+                    return self.write_half(inst, lo, None);
                 } else if f16 {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     let lo = to_f16(self, f);

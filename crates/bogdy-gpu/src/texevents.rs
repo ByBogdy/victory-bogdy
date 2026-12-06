@@ -1121,7 +1121,7 @@ impl Queue {
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
-        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = crate::lockwait::lock(crate::lockwait::Site::TexQueue, &QUEUE);
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
             return None;
@@ -1132,7 +1132,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         }
     };
     let made = make_upload(want)?;
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = crate::lockwait::lock(crate::lockwait::Site::TexQueue, &QUEUE);
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
@@ -1149,7 +1149,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = crate::lockwait::lock(crate::lockwait::Site::TexQueue, &QUEUE);
     f(g.get_or_insert_with(Queue::default))
 }
 

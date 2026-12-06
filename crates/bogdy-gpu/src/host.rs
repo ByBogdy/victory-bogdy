@@ -1564,9 +1564,19 @@ fn vkd3d_reports_faults() -> Option<String> {
 pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            // Translated mesh shaders need mesh shaders at shader model 6.6:
+            // without them the world draws nothing (RDNA1 and older).
+            if !host.mesh_shaders() {
+                crate::unsupported::check("no mesh shaders at shader model 6.6 (D3D12 mesh shader tier 1)");
+            }
+            Some(host)
+        }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+            if e.code() == DXGI_ERROR_UNSUPPORTED {
+                crate::unsupported::check(&e.message());
+            }
             None
         }
     })
@@ -1686,6 +1696,11 @@ fn create() -> windows::core::Result<Host> {
             {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                // The texts of markers and events (`crate::pix`) kept with
+                // the breadcrumbs, for the pass a stopped list was in.
+                if let Ok(contexts) = dred.cast::<ID3D12DeviceRemovedExtendedDataSettings1>() {
+                    contexts.SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                }
             }
         }
         let native = !on_wine();
@@ -1759,6 +1774,14 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        // Named for a device-removed report (`names_on`; nothing otherwise).
+        name(&queue, || "host graphics queue".into());
+        name(&compute, || "host compute queue".into());
+        name(&copy_queue, || "host copy queue".into());
+        name(&fence, || "host graphics queue fence".into());
+        name(&compute_fence, || "host compute queue fence".into());
+        name(&copy_fence, || "host copy queue fence".into());
+        name(&tiles_fence, || "host tile mapping fence".into());
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -2143,6 +2166,8 @@ fn plane_pass() -> Option<&'static PlanePass> {
                     NodeMask: 0,
                 })
                 .ok()?;
+            name(&views, || "plane pass view heap".into());
+            crate::residency::high(&views);
             Some(PlanePass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
@@ -2607,6 +2632,64 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
     {
         // SAFETY: a plain call on a live object.
         let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text())) };
+    }
+}
+
+/// For a device-removed report: of each list that did not finish, the
+/// texts of the markers and events (`crate::pix`) the runtime kept as
+/// breadcrumb contexts at or before the command it stopped at, the last
+/// few: the pass it was in. Read through the extended breadcrumbs
+/// (`GetAutoBreadcrumbsOutput1`); nothing where the runtime has none.
+///
+/// # Safety
+/// The runtime's output, valid while the device lives.
+unsafe fn breadcrumb_contexts(dred: &ID3D12DeviceRemovedExtendedData1) -> String {
+    let mut text = String::new();
+    // SAFETY: as the function's; nodes walked as linked, contexts by count.
+    unsafe {
+        let Ok(crumbs) = dred.GetAutoBreadcrumbsOutput1() else {
+            return text;
+        };
+        let mut node = crumbs.pHeadAutoBreadcrumbNode;
+        while let Some(p) = node.as_ref() {
+            let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+            if done < p.BreadcrumbCount && p.BreadcrumbContextsCount > 0 && !p.pBreadcrumbContexts.is_null() {
+                let contexts = std::slice::from_raw_parts(p.pBreadcrumbContexts, p.BreadcrumbContextsCount as usize);
+                let before: Vec<String> = contexts
+                    .iter()
+                    .filter(|c| c.BreadcrumbIndex <= done && !c.pContextString.is_null())
+                    .map(|c| format!("{}: {}", c.BreadcrumbIndex, c.pContextString.to_string().unwrap_or_default()))
+                    .collect();
+                let last: Vec<&String> = before.iter().rev().take(4).rev().collect();
+                text.push_str(&format!(
+                    "; a list stopped at command {done} of {}, the markers and events before it (command: text) {last:?}",
+                    p.BreadcrumbCount
+                ));
+            }
+            node = p.pNext;
+        }
+    }
+    text
+}
+
+/// The host's `ExecuteCommandLists` calls and the lists they sent since
+/// the last frame line, on every queue: the line gives them per frame.
+static EXECUTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `ExecuteCommandLists`, counted in [`EXECUTES`].
+trait CountedExecute {
+    /// # Safety
+    /// As `ID3D12CommandQueue::ExecuteCommandLists`: closed lists whose
+    /// objects live until the queue has run them.
+    unsafe fn execute_counted(&self, lists: &[Option<ID3D12CommandList>]);
+}
+
+impl CountedExecute for ID3D12CommandQueue {
+    unsafe fn execute_counted(&self, lists: &[Option<ID3D12CommandList>]) {
+        EXECUTES[0].fetch_add(1, Ordering::Relaxed);
+        EXECUTES[1].fetch_add(lists.len() as u64, Ordering::Relaxed);
+        // SAFETY: the caller's.
+        unsafe { self.ExecuteCommandLists(lists) };
     }
 }
 
@@ -6297,6 +6380,9 @@ impl Host {
         // not read.)
         if recorded {
             crate::cardzones::layer_close(&list);
+        } else if crate::pix::events_on() {
+            // The event `layer` began ends before the close all the same.
+            crate::pix::end(&list);
         }
         // SAFETY: an open list of ours; closed also where nothing was
         // recorded, as a list kept is.
@@ -6384,7 +6470,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.queues[crate::queues::GRAPHICS].execute_counted(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
                 Ok(())
@@ -6463,7 +6549,7 @@ impl Host {
                         list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
                     }
                     list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.copy_queue.execute_counted(&[Some(list.cast()?)]);
                     Ok(())
                 })
             };
@@ -6664,7 +6750,7 @@ impl Host {
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        self.queues[crate::queues::GRAPHICS].execute_counted(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
@@ -6811,7 +6897,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.queues[crate::queues::GRAPHICS].execute_counted(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
                 Ok(())
@@ -6907,7 +6993,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.queues[crate::queues::GRAPHICS].execute_counted(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
                 Ok(())
@@ -7309,7 +7395,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        self.queues[crate::queues::GRAPHICS].execute_counted(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
@@ -7347,7 +7433,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        self.queues[crate::queues::GRAPHICS].execute_counted(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
@@ -7598,7 +7684,7 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                graphics.execute_counted(&[Some(list.cast::<ID3D12CommandList>()?)]);
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
@@ -7747,7 +7833,7 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
-                graphics.ExecuteCommandLists(&lists);
+                graphics.execute_counted(&lists);
                 graphics.Signal(&fence, sent)?;
                 {
                     let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -8185,7 +8271,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.queues[crate::queues::GRAPHICS].execute_counted(&[Some(list.cast()?)]);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
@@ -8305,7 +8391,7 @@ impl Host {
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            unsafe { self.queues[queue].execute_counted(lists) };
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -8340,7 +8426,7 @@ impl Host {
         for &end in ends {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            unsafe { self.queues[queue].execute_counted(&lists[start..end]) };
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -8675,7 +8761,7 @@ impl Host {
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
-            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+            self.queues[crate::queues::GRAPHICS].execute_counted(&[Some(list.cast()?)]);
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
         self.card_sent(crate::queues::GRAPHICS);
@@ -9085,6 +9171,17 @@ impl Host {
         // close that would send them up has not come or comes later. Its
         // bytes as they are now go up ahead of this submission, as the
         // console's GPU reads them when the list runs.
+        // Each object goes up once for the whole submission: the uploads all
+        // land ahead of every list and read the same title memory, so a
+        // second send of the same object by another list is identical.
+        // (The idea is larp a7b86188's, GPL-3.0, "send each buffer object
+        // once per submission"; written here in this tree's own terms.)
+        // `BOGDY_SEND_ONCE=0` sends it per list as before.
+        let send_once = send_once_per_submission();
+        // (Each is held while it is in the map, so a freed object's address
+        // is never taken for another one made after it.)
+        let mut sent_objects: FastMap<*const crate::bufobj::Object, std::sync::Arc<crate::bufobj::Object>> =
+            FastMap::default();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -9093,6 +9190,11 @@ impl Host {
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
                 crate::bufobj::lock_event(object);
+                if send_once
+                    && sent_objects.insert(std::sync::Arc::as_ptr(object), object.clone()).is_some()
+                {
+                    continue;
+                }
                 if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
                 }
@@ -9510,6 +9612,7 @@ impl Host {
                 }
                 plain = p.pNext;
             }
+            text.push_str(&breadcrumb_contexts(&dred));
         }
         text
     }
@@ -11485,6 +11588,14 @@ impl Batch {
             let me = std::thread::current().id();
             let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
             let n = self.refreshes.len() as u64;
+            // (`BOGDY_WIDE_SMALL`: a few short refreshes run here, without
+            // waking the kept threads.)
+            let bytes = self
+                .refreshes
+                .iter()
+                .map(|r| r.to.saturating_sub(r.from) + r.exact.iter().map(|e| e.1.saturating_sub(e.0)).sum::<usize>())
+                .sum();
+            let work = crate::shadow::Work::refreshes(self.refreshes.len(), bytes);
             let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                 .refreshes
                 .drain(..)
@@ -11502,7 +11613,7 @@ impl Batch {
                     }) as Box<dyn FnOnce() + Send>
                 })
                 .collect();
-            crate::shadow::wide_run(jobs);
+            crate::shadow::wide_run(work, jobs);
             let wall = started.elapsed().as_micros() as u64;
             for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
                 .into_iter()
@@ -12341,6 +12452,7 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        let [executes, lists] = EXECUTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -12593,8 +12705,9 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; host ExecuteCommandLists {executes:.1}/frame ({lists:.1} lists); {memory}",
                 making = crate::pipeline::making(),
+                memory = crate::residency::line(),
             );
             crate::pipeline::report_slow_translations();
             crate::cardzones::report();
@@ -13023,6 +13136,13 @@ pub(crate) fn owns_shown_window() -> bool {
         GetWindowThreadProcessId(HWND(hwnd as *mut _), None)
             == windows::Win32::System::Threading::GetCurrentThreadId()
     }
+}
+
+/// Whether a buffer object a submission's lists used is sent once for the
+/// submission (the default) and not once per list: `BOGDY_SEND_ONCE=0`.
+fn send_once_per_submission() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_SEND_ONCE").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
 }
 
 /// While the window's own thread waits for pipelines being made: tells

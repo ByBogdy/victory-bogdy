@@ -30,6 +30,7 @@ use bogdy_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, si
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, is_open,
+    is_open_relaxed,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the

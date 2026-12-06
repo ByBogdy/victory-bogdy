@@ -1213,7 +1213,7 @@ mod tests {
     fn menu_like() -> Panel {
         let mut rows = vec![Row {
             band: Band::Title,
-            spans: vec![span(0, "VI", Tone::Mark), span(4, "VIctory Bogdy", Tone::Brand), span(26, "Settings", Tone::Caps)],
+            spans: vec![span(0, "VI", Tone::Mark), span(4, "BY BOGDY 6 PC EDITION", Tone::Brand), span(26, "Settings", Tone::Caps)],
         }];
         rows.push(Row { band: Band::Plain, spans: vec![span(1, "Picture", Tone::Caps)] });
         rows.push(Row { band: Band::Rule, spans: Vec::new() });
