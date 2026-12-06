@@ -11,14 +11,15 @@ Independent community project under GPL-3.0-or-later. Not affiliated with or end
 | Download | When to use it |
 | --- | --- |
 | [BY BOGDY AMD PORT PC EDITION Launcher 0.5.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v0.5.0) | Recommended for a first install. It verifies downloads, keeps installed versions separate and remembers your settings. New in 0.5: **Bogdy Menu** (F2) is the only optional mod menu and installs from the zip a game version brings (V1.1 includes it) with no download; a warning before Play for graphics cards that cannot run the engine (RDNA 1) and for a wrong graphics table or a missing `appdata0.rpf`; the release list now pages past 50 entries. |
-| [**Recommended** · **V1.1** · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.1.0/victory-bogdy-v1.1.0-windows-x64-znver2.zip) | Improvement update on v1.0.1: a little more FPS (one 14-minute session: median 21.6 against 20.0; not proven), particle fixes, GPU residency priority now opt-in, new default settings and Bogdy Menu included. For manual setup on a modern AMD processor (`znver2`). SHA-256 `43cfe4faa3db54f9840a6f21128dfd0342652f537cb8fff741a2d48d2f11a0b5`. |
+| [**Recommended** · **V1.2** · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.2.0/victory-bogdy-v1.2.0-windows-x64-znver2.zip) | Performance release on top of V1.1: one session of about 10 minutes gave a median of 25.5 FPS against 21.7 (a somewhat lighter scene; not proven). SHA-256 `28ca37fefff152e15639408f24c28dd043ae3f547288c73f1ecb700d4ea67d67`. |
+| [Previous · **V1.1** · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.1.0/victory-bogdy-v1.1.0-windows-x64-znver2.zip) | Improvement update on v1.0.1: a little more FPS (one 14-minute session: median 21.6 against 20.0; not proven), particle fixes, GPU residency priority now opt-in, new default settings and Bogdy Menu included. For manual setup on a modern AMD processor (`znver2`). SHA-256 `43cfe4faa3db54f9840a6f21128dfd0342652f537cb8fff741a2d48d2f11a0b5`. |
 | [Previous · **v1.0.1** · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.0.1/victory-bogdy-v1.0.1-windows-x64-znver2.zip) | The fix update for V1. SHA-256 `64d040937742751065d91d8b2f4ba721cbf3e71911e53df2eda4c7dae396aec9`. |
 | [Previous · **V1 (1.0.0)** · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.0.0/victory-bogdy-v1.0.0-windows-x64-znver2.zip) | The first stable version. Series X picture by default (Series S selectable in the launcher or the F1 picture mode). For manual setup on a modern AMD processor (`znver2`). |
 | [Beta 22 · ZIP · **AMD** Ryzen Zen 2 or newer](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-znver2.zip) | An earlier beta. For manual setup on a modern AMD processor (`znver2`). Includes the runtime, launch scripts and build manifest. |
 | [Beta 22 · ZIP · **Intel** and older AMD](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-generic.zip) | For manual setup on an Intel or older AMD processor (`generic`). V1 has no generic build yet. Not played yet, nor tried on an Intel PC. The processor counts, not the graphics card; launcher 0.2.0 chooses by itself. |
 | [Beta 21](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.21) · [Beta 20](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.20) | Earlier betas, for comparison or to go back. |
 
-The runtime and launcher have separate version numbers. V1 lives on the [`engine/v1`](https://github.com/ByBogdy/victory-bogdy/tree/engine/v1) branch; beta 22 was built from [`14a8204`](https://github.com/ByBogdy/victory-bogdy/commit/14a8204). Use this repository’s releases for official downloads. [V1.1 release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.1.0) · [v1.0.1 release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.1) · [V1 release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.0) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
+The runtime and launcher have separate version numbers. V1 lives on the [`engine/v1`](https://github.com/ByBogdy/victory-bogdy/tree/engine/v1) branch; beta 22 was built from [`14a8204`](https://github.com/ByBogdy/victory-bogdy/commit/14a8204). Use this repository’s releases for official downloads. [V1.2 release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.2.0) · [V1.1 release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.1.0) · [v1.0.1 release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.1) · [V1 release notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.0) · [All releases](https://github.com/ByBogdy/victory-bogdy/releases)
 
 ## Before you start
 
@@ -84,7 +85,14 @@ The maintainer tested the beta 16 release executable on a Ryzen 5 3600X, Radeon 
 
 Scene and settings affect each run. Sustained 30 base FPS, long-session stability and save/reload reliability remain open test goals.
 
-## What is new in V1.1
+## What is new in V1.2
+
+- **More FPS.** Test PC (Ryzen 5 3600X + RX 9060 XT): one session of about 10 minutes, median 25.5 FPS and p10 20.8 against 21.7 and 15.5 on V1.1. The scene was somewhat lighter; one session, not proven.
+- **Higher priority** for the threads that prepare drawing and for background loading, and **a faster heap** for our own code (mimalloc).
+- **Less CPU work** per frame.
+- The first start takes long again: shaders are translated again. It happens once. [Notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.2.0)
+
+## What was new in V1.1
 
 - **A little more FPS.** Test PC (Ryzen 5 3600X + RX 9060 XT, 16 GB): one 14-minute session in the world, median 21.6 FPS and p10 15.5 against 20.0 and 13.8 on v1.0.1. One session on one PC: not proven.
 - **Particle effects** (rain, smoke) and texture fixes.

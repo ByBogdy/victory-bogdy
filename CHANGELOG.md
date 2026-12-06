@@ -1,5 +1,19 @@
 # Changelog
 
+## V1.2 (v1.2.0) — 2026-12-07
+
+Performance release on V1.1. Test PC (Ryzen 5 3600X + RX 9060 XT): one session of about 10 minutes, median 25.5 FPS and p10 20.8 (V1.1: 21.7 and 15.5 in a heavier scene). One session on one PC: not proven.
+
+### Changed
+
+- Recording, frame and submitting threads run above normal; the title's idle and lowest threads at highest (`LARP_RECORD_PRIORITY=0`, `LARP_TITLE_PRIORITIES=below` go back).
+- mimalloc is the heap of our own code (`VICTORY_MIMALLOC=0` goes back).
+- Less CPU work per frame: vector small copies, fewer clones and atomic counters, repeated fixed-function calls skipped, pipeline workers raised while a draw waits.
+
+### Added
+
+- Off-by-default switches for further testing, and a log line with the switches in effect. Credits in `docs/PROVENANCE.md` on `engine/v1`.
+
 ## V1.1 (v1.1.0) — 2026-12-06
 
 Improvement update on v1.0.1. Test results: Test PC (Ryzen 5 3600X + RX 9060 XT, 16 GB): one 14-minute session in the world, no GPU hang, median 21.6 FPS and p10 15.5 (v1.0.1: 20.0 and 13.8). One session on one PC: not proven.
