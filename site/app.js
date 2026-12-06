@@ -24,7 +24,7 @@ const TEXT = {
     'inst.h': 'Cómo instalarlo', 'inst.need': 'Qué necesitas', 'inst.guide': 'Guía rápida completa', 'inst.trouble': 'Solución de problemas',
     'status.h': 'Estado del proyecto', 'status.p': 'Actualizado el 6 de diciembre de 2026. Estable: V1 (1.0.0). En pruebas: v1.0.1. ¿Algo falla?', 'pc.h': 'PC de pruebas', 'pc.p': 'Ryzen 5 3600X, Radeon RX 9060 XT de 16 GB, 64 GB de RAM y Windows 11, con pantalla de 2560×1440. En otro equipo los resultados serán distintos.',
     'faq.h': 'Preguntas frecuentes',
-    'foot.legal': 'Proyecto comunitario independiente bajo GPL-3.0-or-later. Rockstar Games, Take-Two, Microsoft y AMD no tienen relación con él. Las marcas son de sus dueños.',
+    'foot.legal': 'Proyecto comunitario independiente bajo GPL-3.0-or-later. Sin afiliación ni respaldo de ninguna editora de videojuegos. Las marcas son de sus dueños.',
     'foot.credits': 'Créditos y procedencia del código', 'foot.assets': 'Aviso legal', 'foot.privacy': 'Esta página no usa cookies ni analíticas. Tu navegador consulta la API pública de GitHub para mostrar los datos en vivo y guarda en tu equipo el idioma y la última respuesta.',
   },
   en: {
@@ -45,7 +45,7 @@ const TEXT = {
     'inst.h': 'How to install it', 'inst.need': 'What you need', 'inst.guide': 'Full quick start', 'inst.trouble': 'Troubleshooting',
     'status.h': 'Project status', 'status.p': 'Updated on 6 December 2026. Stable: V1 (1.0.0). In testing: v1.0.1. Something failing?', 'pc.h': 'Test PC', 'pc.p': 'Ryzen 5 3600X, Radeon RX 9060 XT 16 GB, 64 GB of RAM and Windows 11, with a 2560×1440 display. Results on another PC will differ.',
     'faq.h': 'Frequently asked questions',
-    'foot.legal': 'Independent community project under GPL-3.0-or-later. Rockstar Games, Take-Two, Microsoft and AMD have no affiliation with it. Trademarks belong to their owners.',
+    'foot.legal': 'Independent community project under GPL-3.0-or-later. Not affiliated with or endorsed by any game publisher. Trademarks belong to their owners.',
     'foot.credits': 'Credits and code provenance', 'foot.assets': 'Legal notice', 'foot.privacy': 'This page uses no cookies or analytics. Your browser asks the public GitHub API for the live data and keeps the language and the last answer on your device.',
   },
 };

@@ -33,7 +33,7 @@ El archivo `victory-amd.exe` de GitHub es el runtime de línea de comandos. Abri
 No reemplaces ni renombres el ejecutable original. El juego puede quedarse donde ya lo tienes, por ejemplo:
 
 ```text
-D:\Juegos\GTA6\
+D:\Juegos\Titulo\
     game_scarlett_master.exe
     ... todos los demás archivos y carpetas originales del juego ...
 ```
@@ -70,7 +70,7 @@ Ese ajuste se aplica a esa terminal y a su proceso hijo. Cuando abras una termin
 La pregunta `Folder containing your authorized local game installation` significa **«Carpeta donde está el juego»**. Con el ejemplo anterior, escribe:
 
 ```text
-D:\Juegos\GTA6
+D:\Juegos\Titulo
 ```
 
 Pulsa Enter. Debe ser la carpeta que contiene `game_scarlett_master.exe`, no la ruta hasta el archivo y no `C:\VIctory-Bogdy`.
@@ -91,4 +91,4 @@ Beta.19 es experimental y está compilada para `znver2`. No se garantiza que arr
 
 ## Discord opcional
 
-Con Discord de escritorio abierto, la partida solicita automáticamente el texto JUGANDO EN PC - GTA 6 BY BOGDY y la imagen logo. No crees bots ni introduzcas tokens: todos usan la aplicación compartida. Discord respeta tus ajustes de actividad y privacidad. [Detalles](DISCORD_RICH_PRESENCE.md).
+Con Discord de escritorio abierto, la partida solicita automáticamente el texto BY BOGDY 6 PC EDITION y la imagen logo. No crees bots ni introduzcas tokens: todos usan la aplicación compartida. Discord respeta tus ajustes de actividad y privacidad. [Detalles](DISCORD_RICH_PRESENCE.md).
