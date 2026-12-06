@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use bogdy_game::settings::{Page, Target, When};
-use bogdy_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use bogdy_gpu::overlay::{self, Band, Chrome, Panel, Row, Sidebar, Span, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
 
@@ -30,7 +30,12 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
-const COLUMNS: u16 = 76;
+/// The panel's columns: the sidebar's, then the options' ([`CONTENT`]).
+const COLUMNS: u16 = SIDEBAR + CONTENT;
+const SIDEBAR: u16 = 18;
+/// The options' columns, beside the sidebar (the label, value and when
+/// columns below are counted from its start).
+const CONTENT: u16 = 76;
 /// Options shown at once; the list scrolls past them.
 const VISIBLE: usize = 14;
 const LABEL_AT: u16 = 2;
@@ -360,48 +365,51 @@ fn setting_about(def: &bogdy_game::settings::Setting) -> &str {
     bogdy_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
+/// The header band: the VI monogram, the brand, and the menu's name in
+/// capitals (`menu.title` is "VIctory Bogdy · <name>").
+fn header() -> Row {
+    let title = bogdy_core::i18n::text("menu.title");
+    let (brand, name) = match title.split_once('·') {
+        Some((brand, name)) => (brand.trim(), name.trim()),
+        None => (title, ""),
+    };
+    let mut spans = vec![span(0, "VI", Tone::Mark), span(4, brand, Tone::Brand)];
+    if !name.is_empty() {
+        spans.push(span(4 + overlay::columns_of(brand, Tone::Brand) + 3, name, Tone::Caps));
+    }
+    row(Band::Title, spans)
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
+    overlay::show(panel(s));
+}
+
+/// The menu as it stands: a header band, the pages in a sidebar, the page's
+/// options beside it, and the key hints in a footer band.
+fn panel(s: &State) -> Panel {
     let page = s.menu.page;
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
-    let mut rows = Vec::new();
-    let mut title = vec![span(1, bogdy_core::i18n::text("menu.title"), Tone::Heading)];
+    let mut rows = vec![header()];
     let page_names = [
         bogdy_core::i18n::text("menu.page.picture"),
         bogdy_core::i18n::text("menu.page.untested"),
         bogdy_core::i18n::text("menu.page.controls"),
     ];
-    let tabs_width: u16 = page_names
-        .iter()
-        .map(|name| bogdy_core::i18n::display_width(name) as u16 + 4)
-        .sum();
-    let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
-    for (i, name) in page_names.iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = bogdy_core::i18n::display_width(&text) as u16 + 2;
-        title.push(span(column, text, tone));
-        column += width;
-    }
-    rows.push(row(Band::Title, title));
     let about_page = match PAGES[page] {
         Page::Picture => bogdy_core::i18n::text("menu.page_about.picture"),
         Page::Untested => bogdy_core::i18n::text("menu.page_about.untested"),
         Page::Controls => bogdy_core::i18n::text("menu.page_about.controls"),
     };
+    let count = format!("{} / {}", at + 1, list.len());
+    let count_at = CONTENT.saturating_sub(bogdy_core::i18n::display_width(&count) as u16 + 1);
     rows.push(row(
         Band::Plain,
-        vec![
-            span(1, about_page, Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
-        ],
+        vec![span(1, page_names[page], Tone::Caps), span(count_at, count, Tone::Dim)],
     ));
+    rows.push(row(Band::Plain, vec![span(1, about_page, Tone::Dim)]));
     rows.push(rule());
     for slot in 0..VISIBLE {
         let Some(&o) = list.get(top + slot) else {
@@ -443,7 +451,7 @@ fn show(s: &State) {
     }
     rows.push(rule());
     let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(setting_about(o.def), (COLUMNS - 2) as usize));
+    let mut about = selected.map_or_else(Vec::new, |o| wrap(setting_about(o.def), (CONTENT - 2) as usize));
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
@@ -472,7 +480,7 @@ fn show(s: &State) {
         },
         None => (String::new(), Tone::Dim, String::new()),
     };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
+    let mut effect = wrap(&effect, (CONTENT - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
@@ -490,15 +498,109 @@ fn show(s: &State) {
             )],
         );
     }
-    rows.push(rule());
     let hints = if s.menu.edit.is_some() {
         bogdy_core::i18n::text("menu.hints.edit")
     } else {
         bogdy_core::i18n::text("menu.hints.browse")
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
+    rows.push(row(Band::Footer, vec![span(1, hints, Tone::Dim)]));
+    Panel {
         columns: COLUMNS,
         rows,
-    });
+        chrome: Chrome::Menu,
+        sidebar: Some(Sidebar {
+            columns: SIDEBAR,
+            items: page_names.iter().map(|n| (*n).to_owned()).collect(),
+            active: page,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use bogdy_game::settings::SETTINGS;
+    use bogdy_gpu::overlay::{Band, Chrome, Tone, preview};
+
+    use super::super::{Opt, State, file};
+    use super::{CONTENT, Menu, PAGES, VISIBLE, panel};
+
+    fn sample() -> State {
+        State {
+            path: PathBuf::from("settings-test.ini"),
+            file: file::File::parse(""),
+            opts: SETTINGS
+                .iter()
+                .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None, seed: None })
+                .collect(),
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn should_lay_out_header_sidebar_list_and_footer_when_built() {
+        let s = sample();
+        let p = panel(&s);
+        assert_eq!(p.chrome, Chrome::Menu);
+        assert_eq!(p.rows.first().map(|r| &r.band), Some(&Band::Title));
+        assert_eq!(p.rows.last().map(|r| &r.band), Some(&Band::Footer));
+        let side = p.sidebar.as_ref().expect("a sidebar");
+        assert_eq!(side.items.len(), PAGES.len());
+        assert_eq!(side.active, 0);
+        assert_eq!(p.columns, side.columns + CONTENT);
+        // The monogram and the brand head the panel.
+        assert_eq!(p.rows[0].spans[0].tone, Tone::Mark);
+        assert_eq!(p.rows[0].spans[1].tone, Tone::Brand);
+        // One selected row among the visible options.
+        let selected = p.rows.iter().filter(|r| r.band == Band::Selected).count();
+        assert_eq!(selected, 1);
+        assert!(p.rows.iter().filter(|r| matches!(r.band, Band::Plain | Band::Selected)).count() >= VISIBLE);
+    }
+
+    #[test]
+    fn should_fit_720p_1080p_and_4k_when_rastered() {
+        let p = panel(&sample());
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let picture = preview::whole(&p, w, h).unwrap_or_else(|| panic!("menu does not fit {w}x{h}"));
+            assert!(picture.width <= w && picture.height <= h);
+        }
+    }
+
+    /// Writes PNG previews of the menu, the HUD and the loading card on a
+    /// stand-in backdrop to `BOGDY_UI_SHOTS` (a folder), in English and
+    /// Spanish. Does nothing without it.
+    #[test]
+    fn should_write_previews_when_asked() {
+        let Some(dir) = std::env::var_os("BOGDY_UI_SHOTS").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).expect("shots folder");
+        let save = |name: &str, w: u32, h: u32, pictures: &[(&bogdy_gpu::overlay::Picture, u32, u32)]| {
+            let mut back = preview::backdrop(w, h);
+            for &(p, x, y) in pictures {
+                preview::lay(&mut back, w, p, x, y);
+            }
+            std::fs::write(dir.join(name), preview::png(w, h, &back)).expect("png written");
+        };
+        for lang in ["en", "es"] {
+            bogdy_core::i18n::set_language(Some(lang));
+            for (w, h, tag) in [(1920u32, 1080u32, "1080p"), (3840, 2160, "4k")] {
+                let mut s = sample();
+                // The cursor a few rows down, on the first page.
+                s.menu.cursor[0] = 3;
+                let menu = preview::whole(&panel(&s), w, h).expect("fits");
+                let (mx, my) = ((w - menu.width) / 2, (h - menu.height) / 2);
+                save(&format!("f1-menu-{lang}-{tag}.png"), w, h, &[(&menu, mx, my)]);
+                s.menu.page = 2;
+                s.menu.edit = Some(1);
+                let controls = preview::whole(&panel(&s), w, h).expect("fits");
+                save(&format!("f1-menu-controls-edit-{lang}-{tag}.png"), w, h, &[(&controls, mx, my)]);
+            }
+        }
+        bogdy_core::i18n::set_language(Some("en"));
+    }
 }

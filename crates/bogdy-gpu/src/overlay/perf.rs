@@ -75,7 +75,7 @@ mod sampler {
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
-    use super::super::{Band, Panel, Row, Span, Tone};
+    use super::super::{Band, Chrome, Panel, Row, Span, Tone, theme};
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
 
@@ -226,7 +226,7 @@ mod sampler {
     }
 
     /// The rate frame generation presents at, in the head.
-    const GENERATED: [u8; 3] = [132, 204, 148];
+    const GENERATED: [u8; 3] = theme::GENERATED;
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
     /// together, and the card's memory no pool names.
@@ -319,7 +319,9 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            // A brand line in gold capitals (full size: the HUD is small), the key at the right.
+            let brand = Row { band: Band::Plain, spans: vec![span(0, "VICTORY BOGDY", Tone::Rgb(theme::GOLD)), right("F9", Tone::Dim)] };
+            let mut rows = vec![brand, Row { band: Band::Head, spans: head }];
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
@@ -331,7 +333,7 @@ mod sampler {
                 .times
                 .iter()
                 .map(|&ms| {
-                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
+                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Rgb(theme::GRAPH) };
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
                 .collect();
@@ -349,8 +351,8 @@ mod sampler {
                 slowest[..k].iter().sum::<f32>() / k as f32
             };
             if slowest.len() >= LOWS_LEAST {
-                rows.push(line(bogdy_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
-                rows.push(line(bogdy_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
+                rows.push(line(bogdy_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Heading));
+                rows.push(line(bogdy_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Heading));
                 rows.push(line(bogdy_core::i18n::text("perf.longest"), rate_and_time(slowest[0]), Tone::Dim));
             } else {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
@@ -360,7 +362,7 @@ mod sampler {
             // The card's last second, from the frame line.
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
+                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Heading));
             }
             // Memory: the process's private memory in the PC's physical
             // memory (`crate::host::private_resident`); the card's own memory in
@@ -368,9 +370,9 @@ mod sampler {
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Heading));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
-                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
+                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Heading };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
                 memory(&mut rows, g[0][0], g[0][1]);
@@ -386,7 +388,7 @@ mod sampler {
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line(bogdy_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
+            rows.push(line(bogdy_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Heading));
             if waiting > 0 {
                 let queued = waiting.saturating_sub(making);
                 rows.push(line(
@@ -395,7 +397,68 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
-            Panel { columns: COLUMNS, rows }
+            Panel { columns: COLUMNS, rows, chrome: Chrome::Hud, sidebar: None }
         }
     }
-}
+
+    #[cfg(test)]
+    mod tests {
+        use std::collections::VecDeque;
+        use std::time::Instant;
+
+        use super::super::super::{Band, Chrome, preview};
+        use super::{Sampler, line, memory};
+
+        /// A minute of frames near 60 fps with a few hitches.
+        fn sampler() -> Sampler {
+            let times: VecDeque<f32> =
+                (0..super::GRAPH).map(|i| if i % 37 == 0 { 31.0 } else { 16.0 + (i % 5) as f32 * 0.4 }).collect();
+            let minute: VecDeque<f32> = (0..3600).map(|i| if i % 97 == 0 { 34.0 } else { 16.6 }).collect();
+            let minute_ms = minute.iter().sum();
+            Sampler {
+                toggles: 1,
+                last: Instant::now(),
+                times,
+                minute,
+                minute_ms,
+                refreshed: Some(Instant::now()),
+                presents: VecDeque::new(),
+            }
+        }
+
+        #[test]
+        fn should_build_a_hud_card_with_brand_head_and_graph_when_sampled() {
+            let p = sampler().panel();
+            assert_eq!(p.chrome, Chrome::Hud);
+            assert!(p.sidebar.is_none());
+            assert_eq!(p.rows[1].band, Band::Head);
+            assert!(matches!(p.rows[2].band, Band::Bars(_)));
+        }
+
+        /// Writes PNG previews of the HUD to `BOGDY_UI_SHOTS`; nothing without it.
+        #[test]
+        fn should_write_hud_previews_when_asked() {
+            let Some(dir) = std::env::var_os("BOGDY_UI_SHOTS").map(std::path::PathBuf::from) else {
+                return;
+            };
+            std::fs::create_dir_all(&dir).expect("shots folder");
+            let mut p = sampler().panel();
+            // With no card in a test, VRAM rows as a 16 GB card would give them.
+            if !p.rows.iter().any(|r| r.spans.first().is_some_and(|s| s.text == "VRAM")) {
+                let at = p.rows.len().saturating_sub(1);
+                p.rows.insert(at, line("VRAM", "9.8 / 14.2 / 15.1 GB", super::Tone::Heading));
+                let mut more = Vec::new();
+                memory(&mut more, 15 << 30, 9 << 30);
+                for (n, r) in more.into_iter().enumerate() {
+                    p.rows.insert(at + 1 + n, r);
+                }
+            }
+            for (w, h, scale, tag) in [(1920u32, 1080u32, 0.75f32, "1080p"), (3840, 2160, 1.5, "4k")] {
+                let picture = preview::at(&p, scale);
+                let inset = (16.0 * scale).round() as u32;
+                let mut back = preview::backdrop(w, h);
+                preview::lay(&mut back, w, &picture, inset, inset);
+                std::fs::write(dir.join(format!("f9-hud-{tag}.png")), preview::png(w, h, &back)).expect("png");
+            }
+        }
+    }}

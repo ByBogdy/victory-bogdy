@@ -20,6 +20,7 @@ pub mod branding;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+mod adapter;
 mod allocators;
 mod askwhy;
 mod texheap;
@@ -119,6 +120,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
@@ -132,7 +134,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{alt_enter, device_removed_summary, on_every_report, on_failure, on_frame_thread, on_report};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`bogdy-hle` xmem): `f`, a call

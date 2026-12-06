@@ -9,6 +9,10 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DisplayConfigGetDeviceInfo,
+};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -21,6 +25,7 @@ use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
+use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -404,6 +409,17 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Total physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some(m.ullTotalPhys)
+}
+
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
 /// shadows), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
@@ -443,6 +459,26 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
+/// `BOGDY_SWEEP_SETTLE=1`: the 5 s sweep first waits for the GPU to have
+/// nothing in the air, as before upstream larp PR #464 (a bisect switch).
+fn sweep_settles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_sweep_settle(std::env::var("BOGDY_SWEEP_SETTLE").ok().as_deref()))
+}
+
+fn parse_sweep_settle(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
+
+#[cfg(test)]
+#[test]
+fn should_settle_before_sweep_only_when_switch_is_on() {
+    assert!(!parse_sweep_settle(None));
+    assert!(!parse_sweep_settle(Some("0")));
+    assert!(parse_sweep_settle(Some(" 1 ")));
+    assert!(parse_sweep_settle(Some("on")));
+}
+
 fn sweep() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
@@ -1339,6 +1375,13 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
+            text.push_str(&format!("\n  removal summary: {}", host.removal_summary(&e)));
+            // A copy/upload/view thread can see the removal before a
+            // submitting thread does: DRED is read here too, or that first
+            // failure loses the fault address and the breadcrumbs (larp #811).
+            if dred_on() && !has_dred_report(&text) {
+                text.push_str(&host.removal_data(&[]));
+            }
             log_removal_context();
         }
         match host.log_messages() {
@@ -1372,6 +1415,138 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
 }
 
+/// If the host device has been removed: the removal's summary (reason,
+/// card, driver) and its DRED report when DRED is on. For callers outside
+/// the layer that are about to stop the process for something else, so the
+/// log names the real cause first (the water readback's `WaterTarget`
+/// abort, 0xC0000409, came after a device removal).
+pub fn device_removed_summary() -> Option<String> {
+    let host = host()?;
+    // SAFETY: a plain query.
+    let reason = unsafe { host.device.GetDeviceRemovedReason() }.err()?;
+    let mut text = host.removal_summary(&reason);
+    if dred_on() {
+        text.push_str(&host.removal_data(&[]));
+    }
+    Some(text)
+}
+
+/// Whether a failure's text already holds a DRED report from a submission
+/// path (`removal_data`).
+fn has_dred_report(text: &str) -> bool {
+    ["; page fault", "; breadcrumbs", "; no device-removed data", "; no breadcrumbs"]
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
+/// The name of a device removal reason (`GetDeviceRemovedReason`).
+pub(crate) fn removal_reason_name(code: i32) -> &'static str {
+    match code as u32 {
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG (GPU timeout / TDR: a command ran too long or never ended)",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET (bad command or the GPU was reset)",
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED (driver update, GPU removed or reset)",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR (driver internal error)",
+        0x887A_0001 => "DXGI_ERROR_INVALID_CALL",
+        0x8007_000E => "E_OUTOFMEMORY (out of memory)",
+        _ => "unknown removal reason",
+    }
+}
+
+/// Whether `e` says the device is gone (`DXGI_ERROR_DEVICE_REMOVED` and
+/// the removal reasons): after the first such failure further ones only
+/// repeat it, so callers say them once ([`say_after_removal`]).
+pub(crate) fn is_removal_error(e: &windows::core::Error) -> bool {
+    matches!(e.code().0 as u32, 0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020)
+}
+
+/// Says a failure that came from the device being removed once per run
+/// (the first one, with a note that the rest are not logged): the failure
+/// line ([`fail`]) has the reason. True if the caller should log it itself
+/// (not a removal error).
+pub(crate) fn say_after_removal(e: &windows::core::Error, what: &str) -> bool {
+    if !is_removal_error(e) {
+        return true;
+    }
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            error = %e,
+            "{what}: the GPU device is removed; further failures from the removal are not logged (the reason is in the failure line and crashes.log)"
+        );
+    }
+    false
+}
+
+/// Settings that change what the card runs (ray tracing, upscaling,
+/// presets, the relay...): the `BOGDY_`/`VICTORY_`/`FFX_` variables set,
+/// for the removal summary. Paths are cut to their last part.
+fn mode_settings() -> String {
+    let mut set: Vec<String> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("BOGDY_") || k.starts_with("VICTORY_") || k.starts_with("FFX_"))
+        .map(|(k, v)| {
+            let v = if v.contains('\\') || v.contains('/') {
+                v.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()
+            } else {
+                v
+            };
+            let v: String = v.chars().take(40).collect();
+            format!("{k}={v}")
+        })
+        .collect();
+    set.sort();
+    if set.is_empty() { "defaults".to_owned() } else { set.join(" ") }
+}
+
+impl Host {
+    /// One line on a device removal for crashes.log: the reason by name,
+    /// the card and its driver, the card's memory as the system accounts
+    /// it, the settings, and whether device-removed data (DRED) was on.
+    pub(crate) fn removal_summary(&self, reason: &windows::core::Error) -> String {
+        let code = reason.code().0;
+        let mut text = format!("reason {:#010X} {}", code as u32, removal_reason_name(code));
+        if let Some(adapter) = &self.adapter {
+            // SAFETY: plain queries that fill our structures.
+            unsafe {
+                if let Ok(d) = adapter.GetDesc1() {
+                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                    let name = String::from_utf16_lossy(&d.Description[..end]);
+                    text.push_str(&format!(
+                        "; card {name} (vendor {:#06x} device {:#06x}), {} MB own memory",
+                        d.VendorId,
+                        d.DeviceId,
+                        d.DedicatedVideoMemory >> 20
+                    ));
+                }
+                if let Ok(v) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
+                    let v = v as u64;
+                    text.push_str(&format!(
+                        "; driver {}.{}.{}.{}",
+                        v >> 48,
+                        (v >> 32) & 0xFFFF,
+                        (v >> 16) & 0xFFFF,
+                        v & 0xFFFF
+                    ));
+                }
+            }
+        }
+        match self.video_memory() {
+            Some([budget, used, _shared_budget, shared]) => text.push_str(&format!(
+                "; card memory {} of {} MB budget ({}%), {} MB in shared memory",
+                used >> 20,
+                budget >> 20,
+                if budget > 0 { used * 100 / budget } else { 0 },
+                shared >> 20
+            )),
+            None => text.push_str("; card memory unknown"),
+        }
+        text.push_str(&format!("; settings: {}", mode_settings()));
+        if !dred_on() {
+            text.push_str("; DRED off (run with BOGDY_D3D12_DRED=1 to name the command that failed)");
+        }
+        text
+    }
+}
+
 /// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its
 /// breadcrumbs (`fault`, `breadcrumbs`, `breadcrumbs_sync`,
 /// `breadcrumbs_trace`: whole names between commas or semicolons, as it
@@ -1396,6 +1571,73 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+/// Native driver blob compatibility for the adapter selected by D3D12.
+pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
+    // SAFETY: the live adapter fills a descriptor with value fields.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    // The LUID addresses this adapter in the current boot. Windows returns a
+    // device interface path, which identifies the instance across boots.
+    let mut name = DISPLAYCONFIG_ADAPTER_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+            adapterId: desc.AdapterLuid,
+            id: 0,
+        },
+        ..Default::default()
+    };
+    // SAFETY: the header starts a writable packet of its declared size.
+    let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
+    if status != 0 {
+        tracing::debug!(status, "host adapter: no display device interface path");
+        return None;
+    }
+    // SAFETY: DXGI accepts this IID to report the selected adapter's driver
+    // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
+    let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+        .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
+        .ok()? as u64;
+    adapter_identity(&desc, &name.adapterDevicePath, driver, pix)
+}
+
+fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
+    if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
+        || desc.VendorId == 0
+        || desc.DeviceId == 0
+        || driver == 0
+    {
+        return None;
+    }
+    let end = name.iter().position(|&unit| unit == 0).filter(|&end| end != 0)?;
+    let mut hash = blake3::Hasher::new();
+    for id in [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision] {
+        hash.update(&id.to_le_bytes());
+    }
+    for &unit in &name[..end] {
+        let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
+        hash.update(&unit.to_le_bytes());
+    }
+    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
+}
+
+#[cfg(test)]
+#[test]
+fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
+    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, ..Default::default() };
+    let a = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
+    desc.AdapterLuid.LowPart = 3;
+    desc.AdapterLuid.HighPart = 4;
+    let restarted = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
+    let recased = adapter_identity(&desc, &[97, 0], 1, false).unwrap();
+    let other_adapter = adapter_identity(&desc, &[66, 0], 1, false).unwrap();
+    assert_eq!(a.adapter, restarted.adapter);
+    assert_eq!(a.adapter, recased.adapter);
+    assert_ne!(a.adapter, other_adapter.adapter);
+    assert!(adapter_identity(&desc, &[0], 1, false).is_none());
+    assert!(adapter_identity(&desc, &[65], 1, false).is_none());
+    assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -1446,12 +1688,31 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-        let device = device.ok_or_else(windows::core::Error::empty)?;
+        let native = !on_wine();
+        // PIX can also launch this process with the GPU capturer already loaded.
+        let pix = native
+            && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
+        // On the card `adapter` picks (#617), with what the layer requires;
+        // else on DXGI's first card, as before the pick.
+        let (device, fell_back) =
+            crate::adapter::make_with_fallback(crate::adapter::chosen_adapter(), |adapter| {
+                let mut device: Option<ID3D12Device> = None;
+                match adapter {
+                    Some(adapter) => {
+                        D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                    }
+                    None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+                }
+                let device = device.ok_or_else(windows::core::Error::empty)?;
+                enhanced_barriers(&device)?;
+                Ok::<_, windows::core::Error>(device)
+            })
+            // What the TDR settings are, also when no card made the device.
+            .inspect_err(|_| crate::tdr::log())?;
+        crate::adapter::made_on(device.GetAdapterLuid(), fell_back);
+        crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
-        enhanced_barriers(&device)?;
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -1508,13 +1769,45 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x1002);
         bogdy_shader::emit::set_host_amd(is_amd);
+        // AMD RDNA 2 under Windows, by what its driver lacks: byte offset views
+        // (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see `crate::byteviews`).
+        let rdna2 = is_amd && {
+            let mut options = [0i32; 4];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_err()
+                || options[1] == 0
+        };
+        bogdy_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
             tracing::info!(
                 bvh_fences = bogdy_shader::emit::bvh_fences_enabled(),
-                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
+                rdna2,
+                heap_first_lane = bogdy_shader::emit::heap_first_lane(),
+                quad_live = bogdy_shader::emit::quad_live_on(),
+                heap_nonuniform = ?bogdy_shader::emit::heap_nonuniform_programs()
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>(),
+                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); heap indices read as one value for the wave (BOGDY_HEAP_FIRST_LANE); rdna2: no byte offset views"
             );
         }
-        tracing::info!("host device: D3D12 device made");
+        if native {
+            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
+        }
+        match adapter.as_ref().and_then(|adapter| adapter.GetDesc1().ok()) {
+            Some(desc) => {
+                let luid = desc.AdapterLuid;
+                tracing::info!(
+                    adapter = %crate::adapter::name_of(&desc),
+                    vendor = format_args!("{:#06x}", desc.VendorId),
+                    dedicated_mb = desc.DedicatedVideoMemory >> 20,
+                    luid = format_args!("{:08x}:{:08x}", luid.HighPart, luid.LowPart),
+                    "host device: D3D12 device made"
+                );
+            }
+            None => tracing::info!("host device: D3D12 device made"),
+        }
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -3056,9 +3349,8 @@ struct Deferred {
     /// recorded behind the list's submission, counted once it has run.
     texture_backs: Vec<crate::copyback::Back>,
     /// For `crate::copyback`: the ranges of readback objects the list
-    /// declared written (copy, start, end), one entry per copy spanning
-    /// them.
-    readbacks: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// declared written, grouped by the copy for each generation.
+    readbacks: Vec<crate::copyback::readbacks::Writes>,
     /// For `crate::copyback`: the copies of readback objects recorded
     /// behind the list's submission, landed once it has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
@@ -5026,6 +5318,7 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
             }
             match what {
                 crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
+                    // Apply the same predicate as for the word in guest memory.
                     if wait.holds_for(*v) {
                         LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
                         let mut after = [0; 2];
@@ -6549,10 +6842,13 @@ impl Host {
         drop(seen);
         drop(ops);
         for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
+            let (slots, creation_slots) = crate::texevents::mip_slots_to_remake(handle);
+            crate::mips::remade((slots.len() + creation_slots.len()) as u64);
             for slot in slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+            }
+            for slot in creation_slots {
+                crate::descriptor::mirror_now(slot);
             }
         }
     }
@@ -8530,15 +8826,19 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            #[cfg(feature = "diagnostics")]
-            let waiting = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_SYNC);
-            #[cfg(feature = "diagnostics")]
-            {
-                READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
-                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            // Run the sweep without draining the GPU (upstream larp PR #464):
+            // what it lets go waits for the lists that may name it
+            // (`descriptor::stage::retire`, [`retire`]). `BOGDY_SWEEP_SETTLE=1`
+            // brings back the old wait for nothing in the air.
+            if sweep_settles() {
+                #[cfg(feature = "diagnostics")]
+                let waiting = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_SYNC);
+                #[cfg(feature = "diagnostics")]
+                {
+                    READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
+                    READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
@@ -10274,23 +10574,27 @@ impl HostList {
 
     /// For `crate::copyback`: the list declares `[address, address + len)`
     /// of the readback object whose copy is `shadow` written (shader
-    /// writes, a copy into it): copied back behind its submission. Kept as
-    /// one span per copy.
+    /// writes, a copy into it): copied back behind its submission.
     pub(crate) fn note_readback(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address.saturating_add(len);
+        if address == end {
+            return;
+        }
         let mut d = self.deferred();
-        match d.readbacks.iter_mut().find(|(s, _, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some(r) => {
-                r.1 = r.1.min(address);
-                r.2 = r.2.max(end);
+        match d.readbacks.iter_mut().find(|writes| std::sync::Arc::ptr_eq(&writes.shadow, shadow)) {
+            Some(writes) => writes.insert(address, end),
+            None => {
+                d.readbacks.push(crate::copyback::readbacks::Writes {
+                    shadow: shadow.clone(),
+                    ranges: vec![(address, end)],
+                });
             }
-            None => d.readbacks.push((shadow.clone(), address, end)),
         }
     }
 
     /// For `crate::copyback`: the readback objects' ranges the list
     /// declared written since its reset ([`HostList::note_readback`]).
-    pub(crate) fn readback_writes(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
         self.deferred().readbacks.clone()
     }
 
@@ -10298,6 +10602,11 @@ impl HostList {
     /// this submission of the list, landed once it has run (`read_backs`).
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
         self.deferred().readback_backs.extend(backs);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn land_readbacks_for_test(&self) {
+        read_backs(self);
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -10677,6 +10986,11 @@ impl HostList {
         {
             deferred.kept.push(object);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
+        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
     }
 
     /// Whether this is the list's first sight of `id` since its reset: the
@@ -11756,7 +12070,9 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: no upload buffer");
+                if say_after_removal(&e, "host buffers") {
+                    tracing::warn!(error = %e, size, "host buffers: no upload buffer");
+                }
                 None
             }
         }
@@ -12280,6 +12596,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::pipeline::report_slow_translations();
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
@@ -12617,6 +12934,7 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            no_ghosting();
             // Apply startup display mode (`BOGDY_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -12692,6 +13010,63 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the calling thread owns the window the picture is shown in (the
+/// title's window thread). False before there is one.
+pub(crate) fn owns_shown_window() -> bool {
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: plain queries; a stale handle just returns 0.
+    unsafe {
+        GetWindowThreadProcessId(HWND(hwnd as *mut _), None)
+            == windows::Win32::System::Threading::GetCurrentThreadId()
+    }
+}
+
+/// While the window's own thread waits for pipelines being made: tells
+/// Windows the thread is still taking messages, so it is not judged hung
+/// ("Not responding", the white ghost window) after 5 s. Only looks at
+/// posted messages and removes none: no window procedure runs here (sent
+/// messages are not handled either, as `PM_QS_SENDMESSAGE` is not asked),
+/// so the title's code is never entered from inside one of our calls.
+/// `BOGDY_WAIT_PUMP=0` turns it off.
+pub(crate) fn keep_window_responsive() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("BOGDY_WAIT_PUMP").map_or(true, |v| v.trim() != "0")) {
+        return;
+    }
+    if !owns_shown_window() {
+        return;
+    }
+    let mut message = MSG::default();
+    // SAFETY: a peek into this thread's own queue; nothing removed or dispatched.
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE | PM_NOYIELD | PM_QS_POSTMESSAGE);
+    }
+}
+
+/// Turns off window ghosting for the process, once: while the title's
+/// window thread is held (pipelines translated at world entry took
+/// 2 min in one cold run), Windows otherwise replaces the window with a
+/// white "Not responding" copy, hiding the loading card that the swap
+/// chain last presented. `BOGDY_WINDOW_GHOSTING=1` keeps the system's ghosting.
+fn no_ghosting() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        if std::env::var("BOGDY_WINDOW_GHOSTING").is_ok_and(|v| v.trim() == "1") {
+            tracing::info!("window: system ghosting kept (BOGDY_WINDOW_GHOSTING=1)");
+            return;
+        }
+        // SAFETY: a process-wide flag, no arguments.
+        unsafe { DisableProcessWindowsGhosting() };
+        tracing::info!(
+            "window: ghosting off, the last picture (loading card) stays while the window thread waits \
+             (BOGDY_WINDOW_GHOSTING=1 keeps it)"
+        );
+    });
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
@@ -13132,7 +13507,9 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
+                if say_after_removal(&e, "host buffers") {
+                    tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
+                }
                 None
             }
         }
@@ -13590,3 +13967,47 @@ fn pump() {
         }
     }
 }
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    #[test]
+    fn failure_text_detects_existing_dred_report() {
+        for report in [
+            "; page fault at 0x1234",
+            "; breadcrumbs (done/count, list) []",
+            "; no device-removed data from this D3D12",
+            "; no breadcrumbs (0x887A0004)",
+        ] {
+            assert!(has_dred_report(report), "{report}");
+        }
+        assert!(!has_dred_report("host GPU device removed after a submission"));
+    }
+
+    #[test]
+    fn should_not_own_the_shown_window_before_there_is_one() {
+        // No swap chain in tests: no window, and the keep-alive does nothing.
+        assert!(!owns_shown_window());
+        keep_window_responsive();
+    }
+
+    #[test]
+    fn should_name_hung_when_reason_is_device_hung() {
+        assert!(removal_reason_name(0x887A_0006u32 as i32).starts_with("DXGI_ERROR_DEVICE_HUNG"));
+    }
+
+    #[test]
+    fn should_treat_removed_as_removal_error_and_others_not() {
+        let removed = windows::core::Error::from_hresult(windows::core::HRESULT(0x887A_0005u32 as i32));
+        let other = windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_000Eu32 as i32));
+        assert!(is_removal_error(&removed));
+        assert!(!is_removal_error(&other));
+        assert!(say_after_removal(&other, "test"));
+        assert!(!say_after_removal(&removed, "test"));
+        assert!(!say_after_removal(&removed, "test"));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod wait_test_support;

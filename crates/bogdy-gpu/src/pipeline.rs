@@ -145,7 +145,9 @@ impl Shader {
             &self.translated,
             || {
                 let zone = bogdy_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
+                let flight = translation_started(self.stage, &self.hash);
                 let mut done = translate(&self.container, false);
+                translation_finished(flight, self.stage, &self.hash, done.is_ok());
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -398,6 +400,57 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`bogdy_shader::emit::translate_quad_masked`).
+/// Translations in flight (v1.0.1 slow-pipeline diagnostics): id -> (stage,
+/// hash, start, already reported as slow). Read by
+/// [`report_slow_translations`] from the 5 s frame line, so a translation
+/// that never finishes is still named in the log.
+static IN_FLIGHT: Mutex<Vec<(u64, &'static str, String, std::time::Instant, bool)>> = Mutex::new(Vec::new());
+static FLIGHT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A translation past this is named at every frame line until it ends.
+const SLOW_TRANSLATION: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(crate) fn translation_started(stage: &'static str, hash: &str) -> u64 {
+    let id = FLIGHT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::debug!(stage, hash, "shader: translation started");
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, stage, hash.to_owned(), std::time::Instant::now(), false));
+    id
+}
+
+pub(crate) fn translation_finished(id: u64, stage: &'static str, hash: &str, ok: bool) {
+    let mut flights = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = flights.iter().position(|f| f.0 == id) {
+        let (_, _, _, began, reported) = flights.swap_remove(at);
+        let ms = began.elapsed().as_millis() as u64;
+        drop(flights);
+        if reported || ms >= SLOW_TRANSLATION.as_millis() as u64 {
+            tracing::warn!(stage, hash, ms, ok, "shader: slow translation finished");
+        }
+    }
+}
+
+/// Names every translation running longer than [`SLOW_TRANSLATION`]
+/// (called with the frame line, every 5 s).
+pub(crate) fn report_slow_translations() {
+    let flights = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    for f in flights.iter() {
+        let secs = f.3.elapsed().as_secs();
+        if secs >= SLOW_TRANSLATION.as_secs() {
+            tracing::warn!(stage = f.1, hash = %f.2, secs, "shader: translation still running");
+        }
+    }
+    drop(flights);
+    let mut flights = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    for f in flights.iter_mut() {
+        if f.3.elapsed() >= SLOW_TRANSLATION {
+            f.4 = true;
+        }
+    }
+}
+
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
     use bogdy_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
@@ -650,6 +703,72 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
 
+/// Draws and dispatches still to name after the last refused (null) view.
+static REFUSED_TURNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Names logged so far after refused views, capped at [`REFUSED_NAMES_MAX`].
+static REFUSED_NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Draws or dispatches named after each refused view.
+const REFUSED_TURNS_EACH: u32 = 4;
+/// Most names logged in a run, so a title that keeps writing refused views
+/// cannot flood the log.
+const REFUSED_NAMES_MAX: u32 = 32;
+
+/// A view was refused by the host and left null: the next few draws or
+/// dispatches name their pipeline's shaders (see [`name_after_refused_view`]).
+pub(crate) fn view_refused() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if REFUSED_NAMED.load(Relaxed) < REFUSED_NAMES_MAX {
+        REFUSED_TURNS.store(REFUSED_TURNS_EACH, Relaxed);
+    }
+}
+
+/// Takes one naming turn from `turns`, within the run's cap kept in `named`.
+fn take_refused_turn(turns: &std::sync::atomic::AtomicU32, named: &std::sync::atomic::AtomicU32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    turns.fetch_update(Relaxed, Relaxed, |t| t.checked_sub(1)).is_ok()
+        && named.fetch_add(1, Relaxed) < REFUSED_NAMES_MAX
+}
+
+/// Names the shaders of `this` when a view was refused just before. With
+/// bindless heaps the pipeline that reads the null view cannot be told from
+/// the bound tables, so these are candidates close in time, for a removal
+/// report (`BOGDY_SKIP_PIPELINES` can then test one). One relaxed load when
+/// nothing was refused.
+#[inline]
+pub(crate) fn name_after_refused_view(this: This, what: &'static str) {
+    if REFUSED_TURNS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    name_after_refused_view_slow(this, what);
+}
+
+#[cold]
+fn name_after_refused_view_slow(this: This, what: &'static str) {
+    if !take_refused_turn(&REFUSED_TURNS, &REFUSED_NAMED) {
+        return;
+    }
+    let shaders = if this.is_null() {
+        "none".to_owned()
+    } else {
+        pipeline(this).shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join(",")
+    };
+    let refused = crate::descriptor::host::REFUSED_VIEWS.load(std::sync::atomic::Ordering::Relaxed);
+    tracing::warn!(what, shaders = %shaders, refused, "refused view: pipeline used right after it (a candidate that may read the null view)");
+}
+
+#[cfg(test)]
+#[test]
+fn should_name_four_uses_per_refusal_within_the_run_cap() {
+    use std::sync::atomic::AtomicU32;
+    let turns = AtomicU32::new(REFUSED_TURNS_EACH);
+    let named = AtomicU32::new(0);
+    let taken = (0..10).filter(|_| take_refused_turn(&turns, &named)).count();
+    assert_eq!(taken, REFUSED_TURNS_EACH as usize);
+    let turns = AtomicU32::new(REFUSED_TURNS_EACH);
+    let named = AtomicU32::new(REFUSED_NAMES_MAX);
+    assert!(!take_refused_turn(&turns, &named));
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(feature = "diagnostics")]
@@ -863,7 +982,7 @@ pub(crate) extern "system" fn create_stream(
     let mut graphics = host::GraphicsState::default();
     let mut record = created::Record::new(true);
     let mut at = 0;
-    while at + 8 <= desc.size {
+    while desc.size.checked_sub(at).is_some_and(|remaining| remaining >= 8) {
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
@@ -873,6 +992,14 @@ pub(crate) extern "system" fn create_stream(
                 "pipeline subobject: of unknown size, the rest of the description is ignored"
             );
             break;
+        };
+        let Some(end) = subobject_end(at, size, desc.size) else {
+            tracing::warn!(kind, at, size, total = desc.size, "pipeline subobject: truncated");
+            if stream_truncated_kept() {
+                // `BOGDY_STREAM_TRUNCATED=keep`: what was read so far is kept.
+                break;
+            }
+            return E_INVALIDARG;
         };
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
@@ -885,9 +1012,37 @@ pub(crate) extern "system" fn create_stream(
                 record.subobject(kind, desc.stream.add(at), size);
             }
         }
-        at += size;
+        at = end;
     }
     hand_out(shaders, Some(Box::new(graphics)), record, iid, out)
+}
+
+/// The exclusive end of a subobject inside the stream, or none if the size
+/// overflows or reaches past the description (larp 37f7cb9 / #821).
+fn subobject_end(at: usize, size: usize, total: usize) -> Option<usize> {
+    let end = at.checked_add(size)?;
+    (end <= total).then_some(end)
+}
+
+/// `BOGDY_STREAM_TRUNCATED=keep`: a truncated stream keeps what was read
+/// before it instead of being rejected (`E_INVALIDARG`, the default: nothing
+/// is read past the title's description).
+fn stream_truncated_kept() -> bool {
+    std::env::var("BOGDY_STREAM_TRUNCATED").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"))
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::subobject_end;
+
+    #[test]
+    fn stream_subobject_bounds_are_checked_without_overflow() {
+        assert_eq!(subobject_end(0, 8, 8), Some(8));
+        assert_eq!(subobject_end(8, 8, 16), Some(16));
+        assert_eq!(subobject_end(8, 9, 16), None);
+        assert_eq!(subobject_end(usize::MAX, 1, usize::MAX), None);
+        assert_eq!(subobject_end(usize::MAX - 3, 8, usize::MAX), None);
+    }
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -908,6 +1063,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;

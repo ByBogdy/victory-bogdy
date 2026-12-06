@@ -72,8 +72,19 @@ unsafe fn put<T>(at: usize, value: T) {
 
 /// The layer could not give a texture or an item what the title reads:
 /// said, then the process stops.
+///
+/// A device removal is looked for first: after one, the readback buffers
+/// are gone and this stop (0xC0000409, `WaterTarget`) is only its
+/// consequence, so the log names the removal as the cause.
 fn stop(what: &str, why: &str) -> ! {
-    tracing::error!("copies back: {what}: {why}; stopping");
+    if let Some(removal) = bogdy_hle::device_removed_summary() {
+        tracing::error!(
+            "copies back: the host GPU device was removed before this (the real cause): {removal}"
+        );
+        tracing::error!("copies back: {what}: {why}; stopping (after the device removal above)");
+    } else {
+        tracing::error!("copies back: {what}: {why}; stopping");
+    }
     std::process::abort()
 }
 

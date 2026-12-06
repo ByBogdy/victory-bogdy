@@ -140,6 +140,28 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
+/// `BOGDY_MESH_COUNTS=exact` (off by default; ported from Darner's `DARNER_MESH_COUNTS`): a mesh
+/// program whose thread 0 requests the group's outputs (`s_sendmsg` GS_ALLOC_REQ) ahead of a
+/// barrier every thread passes once declares the counts it requested there
+/// ([`Lower::mesh_counts_now`]), not the declared maxima at its start, and culls primitives up
+/// front only where the request's own path exported one (the console compiler's fallback for an
+/// empty or oversized meshlet: one culled primitive). Each primitive is then written once. Other
+/// mesh programs keep the maxima.
+///
+/// Why: on another vendor's card, indirect mesh draws that declare 128 vertices and 128
+/// primitives whatever their meshlet holds, and write every primitive twice, lost the device
+/// (a page fault in the driver's memory); exact counts got past it. Device losses with a page
+/// fault outside every resource in indirect mesh draws look the same on AMD RDNA 2.
+fn mesh_counts_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("BOGDY_MESH_COUNTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("exact"))
+    })
+}
+
+/// A mesh group's shared memory, its outputs' included (D3D12: 28 KiB).
+const MESH_GROUP_DWORDS: u32 = 28 * 1024 / 4;
+
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
 fn inline_f16(c: u8) -> u32 {
@@ -334,6 +356,13 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh with `BOGDY_MESH_COUNTS=exact` ([`mesh_counts_exact`]): the IR block whose first
+    /// `s_barrier` is followed by the output counts, and the shared-memory dword the request
+    /// is kept in (the next one: whether the request's own path exported a primitive).
+    mesh_counts: Option<(usize, u32)>,
+    /// With [`Lower::mesh_counts`]: the IR blocks the allocation request dominates, which the
+    /// requesting thread alone runs; their exports are left out.
+    alloc_region: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -635,6 +664,66 @@ pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
 pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     branch_regions(st, false)
+}
+
+/// Blocks every thread of the group reaches: inside no branch's region, wave-wide and uniform
+/// ones included (two console waves of one group may take those different ways).
+pub(super) fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let mut all = vec![true; n];
+    for (_, region) in branch_regions(st, true)? {
+        for b in (0..n).filter(|&b| region[b]) {
+            all[b] = false;
+        }
+    }
+    Some(all)
+}
+
+/// Per IR block: whatever the branches decide, a thread that runs to an end passes it exactly
+/// once: every way from the entry to an end goes through it (it post-dominates the entry) and
+/// no way leads from it back to it (it is on no cycle). None with an indirect exit.
+pub(super) fn once_per_thread(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, e) in st.exits.iter().enumerate() {
+        match *e {
+            LaneExit::Jump(t) => succ[b].push(t),
+            LaneExit::Branch { taken, not_taken, .. } => {
+                succ[b].push(taken);
+                succ[b].push(not_taken);
+            }
+            LaneExit::End => {}
+            LaneExit::Indirect => return None,
+        }
+    }
+    // the blocks reachable from `from` (not counting `from` unless a way leads back), not
+    // going through `cut`
+    let reach = |from: usize, cut: Option<usize>| {
+        let mut seen = vec![false; n];
+        let mut stack: Vec<usize> = succ[from].clone();
+        while let Some(b) = stack.pop() {
+            if b >= n || seen[b] || Some(b) == cut {
+                continue;
+            }
+            seen[b] = true;
+            stack.extend(succ[b].iter().copied());
+        }
+        seen
+    };
+    let ends: Vec<usize> = (0..n).filter(|&b| matches!(st.exits[b], LaneExit::End)).collect();
+    Some(
+        (0..n)
+            .map(|b| {
+                let on_cycle = reach(b, None)[b];
+                // (the entry itself is passed by every thread)
+                let post_dominates = b == 0 || {
+                    let without = reach(0, Some(b));
+                    !ends.iter().any(|&e| e != b && (e == 0 || without[e]))
+                };
+                !on_cycle && post_dominates
+            })
+            .collect(),
+    )
 }
 
 /// [`lane_regions`]; with `every`, of every branch (a wave-wide or uniform one too).
@@ -1994,6 +2083,156 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU looks like AMD RDNA 2 under Windows: an AMD card
+/// whose driver reports no byte offset views (`D3D12_OPTIONS22`), which every RDNA 2 card that
+/// lost the device did and no RDNA 3 or 4 card does.
+pub fn set_host_rdna2(on: bool) {
+    HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a heap index that is not marked non-uniform is read as one value for the wave
+/// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
+/// on by default on AMD hosts (RDNA 2 needs it; RX 7000/9000 cards lost the device the same
+/// way in a few programs, and one got past it with it on), else off;
+/// `BOGDY_HEAP_FIRST_LANE=0|1` overrides.
+///
+/// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
+/// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
+/// code (the quad's live lanes, `quad_live`): the card faults inside the view heap's range
+/// although the index is clamped, a page fault outside every resource ("device hung" seconds
+/// into the world). Read as one value it is a scalar there. Found and measured on an
+/// RX 6750 XT by a tester (the pixel programs drawn with the indirect mesh draws that fault).
+/// An index without the non-uniform mark is the same in every lane by D3D12's rules, so this
+/// changes no result where the rules hold.
+pub fn heap_first_lane() -> bool {
+    match std::env::var("BOGDY_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Programs whose every non-constant heap index is marked non-uniform (`NonUniformResourceIndex`)
+/// in [`super::shader::Shader::heap_handle`], by the 16-hex-digit hash the log names them by
+/// (iceboerg 39da78c).
+///
+/// Why: in these compute programs the lowering gives the lanes of one wave different indices
+/// (a scalar joined behind a per-lane branch: the slot index in some lanes, 0 in the others)
+/// without the mark, so the index may be read from one lane. On RDNA 2 the wave then samples a
+/// slot that holds another kind of view: a page fault outside every resource. 3e28ebd6128bd351
+/// is the first-cutscene and damage-effect crash (iceboerg issue #13: an RX 6650 XT ran it
+/// marked without the fault).
+///
+/// On by default only on [`set_host_rdna2`] AMD hosts, with that one program. Marking every
+/// index of non-pixel programs made amdxc64 crash on an RX 7800 XT, so it stays a short list.
+/// `BOGDY_HEAP_NONUNIFORM`: unset, empty or `default` the host's default; `on`/`1` the default
+/// list on any host; `off`/`0`/`none` none; or hashes of 16 hex digits (`0x` allowed) separated
+/// by commas, which replace the list (`default` among them adds the default list). A value with
+/// none of these keeps the default.
+pub fn heap_nonuniform_programs() -> Vec<u64> {
+    const RDNA2: &[u64] = &[0x3e28_ebd6_128b_d351];
+    let host = if HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+        && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        RDNA2.to_vec()
+    } else {
+        Vec::new()
+    };
+    let value = std::env::var("BOGDY_HEAP_NONUNIFORM").unwrap_or_default();
+    parse_heap_nonuniform(&value, host, RDNA2)
+}
+
+/// [`heap_nonuniform_programs`] of `value`, with `host` the host's default list and `forced`
+/// the list `on` gives.
+fn parse_heap_nonuniform(value: &str, host: Vec<u64>, forced: &[u64]) -> Vec<u64> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "default" => host,
+        "off" | "0" | "none" | "false" | "no" => Vec::new(),
+        "on" | "1" | "true" | "yes" => forced.to_vec(),
+        list => {
+            let mut programs = Vec::new();
+            let mut understood = false;
+            for token in list.split(',').map(str::trim) {
+                if token == "default" {
+                    programs.extend(host.iter().copied());
+                    understood = true;
+                    continue;
+                }
+                let digits = token.strip_prefix("0x").unwrap_or(token);
+                if digits.len() == 16
+                    && let Ok(h) = u64::from_str_radix(digits, 16)
+                {
+                    programs.push(h);
+                    understood = true;
+                }
+            }
+            if understood { programs } else { host }
+        }
+    }
+}
+
+#[cfg(test)]
+mod heap_nonuniform_tests {
+    use super::parse_heap_nonuniform as parse;
+    const A: u64 = 0x3e28_ebd6_128b_d351;
+    const B: u64 = 0x3e7c_51f5_a390_d0f0;
+
+    #[test]
+    fn default_and_off() {
+        assert_eq!(parse("", vec![A], &[A]), vec![A]);
+        assert_eq!(parse(" Default ", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("", vec![], &[A]), Vec::<u64>::new());
+        for off in ["off", "0", "NONE", "false", "no"] {
+            assert!(parse(off, vec![A], &[A]).is_empty(), "{off}");
+        }
+        for on in ["on", "1", "TRUE", "yes"] {
+            assert_eq!(parse(on, vec![], &[A]), vec![A], "{on}");
+        }
+    }
+
+    #[test]
+    fn lists_and_junk() {
+        assert_eq!(parse("3e28ebd6128bd351,3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
+        assert_eq!(parse("0x3E7C51F5A390D0F0", vec![A], &[A]), vec![B]);
+        assert_eq!(parse("default, 3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
+        assert_eq!(parse("compute", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("3e28ebd6", vec![A], &[A]), vec![A]);
+    }
+}
+
+/// Whether the program being emitted ([`super::by_hash::current_hash`]) is one of
+/// [`heap_nonuniform_programs`].
+pub(super) fn heap_nonuniform_here() -> bool {
+    let hash = super::by_hash::current_hash();
+    hash != 0 && heap_nonuniform_programs().contains(&hash)
+}
+
+/// Whether a pixel program's live-quad test (`quad_live`: helper lanes and quad reads ahead of a
+/// discard) is made: on by default on every host (iceboerg amd-4.1);
+/// `BOGDY_QUAD_LIVE=0|1` overrides. Off, the quad counts as live (as where the test cannot be
+/// made). Why: on AMD RDNA 2 under Windows, `createHandleFromHeap` inside the divergent code that
+/// test makes faulted even with a non-uniform index (a tester's measurements on an RX 6750 XT),
+/// and with heap indices read as one value ([`heap_first_lane`]) an RX 6800 XT still lost the
+/// device some seconds into the world.
+pub fn quad_live_on() -> bool {
+    match std::env::var("BOGDY_QUAD_LIVE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        // On everywhere (iceboerg amd-4.1: off on RDNA 2 left characters drawn as their
+        // hair alone); BOGDY_QUAD_LIVE=0 (or BOGDY_NO_LIVE_QUADS=1) turns it off.
+        _ => !std::env::var("BOGDY_NO_LIVE_QUADS").is_ok_and(|v| matches!(v.trim(), "1" | "all" | "on")),
+    }
+}
+
+/// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]),
+/// where a wave operation in a lane branch is not expected.
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -2185,7 +2424,36 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+thread_local! {
+    /// See [`with_forced_wave32`].
+    static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a compute program a 64-lane host refused is tried again (without its early-outs or
+/// skips, then with the 32-lane forms; iceboerg 750aabb). `BOGDY_REFUSED_RETRY=0` turns it off.
+pub(super) fn refused_retry_on() -> bool {
+    !std::env::var("BOGDY_REFUSED_RETRY").is_ok_and(|v| v.trim() == "0")
+}
+
+/// Whether the host runs waves of 64 lanes as its widest, and so (AMD RDNA) waves of 32
+/// too: a program may then also be translated with the forms for 32 lanes
+/// ([`with_forced_wave32`]).
+pub(super) fn host_runs_wave64() -> bool {
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
+}
+
+/// Runs `f` (one program's translation) with the forms for a host of 32-lane waves, on a
+/// host whose widest waves are 64 lanes: for a program that does not translate for 64
+/// lanes. What it makes declares its wave size (`WaveSize(32)`, or 64 where it still needs
+/// them), which such a host takes either way.
+pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
+    let was = FORCED_WAVE32.replace(true);
+    let r = f();
+    FORCED_WAVE32.set(was);
+    r
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -2638,6 +2906,7 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let (mut mesh_counts, mut alloc_region) = (None, HashSet::new());
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -2680,6 +2949,53 @@ impl<'a> Lower<'a> {
                 if ms.lds_bytes == 0 || dominated {
                     no_barrier.insert(b);
                 }
+                if dominated {
+                    alloc_region.insert(b);
+                }
+            }
+            // `BOGDY_MESH_COUNTS=exact`: the first block after the request that every thread
+            // passes once, with a barrier ahead of every export the request does not dominate.
+            if mesh_counts_exact()
+                && let [a] = alloc[..]
+                && s.lds_dwords + 2 <= MESH_GROUP_DWORDS
+                && let Some((all, once)) = every_thread_blocks(x.st).zip(once_per_thread(x.st))
+            {
+                let dominates = |c: usize, mut b: usize| loop {
+                    if b == c {
+                        break true;
+                    }
+                    if idom[b] == b || idom[b] == usize::MAX {
+                        break false;
+                    }
+                    b = idom[b];
+                };
+                let first = |b: usize, name: &str| p.blocks[b].insts.iter().position(|i| i.name() == name);
+                let request = first(a, "s_sendmsg").unwrap_or(usize::MAX);
+                let site = order
+                    .iter()
+                    .copied()
+                    .filter(|&b| index[b] > index[a] && !alloc_region.contains(&b))
+                    .filter(|&b| all.get(b).copied().unwrap_or(false) && once.get(b).copied().unwrap_or(false))
+                    .find_map(|c| first(c, "s_barrier").map(|at| (c, at)));
+                let fits = site.is_some_and(|(c, at)| {
+                    (0..p.blocks.len()).all(|b| {
+                        p.blocks[b].insts.iter().enumerate().all(|(k, i)| {
+                            !matches!(i.fields, Fields::Exp { .. })
+                                || if alloc_region.contains(&b) {
+                                    b != a || k > request
+                                } else {
+                                    dominates(c, b) && (b != c || k > at)
+                                }
+                        })
+                    })
+                });
+                if let (true, Some((c, _))) = (fits, site) {
+                    mesh_counts = Some((c, s.lds_dwords));
+                    s.lds_dwords += 2;
+                }
+            }
+            if mesh_counts.is_none() {
+                alloc_region.clear();
             }
         }
         let own_bits: super::own_bits::OwnBits = match &exchange {
@@ -2786,6 +3102,8 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
+            mesh_counts,
+            alloc_region,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -6017,6 +6335,10 @@ impl<'a> Lower<'a> {
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
         }
+        if self.mesh_counts.is_some() {
+            // (both after the barrier that follows the request: `mesh_counts_now`)
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -6054,6 +6376,72 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// `BOGDY_MESH_COUNTS=exact`: the requesting thread keeps its request (m0: vertices in
+    /// bits 0-11, primitives from bit 12) and, as yet, no export of its own path.
+    fn mesh_request(&mut self, inst: &Inst) -> Result<(), Why> {
+        let Some((_, base)) = self.mesh_counts else {
+            return Ok(());
+        };
+        let m0 = self.i32_of(inst.read(Reg::S(crate::ir::M0)).ok_or("M0")?)?;
+        let lds = self.s.lds();
+        let c = self.cur;
+        let (at, flag, z) = (self.s.m.i32(base), self.s.m.i32(base + 1), self.s.m.i32(0));
+        let at = self.s.m.element(c, lds, at);
+        self.s.m.store(c, at, m0);
+        let flag = self.s.m.element(c, lds, flag);
+        self.s.m.store(c, flag, z);
+        Ok(())
+    }
+
+    /// `BOGDY_MESH_COUNTS=exact`, after the group barrier past the request: the requested
+    /// counts (within the declared maxima), and where the request's own path exported, every
+    /// primitive of them culled first (that path's culled primitive, left out there).
+    fn mesh_counts_now(&mut self) {
+        let (Some((_, base)), Some(mesh)) = (self.mesh_counts, self.s.mesh) else {
+            return;
+        };
+        let threads = self.s.threads.expect("mesh")[0];
+        let lds = self.s.lds();
+        let c = self.cur;
+        let at = self.s.m.i32(base);
+        let at = self.s.m.element(c, lds, at);
+        let word = self.s.m.load(c, at);
+        let (mask, twelve) = (self.s.m.i32(0xFFF), self.s.m.i32(12));
+        let v = self.s.m.bin(c, Bin::And, word, mask);
+        let p = self.s.m.bin(c, Bin::LShr, word, twelve);
+        let p = self.s.m.bin(c, Bin::And, p, mask);
+        let mut within = |x: V, max: u32| {
+            let max = self.s.m.i32(max);
+            let below = self.s.m.cmp(c, pred::IULT, x, max);
+            self.s.m.select(c, below, x, max)
+        };
+        let (v, p) = (within(v, mesh.max_vertices), within(p, mesh.max_primitives));
+        let void = self.s.t.void;
+        self.s
+            .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        let flag = self.s.m.i32(base + 1);
+        let flag = self.s.m.element(c, lds, flag);
+        let flag = self.s.m.load(c, flag);
+        let z = self.s.m.i32(0);
+        let exported = self.s.m.cmp(c, pred::NE, flag, z);
+        let flat = self.mesh_thread();
+        for pass in 0..mesh.max_primitives.div_ceil(threads.max(1)) {
+            let c = self.cur;
+            let index = if pass == 0 {
+                flat
+            } else {
+                let past = self.s.m.i32(pass * threads);
+                self.s.m.bin(c, Bin::Add, flat, past)
+            };
+            let inside = self.s.m.cmp(c, pred::IULT, index, p);
+            let guard = self.s.m.bin(c, Bin::And, exported, inside);
+            let at = self.begin_guarded(Some(guard));
+            self.s
+                .op(self.cur, "emitIndices", Attr::NoUnwind, void, 169, &[index, z, z, z]);
+            self.end_guarded(at, &[]);
+        }
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -6264,7 +6652,7 @@ impl<'a> Lower<'a> {
         }
         let t = self.s.m.bool(true);
         let at = self.def_block.get(&v).copied();
-        if !self.s.pixel || at != Some(self.cur_ir) {
+        if !self.s.pixel || at != Some(self.cur_ir) || !quad_live_on() {
             return Ok(t);
         }
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
@@ -7125,9 +7513,14 @@ impl<'a> Lower<'a> {
         {
             self.memory_fence();
         }
+        // (`BOGDY_MESH_COUNTS=exact`: the output counts follow the block's first barrier)
+        let counts_here = name == "s_barrier"
+            && matches!(self.mesh_counts, Some((at, _)) if at == b)
+            && self.x.p.blocks[b].insts.iter().position(|i| i.name() == "s_barrier") == Some(i);
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
             Fields::Sop { .. } => self.sop(inst),
+            Fields::Sopp { imm } if name == "s_sendmsg" && *imm & 0xF == GS_ALLOC_REQ => self.mesh_request(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
@@ -7167,6 +7560,13 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
+        if counts_here && r.is_ok() {
+            // a group barrier of its own, whatever became of the title's (left out, fences
+            // only, or waves ordered by other means): the request in shared memory is seen
+            let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            self.mesh_counts_now();
+        }
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -13601,6 +14001,19 @@ impl<'a> Lower<'a> {
             .ok_or("an export I/O raising did not see")?;
         if e.compressed {
             return Err("a compressed export");
+        }
+        if self.alloc_region.contains(&b) {
+            // `BOGDY_MESH_COUNTS=exact`: the request's own path, ahead of the counts; its
+            // primitive is culled with the rest after them (`mesh_counts_now`)
+            if e.target == Target::Primitive
+                && let Some((_, base)) = self.mesh_counts
+            {
+                let lds = self.s.lds();
+                let (c, one, flag) = (self.cur, self.s.m.i32(1), self.s.m.i32(base + 1));
+                let flag = self.s.m.element(c, lds, flag);
+                self.s.m.store(c, flag, one);
+            }
+            return Ok(());
         }
         let guard = self.guard(b, i)?;
         let mesh = self.s.mesh.is_some();
