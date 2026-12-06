@@ -1,4 +1,4 @@
-# VIctory Bogdy V1 (1.0.0) — AMD
+# VIctory Bogdy V1 (1.0.0) — AMD, primera versión estable
 
 GRAND THEFT AUTO 6 - BY BOGDY. Una capa de compatibilidad que ejecuta la
 versión de Xbox Series del juego de forma nativa en Windows, a partir de
@@ -13,7 +13,7 @@ English: [README.md](README.md). Créditos y licencias:
 
 ## Qué es la V1
 
-La V1 (desarrollada como beta23) tiene una nueva base de motor (ver NOTICE.md) con la capa de
+La V1, la primera versión estable (desarrollada como beta23), tiene una nueva base de motor (ver NOTICE.md) con la capa de
 VIctory Bogdy encima:
 
 - Título e icono de la ventana, menú F1 con los colores de VIctory Bogdy.
