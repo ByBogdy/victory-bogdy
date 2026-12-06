@@ -1384,6 +1384,7 @@ Object.assign(STRINGS.es, {
   'mods.none': 'No instalado.', 'mods.state': '{tag} instalado (SHA-256 {sha}…).',
   'mods.on': 'En el juego: {name}, se abre con {key}.', 'mods.offnow': 'Apagado: el juego empieza sin menú de mods.',
   'mods.local': 'Prueba local: Bogdy Menu se instala desde el zip de VICTORY_BOGDY_MENU_ZIP.',
+  'mods.ready': 'Listo para instalar: {ver} viene con tu versión del juego (sin internet).',
   'mods.working': 'Descargando y comprobando…', 'mods.done': '{name} instalado, comprobado y elegido.',
   'mods.needinstall': 'Instala {name} primero.',
   'mods.kerosene.by': 'de ACDevkit (MIT)', 'mods.bogdy.by': 'basado en Kerosene de ACDevkit (MIT)',
@@ -1403,6 +1404,7 @@ Object.assign(STRINGS.en, {
   'mods.none': 'Not installed.', 'mods.state': '{tag} installed (SHA-256 {sha}…).',
   'mods.on': 'In the game: {name}, opens with {key}.', 'mods.offnow': 'Off: the game starts without a mod menu.',
   'mods.local': 'Local test: Bogdy Menu installs from the zip in VICTORY_BOGDY_MENU_ZIP.',
+  'mods.ready': 'Ready to install: {ver} came with your game version (works offline).',
   'mods.working': 'Downloading and checking…', 'mods.done': '{name} installed, checked and chosen.',
   'mods.needinstall': 'Install {name} first.',
   'mods.kerosene.by': 'by ACDevkit (MIT)', 'mods.bogdy.by': 'based on Kerosene by ACDevkit (MIT)',
@@ -1423,7 +1425,7 @@ function renderMods(s) {
   }
   for (const id of ['bogdy']) {
     const m = byId[id] || {};
-    $(`#mods-${id}`).textContent = m.installed ? t('mods.state').replace('{tag}', m.tag).replace('{sha}', (m.sha256 || '').slice(0, 12)) : t('mods.none');
+    $(`#mods-${id}`).textContent = m.installed ? t('mods.state').replace('{tag}', m.tag).replace('{sha}', (m.sha256 || '').slice(0, 12)) : (m.bundled ? t('mods.ready').replace('{ver}', m.bundled) : t('mods.none'));
     $(`#mods-uninstall-${id}`).disabled = !m.installed;
     $(`#mods-lic-${id}`).disabled = !m.installed;
   }

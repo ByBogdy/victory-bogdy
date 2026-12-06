@@ -2056,18 +2056,23 @@ fn sync_mods(tag: &str) -> Result<(), String> {
 
 #[tauri::command]
 fn mods_state() -> Result<menus::State, String> {
-    menus::state()
+    menus::state(&installed_version_dirs())
 }
 
 #[tauri::command]
 async fn mods_install(id: String) -> Result<menus::State, String> {
-    menus::install(&client()?, &id).await
+    menus::install(&client()?, &id, &installed_version_dirs()).await
+}
+
+/// Folders of the installed game versions (they may bring a Bogdy Menu zip in `mods`).
+fn installed_version_dirs() -> Vec<PathBuf> {
+    versions_dir().map(|d| installed_tags().iter().map(|t| d.join(t)).collect()).unwrap_or_default()
 }
 
 /// "off", "kerosene" or "bogdy" (installed): the menu the next start puts in the game.
 #[tauri::command]
 fn mods_choose(choice: String) -> Result<menus::State, String> {
-    menus::choose(&choice)
+    menus::choose(&choice, &installed_version_dirs())
 }
 
 #[tauri::command]
@@ -2075,8 +2080,7 @@ fn mods_uninstall(id: String) -> Result<menus::State, String> {
     if prepare::game_running() {
         return Err("close the game first".into());
     }
-    let dirs: Vec<PathBuf> = versions_dir().map(|d| installed_tags().iter().map(|t| d.join(t)).collect()).unwrap_or_default();
-    menus::uninstall(&id, &dirs)
+    menus::uninstall(&id, &installed_version_dirs())
 }
 
 /// The licence texts that came in a menu's zip.
