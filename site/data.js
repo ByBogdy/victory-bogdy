@@ -50,7 +50,7 @@ const TIMELINE = [
 const FEATURES = [
   [['Pensado para AMD', 'Traducción de shaders y compilación znver2 para Ryzen (Zen 2 o posterior) y Radeon; hay otra compilación genérica.'], ['Made for AMD', 'Shader translation and a znver2 build for Ryzen (Zen 2 or newer) and Radeon; there is a generic build too.']],
   [['AMD FSR 4 y FSR 3', 'Escalado con el SDK oficial de AMD y generación de fotogramas 2X opcional.'], ['AMD FSR 4 and FSR 3', 'Upscaling with AMD’s official SDK and optional 2X frame generation.']],
-  [['Modos de imagen', 'Series S con FSR o escena a 1080p mostrada a 1440p.'], ['Picture modes', 'Series S with FSR, or a 1080p scene shown at 1440p.']],
+  [['Modos de imagen', 'Series X por defecto; Series S con FSR a elegir.'], ['Picture modes', 'Series X by default; Series S with FSR selectable.']],
   [['Menú F1 en el juego', 'Imagen, FSR, filtrado de texturas, FPS y pantalla completa, con guardar y reiniciar.'], ['In-game F1 menu', 'Picture, FSR, texture filtering, FPS and full screen, with save and restart.']],
   [['Launcher propio', 'Instala varias versiones, comprueba su SHA-256, analiza tu PC y compara tus partidas.'], ['Its own launcher', 'Installs several versions, checks their SHA-256, analyses your PC and compares your sessions.']],
   [['Jugar en el móvil (experimental)', 'Con Sunshine en el PC y Moonlight en Android o iPhone; el launcher lo explica en seis pasos.'], ['Play on your phone (experimental)', 'With Sunshine on the PC and Moonlight on Android or iPhone; the launcher explains it in six steps.']],
@@ -67,17 +67,19 @@ const STEPS = [
 ];
 const NEEDS = [
   ['Windows 10 u 11 de 64 bits y PowerShell 7.', 'Windows 10 or 11 (64-bit) and PowerShell 7.'],
-  ['Una gráfica con Direct3D 12 y Shader Model 6.6 o posterior.', 'A Direct3D 12 graphics card with Shader Model 6.6 or later.'],
+  ['Una AMD Radeon RX 6000 (RDNA 2) o posterior; las RX 5000 (RDNA 1) no funcionan.', 'An AMD Radeon RX 6000 (RDNA 2) or newer; RX 5000 (RDNA 1) cards do not work.'],
   ['Tu propia copia autorizada del juego, completa y en su carpeta.', 'Your own authorized copy of the game, complete and in its folder.'],
   ['Tus tablas BCPack autorizadas.', 'Your authorized BCPack tables.'],
 ];
 const STATES = [
-  ['ok', 'Hecho', 'Done', 'Arranque, menús, escenas y mundo jugables en AMD.', 'Start, menus, cutscenes and in-world play on AMD.'],
-  ['ok', 'Hecho', 'Done', 'Salida a 1440p, menú F1 y launcher con descargas verificadas.', '1440p output, the F1 menu and a launcher with verified downloads.'],
-  ['ok', 'Funciona', 'Working', 'Escalado AMD FSR 4 y generación de fotogramas 2X.', 'AMD FSR 4 upscaling and 2X frame generation.'],
-  ['wip', 'Mejorando', 'Improving', 'Texturas en alta definición: mucho mejor, aún llegan tarde a veces.', 'High-definition textures: much better, still late at times.'],
-  ['wip', 'Mejorando', 'Improving', 'Coste de CPU: es lo que limita los FPS en procesadores de 6 núcleos.', 'CPU cost: what limits the FPS on 6-core processors.'],
-  ['wip', 'Experimental', 'Experimental', 'Ray tracing: opcional y apagado por defecto; con FPS bajos y parpadeos en la última prueba.', 'Ray tracing: optional, off by default; low FPS and flicker in the last test.'],
+  ['ok', 'Publicada', 'Released', 'V1 (1.0.0): versión estable recomendada, sobre la base larp con nuestra capa AMD. Launcher 0.4.1.', 'V1 (1.0.0): the recommended stable version, on the larp base with our AMD layer. Launcher 0.4.1.'],
+  ['ok', 'Hecho', 'Done', 'Arranque, menús, escenas y mundo jugables en AMD; Series X por defecto y Series S a elegir.', 'Start, menus, cutscenes and in-world play on AMD; Series X by default, Series S selectable.'],
+  ['ok', 'Funciona', 'Working', 'Escalado AMD FSR 4, generación de fotogramas FSR, menú F1 y launcher con descargas verificadas.', 'AMD FSR 4 upscaling, FSR frame generation, the F1 menu and a launcher with verified downloads.'],
+  ['wip', 'En pruebas', 'In testing', 'v1.0.1 (sin publicar): trabajo sobre el cuelgue de GPU 0x887A0006 en RDNA 4 y RDNA 2, sin la ventana blanca «No responde» y más ajustes para AMD.', 'v1.0.1 (not released): work on the 0x887A0006 GPU hang on RDNA 4 and RDNA 2, no white “Not responding” window and more AMD fixes.'],
+  ['no', 'Problema conocido', 'Known issue', 'En algunas RDNA 4 y RDNA 2 la GPU se cuelga en el mundo tras 8–20 minutos. Se está trabajando en ello; mira Solución de problemas.', 'On some RDNA 4 and RDNA 2 cards the GPU hangs in the world after 8–20 minutes. It is being worked on; see Troubleshooting.'],
+  ['no', 'Sin soporte', 'Not supported', 'Radeon RX 5000 (RDNA 1): no tiene mesh shaders ni enhanced barriers. Hace falta una RX 6000 (RDNA 2) o posterior.', 'Radeon RX 5000 (RDNA 1): no mesh shaders or enhanced barriers. An RX 6000 (RDNA 2) or newer is needed.'],
+  ['wip', 'Mejorando', 'Improving', 'Coste de CPU y texturas que a veces llegan tarde.', 'CPU cost, and textures that sometimes arrive late.'],
+  ['wip', 'Experimental', 'Experimental', 'Ray tracing: opcional y apagado por defecto.', 'Ray tracing: optional, off by default.'],
   ['no', 'Sin conseguir', 'Not reached', '30 FPS reales y estables.', 'A stable 30 real FPS.'],
   ['no', 'Sin probar', 'Not tested', 'Compilación genérica en un PC con Intel.', 'The generic build on an Intel PC.'],
 ];
@@ -102,7 +104,8 @@ const RECOMMENDED = 'v1.0.0';
 const FAQ = [
   [['¿Incluye el juego?', 'No. El proyecto no incluye ni enlaza archivos del juego, tablas BCPack ni SDK de consola. Tienes que aportar tu copia autorizada.'], ['Does it include the game?', 'No. The project neither includes nor links game files, BCPack tables or console SDKs. You supply your authorized copy.']],
   [['¿Qué ZIP elijo: znver2 o generic?', 'znver2 es para AMD Zen 2 o posterior. generic es para Intel y AMD anteriores, incluidos el Ryzen 3 3200G y el Ryzen 5 3400G, que son Zen+. El genérico aún no se ha probado jugando.'], ['Which ZIP: znver2 or generic?', 'znver2 is for AMD Zen 2 or newer. generic is for Intel and older AMD, including the Ryzen 3 3200G and Ryzen 5 3400G, which are Zen+. The generic one has not been played yet.']],
-  [['¿Por qué no llega a 30 FPS?', 'El límite está en el procesador: hay que traducir miles de dibujos por fotograma. Es lo que más trabajamos en cada beta.'], ['Why not 30 FPS?', 'The limit is the processor: thousands of draws are translated every frame. It is what we work on most in each beta.']],
+  [['¿Qué gráfica necesito?', 'Una AMD Radeon RX 6000 (RDNA 2) o posterior. Las RX 5000 (RDNA 1) no tienen mesh shaders ni enhanced barriers y no están soportadas.'], ['Which graphics card do I need?', 'An AMD Radeon RX 6000 (RDNA 2) or newer. RX 5000 (RDNA 1) cards lack mesh shaders and enhanced barriers and are not supported.']],
+  [['El juego se cuelga tras unos minutos (0x887A0006)', 'Es un problema conocido en algunas RDNA 4 y RDNA 2, tras 8–20 minutos en el mundo. La v1.0.1 está en pruebas con trabajo sobre ello; mientras tanto mira Solución de problemas (docs/TROUBLESHOOTING.md).'], ['The game hangs after a few minutes (0x887A0006)', 'It is a known issue on some RDNA 4 and RDNA 2 cards, after 8–20 minutes in the world. v1.0.1 is in testing with work on it; meanwhile see Troubleshooting (docs/TROUBLESHOOTING.md).']],  [['¿Por qué no llega a 30 FPS?', 'El límite está en el procesador: hay que traducir miles de dibujos por fotograma. Es lo que más trabajamos en cada versión.'], ['Why not 30 FPS?', 'The limit is the processor: thousands of draws are translated every frame. It is what we work on most in each version.']],
   [['¿Los fotogramas generados cuentan en los FPS de esta página?', 'No. Todos los FPS de esta página son reales, sin generación de fotogramas.'], ['Do generated frames count in this page’s FPS?', 'No. All FPS on this page are real, without frame generation.']],
   [['¿Cómo aviso de un problema?', 'Juega unos minutos, abre Rendimiento en el launcher y crea la incidencia desde allí. No subas partidas, registros completos ni datos personales.'], ['How do I report a problem?', 'Play a few minutes, open Performance in the launcher and create the issue from there. Do not upload saves, full logs or personal data.']],
 ];
