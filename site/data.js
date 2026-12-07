@@ -56,6 +56,7 @@ const TIMELINE = [
   { d: '2026-12-07', es: ['V1.2', 'Más FPS (mediana 25,5 frente a 21,7 en una sesión de unos 10 minutos, con una escena algo más ligera): hilos con más prioridad, memoria propia más rápida y menos CPU por fotograma.'], en: ['V1.2', 'More FPS (median 25.5 against 21.7 in a session of about 10 minutes, with a somewhat lighter scene): higher thread priority, a faster heap and less CPU per frame.'] },
   { d: '2026-12-07', es: ['V1.3, versión recomendada', 'Mejora de texturas: se descomprimen más rápido, lecturas corregidas y árboles que ya no se generan delante de ti. FPS parecidos a la V1.2; sombras y reflejos en medio por defecto.'], en: ['V1.3, recommended version', 'A texture update: faster unpacking, fixed reads and trees that no longer build up in front of you. FPS similar to V1.2; shadows and reflections at medium by default.'] },
   { d: '2026-12-07', es: ['Bogdy Menu 0.2.0', 'Mando móvil: escaneas un QR y controlas el menú desde el teléfono en tu wifi. Además, Escenas y Cámara de cine. Se activa desde F2.'], en: ['Bogdy Menu 0.2.0', 'Phone Remote: scan a QR code and drive the menu from your phone on your Wi-Fi. Plus Scenes and a Cinema Camera. Turn it on from F2.'] },
+  { d: '2026-12-07', es: ['Launcher 1.0.0', 'Diseño oscuro nuevo en todas las pantallas. Las mismas funciones que la 0.5.0.'], en: ['Launcher 1.0.0', 'A new dark design on every screen. Same features as 0.5.0.'] },
 ];
 const FEATURES = [
   [['Pensado para AMD', 'Traducción de shaders y compilación znver2 para Ryzen (Zen 2 o posterior) y Radeon; hay otra compilación genérica.'], ['Made for AMD', 'Shader translation and a znver2 build for Ryzen (Zen 2 or newer) and Radeon; there is a generic build too.']],
@@ -82,7 +83,7 @@ const NEEDS = [
   ['Tus tablas BCPack autorizadas.', 'Your authorized BCPack tables.'],
 ];
 const STATES = [
-  ['ok', 'Publicada', 'Released', 'V1.3: versión recomendada (la V1.2 y las anteriores quedan en Betas), sobre la base larp con nuestra capa AMD. Launcher 0.5.0 con Bogdy Menu.', 'V1.3: the recommended version (V1.2 and earlier are listed under Betas), on the larp base with our AMD layer. Launcher 0.5.0 with Bogdy Menu.'],
+  ['ok', 'Publicada', 'Released', 'V1.3: versión recomendada (la V1.2 y las anteriores quedan en Betas), sobre la base larp con nuestra capa AMD. Launcher 1.0.0 y Bogdy Menu 0.2.0.', 'V1.3: the recommended version (V1.2 and earlier are listed under Betas), on the larp base with our AMD layer. Launcher 1.0.0 and Bogdy Menu 0.2.0.'],
   ['ok', 'Hecho', 'Done', 'Arranque, menús, escenas y mundo jugables en AMD; Series X por defecto y Series S a elegir.', 'Start, menus, cutscenes and in-world play on AMD; Series X by default, Series S selectable.'],
   ['ok', 'Funciona', 'Working', 'Escalado AMD FSR 4, generación de fotogramas FSR, menú F1 y launcher con descargas verificadas.', 'AMD FSR 4 upscaling, FSR frame generation, the F1 menu and a launcher with verified downloads.'],
   ['wip', 'En pruebas', 'In testing', 'La V1.3 mantiene los arreglos del cuelgue de GPU 0x887A0006 en RDNA 4 y RDNA 2: sesiones cortas sin cuelgue, aún sin demostrar en partidas largas.', 'V1.3 keeps the fixes for the 0x887A0006 GPU hang on RDNA 4 and RDNA 2: short sessions without a hang, not yet proven in long ones.'],
