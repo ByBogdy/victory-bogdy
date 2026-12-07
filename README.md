@@ -10,7 +10,7 @@ Independent community project under GPL-3.0-or-later. Not affiliated with or end
 
 | Download | When to use it |
 | --- | --- |
-| [**Launcher 0.5.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v0.5.0/VIctory-Bogdy-Launcher.exe) | Recommended for a first install. It verifies downloads, remembers your settings and installs the game version for you. |
+| [**Launcher 1.0.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.0.0/VIctory-Bogdy-Launcher.exe) | Recommended for a first install. It verifies downloads, remembers your settings and installs the game version for you. |
 | [**Recommended · V1.3** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.3.0/victory-bogdy-v1.3.0-windows-x64-znver2.zip) | For manual setup, on an AMD Ryzen Zen 2 or newer processor. SHA-256 `97df3ef65e18c080161a25b0e81aa84a33f69d8b558078d3e914d254187bd81f`. |
 
 Older versions and betas are not recommended; they stay on the releases page: [all releases](https://github.com/ByBogdy/victory-bogdy/releases).

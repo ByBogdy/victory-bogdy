@@ -1,5 +1,10 @@
 # Changelog
 
+## Launcher 1.0.0 - 2026-12-07
+
+- A new dark design on every screen; switches and the mod menu choice work from the keyboard. Same features as 0.5.0.
+- Download: https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v1.0.0
+
 ## Bogdy Menu 0.2.0 - 2026-12-07
 
 - Phone Remote (VIctory-AMD only): control the menu from a phone on the same Wi-Fi through a QR code. Off by default.
