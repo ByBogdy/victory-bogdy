@@ -20,6 +20,7 @@ V1 needs an **AMD Radeon RX 6000 (RDNA 2) or newer** card. RX 7000 (RDNA 3) and 
 | Selected runtime does not match its build manifest | Files of two versions are mixed. | Extract the release ZIP into an empty folder and keep `victory-amd.exe` and `build-info.json` together. |
 | The required local title executable is missing | The game folder is wrong or the file was renamed. | Choose the right folder and keep the original file name. |
 | AMD PC SDK is missing | The SDK step was skipped. | Repeat step 3 of the quick start guide. |
+| The log names missing `libHttpClient.GDK.dll` functions (`HCInitialize`, `HCHttpCallRequestSetUrl`…) and the game exits with `0x80000003` | That library is one of the game's own files and is not in the selected game folder. The public Microsoft GDK does not provide it, and there is no extra dependency package. | Check that the folder is the one with `game_scarlett_master.exe`, that `libHttpClient.GDK.dll` is in it, and that your antivirus has not quarantined it. Restore it from your own copy; do not download it from other sites. |
 | External format tables are not configured / cannot be read | The BCPack file is missing or its path is wrong. | Check the path in the launcher's Settings or in `VICTORY_BCPACK_TABLES`. This project does not supply that file. |
 
 ## Picture and performance
