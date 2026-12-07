@@ -11,7 +11,7 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 | Descarga | Cuándo elegirla |
 | --- | --- |
 | [**Lanzador 0.5.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v0.5.0/VIctory-Bogdy-Launcher.exe) | Recomendado para la primera instalación. Verifica las descargas, recuerda tus ajustes e instala la versión del juego por ti. |
-| [**Recomendada · V1.2** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.2.0/victory-bogdy-v1.2.0-windows-x64-znver2.zip) | Para instalar a mano, en procesadores AMD Ryzen Zen 2 o posteriores. SHA-256 `28ca37fefff152e15639408f24c28dd043ae3f547288c73f1ecb700d4ea67d67`. |
+| [**Recomendada · V1.3** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.3.0/victory-bogdy-v1.3.0-windows-x64-znver2.zip) | Para instalar a mano, en procesadores AMD Ryzen Zen 2 o posteriores. SHA-256 `97df3ef65e18c080161a25b0e81aa84a33f69d8b558078d3e914d254187bd81f`. |
 
 Las versiones antiguas y las betas no se recomiendan; siguen en la página de versiones: [todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases).
 
@@ -24,9 +24,9 @@ Las versiones antiguas y las betas no se recomiendan; siguen en la página de ve
 ### Primer inicio con el lanzador
 
 1. Abre `VIctory-Bogdy-Launcher.exe`. En **Ajustes**, selecciona la carpeta que contiene `game_scarlett_master.exe` y el archivo de tablas BCPack.
-2. En **Versiones**, instala la V1.2. El lanzador comprueba el ZIP con el SHA-256 publicado por GitHub y el ejecutable extraído con `build-info.json`.
+2. En **Versiones**, instala la V1.3. El lanzador comprueba el ZIP con el SHA-256 publicado por GitHub y el ejecutable extraído con `build-info.json`.
 3. Abre **Mi PC** para revisar el modo de imagen, la calidad de FSR y los ajustes de texturas que recomienda para tu equipo. Pulsa **Aplicar** si quieres usarlos.
-4. Abre **Jugar**, elige la V1.2 y deja que termine la primera preparación de shaders y pipelines. El lanzador recuerda la preparación de cada versión y modo.
+4. Abre **Jugar**, elige la V1.3 y deja que termine la primera preparación de shaders y pipelines. El lanzador recuerda la preparación de cada versión y modo.
 5. Pulsa **F1** en el juego para ajustar la imagen o la generación de fotogramas. Guarda la partida antes de elegir **Guardar y reiniciar**. Al salir, abre **Rendimiento** para comparar partidas.
 
 ### Instalación manual con el ZIP
@@ -38,22 +38,23 @@ pwsh -NoProfile -File .\scripts\PREPARE_AMD.ps1
 pwsh -NoProfile -File .\scripts\PLAY_AMD.ps1
 ```
 
-Para verificar el archivo, ejecuta esto en la carpeta de descargas y compara el resultado con `28ca37fefff152e15639408f24c28dd043ae3f547288c73f1ecb700d4ea67d67`.
+Para verificar el archivo, ejecuta esto en la carpeta de descargas y compara el resultado con `97df3ef65e18c080161a25b0e81aa84a33f69d8b558078d3e914d254187bd81f`.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v1.2.0-windows-x64-znver2.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v1.3.0-windows-x64-znver2.zip -Algorithm SHA256
 ```
 
 ## Rendimiento en el equipo de pruebas
 
 Componentes, Windows y ajustes de AMD Adrenalin: **[equipo de pruebas](docs/TEST_PC.md)**. Siguen pendientes unos 30 FPS base estables, las sesiones largas y la fiabilidad al guardar y cargar.
 
-## Novedades de la V1.2
+## Novedades de la V1.3
 
-- **Más FPS.** PC de pruebas (Ryzen 5 3600X + RX 9060 XT): una partida de unos 10 minutos, 25,5 FPS de mediana y p10 20,8 frente a 21,7 y 15,5 de la V1.1. La escena era algo más ligera; una sola sesión, sin demostrar.
-- **Más prioridad** para los hilos que preparan el dibujo y para los de carga en segundo plano, y **memoria propia más rápida** (mimalloc).
-- **Menos trabajo de CPU** por fotograma.
-- El primer inicio vuelve a tardar: los shaders se traducen otra vez. Solo pasa una vez. [Notas](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.2.0)
+- **Texturas.** Se descomprimen más rápido (AVX2; unas 1,6 veces en una prueba aislada) y se corrigen lecturas de texturas que podían salir mal.
+- **Árboles y objetos pequeños** ya no se van generando delante de ti: hemos dejado de forzar los ajustes que lo causaban.
+- **Arreglos de imagen y cuelgues** de larp y larp-amd. Sombras y reflejos empiezan en medio (súbelos en F1). F1 añade límites de 120 FPS y sin límite.
+- **FPS: más o menos igual que la V1.2.** Una partida de unos 7 minutos: 24,1 FPS de mediana y p10 19,5, en una escena más cargada que la de la V1.2 (25,5 y 20,8).
+- El primer inicio vuelve a tardar: los shaders se traducen otra vez. Solo pasa una vez. [Notas](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.3.0)
 
 ## Diagnóstico y comunicación de incidencias
 
