@@ -8,9 +8,7 @@
 </head>
 <body>
   <div class="backdrop" aria-hidden="true">
-    <div class="sun"></div>
-    <div class="haze"></div>
-    <div class="grid"></div>
+    <svg class="arcs" viewBox="0 0 1000 760" preserveAspectRatio="xMaxYMax slice" fill="none"><circle cx="1000" cy="760" r="150"/><circle cx="1000" cy="760" r="206"/><circle cx="1000" cy="760" r="262"/><circle cx="1000" cy="760" r="318"/><circle cx="1000" cy="760" r="374"/><circle cx="1000" cy="760" r="430"/><circle cx="1000" cy="760" r="486"/><circle cx="1000" cy="760" r="542"/><circle cx="1000" cy="760" r="598"/><circle cx="1000" cy="760" r="654"/><circle cx="1000" cy="760" r="710"/></svg>
   </div>
 
   <header class="titlebar" data-tauri-drag-region>
@@ -27,18 +25,18 @@
 
   <div class="shell">
     <nav class="sidebar">
-      <button class="nav active" data-view="play"><span class="ico">&#x25B6;</span><span data-i18n="nav.play">Jugar</span></button>
-      <button class="nav" data-view="saves"><span class="ico">&#x2756;</span><span data-i18n="nav.saves">Partidas</span></button>
-      <button class="nav" data-view="versions"><span class="ico">&#x29C9;</span><span data-i18n="nav.versions">Versiones</span></button>
-      <button class="nav" data-view="pc"><span class="ico">&#x25A3;</span><span data-i18n="nav.pc">Mi PC</span></button>
-      <button class="nav" data-view="perf"><span class="ico">&#x2197;</span><span data-i18n="nav.perf">Rendimiento</span></button>
-      <button class="nav" data-view="mods"><span class="ico">&#x2692;</span><span data-i18n="nav.mods">Mods</span></button>
-        <button class="nav" data-view="mobile"><span class="ico">&#x260E;</span><span data-i18n="nav.mobile">Móvil</span></button>
-      <button class="nav" data-view="settings"><span class="ico">&#x2699;</span><span data-i18n="nav.settings">Ajustes</span></button>
-      <button class="nav" data-view="news"><span class="ico">&#x2709;</span><span data-i18n="nav.news">Noticias</span></button>
+      <button class="nav active" data-view="play" aria-current="page"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg><span data-i18n="nav.play">Jugar</span></button>
+      <button class="nav" data-view="saves"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h12V21l-6-4.2L6 21z"/></svg><span data-i18n="nav.saves">Partidas</span></button>
+      <button class="nav" data-view="versions"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l9 4.5-9 4.5L3 8z"/><path d="M3 12.5l9 4.5 9-4.5"/><path d="M3 16.5l9 4.5 9-4.5"/></svg><span data-i18n="nav.versions">Versiones</span></button>
+      <button class="nav" data-view="pc"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="1.5"/><path d="M8.5 20.5h7M12 16.5v4"/></svg><span data-i18n="nav.pc">Mi PC</span></button>
+      <button class="nav" data-view="perf"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19a9 9 0 1 1 16 0"/><path d="M12 15l4.5-5"/></svg><span data-i18n="nav.perf">Rendimiento</span></button>
+      <button class="nav" data-view="mods"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span data-i18n="nav.mods">Mods</span></button>
+      <button class="nav" data-view="mobile"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M11 18.5h2"/></svg><span data-i18n="nav.mobile">Móvil</span></button>
+      <button class="nav" data-view="settings"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg><span data-i18n="nav.settings">Ajustes</span></button>
+      <button class="nav" data-view="news"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="1.5"/><path d="M7 9h10M7 12.5h10M7 16h6"/></svg><span data-i18n="nav.news">Noticias</span></button>
       <div class="spacer"></div>
-      <button class="nav social" id="btn-discord"><span class="ico">&#x2726;</span>Discord</button>
-      <button class="nav social" id="btn-github"><span class="ico">&#x2302;</span>GitHub</button>
+      <button class="nav social" id="btn-discord"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H11l-5 4v-4H4z"/></svg>Discord</button>
+      <button class="nav social" id="btn-github"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7l-5 5 5 5M15 7l5 5-5 5"/></svg>GitHub</button>
       <div class="lang">
         <button data-lang="es" class="active">ES</button><button data-lang="en">EN</button>
       </div>
@@ -49,37 +47,52 @@
       <!-- PLAY -->
       <section class="view active" id="view-play">
         <div class="hero">
-          <div class="hero-logo">VI</div>
+          <div class="hero-logo" aria-hidden="true">VI</div>
           <div class="hero-copy">
-            <h1>BY BOGDY AMD PORT PC EDITION</h1>
             <p class="tag">BY BOGDY · <span data-i18n="hero.sub">Port experimental para AMD</span></p>
+            <h1>BY BOGDY AMD PORT PC EDITION</h1>
           </div>
         </div>
 
-        <div class="panel play-panel">
-          <div class="field">
-            <label data-i18n="play.version">Versión</label>
-            <select id="play-version"></select>
+        <div class="update" id="launcher-update" role="status" hidden></div>
+        <div class="update" id="new-version" role="status" hidden></div>
+
+        <div class="panel console">
+          <div class="play-panel">
+            <div class="field">
+              <label for="play-version" data-i18n="play.version">Versión</label>
+              <select id="play-version"></select>
+            </div>
+            <div class="field">
+              <label for="play-picture" data-i18n="play.picture">Imagen</label>
+              <select id="play-picture">
+                <option value="series-s-fsr" data-i18n="pic.fsr">Series S + AMD FSR · recomendado</option>
+                <option value="1080p-to-1440p" data-i18n="pic.1440">1440p (escena 1080p)</option>
+                <option value="native-1440p" data-i18n="pic.native">1440p nativo</option>
+                <option value="1080p-fsr" data-i18n="pic.1080fsr">1440p (escena 1080p) + AMD FSR (+FG)</option>
+                <option value="series-s" data-i18n="pic.s">Series S sin FSR</option>
+                <option value="series-x" data-i18n="pic.x">Series X (por defecto del juego)</option>
+              </select>
+            </div>
+            <button id="btn-play" class="play" data-i18n="play.button">JUGAR</button>
           </div>
-          <div class="field">
-            <label data-i18n="play.picture">Imagen</label>
-            <select id="play-picture">
-              <option value="series-s-fsr" data-i18n="pic.fsr">Series S + AMD FSR · recomendado</option>
-              <option value="1080p-to-1440p" data-i18n="pic.1440">1440p (escena 1080p)</option>
-              <option value="native-1440p" data-i18n="pic.native">1440p nativo</option>
-              <option value="1080p-fsr" data-i18n="pic.1080fsr">1440p (escena 1080p) + AMD FSR (+FG)</option>
-              <option value="series-s" data-i18n="pic.s">Series S sin FSR</option>
-              <option value="series-x" data-i18n="pic.x">Series X (por defecto del juego)</option>
-            </select>
-          </div>
-          <button id="btn-play" class="play" data-i18n="play.button">JUGAR</button>
+          <div class="checks" id="checks"></div>
         </div>
         <p class="muted small own-note" id="own-note" hidden></p>
-        <div class="panel preplay" id="preplay" hidden></div>
 
-        <div class="panel profile-panel">
+        <div class="panel prep" id="prep" hidden>
+          <div class="prep-text" id="prep-text" role="status"></div>
+          <div class="bar"><div id="prep-bar"></div></div>
+          <pre class="fail-tail" id="prep-tail" hidden></pre>
+          <div class="row-buttons">
+            <button class="ghost" id="prep-cancel" data-i18n="prep.cancel">Cancelar</button>
+            <button class="ghost" id="prep-skip" data-i18n="prep.skip">Jugar sin esperar</button>
+          </div>
+        </div>
+
+        <div class="profile-panel">
           <div class="field">
-            <label data-i18n="profile.label">Perfil</label>
+            <label for="profile" data-i18n="profile.label">Perfil</label>
             <select id="profile"></select>
           </div>
           <button class="ghost" id="profile-apply" data-i18n="profile.apply">Aplicar</button>
@@ -89,20 +102,10 @@
           <button class="ghost" id="btn-last-run" data-i18n="last.button">Última partida: FPS</button>
         </div>
 
-        <div class="panel prep" id="prep" hidden>
-          <div class="prep-text" id="prep-text"></div>
-          <div class="bar"><div id="prep-bar"></div></div>
-          <pre class="fail-tail" id="prep-tail" hidden></pre>
-          <div class="row-buttons">
-            <button class="ghost" id="prep-cancel" data-i18n="prep.cancel">Cancelar</button>
-            <button class="ghost" id="prep-skip" data-i18n="prep.skip">Jugar sin esperar</button>
-          </div>
+        <div class="status-grid">
+          <div class="panel preplay" id="preplay" hidden></div>
+          <div class="panel cache-panel" id="cache-state" hidden></div>
         </div>
-
-        <div class="panel cache-panel" id="cache-state" hidden></div>
-        <div class="update" id="new-version" hidden></div>
-        <div class="checks" id="checks"></div>
-        <div class="update" id="launcher-update" hidden></div>
       </section>
 
       <!-- SAVES -->
@@ -187,7 +190,7 @@
       <!-- SETTINGS -->
       <section class="view" id="view-settings">
         <div class="view-head"><h2 data-i18n="settings.title">Ajustes</h2></div>
-        <div class="settings-grid">
+        <div class="settings-grid columns">
           <div class="panel">
             <h3 data-i18n="settings.folders">Carpetas</h3>
             <div class="field">
@@ -387,12 +390,12 @@
       <input id="text-dialog-input" type="text" maxlength="64" autocomplete="off">
       <div class="row-buttons">
         <button class="ghost" value="cancel" formnovalidate data-i18n="prep.cancel">Cancelar</button>
-        <button value="ok" data-i18n="profile.ok">Guardar</button>
+        <button class="primary" value="ok" data-i18n="profile.ok">Guardar</button>
       </div>
     </form>
   </dialog>
 
-  <div class="toast" id="toast" hidden></div>
+  <div class="toast" id="toast" role="status" hidden></div>
   <script src="app.js"></script>
 </body>
 </html>
