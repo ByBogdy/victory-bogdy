@@ -1,5 +1,24 @@
 # Changelog
 
+## V1.3 (v1.3.0) — 2026-12-07
+
+Texture and picture release on V1.2. FPS about the same: one session of about 7 minutes, median 24.1 and p10 19.5 in a heavier scene (V1.2: 25.5 and 20.8). One session on one PC: not proven.
+
+### Changed
+
+- BCPack textures unpack with AVX2 (`LARP_BCPACK_SCALAR=1` goes back).
+- Tree, imposter and small-object settings are no longer forced; the title's loading threads run below normal.
+- Shadows and reflections default to medium, long shadows off (only for settings left at default; F1 raises them).
+- CPU savings switched on by the start script, and further ports from larp.
+
+### Added
+
+- FPS caps of 120 and unlimited in F1; a message naming missing game libraries.
+
+### Fixed
+
+- Texture row reads, hair shadow masks, an AMD shader compiler crash, an RX 6000 world-entry crash (larp-amd; not tested by us). Credits in `docs/PROVENANCE.md` on `engine/v1`.
+
 ## V1.2 (v1.2.0) — 2026-12-07
 
 Performance release on V1.1. Test PC (Ryzen 5 3600X + RX 9060 XT): one session of about 10 minutes, median 25.5 FPS and p10 20.8 (V1.1: 21.7 and 15.5 in a heavier scene). One session on one PC: not proven.
