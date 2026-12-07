@@ -1,5 +1,11 @@
 # Changelog
 
+## Bogdy Menu 0.2.0 - 2026-12-07
+
+- Phone Remote (VIctory-AMD only): control the menu from a phone on the same Wi-Fi through a QR code. Off by default.
+- Scenes and a Cinema Camera.
+- Download: https://github.com/ByBogdy/bogdy-menu/releases/tag/v0.2.0
+
 ## V1.3 (v1.3.0) — 2026-12-07
 
 Texture and picture release on V1.2. FPS about the same: one session of about 7 minutes, median 24.1 and p10 19.5 in a heavier scene (V1.2: 25.5 and 20.8). One session on one PC: not proven.
