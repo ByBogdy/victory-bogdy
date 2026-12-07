@@ -180,6 +180,14 @@ struct TextureRecord {
     flags: u32,
     _pad: u32,
 }
+
+impl TextureRecord {
+    fn needs_twin(&self) -> bool {
+        self.layout.contains(&LAYOUT_UNORDERED_ACCESS)
+            || (self.access[0] | self.access[1]) & ACCESS_UNORDERED_ACCESS != 0
+    }
+}
+
 /// A texture barrier's first mip level when it names every subresource.
 const ALL_SUBRESOURCES: u32 = u32::MAX;
 const _: () = assert!(size_of::<Group>() == 16);
@@ -496,6 +504,18 @@ impl Global {
         self.sync.iter().all(|&s| s & !SYNC_IMAGE == 0) && self.access.iter().all(|&a| access(a))
     }
 
+    /// Whether `self` enforces every synchronization and cache-visibility edge
+    /// that `other` enforces when both appear in the same `Barrier` call (after
+    /// [`Read::host_access`] has normalized access pairs).
+    fn subsumes(self, other: Global) -> bool {
+        let sync_covers = |a: u32, b: u32| (a & SYNC_ALL != 0) || (b & !a) == 0;
+        let access_covers = |a: u32, b: u32| a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0);
+        sync_covers(self.sync[0], other.sync[0])
+            && sync_covers(self.sync[1], other.sync[1])
+            && access_covers(self.access[0], other.access[0])
+            && access_covers(self.access[1], other.access[1])
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(crate) fn text(&self) -> String {
         format!(
@@ -780,16 +800,52 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Removes duplicate and strictly subsumed global barriers within a single
+    /// `Barrier` call in place.
+    ///
+    /// Title `GROUP_BUFFER` batches commonly carry many per-buffer barriers with
+    /// identical `(sync, access)` masks, all of which map to global barriers on
+    /// the host. Coalescing them after [`Self::widen`] and [`Self::host_access`]
+    /// sends only the minimal incomparable set to `ID3D12GraphicsCommandList7::Barrier`.
+    fn coalesce_globals(&mut self) {
+        if self.kept.len() <= 1 {
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        let mut write = 0usize;
+        for read in 0..self.kept.len() {
+            let g = self.kept[read];
+            if self.kept[..write].iter().any(|prev| prev.subsumes(g)) {
+                continue;
+            }
+            let mut keep = 0usize;
+            for i in 0..write {
+                if !g.subsumes(self.kept[i]) {
+                    self.kept[keep] = self.kept[i];
+                    keep += 1;
+                }
+            }
+            self.kept[keep] = g;
+            write = keep + 1;
+        }
+        self.kept.truncate(write);
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let Some(backing) = crate::resource::host_side(resource, r.needs_twin()) else {
             self.refused += 1;
             return;
         };
+        let copy = &backing.copy;
         // A texture of the layer's own (an object at a loaded handle,
         // `crate::resource::HostTexture::rest`): its uses move it.
         if copy.rest().is_some() {
@@ -797,19 +853,21 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
+        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
             Some(at) => at,
             None => {
                 self.copies.push(copy.clone());
                 self.copies.len() - 1
             }
         };
-        if let Some(twin) = twin {
+        if backing.has_twin() {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
+        }
+        if let Some(twin) = backing.twin {
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin, r.sub));
@@ -1016,6 +1074,7 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    list.must_run();
     #[cfg(feature = "diagnostics")]
     {
         let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
@@ -1075,6 +1134,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.coalesce_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1097,6 +1157,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
+        }
+        if !read.kept.is_empty() {
+            // Global barriers order the lists around this one: it runs.
+            list.must_run();
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
@@ -1139,6 +1203,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    list.must_run();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
@@ -1427,6 +1492,101 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
             if cache { "0x418 (caches)" } else { "0x420 (wait for earlier work)" }
         )
     });
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::{
+        ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_INDIRECT_ARGUMENT,
+        ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, FULL, Global, Read, SYNC_ALL,
+        SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_EXECUTE_INDIRECT,
+    };
+
+    #[test]
+    fn duplicate_global_barriers_collapse_to_one() {
+        let g = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let mut read = Read { kept: vec![g; 32], ..Default::default() };
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![g]);
+    }
+
+    #[test]
+    fn full_barrier_subsumes_all_others() {
+        let narrow = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        let mut read = Read { kept: vec![narrow, FULL, narrow], ..Default::default() };
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![FULL]);
+    }
+
+    #[test]
+    fn broader_barrier_subsumes_narrower_in_either_order() {
+        let narrow = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let broad = Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+
+        let mut forward = Read { kept: vec![broad, narrow], ..Default::default() };
+        forward.coalesce_globals();
+        assert_eq!(forward.kept, vec![broad]);
+
+        let mut reverse = Read { kept: vec![narrow, broad], ..Default::default() };
+        reverse.coalesce_globals();
+        assert_eq!(reverse.kept, vec![broad]);
+    }
+
+    #[test]
+    fn incomparable_barriers_are_both_preserved() {
+        let a = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+        let b = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        let mut read = Read { kept: vec![a, b, a, b], ..Default::default() };
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![a, b]);
+    }
+
+    #[test]
+    fn specific_access_never_subsumes_access_common_and_widen_coalesces() {
+        let specific = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let common = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        assert!(!specific.subsumes(common));
+        assert!(common.subsumes(specific));
+
+        // After widen(), an execute-indirect barrier and an already-widened one match and merge.
+        let raw_indirect = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let pre_widened = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+        };
+        let mut read = Read { kept: vec![raw_indirect, pre_widened], ..Default::default() };
+        read.widen();
+        read.host_access();
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![pre_widened]);
+    }
 }
 
 #[cfg(feature = "diagnostics")]

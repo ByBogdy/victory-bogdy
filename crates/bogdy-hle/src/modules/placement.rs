@@ -555,7 +555,7 @@ fn title_priority(asked: i32) -> i32 {
 enum TitlePriorities {
     /// Passed on as the title sets them (`0`).
     AsSet,
-    /// Its idle and lowest threads at below normal (`below`; the default up to V1.1).
+    /// Its idle and lowest threads at below normal (the default, but for V1.2).
     BelowNormal,
     /// Its idle and lowest threads at normal (`normal`).
     Normal,
@@ -573,10 +573,10 @@ impl TitlePriorities {
     fn from_switch(asked: Option<&str>) -> Self {
         match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Some("0") => Self::AsSet,
-            Some("below") => Self::BelowNormal,
+            Some("highest") => Self::Highest,
             Some("normal") => Self::Normal,
             Some("cap") => Self::Cap,
-            _ => Self::Highest,
+            _ => Self::BelowNormal,
         }
     }
 
@@ -774,9 +774,10 @@ mod priority_tests {
 
     #[test]
     fn should_read_the_switch_words() {
-        assert_eq!(TitlePriorities::from_switch(None), TitlePriorities::Highest);
-        assert_eq!(TitlePriorities::from_switch(Some("")), TitlePriorities::Highest);
-        assert_eq!(TitlePriorities::from_switch(Some("1")), TitlePriorities::Highest);
+        assert_eq!(TitlePriorities::from_switch(None), TitlePriorities::BelowNormal);
+        assert_eq!(TitlePriorities::from_switch(Some("")), TitlePriorities::BelowNormal);
+        assert_eq!(TitlePriorities::from_switch(Some("1")), TitlePriorities::BelowNormal);
+        assert_eq!(TitlePriorities::from_switch(Some("highest")), TitlePriorities::Highest);
         assert_eq!(TitlePriorities::from_switch(Some(" 0 ")), TitlePriorities::AsSet);
         assert_eq!(TitlePriorities::from_switch(Some("Normal")), TitlePriorities::Normal);
     }

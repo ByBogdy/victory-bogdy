@@ -23,12 +23,11 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use bogdy_formats::bcpack::{self, Tables};
@@ -417,6 +416,16 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Maximum smaller requests that may bypass a blocked minimum-virtual-time
+/// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
+const MAX_HOL_BYPASS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct BlockedWinner {
+    lane: u64,
+    seq: u64,
+    bypasses: usize,
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -429,6 +438,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
+    blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -476,6 +487,50 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+#[cfg(windows)]
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
+}
+
+#[cfg(not(windows))]
+fn total_ram_gib() -> Option<u64> {
+    None
+}
+
+/// Physical-RAM worker tiers matching `bogdy_gpu::pipeline::make::memory_cap`.
+///
+/// Unset `BOGDY_DSTORAGE_WORKERS` shares system RAM with concurrent host
+/// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
+/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
+/// default, plus per-worker decode allocations and thread stacks). Bounding
+/// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
+/// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
+/// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
+/// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
+/// on high-core-count, 16–32 GiB PCs while workers run at
+/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `BOGDY_DSTORAGE_WORKERS` /
+/// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    parallelism.max(1).min(memory_cap(ram_gib))
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -492,6 +547,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_wanted(STAGING),
                     starved: false,
+                    blocked: None,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -502,7 +558,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
         let workers = std::env::var("BOGDY_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -587,6 +644,14 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    #[cfg(windows)]
+    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+        );
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -596,6 +661,15 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        // Release source staging budget before synchronous mip landing so another
+        // queued read can enter staging without waiting on GPU upload scheduling.
+        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+            let mut lanes = scheduler.lock();
+            lanes.release_staging(&mut job);
+            if std::mem::take(&mut lanes.starved) {
+                scheduler.work.notify_all();
+            }
+        }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
@@ -618,22 +692,82 @@ fn work(scheduler: &'static Scheduler) {
 impl Lanes {
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any). If the winning lane's
+    /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
+    /// smaller front requests from other lanes to bypass, then pauses bypasses
+    /// until in-flight staging drains enough for the blocked winner (or
+    /// `staged == 0` for oversized requests).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let staging = staging_bytes(&lane.reads.front()?.1);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            stats::refused();
-            return None;
+        if let Some(blocked) = self.blocked {
+            let still_front = self
+                .lanes
+                .get(&blocked.lane)
+                .and_then(|l| l.reads.front())
+                .is_some_and(|(seq, ..)| *seq == blocked.seq);
+            if !still_front {
+                self.blocked = None;
+            }
         }
+
+        let clock = self.clock;
+        let staged = self.staged;
+        let staging = self.staging;
+        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+
+        let (_, winner_id, winner_seq, winner_staging) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let (seq, req, _, _) = l.reads.front()?;
+                Some((key(l, *seq), id, *seq, staging_bytes(req)))
+            })
+            .min_by_key(|&(k, _, _, _)| k)?;
+
+        let id = if fits(winner_staging) {
+            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
+                self.blocked = None;
+            }
+            winner_id
+        } else {
+            // Preserve accumulated bypasses if another blocked leader takes
+            // over while `staged > 0` so alternating leaders cannot starve.
+            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
+            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+                self.blocked = Some(BlockedWinner {
+                    lane: winner_id,
+                    seq: winner_seq,
+                    bypasses,
+                });
+            }
+            if bypasses >= MAX_HOL_BYPASS {
+                self.starved = true;
+                stats::refused();
+                return None;
+            }
+            let Some(bypass_id) = self
+                .lanes
+                .iter()
+                .filter_map(|(&id, l)| {
+                    let (seq, req, _, _) = l.reads.front()?;
+                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                })
+                .min_by_key(|&(k, _)| k)
+                .map(|(_, id)| id)
+            else {
+                self.starved = true;
+                stats::refused();
+                return None;
+            };
+            if let Some(blocked) = &mut self.blocked {
+                blocked.bypasses += 1;
+            }
+            bypass_id
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -649,6 +783,10 @@ impl Lanes {
             staging,
             queued,
         })
+    }
+
+    fn release_staging(&mut self, job: &mut Job) {
+        self.staged -= std::mem::take(&mut job.staging);
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -752,12 +890,22 @@ fn staging_bytes(request: &Request) -> u64 {
         + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
+/// Notifies `bogdy_gpu::mips` that an unrun read's transient mip buffer failed
+/// so its buffer and open mip-change counter are released. Must be called
+/// without holding the scheduler lock.
+fn drop_unrun(command: Command) {
+    if let Command::Read(_, Some(into)) = command {
+        bogdy_gpu::mips::landed(into, false);
+    }
+}
+
 /// Ends a queue: what was not started is dropped, and this waits for the
 /// reads already running (they write title memory).
 fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    let mut dropped = Vec::new();
     let mut lanes = scheduler.lock();
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -765,9 +913,19 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
+        if let Command::Read(r, into) = command {
+            destinations.remove(r.address_destination());
+            if let Some(into) = into {
+                dropped.push(into);
+            }
+        }
     }
-    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
+    for (_, r, _, into) in lane.reads.drain(..) {
+        destinations.remove(r.address_destination());
+        if let Some(into) = into {
+            dropped.push(into);
+        }
+    }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -777,6 +935,10 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+    drop(lanes);
+    for into in dropped {
+        bogdy_gpu::mips::landed(into, false);
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -928,12 +1090,15 @@ fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
+        drop_unrun(command);
         return;
     };
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
+            drop(lanes);
+            drop_unrun(command);
+            return; // closed: dropped (a status releases its array; mip reads land failed)
         };
         // One slot stays free, as the console's count of empty slots says.
         if lane.entries() + 1 < lane.capacity.max(2) {
@@ -953,6 +1118,8 @@ fn queue(this: QueueRef, command: Command) {
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
+        drop(lanes);
+        drop_unrun(command);
         return;
     };
     if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
@@ -1043,10 +1210,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
+            let mut data = ScratchBuf::take(ScratchSlot::Source, size);
+            read_into(request, data.as_mut_slice()).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
-        } else { None };
+        } else {
+            None
+        };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if let Some(data) = &bytes { out.copy_from_slice(data); }
@@ -1116,15 +1285,201 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+/// Largest per-worker scratch buffer retained per slot between requests
+/// (4 MiB per slot). Larger outlier requests allocate and free immediately
+/// without evicting the warm thread-local buffer.
+const SCRATCH_RETAIN_CAP: usize = 4 << 20;
+
+/// Process-wide ceiling on total retained scratch capacity across all workers
+/// combined (64 MiB). Even with `BOGDY_DSTORAGE_WORKERS` set up to its max (64),
+/// total retained scratch across all threads cannot exceed this budget.
+const PROCESS_SCRATCH_BUDGET: usize = 64 << 20;
+
+/// Total `Vec::capacity()` bytes currently retained inside all threads'
+/// [`WORKER_SCRATCH`] slots.
+static RETAINED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn try_reserve_in(counter: &AtomicUsize, bytes: usize, budget: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(bytes) else {
+            return false;
+        };
+        if next > budget {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn release_retained(bytes: usize) {
+    if bytes > 0 {
+        RETAINED_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScratchSlot {
+    /// Compressed or plain file read bounce buffer.
+    Source,
+    /// Intermediate buffer between zlib inflate and BCPack decode.
+    Intermediate,
+}
+
+struct WorkerScratch {
+    source: Vec<u8>,
+    intermediate: Vec<u8>,
+}
+
+impl WorkerScratch {
+    const fn new() -> Self {
+        Self {
+            source: Vec::new(),
+            intermediate: Vec::new(),
+        }
+    }
+
+    fn slot_mut(&mut self, slot: ScratchSlot) -> &mut Vec<u8> {
+        match slot {
+            ScratchSlot::Source => &mut self.source,
+            ScratchSlot::Intermediate => &mut self.intermediate,
+        }
+    }
+}
+
+impl Drop for WorkerScratch {
+    fn drop(&mut self) {
+        release_retained(self.source.capacity() + self.intermediate.capacity());
+    }
+}
+
+thread_local! {
+    static WORKER_SCRATCH: std::cell::RefCell<WorkerScratch> =
+        const { std::cell::RefCell::new(WorkerScratch::new()) };
+}
+
+/// Reusable per-worker byte buffer checked out from [`WORKER_SCRATCH`] and
+/// returned on drop (subject to both [`SCRATCH_RETAIN_CAP`] and the
+/// process-wide [`PROCESS_SCRATCH_BUDGET`]).
+///
+/// The backing `Vec<u8>` keeps its high-water initialized length so repeat
+/// requests avoid per-request `VirtualAlloc`/`VirtualFree` TLB shootdowns and
+/// redundant zero-fills while remaining 100% safe Rust.
+struct ScratchBuf {
+    buf: Vec<u8>,
+    len: usize,
+    slot: ScratchSlot,
+}
+
+impl ScratchBuf {
+    fn take(slot: ScratchSlot, len: usize) -> Self {
+        if len == 0 {
+            return Self {
+                buf: Vec::new(),
+                len: 0,
+                slot,
+            };
+        }
+        if len > SCRATCH_RETAIN_CAP {
+            return Self {
+                buf: vec![0; len],
+                len,
+                slot,
+            };
+        }
+        let mut buf = WORKER_SCRATCH.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut scratch| {
+                    let taken = std::mem::take(scratch.slot_mut(slot));
+                    release_retained(taken.capacity());
+                    taken
+                })
+                .unwrap_or_default()
+        });
+        if buf.len() < len {
+            if buf.capacity() < len {
+                // Allocate fresh power-of-two capacity clamped to `SCRATCH_RETAIN_CAP`
+                // so requests near the cap stay retainable and never memcpy stale bytes.
+                let target = len.next_power_of_two().min(SCRATCH_RETAIN_CAP);
+                buf = Vec::with_capacity(target);
+            }
+            buf.resize(len, 0);
+        }
+        Self { buf, len, slot }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl std::ops::Deref for ScratchBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        let cap = buf.capacity();
+        if cap > 0 && cap <= SCRATCH_RETAIN_CAP {
+            let slot = self.slot;
+            let _ = WORKER_SCRATCH.try_with(|cell| {
+                if let Ok(mut scratch) = cell.try_borrow_mut() {
+                    let retained = scratch.slot_mut(slot);
+                    let old_cap = retained.capacity();
+                    if cap > old_cap || (cap == old_cap && buf.len() > retained.len()) {
+                        let delta = cap - old_cap;
+                        if try_reserve_in(&RETAINED_BYTES, delta, PROCESS_SCRATCH_BUDGET) {
+                            *retained = buf;
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Source bytes for the decode stage: either borrowed directly from a memory
+/// source or backed by a reusable per-worker [`ScratchBuf`].
+enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Scratch(ScratchBuf),
+}
+
+impl std::ops::Deref for SourceBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Scratch(buf) => buf,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let mut packed = ScratchBuf::take(ScratchSlot::Intermediate, request.intermediate_size as usize);
+        let n = inflate(&source, packed.as_mut_slice()).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
 }
@@ -1216,18 +1571,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into a reusable per-worker scratch buffer.
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = bogdy_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    let mut bytes = ScratchBuf::take(ScratchSlot::Source, size);
+    read_into(request, bytes.as_mut_slice())?;
+    Ok(SourceBytes::Scratch(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1393,6 +1748,562 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    #[test]
+    fn worker_scratch_reuses_buffers_keeps_slots_disjoint_and_drops_outliers() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Run on a fresh thread so TLS starts completely empty.
+        std::thread::spawn(|| {
+            // 1. Initial take allocates power-of-two capacity and returns on drop.
+            let ptr_64k = {
+                let mut s = ScratchBuf::take(ScratchSlot::Source, 64 << 10);
+                assert_eq!(s.len(), 64 << 10);
+                s.as_mut_slice()[0] = 0xAA;
+                s.as_ptr()
+            };
+
+            // 2. Smaller subsequent request reuses the exact allocation without reallocation.
+            {
+                let mut s = ScratchBuf::take(ScratchSlot::Source, 32 << 10);
+                assert_eq!(s.len(), 32 << 10);
+                assert_eq!(s.as_ptr(), ptr_64k);
+                s.truncate(12 << 10);
+                assert_eq!(s.len(), 12 << 10);
+                assert_eq!(s.buf.len(), 64 << 10);
+            }
+
+            // 3. Zero-length request must not evict the retained buffer.
+            {
+                let z = ScratchBuf::take(ScratchSlot::Source, 0);
+                assert!(z.is_empty());
+            }
+            {
+                let s = ScratchBuf::take(ScratchSlot::Source, 48 << 10);
+                assert_eq!(s.as_ptr(), ptr_64k);
+            }
+
+            // 4. Growth near SCRATCH_RETAIN_CAP (2.5 MiB -> 3.5 MiB) stays within cap and reuses buffer.
+            let ptr_4m = {
+                let s = ScratchBuf::take(ScratchSlot::Source, 2_560 << 10);
+                assert_eq!(s.len(), 2_560 << 10);
+                assert!(s.buf.capacity() <= SCRATCH_RETAIN_CAP);
+                s.as_ptr()
+            };
+            {
+                let s = ScratchBuf::take(ScratchSlot::Source, 3_584 << 10);
+                assert_eq!(s.len(), 3_584 << 10);
+                assert_eq!(s.as_ptr(), ptr_4m);
+            }
+
+            // 5. Outlier above SCRATCH_RETAIN_CAP allocates independently and leaves warm buffer intact.
+            {
+                let big = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP + (1 << 20));
+                assert_eq!(big.len(), SCRATCH_RETAIN_CAP + (1 << 20));
+                assert_ne!(big.as_ptr(), ptr_4m);
+            }
+            {
+                let s = ScratchBuf::take(ScratchSlot::Source, 2 << 20);
+                assert_eq!(s.as_ptr(), ptr_4m);
+            }
+
+            // 6. Source and Intermediate slots can be held simultaneously (two-stage zlib -> BCPack).
+            {
+                let src = ScratchBuf::take(ScratchSlot::Source, 128 << 10);
+                let mut mid = ScratchBuf::take(ScratchSlot::Intermediate, 256 << 10);
+                assert_eq!(src.as_ptr(), ptr_4m);
+                assert_ne!(src.as_ptr(), mid.as_ptr());
+                mid.as_mut_slice()[0] = 0x55;
+                mid.truncate(100);
+                assert_eq!(mid.len(), 100);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    static SCRATCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn failed_read_returns_scratch_safely_and_process_budget_caps_retention() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), 0);
+        // 1. A failed read (returning Err mid-use) returns the scratch buffer safely via Drop,
+        // and oversized requests never retain or increment RETAINED_BYTES.
+        std::thread::spawn(|| {
+            fn simulated_read(fail: bool, size: usize) -> Result<(*const u8, usize), ()> {
+                let mut scratch = ScratchBuf::take(ScratchSlot::Source, size);
+                let ptr = scratch.as_ptr();
+                let cap = scratch.buf.capacity();
+                scratch.as_mut_slice().fill(if fail { 0xCC } else { 0x42 });
+                if fail {
+                    return Err(());
+                }
+                Ok((ptr, cap))
+            }
+
+            let (ptr1, cap1) = simulated_read(false, 256 << 10).unwrap();
+            assert!(RETAINED_BYTES.load(Ordering::Acquire) >= cap1);
+            // Failed read checks out the warm buffer, dirties it, and returns Err -> Drop returns it cleanly.
+            assert!(simulated_read(true, 256 << 10).is_err());
+            let (ptr2, _) = simulated_read(false, 256 << 10).unwrap();
+            assert_eq!(ptr2, ptr1, "failed read must return the scratch buffer safely for reuse");
+
+            // Oversized request (> SCRATCH_RETAIN_CAP) is never retained and leaves retained bytes unchanged.
+            let retained_before = RETAINED_BYTES.load(Ordering::Acquire);
+            assert!(simulated_read(true, SCRATCH_RETAIN_CAP + (512 << 10)).is_err());
+            assert!(simulated_read(false, SCRATCH_RETAIN_CAP + (512 << 10)).is_ok());
+            assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), retained_before);
+        })
+        .join()
+        .unwrap();
+
+        // 2. Process-wide byte budget caps total retained memory across many worker threads
+        // even when workers * 2 * SCRATCH_RETAIN_CAP (20 * 8 MiB = 160 MiB) exceeds the 64 MiB budget.
+        let threads = 20usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                {
+                    let mut src = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
+                    let mut mid = ScratchBuf::take(ScratchSlot::Intermediate, SCRATCH_RETAIN_CAP);
+                    src.as_mut_slice()[0] = 1;
+                    mid.as_mut_slice()[0] = 2;
+                }
+                // Wait while all 20 threads hold whatever fit under PROCESS_SCRATCH_BUDGET.
+                b.wait();
+                assert!(
+                    RETAINED_BYTES.load(Ordering::Acquire) <= PROCESS_SCRATCH_BUDGET,
+                    "retained bytes {} exceeded process budget {}",
+                    RETAINED_BYTES.load(Ordering::Acquire),
+                    PROCESS_SCRATCH_BUDGET
+                );
+                b.wait();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // After all worker threads exit, WorkerScratch::drop releases their retained bytes.
+        assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_worker_scratch_vs_fresh_alloc() {
+        use std::time::Instant;
+
+        let sizes = [512 << 10, 1 << 20, 2 << 20, 768 << 10];
+        let threads = 8usize;
+        let iters = 250usize;
+
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut sum = 0u64;
+                    for i in 0..iters {
+                        let size = sizes[i & 3];
+                        let mut buf = vec![0u8; size];
+                        buf[0] = i as u8;
+                        buf[size - 1] = (i >> 2) as u8;
+                        sum = sum.wrapping_add(u64::from(buf[0]) + u64::from(buf[size - 1]));
+                    }
+                    std::hint::black_box(sum);
+                });
+            }
+        });
+        let old_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut sum = 0u64;
+                    for i in 0..iters {
+                        let size = sizes[i & 3];
+                        let mut buf = ScratchBuf::take(ScratchSlot::Source, size);
+                        let slice = buf.as_mut_slice();
+                        slice[0] = i as u8;
+                        slice[size - 1] = (i >> 2) as u8;
+                        sum = sum.wrapping_add(u64::from(slice[0]) + u64::from(slice[size - 1]));
+                    }
+                    std::hint::black_box(sum);
+                });
+            }
+        });
+        let new_dt = t1.elapsed();
+
+        eprintln!(
+            "8T x {iters} scratch buffers (512 KiB–2 MiB): old(vec![0; size])={:.2} ms -> new(ScratchBuf TLS)={:.2} ms, speedup={:.2}x",
+            old_dt.as_secs_f64() * 1e3,
+            new_dt.as_secs_f64() * 1e3,
+            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+        );
+    }
+
+    #[test]
+    fn dstorage_workers_are_capped_by_installed_memory() {
+        assert_eq!(dstorage_workers_for(Some(15), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(16), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(17), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(23), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(24), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
+        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
+        assert_eq!(dstorage_workers_for(Some(128), 32), 24);
+        assert_eq!(dstorage_workers_for(None, 12), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 4), 4);
+        assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    fn test_lanes(staging: u64) -> Lanes {
+        Lanes {
+            lanes: HashMap::new(),
+            destinations: Default::default(),
+            next_id: 0,
+            next_seq: 0,
+            staged: 0,
+            staging,
+            starved: false,
+            blocked: None,
+            clock: [0; 3],
+            now: 0,
+            lane_now: [0; 3],
+        }
+    }
+
+    fn test_req(source_size: u32, options: u64) -> Request {
+        Request {
+            options,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: source_size,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
+        lanes
+            .lanes
+            .get_mut(&id)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Read(test_req(source_size, 0), None));
+        lanes.submit(id);
+    }
+
+    #[test]
+    fn start_bypasses_head_of_line_blocking_across_lanes_and_allows_first_large_request() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 8));
+        lanes.lanes.insert(2, Lane::new(0, 8));
+
+        // First large request (> staging) is still allowed when staged == 0.
+        push_read(&mut lanes, 1, 20 << 20);
+        let mut large = lanes.start().expect("first large request allowed");
+        assert_eq!(large.lane, 1);
+        assert_eq!(lanes.staged, 20 << 20);
+        lanes.release_staging(&mut large);
+        assert_eq!(lanes.staged, 0);
+        assert_eq!(large.staging, 0);
+        lanes.finish(&large, Ok(()));
+        assert_eq!(lanes.staged, 0);
+
+        // Hold 10 MiB in flight; high-priority lane 1 wants 12 MiB (doesn't fit),
+        // normal-priority lane 2 wants 4 MiB (fits) -> lane 2 starts instead of HoL blocking.
+        push_read(&mut lanes, 2, 10 << 20);
+        let hold = lanes.start().expect("10 MiB request fits");
+        assert_eq!(lanes.staged, 10 << 20);
+
+        push_read(&mut lanes, 1, 12 << 20);
+        push_read(&mut lanes, 2, 4 << 20);
+
+        let small = lanes.start().expect("smaller lane 2 request bypasses HoL");
+        assert_eq!(small.lane, 2);
+        assert_eq!(lanes.staged, 14 << 20);
+        assert!(!lanes.starved);
+
+        // Now only lane 1's 12 MiB remains and doesn't fit -> starved.
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+
+        lanes.finish(&hold, Ok(()));
+        lanes.finish(&small, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let now_fits = lanes.start().expect("lane 1 fits once staging freed");
+        assert_eq!(now_fits.lane, 1);
+        lanes.finish(&now_fits, Ok(()));
+    }
+
+    #[test]
+    fn start_prevents_hol_starvation_under_sustained_small_requests() {
+        // 1. Sustained stream of small requests while a holding job keeps staging > 0.
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 32));
+        lanes.lanes.insert(2, Lane::new(0, 64));
+
+        push_read(&mut lanes, 2, 10 << 20);
+        let hold = lanes.start().expect("10 MiB hold starts");
+        assert_eq!(lanes.staged, 10 << 20);
+
+        push_read(&mut lanes, 1, 12 << 20);
+        for _ in 0..8 {
+            push_read(&mut lanes, 2, 2 << 20);
+        }
+
+        let mut bypasses = 0usize;
+        for _ in 0..(MAX_HOL_BYPASS + 4) {
+            if let Some(job) = lanes.start() {
+                assert_eq!(job.lane, 2, "only small fitting requests may bypass hold");
+                bypasses += 1;
+                lanes.finish(&job, Ok(()));
+                push_read(&mut lanes, 2, 2 << 20);
+            } else {
+                assert!(lanes.starved);
+                break;
+            }
+        }
+        assert_eq!(bypasses, MAX_HOL_BYPASS);
+
+        lanes.finish(&hold, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let large = lanes
+            .start()
+            .expect("blocked large winner starts immediately after drain");
+        assert_eq!(large.lane, 1);
+        assert_eq!(large.staging, 12 << 20);
+        lanes.finish(&large, Ok(()));
+
+        // 2. Partial drain where hold finishes while a 6 MiB bypass stays in flight:
+        //    subsequent 6 MiB requests cannot keep staged >= 6 MiB forever.
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 32));
+        lanes.lanes.insert(2, Lane::new(0, 64));
+
+        push_read(&mut lanes, 2, 8 << 20);
+        let hold = lanes.start().expect("8 MiB hold starts");
+        push_read(&mut lanes, 1, 12 << 20);
+        push_read(&mut lanes, 2, 6 << 20);
+        push_read(&mut lanes, 2, 6 << 20);
+
+        let mut in_flight = lanes.start().expect("first 6 MiB bypasses hold");
+        assert_eq!(in_flight.lane, 2);
+        lanes.finish(&hold, Ok(()));
+        assert_eq!(lanes.staged, 6 << 20);
+
+        let mut total_bypasses = 1usize;
+        for _ in 0..MAX_HOL_BYPASS {
+            push_read(&mut lanes, 2, 6 << 20);
+            if let Some(next) = lanes.start() {
+                assert_eq!(next.lane, 2);
+                total_bypasses += 1;
+                lanes.finish(&in_flight, Ok(()));
+                in_flight = next;
+            } else {
+                assert!(lanes.starved);
+                break;
+            }
+        }
+        assert_eq!(total_bypasses, MAX_HOL_BYPASS);
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+
+        lanes.finish(&in_flight, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let large = lanes
+            .start()
+            .expect("12 MiB winner starts once remaining bypass drains");
+        assert_eq!(large.lane, 1);
+        lanes.finish(&large, Ok(()));
+
+        // 3. Oversized winner (> staging) still starts at staged == 0 even with small stream.
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 32));
+        lanes.lanes.insert(2, Lane::new(0, 64));
+
+        push_read(&mut lanes, 2, 10 << 20);
+        let hold = lanes.start().expect("10 MiB hold starts");
+        push_read(&mut lanes, 1, 20 << 20);
+        for _ in 0..8 {
+            push_read(&mut lanes, 2, 2 << 20);
+        }
+
+        for _ in 0..MAX_HOL_BYPASS {
+            let job = lanes.start().expect("bypass within budget");
+            assert_eq!(job.lane, 2);
+            lanes.finish(&job, Ok(()));
+            push_read(&mut lanes, 2, 2 << 20);
+        }
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+
+        lanes.finish(&hold, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let oversized = lanes
+            .start()
+            .expect("oversized request starts when staged == 0");
+        assert_eq!(oversized.lane, 1);
+        assert_eq!(lanes.staged, 20 << 20);
+        lanes.finish(&oversized, Ok(()));
+
+        let resumed = lanes
+            .start()
+            .expect("small stream resumes once oversized finishes");
+        assert_eq!(resumed.lane, 2);
+        lanes.finish(&resumed, Ok(()));
+    }
+
+    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
+        let handle = bogdy_gpu::mips::hand_out(&bogdy_gpu::mips::Range {
+            kind: bogdy_gpu::mips::Kind::Whole,
+            texinfo: 0x1000,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: len,
+            cpu_read: true,
+            shifted: false,
+            content: None,
+        });
+        let ptr = bogdy_gpu::mips::read_into(handle, 0, len);
+        bogdy_gpu::mips::issued(handle);
+        assert!(bogdy_gpu::mips::reads_pending(handle));
+        assert!(matches!(
+            bogdy_gpu::mips::destination(ptr as usize, len as usize),
+            Destination::Buffer(_)
+        ));
+        (handle, ptr)
+    }
+
+    #[test]
+    fn close_lane_releases_unsubmitted_mip_destinations() {
+        let q = queue_for_test();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let req = Request {
+            options: MEMORY_SOURCE,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 64,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+        close(q);
+
+        assert!(
+            !bogdy_gpu::mips::reads_pending(handle),
+            "closing a queue with an unsubmitted mip read must land it failed"
+        );
+        assert!(
+            matches!(bogdy_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "transient mip buffer must be removed after unsubmitted read is dropped"
+        );
+        bogdy_gpu::mips::release(handle);
+        release(q);
+    }
+
+    #[test]
+    fn close_lane_releases_submitted_unstarted_mip_destinations() {
+        let q = queue_for_test();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let scheduler = scheduler().unwrap();
+
+        // Reserve 1 byte of staging while submitting a read whose staging size
+        // equals `lanes.staging`, so workers cannot start it before `close(q)`
+        // drains `lane.reads` (without blocking other tests' 0-staging reads).
+        let source_size = {
+            let mut lanes = scheduler.lock();
+            lanes.staged += 1;
+            u32::try_from(lanes.staging.max(1)).unwrap_or(u32::MAX)
+        };
+
+        let req = Request {
+            options: 0,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+        {
+            let mut lanes = scheduler.lock();
+            // SAFETY: test holds `q` until `release(q)`.
+            let q_id = unsafe { (*q).state.id };
+            lanes.submit(q_id);
+            assert_eq!(lanes.lanes[&q_id].reads.len(), 1);
+        }
+
+        close(q);
+        {
+            let mut lanes = scheduler.lock();
+            lanes.staged -= 1;
+            scheduler.work.notify_all();
+        }
+
+        assert!(
+            !bogdy_gpu::mips::reads_pending(handle),
+            "closing a queue with a submitted unstarted mip read must land it failed"
+        );
+        assert!(
+            matches!(bogdy_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "transient mip buffer must be removed after queued read is dropped"
+        );
+        bogdy_gpu::mips::release(handle);
+        release(q);
+    }
+
+    #[test]
+    fn enqueue_on_closed_queue_releases_mip_destination() {
+        let q = queue_for_test();
+        close(q);
+
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let req = Request {
+            options: MEMORY_SOURCE,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 64,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+
+        assert!(
+            !bogdy_gpu::mips::reads_pending(handle),
+            "enqueueing onto an already-closed queue must land the mip destination failed"
+        );
+        assert!(
+            matches!(bogdy_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "transient mip buffer must be removed when enqueue drops a read on a closed queue"
+        );
+        bogdy_gpu::mips::release(handle);
+        release(q);
     }
 }
 

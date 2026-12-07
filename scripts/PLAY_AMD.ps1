@@ -62,6 +62,10 @@ $env:BOGDY_PROMPTS = 'auto'
 # time of the long compute pipelines measured on an RX 9060 XT).
 $env:BOGDY_PRELOAD_THREADS = 'max'
 $env:BOGDY_HOST_MAX_WAVE = '32'
+# V1.3: CPU savings that are off in the engine by default, as tested together.
+foreach ($name in 'SKIP_EMPTY_LISTS', 'TEX_PRERESERVE', 'TEX_SIZE_ONCE', 'HEAP_PASS_FAST', 'TEXTURE_AT_CACHE',
+    'OPT_VIEW_MIRROR', 'OPT_COPY_BATCH', 'OPT_RELEASE_HELD') { Set-Item "env:BOGDY_$name" '1' }
+$env:BOGDY_WAIT_SPIN_US = '50'
 switch ($Experiment) {
     'wave64' { Remove-Item env:BOGDY_HOST_MAX_WAVE }
     'threads-default' { Remove-Item env:BOGDY_PRELOAD_THREADS }
@@ -123,7 +127,7 @@ $arguments = @('run', "`"$title`"", '--execute', '--console', $Console)
 if ($streamBudget) { $arguments += @('--stream-budget', "$streamBudget") }
 $arguments += '--'
 if (!$Intro) { $arguments += '-skipToIIS' }
-Write-Host "BY BOGDY 6 PC EDITION (V1.2): Xbox Series $(if ($Console -eq 'series-x') { 'X' } else { 'S' })"
+Write-Host "BY BOGDY 6 PC EDITION (V1.3): Xbox Series $(if ($Console -eq 'series-x') { 'X' } else { 'S' })"
 Write-Host 'The first start makes every pipeline before the game takes input: wait for the count at the top to finish.'
 Write-Host "Log: $log"
 $process = Start-Process -FilePath $Executable -ArgumentList $arguments -WorkingDirectory $root -NoNewWindow -PassThru `

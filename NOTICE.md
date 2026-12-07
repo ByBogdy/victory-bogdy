@@ -14,6 +14,11 @@ the GNU General Public License, version 3 or later (see `LICENSE`).
 - **VIctory**, by Marvisak and its contributors:
   <https://github.com/Marvisak/VIctory> (GPL-3.0-or-later), which larp
   itself modifies.
+- **larp-amd**, by iceboerg00 and its contributors:
+  <https://github.com/iceboerg00/larp-amd> (GPL-3.0-or-later): AMD fixes.
+- **foxhound**, by Texbirds (readmet3xt-lab/foxhound), through
+  RicerBoy/DropItLikeItsHot (GPL-3.0): the AVX2 texture unpacking of V1.3.
+  `docs/PROVENANCE.md` lists each ported change.
 
 ## Changes in VIctory Bogdy
 

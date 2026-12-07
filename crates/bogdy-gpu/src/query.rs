@@ -409,6 +409,8 @@ fn chunk() -> Option<Chunk> {
 
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
+    // Its answers come from the list's run: the list runs.
+    list.must_run();
     count(C_BEGINS + type_place(kind), 1);
     if kind != OCCLUSION {
         return;
@@ -450,6 +452,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
 
 /// The title's `EndQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
+    list.must_run();
     count(C_ENDS + type_place(kind), 1);
     if kind != OCCLUSION {
         return;
@@ -484,6 +487,9 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
 /// queries open there: they note it. `what` describes the host pipeline
 /// and targets it drew with (diagnostics).
 pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce() -> String) {
+    if !list.queries().open() {
+        return;
+    }
     let mut q = list.queries().state();
     if q.open.is_empty() {
         return;
@@ -537,6 +543,7 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
     if open.is_empty() {
         return;
     }
+    list.must_run();
     let mut q = list.queries().state();
     for o in &open {
         q.hold(&o.answers);
@@ -544,6 +551,13 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
     q.open = open;
     q.begin_segment(list);
     list.queries().open.store(true, Ordering::Relaxed);
+}
+
+/// Consume open query records while retaining the per-list vector allocation.
+fn drain_open<T>(open: &mut Vec<T>, mut finish: impl FnMut(T)) {
+    for item in open.drain(..) {
+        finish(item);
+    }
 }
 
 /// Before `list` closes: its open segment ends, queries still open get the
@@ -556,10 +570,14 @@ pub(crate) fn close(list: &crate::host::HostList) {
     }
     q.end_segment(list);
     list.queries().open.store(false, Ordering::Relaxed);
-    for o in std::mem::take(&mut q.open) {
+    drain_open(&mut q.open, |o| {
         count(C_OPEN_AT_CLOSE, 1);
-        list.defer_write(o.answers.answer(o.index) as *mut u8, crate::queue::Written::Own(OLD), 8);
-    }
+        list.defer_write(
+            o.answers.answer(o.index) as *mut u8,
+            crate::queue::Written::Own(OLD),
+            8,
+        );
+    });
     let used = q.used;
     for (i, chunk) in q.chunks.iter().enumerate() {
         let from = i as u32 * CHUNK;
@@ -710,4 +728,25 @@ pub(crate) fn report(frames: f64) {
         per(C_DRAWS_DROPPED),
         if shown.is_empty() { "none".to_owned() } else { shown.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::drain_open;
+
+    #[test]
+    fn draining_open_queries_keeps_the_vector_allocation() {
+        let mut open = Vec::with_capacity(8);
+        open.extend([1, 2, 3]);
+        let allocation = open.as_ptr();
+        let capacity = open.capacity();
+        let mut closed = Vec::new();
+
+        drain_open(&mut open, |query| closed.push(query));
+
+        assert_eq!(closed, [1, 2, 3]);
+        assert!(open.is_empty());
+        assert_eq!(open.as_ptr(), allocation);
+        assert_eq!(open.capacity(), capacity);
+    }
 }

@@ -97,6 +97,15 @@ pub fn run(
     });
     println!("console        {}", bogdy_hle::console::current().name());
     bogdy_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
+    let imports = image.info().imports.iter().chain(&image.info().delay_imports);
+    let absent = absent_title_dlls(imports.map(|m| m.dll.as_str()), |name| title_dir.join(name).is_file());
+    if !absent.is_empty() {
+        anyhow::bail!(
+            "missing game file(s) in {dir}: {files}. They are part of the game itself: check that the selected              folder is the one with the game's .exe, that your antivirus has not quarantined them, and restore              them from your own copy. / Faltan archivos del juego en {dir}: {files}.",
+            dir = title_dir.display(),
+            files = absent.join(", "),
+        );
+    }
     let dlls = bogdy_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -527,5 +536,31 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         tracing::warn!(%error, "BOGDY_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit");
+    }
+}
+
+/// Libraries the game ships beside its executable and cannot start without.
+const TITLE_LIBRARIES: [&str; 4] =
+    ["libHttpClient.GDK.dll", "Bink2Scarlett.dll", "XboxBvhBuilder.dll", "amd_fidelityfx_loader_xbox.dll"];
+
+/// Those of [`TITLE_LIBRARIES`] the executable imports and the folder does not have.
+fn absent_title_dlls<'a>(imports: impl Iterator<Item = &'a str>, there: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    let imports: Vec<String> = imports.map(str::to_ascii_lowercase).collect();
+    TITLE_LIBRARIES
+        .into_iter()
+        .filter(|name| imports.contains(&name.to_ascii_lowercase()) && !there(name))
+        .collect()
+}
+
+#[cfg(test)]
+mod title_library_tests {
+    use super::*;
+
+    #[test]
+    fn names_only_imported_libraries_that_are_not_there() {
+        let imports = ["kernel32.dll", "libhttpclient.gdk.dll", "bink2scarlett.dll"];
+        let absent = absent_title_dlls(imports.into_iter(), |name| name == "Bink2Scarlett.dll");
+        assert_eq!(absent, ["libHttpClient.GDK.dll"]);
+        assert!(absent_title_dlls(imports.into_iter(), |_| true).is_empty());
     }
 }

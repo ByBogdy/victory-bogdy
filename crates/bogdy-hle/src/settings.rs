@@ -87,8 +87,8 @@ impl Seed {
 /// +0x10c, `vehicleLodBias` +0x184, `shadowGrassShadows` +0x154,
 /// `textureQuality` +0x84, `treeQuality` +0x178, `imposterQuality` +0x180,
 /// each from the block's system part at +0x450).
-const DEFAULT_SEEDS: &str = "small_cull_threshold=1.35,vehicle_lod_bias=0.5,shadow_grass_shadows=0,\
-                             texture_quality>=2,tree_quality>=2,imposter_quality>=2";
+const DEFAULT_SEEDS: &str = "vehicle_lod_bias=0.5,shadow_grass_shadows=0,texture_quality>=2,\
+                             directional_shadow_quality=1,local_shadow_quality=1,reflection_quality=1,shadow_long_shadows=0";
 
 /// `BOGDY_TAA_BYPASS=1` (v1.2 experiment, default off): the title's own
 /// temporal anti-aliasing is seeded to 0 where the file and the menu leave it
@@ -1216,13 +1216,15 @@ mod seed_tests {
     fn should_seed_the_b22h_values_when_unset() {
         let s = seeds(None);
         let get = |k: &str| s.iter().find(|(key, _)| *key == k).map(|(_, v)| *v);
-        assert_eq!(get("small_cull_threshold"), Some(Seed { value: 1.35, floor: false }));
+        // V1.3: nothing of trees or small objects; those made trees pop in.
+        assert_eq!(get("small_cull_threshold"), None);
         assert_eq!(get("vehicle_lod_bias"), Some(Seed { value: 0.5, floor: false }));
         assert_eq!(get("shadow_grass_shadows"), Some(Seed { value: 0.0, floor: false }));
         assert_eq!(get("texture_quality"), Some(Seed { value: 2.0, floor: true }));
-        assert_eq!(get("tree_quality"), Some(Seed { value: 2.0, floor: true }));
-        assert_eq!(get("imposter_quality"), Some(Seed { value: 2.0, floor: true }));
-        assert_eq!(s.len(), 6);
+        assert_eq!(get("tree_quality"), None);
+        assert_eq!(get("imposter_quality"), None);
+        assert_eq!(get("reflection_quality"), Some(Seed { value: 1.0, floor: false }));
+        assert_eq!(s.len(), 7);
     }
 
     #[test]
