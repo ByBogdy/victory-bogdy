@@ -225,15 +225,16 @@
               <input type="range" id="texture-room" min="50" max="97" step="1"><span class="value" id="texture-room-v"></span></div>
             <div class="field"><label data-i18n="settings.reserve">Reserva de VRAM (MiB)</label>
               <input type="range" id="texture-reserve" min="0" max="8192" step="256"><span class="value" id="texture-reserve-v"></span></div>
-            <label class="switch" style="margin-top:14px"><input type="checkbox" id="ray-tracing"><span></span><b data-i18n="s.rt">Ray tracing (experimental)</b></label>
-            <p class="muted small" data-i18n="settings.rtnote">Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.</p>
+            <label class="switch" id="rt-switch" style="margin-top:14px"><input type="checkbox" id="ray-tracing"><span></span><b data-i18n="s.rt">Ray tracing (experimental)</b></label>
+            <p class="muted small" id="rt-note" data-i18n="settings.rtnote">Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.</p>
             <p class="muted small" id="rt-wins" data-i18n="settings.rtwins" hidden>El ray tracing está activado: el modo de prueba no se usa.</p>
-            <p class="muted small" id="rt-missing" data-i18n="settings.rtmissing" hidden>La versión elegida no tiene ray tracing: arranca sin él.</p>
+            <p class="muted small" id="rt-missing" data-i18n="settings.rtmissing" hidden>La versión elegida no tiene ningún interruptor de ray tracing que el launcher pueda activar.</p>
           </div>
 
           <div class="panel">
             <h3 data-i18n="g.perf">Rendimiento</h3>
-            <div class="field"><label data-i18n="s.cap">Límite de FPS (fotogramas reales; la generación de fotogramas muestra el doble)</label>
+            <p class="muted small" id="cap-own" data-i18n="cap.own" hidden></p>
+            <div class="field" id="cap-field"><label data-i18n="s.cap">Límite de FPS (fotogramas reales; la generación de fotogramas muestra el doble)</label>
               <select data-key="VICTORY_FPS_CAP" data-default=""><option value="" data-i18n="cap.none">Sin límite</option><option value="20">20</option><option value="24">24</option><option value="30">30</option><option value="40">40</option><option value="50">50</option><option value="60">60</option><option value="90">90</option><option value="120">120</option><option value="144">144</option></select></div>
             <label class="switch"><input type="checkbox" data-key="VICTORY_FPS_LINE" data-on="1" data-off="0" data-default="on"><span></span><b data-i18n="s.fps">FPS arriba</b></label>
             <label class="switch"><input type="checkbox" data-key="VICTORY_PANEL" data-on="1" data-off="0"><span></span><b data-i18n="s.panel">Panel de estadísticas</b></label>

@@ -912,7 +912,7 @@ fn preflight(tag: String) -> Result<Vec<&'static str>, String> {
     let mut out = Vec::new();
     if let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
         let system = root.join("System32");
-        if ["vcruntime140.dll", "vcruntime140_1.dll"].iter().any(|d| !system.join(d).is_file() && !dir.join(d).is_file()) {
+        if ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"].iter().any(|d| !system.join(d).is_file() && !dir.join(d).is_file()) {
             out.push("vcruntime");
         }
     }
@@ -1517,10 +1517,11 @@ async fn preplay_checks(tag: String) -> Result<Vec<preplay::Check>, String> {
             Some((dir, script)) => Some(prepare::is_prepared(dir, &start_mode(&c, script))),
             None => None,
         };
-        let sdl3 = found.as_ref().filter(|_| own).map(|(dir, _)| dir.join("SDL3.dll").is_file());
+        let system32 = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32"));
+        let missing_dlls = found.as_ref().filter(|_| own).map(|(dir, _)| preplay::missing_dlls(dir, system32.as_deref()));
         preplay::checks(&preplay::Facts {
             pipelines_in_game: own,
-            sdl3,
+            missing_dlls,
             prepare_first,
             game_running: prepare::game_running(),
             game_folder_ok: game_ok(&c.game_dir),

@@ -12,7 +12,7 @@ const STRINGS = {
     'pic.1440': '1440p (escena 1080p)', 'pic.native': '1440p nativo', 'pic.fsr': 'Series S + AMD FSR · recomendado',
     'pic.s': 'Series S sin FSR', 'pic.x': 'Series X (por defecto del juego)', 'pic.1080fsr': '1440p (escena 1080p) + AMD FSR (+FG)',
     's.rt': 'Ray tracing (experimental)', 'settings.rtnote': 'Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.',
-    'settings.rtwins': 'El ray tracing está activado: el modo de prueba no se usa.', 'settings.rtmissing': 'La versión elegida no tiene ray tracing: arranca sin él.',
+    'settings.rtwins': 'El ray tracing está activado: el modo de prueba no se usa.', 'settings.rtmissing': 'La versión elegida no tiene ningún interruptor de ray tracing que el launcher pueda activar.',
     rtPreparing: 'Ray tracing: primero se preparan sus shaders (puede tardar unos minutos), luego arranca el juego.',
     'versions.title': 'Versiones', 'versions.all': 'Todas', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
     'versions.installed': 'Instaladas', 'versions.refresh': 'Actualizar', loading: 'Cargando…',
@@ -44,7 +44,7 @@ const STRINGS = {
     'pic.1440': '1440p (1080p scene)', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR · recommended',
     'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)', 'pic.1080fsr': '1440p (1080p scene) + AMD FSR (+FG)',
     's.rt': 'Ray tracing (experimental)', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
-    'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing: it starts without it.',
+    'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing switch the launcher could turn on.',
     rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
     'versions.title': 'Versions', 'versions.all': 'All', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
     'versions.installed': 'Installed', 'versions.refresh': 'Refresh', loading: 'Loading…',
@@ -344,6 +344,9 @@ function renderSettings() {
   $('#skip-intro').checked = !!state.config.skip_intro;
   $('#cpu-build').value = state.config.cpu_build || '';
   $('#ray-tracing').checked = state.config.ray_tracing;
+  // From beta23 the engine takes its FPS cap from the game's own menu: the launcher's select would do nothing.
+  $('#cap-field').hidden = !!state.self_contained;
+  $('#cap-own').hidden = !state.self_contained;
   renderRtNotes();
   $('#texture-room').value = state.config.texture_room; $('#texture-room-v').textContent = `${state.config.texture_room} %`;
   $('#texture-reserve').value = state.config.texture_reserve_mb; $('#texture-reserve-v').textContent = `${state.config.texture_reserve_mb} MiB`;
@@ -364,13 +367,20 @@ async function loadExperiments() {
   renderRtNotes();
 }
 
+// The chosen version is known and has nothing the ray tracing box would turn on.
+const noRtSwitch = () => !!(versionSets && $('#play-version').value && !versionSets.includes('rt-lite'));
+
 // Ray tracing over the test mode, said where both are chosen; and a version without it.
 function renderRtNotes() {
   if (!state) return;
   const rt = state.config.ray_tracing;
   const has = !!versionSets && versionSets.includes('rt-lite');
-  $('#rt-missing').hidden = !(rt && versionSets && $('#play-version').value && !has);
+  const none = noRtSwitch();
+  $('#rt-switch').hidden = none; $('#rt-note').hidden = none;
+  $('#rt-missing').hidden = !none;
   $('#rt-wins').hidden = !(rt && has && state.config.experiment);
+  renderProfiles();
+  renderAnalysis();
 }
 
 function showNewVersion() {
@@ -600,7 +610,7 @@ const fps = (v) => (v == null ? '–' : v.toFixed(1));
 function renderProfiles(keep) {
   const sel = $('#profile'); if (!sel || !state) return;
   const was = keep || sel.value;
-  sel.replaceChildren(...BUILTIN_PROFILES.map((id) => new Option(t(`prof.${id}`), id)),
+  sel.replaceChildren(...BUILTIN_PROFILES.filter((id) => id !== 'rt-pretty' || !noRtSwitch()).map((id) => new Option(t(`prof.${id}`), id)),
     ...Object.keys(state.config.profiles || {}).map((n) => new Option(n, n)));
   if ([...sel.options].some((o) => o.value === was)) sel.value = was;
 }
@@ -679,7 +689,12 @@ async function startGame(tag, skip = false) {
       if (!(await ask(t('pp.gpu.ask')))) return;
       gpuAccepted = true;
     }
-    for (const why of await invoke('preflight', { tag })) if (!(await settle(tag, why))) return;
+    const dlls = preplay.find((c) => c.code === 'dlls' && c.level === 'warn');
+    if (dlls && !(await ask(fill(t('pp.dlls.ask'), { files: dlls.files.join(', ') })))) return;
+    for (const why of await invoke('preflight', { tag })) {
+      if (dlls && why === 'fsr') continue; // already named and answered above
+      if (!(await settle(tag, why))) return;
+    }
     let prepared = skip;
     if (!skip && !(await invoke('prepare_status', { tag })).prepared) {
       preparing = true; skipPrep = false; renderRollback(); $('#prep-cancel').hidden = false; $('#prep-tail').hidden = true; showPrep(t('prep.start'), 2);
@@ -829,7 +844,7 @@ function renderAnalysis() {
     ['f.win', p.windows_build || t('unknown')]]) facts.append(el('dt', '', t(k)), el('dd', '', v));
   const rec = $('#pc-rec'); rec.replaceChildren();
   const tier = $('#pc-tier'); tier.hidden = false; tier.textContent = fill(t(`tier.${analysis.recommendation.tier}`), vars);
-  for (const pick of analysis.recommendation.picks) {
+  for (const pick of analysis.recommendation.picks.filter((p) => p.item !== 'rt' || !noRtSwitch())) {
     const d = el('div', 'item'); d.append(el('b', '', `${t(`item.${pick.item}`)}: ${pickValue(pick.item, pick.value)}`), el('p', '', fill(t(pick.why), vars)));
     rec.append(d);
   }
@@ -1161,7 +1176,7 @@ Object.assign(STRINGS.es, {
   'last.real': 'FPS reales: los que dibuja el juego. La generación de fotogramas muestra el doble en pantalla.',
   'last.before': 'antes {v}',
   'tier.16': 'Perfil recomendado: gráfica de 16 GB o más ({vram} GB). Es la clase del PC de pruebas: los ajustes por defecto.',
-  'tier.12': 'Perfil recomendado: gráfica de 12 GB ({vram} GB). La misma imagen que por defecto; el ray tracing, solo si te sobra rendimiento.',
+  'tier.12': 'Perfil recomendado: gráfica de 12 GB ({vram} GB). La misma imagen que por defecto.',
   'tier.8': 'Perfil recomendado: gráfica de 8 GB ({vram} GB). La misma imagen, con más VRAM libre para que no haya tirones.',
   'tier.low': 'Perfil recomendado: gráfica de menos de 8 GB ({vram} GB). FSR más ligero y menos espacio para texturas; no es el tamaño para el que está hecho el port.',
   'pc.apply': 'Aplicar este perfil',
@@ -1203,7 +1218,7 @@ Object.assign(STRINGS.en, {
   'last.real': 'Real FPS: the frames the game draws. Frame generation shows twice as many on screen.',
   'last.before': 'before {v}',
   'tier.16': "Recommended profile: a card of 16 GB or more ({vram} GB). The test PC's class: the default settings.",
-  'tier.12': 'Recommended profile: a 12 GB card ({vram} GB). The same picture as the defaults; ray tracing only with performance to spare.',
+  'tier.12': 'Recommended profile: a 12 GB card ({vram} GB). The same picture as the defaults.',
   'tier.8': 'Recommended profile: an 8 GB card ({vram} GB). The same picture, with more VRAM left free against stutters.',
   'tier.low': 'Recommended profile: a card under 8 GB ({vram} GB). A lighter FSR and less room for textures; the port is not made for this size.',
   'pc.apply': 'Apply this profile',
@@ -1236,7 +1251,7 @@ function renderPreplay() {
   const bad = preplay.filter((c) => c.level !== 'ok');
   const list = el('div', 'rec');
   for (const c of bad) {
-    const vars = { n: c.value ?? '?' };
+    const vars = { n: c.value ?? '?', files: (c.files || []).join(', ') };
     const d = el('div', `item ${c.level === 'warn' || c.level === 'block' ? 'warn' : ''}`);
     if (c.level === 'unknown') d.append(el('b', '', `? ${fill(t(`pp.${c.code}`), vars)}`), el('p', '', t('pp.unknown')));
     else d.append(el('b', '', `${c.level === 'info' ? 'ℹ' : '⚠'} ${fill(t(`pp.${c.code}.${c.level}`), vars)}`));
@@ -1331,7 +1346,8 @@ Object.assign(STRINGS.es, {
   'cache.ingame.first': 'Todavía no hay pipelines guardados: la primera partida los crea todos antes de que el juego responda (espera a que termine la cuenta de arriba; tarda unos minutos y se hace una sola vez).',
   'size.engine': 'Shaders y pipelines (beta23 en adelante)',
   'pp.firststart': 'Pipelines creados', 'pp.firststart.info': 'La primera partida con esta versión crea todos los pipelines antes de que el juego responda: espera a que termine la cuenta de arriba (unos minutos, una sola vez).',
-  'pp.sdl3': 'SDL3.dll junto al programa', 'pp.sdl3.info': 'Falta SDL3.dll en la carpeta de esta versión. Puede arrancar igual; si no arranca, reinstala la versión.',
+  'pp.dlls': 'DLL de la versión completas', 'pp.dlls.warn': 'Faltan DLL de esta versión: {files}. El juego puede no arrancar: desinstálala e instálala de nuevo (y revisa si el antivirus las ha apartado).',
+  'pp.dlls.ask': 'Faltan DLL: {files}. Lo normal es que el juego no arranque; reinstala la versión. ¿Intentar jugar igualmente?',
   'fail.title': 'La partida con {tag} se cerró con un error antes de empezar',
   'fail.code': '(código {code})',
   'fail.dll': 'Falta una DLL: instala Microsoft Visual C++ 2015-2022 x64 y vuelve a probar.',
@@ -1345,6 +1361,7 @@ Object.assign(STRINGS.es, {
   'fail.nothing': 'El arranque no dejó nada escrito.',
   'fail.src.script': 'Arranque', 'fail.src.log': 'Registro del juego (final)', 'fail.src.console': 'Consola del juego (final)',
   'fail.help': 'Si no sabes qué hacer, copia estas líneas y pásalas en Discord.',
+  'cap.own': 'Límite de FPS: en esta versión se elige en el menú del propio juego (F1).',
   's.intro': 'Saltar intro', 's.intronote': 'Desde la beta23: el juego empieza sin la intro. Apagado por defecto.',
 });
 Object.assign(STRINGS.en, {
@@ -1353,7 +1370,8 @@ Object.assign(STRINGS.en, {
   'cache.ingame.first': 'No pipelines kept yet: the first session makes them all before the game takes input (wait for the count at the top to finish; it takes a few minutes and is done once).',
   'size.engine': 'Shaders and pipelines (beta23 on)',
   'pp.firststart': 'Pipelines made', 'pp.firststart.info': 'The first session with this version makes every pipeline before the game takes input: wait for the count at the top to finish (a few minutes, once).',
-  'pp.sdl3': 'SDL3.dll beside the program', 'pp.sdl3.info': "SDL3.dll is missing from this version's folder. It may start anyway; if it does not, install the version again.",
+  'pp.dlls': "The version's DLLs are all there", 'pp.dlls.warn': 'DLLs of this version are missing: {files}. The game may not start: uninstall it and install it again (and check whether the antivirus took them).',
+  'pp.dlls.ask': 'Missing DLLs: {files}. The game will most likely not start; install the version again. Try to play anyway?',
   'fail.title': 'The session with {tag} closed with an error before it began',
   'fail.code': '(code {code})',
   'fail.dll': 'A DLL is missing: install Microsoft Visual C++ 2015-2022 x64 and try again.',
@@ -1367,6 +1385,7 @@ Object.assign(STRINGS.en, {
   'fail.nothing': 'The start left nothing written.',
   'fail.src.script': 'Start', 'fail.src.log': "Game log (end)", 'fail.src.console': "Game console (end)",
   'fail.help': 'If you do not know what to do, copy these lines and share them on Discord.',
+  'cap.own': "FPS cap: in this version it is set in the game's own menu (F1).",
   's.intro': 'Skip intro', 's.intronote': 'From beta23: the game starts without the intro. Off by default.',
 });
 
