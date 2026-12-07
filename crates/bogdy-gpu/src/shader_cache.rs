@@ -82,6 +82,7 @@ fn build() -> &'static [u8; 32] {
         // Salt: the first-lane heap read became pixel-only (build4); compute
         // translations cached with it on must never be served again.
         hash.update(b"heap-first-lane:pixel-only:v2");
+        hash.update(&[u8::from(bogdy_shader::emit::hair_wave64_on())]);
         // And the programs whose heap indices are marked non-uniform: their default
         // list depends on the host (RDNA 2), not only on BOGDY_HEAP_NONUNIFORM.
         for program in bogdy_shader::emit::heap_nonuniform_programs() {

@@ -907,7 +907,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     // resource on the host, which is every resource. A texture of the
     // layer's own (an object at a loaded handle) is named as it is.
     let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
+        let copy = crate::resource::host_copy(r)?;
         Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
     };
     match b.kind {
@@ -917,7 +917,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             if b.flags & BEGIN_ONLY != 0 {
                 return None;
             }
-            if crate::resource::host_side(b.first).is_some() {
+            if crate::resource::host_copy(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
                 crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
             }
@@ -999,6 +999,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
+            list.must_run();
             unsafe { list.list.ResourceBarrier(host) };
         }
     }
@@ -1011,7 +1012,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// texture.
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
-    if let Some((copy, _)) = crate::resource::host_side(resource) {
+    if let Some(copy) = crate::resource::host_copy(resource) {
         list.uses(resource, &copy, state);
     }
 }
@@ -1099,6 +1100,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
+    list.must_run();
     unsafe {
         if std::sync::Arc::ptr_eq(&from, &to) {
             // One buffer: through one of the list's own.
@@ -1183,6 +1185,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
+        list.must_run();
         unsafe { list.list.CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
@@ -1340,6 +1343,7 @@ extern "system" fn copy_texture_region(
     const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
+    list.must_run();
     unsafe {
         list.list.CopyTextureRegion(
             (&raw const to_location).cast(),
@@ -1384,6 +1388,7 @@ fn owned_footprint_source(
     };
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
+    list.must_run();
     unsafe {
         list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
         list.list.ResourceBarrier(&[crate::host::transition(
@@ -1529,6 +1534,7 @@ pub(crate) fn copy_into_block(
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
+    list.must_run();
     unsafe {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(buffer),
@@ -1670,6 +1676,7 @@ extern "system" fn clear_rtv(
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
+    list.must_run();
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);

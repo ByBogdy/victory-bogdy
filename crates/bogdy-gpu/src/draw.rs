@@ -1001,6 +1001,11 @@ impl State {
     }
 }
 
+/// A table slot index. `tablefill::INDEX` is the complete index field in
+/// an entry, so the byte-slot lists need no wider integer.
+type TableSlot = u16;
+const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
+
 /// A view table's list of host view slots ([`State::table_lists`]): a word
 /// per slot of the table, the slot its entry's record names
 /// ([`State::list_entry`]) for an entry its layout names and the null slot
@@ -1097,7 +1102,7 @@ struct Built {
     /// ([`bytes_word`]): a stage whose program takes one as a slot alone
     /// reads a view of them at it, in a list of its own
     /// ([`State::stage_lists`]).
-    bytes: Vec<u32>,
+    bytes: Vec<TableSlot>,
     /// Where its words lie: the scratch chunk (its buffer, as a number) and
     /// the byte offset there.
     chunk: usize,
@@ -1113,7 +1118,7 @@ struct Built {
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
     before: Vec<u32>,
-    before_bytes: Vec<u32>,
+    before_bytes: Vec<TableSlot>,
     /// During the bind that built the list from the list before: the
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
@@ -1911,6 +1916,18 @@ struct Picks {
     spans: crate::host::FastMap<usize, Span>,
     /// The slots whose view reads a copy.
     views: u32,
+    /// `BOGDY_HEAP_PASS_FAST`: the keys of `by_watch` in order by their start, and the longest of them, so that
+    /// the watches a change meets are found by a range of the index instead of a scan of all the watches.
+    watch_index: std::collections::BTreeSet<(u64, u64)>,
+    /// The longest watch in `watch_index`, at most: it can only be too long (a watch that left was the longest),
+    /// which costs a wider range and no wrong answer. `longest_stale` says the longest one left, and the pass
+    /// works it out again before it uses it.
+    watch_longest: u64,
+    longest_stale: bool,
+    /// `BOGDY_HEAP_PASS_FAST`: counts the changes of the set of spans (a copy that gains or loses its first view,
+    /// or whose lowest beginning or highest end moves), and the list of spans kept for the epoch it was made at.
+    spans_epoch: u64,
+    spans_kept: Option<(u64, std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>)>,
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
@@ -1931,6 +1948,7 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
+                let ends_before = (span.from.keys().next().copied(), span.to.keys().next_back().copied());
                 for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
                     if let Some(n) = ends.get_mut(at) {
                         *n -= 1;
@@ -1938,6 +1956,10 @@ impl Picks {
                             ends.remove(at);
                         }
                     }
+                }
+                let ends_after = (span.from.keys().next().copied(), span.to.keys().next_back().copied());
+                if ends_before != ends_after {
+                    self.spans_epoch += 1;
                 }
                 if span.from.is_empty() {
                     self.spans.remove(&key);
@@ -1949,6 +1971,10 @@ impl Picks {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                self.watch_index.remove(&was.watch);
+                if was.watch.1.saturating_sub(was.watch.0) >= self.watch_longest {
+                    self.longest_stale = true;
+                }
             }
         }
         Some(was)
@@ -1959,16 +1985,25 @@ impl Picks {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
-            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
-                shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
+            let mut moved = false;
+            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                moved = true;
+                Span { shadow: shadow.clone(), from: Default::default(), to: Default::default() }
             });
+            let ends_before = (span.from.keys().next().copied(), span.to.keys().next_back().copied());
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
+            if moved || ends_before != (span.from.keys().next().copied(), span.to.keys().next_back().copied()) {
+                self.spans_epoch += 1;
+            }
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let at = self.by_watch.entry(picked.watch).or_default();
+        if at.is_empty() {
+            self.watch_index.insert(picked.watch);
+            self.watch_longest = self.watch_longest.max(picked.watch.1.saturating_sub(picked.watch.0));
+        }
+        at.insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -3332,6 +3367,8 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
+            // A list that binds a pipeline is never left out as empty.
+            list.must_run();
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
             // `first`: the list's first bind of this pipeline since its
@@ -3867,9 +3904,31 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
+                    if crate::perf_flags::heap_pass_fast() {
+                        if picks.longest_stale {
+                            picks.watch_longest = picks.watch_index.iter().map(|w| w.1.saturating_sub(w.0)).max().unwrap_or(0);
+                            picks.longest_stale = false;
+                        }
+                        // The watches that meet a change `[c0, c1)` begin before `c1` and, being at most
+                        // `watch_longest` long, no earlier than `c0 - watch_longest`. A watch that meets
+                        // several changes is taken once.
+                        let mut met: Vec<(u64, u64)> = Vec::new();
+                        for &(c0, c1) in &changes {
+                            let low = (c0.saturating_sub(picks.watch_longest), 0);
+                            met.extend(picks.watch_index.range(low..(c1, 0)).filter(|&&(_, w1)| w1 > c0));
+                        }
+                        met.sort_unstable();
+                        met.dedup();
+                        for watch in met {
+                            if let Some(at) = picks.by_watch.get(&watch) {
+                                slots.extend(at.iter().copied());
+                            }
+                        }
+                    } else {
+                        for (watch, at) in &picks.by_watch {
+                            if meets(&changes, *watch) {
+                                slots.extend(at.iter().copied());
+                            }
                         }
                     }
                 }
@@ -4014,13 +4073,20 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
+        let fast = crate::perf_flags::heap_pass_fast();
+        // `BOGDY_HEAP_PASS_FAST`: the list of spans is kept while no copy gains or loses its first view or moves
+        // its lowest beginning or highest end.
+        let span_of = |span: &Span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?));
+        let spans: std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> = if fast {
+            let epoch = picks.spans_epoch;
+            if picks.spans_kept.as_ref().is_none_or(|(at, _)| *at != epoch) {
+                picks.spans_kept = Some((epoch, std::sync::Arc::new(picks.spans.values().filter_map(span_of).collect())));
+            }
+            picks.spans_kept.as_ref().map(|(_, list)| list.clone()).unwrap_or_default()
+        } else {
+            std::sync::Arc::new(picks.spans.values().filter_map(span_of).collect())
+        };
         drop(kept);
-        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -4031,7 +4097,7 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
+        for (shadow, from, to) in spans.iter() {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.
@@ -4060,7 +4126,7 @@ impl State {
                 slots = slots.len(),
                 views,
                 copies = spans.len(),
-                mb = bytes >> 20,
+                mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );
@@ -5404,9 +5470,9 @@ impl State {
                 .iter()
                 .filter(|&&k| {
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(k)
+                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
                 })
-                .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
+                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
@@ -5644,13 +5710,14 @@ impl State {
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
+                let slot = k as TableSlot;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
                 let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
                 let before = (from_before && record.is_some() && built.records[i] == record).then(|| built.before[i]);
-                let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&k);
+                let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
                 // place, the place of constants the card reads in place.
@@ -5669,7 +5736,7 @@ impl State {
                             _ => old,
                         };
                         if was_bytes {
-                            built.bytes.push(k);
+                            built.bytes.push(slot);
                         }
                         carried += 1;
                         continue;
@@ -5685,7 +5752,7 @@ impl State {
                 }
                 let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
                     Some(word) => {
-                        built.bytes.push(k);
+                        built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
@@ -5727,7 +5794,7 @@ impl State {
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&k) {
+                if built.bytes.contains(&(k as TableSlot)) {
                     continue;
                 }
                 let word = &mut built.words[k as usize];

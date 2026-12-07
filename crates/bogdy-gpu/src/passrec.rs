@@ -599,7 +599,7 @@ fn host_texture(resource: usize, uav: bool) -> Option<Arc<crate::resource::HostT
     let copy = crate::resource::host_copy_made(resource as This)?;
     if uav
         && copy.flags() & DEPTH_STENCIL != 0
-        && let Some((_, Some(twin))) = crate::resource::host_side(resource as This)
+        && let Some(twin) = crate::resource::host_side(resource as This, true).and_then(|made| made.twin)
     {
         return Some(twin.colour.clone());
     }
@@ -1019,6 +1019,7 @@ fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32
     }
     // SAFETY: an open list; both buffers are live and the ranges inside
     // them (checked above; the destination is the copy's own).
+    list.must_run();
     unsafe { list.list.CopyBufferRegion(&into, at, &shadow.buffer, offset, u64::from(len)) };
     Ok(dest)
 }
