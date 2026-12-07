@@ -243,7 +243,7 @@ function applyLang() {
   document.documentElement.lang = lang;
   $$('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
   $$('[data-i18n-ph]').forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
-  $$('.lang button').forEach((b) => b.classList.toggle('active', b.dataset.lang === lang));
+  $$('.lang button').forEach((b) => { b.classList.toggle('active', b.dataset.lang === lang); b.setAttribute('aria-pressed', String(b.dataset.lang === lang)); });
   renderChecks(); renderReleases(); renderProfiles(); renderAnalysis(); renderPerf(); renderSaves(); renderCache(); renderPreplay(); renderSizes();
 }
 
@@ -274,7 +274,11 @@ function askText(label) {
 }
 
 function show(view) {
-  $$('.nav[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+  $$('.nav[data-view]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.view === view);
+    if (b.dataset.view === view) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+  $('main').scrollTop = 0;
   $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
   if (view === 'versions' && !releases.length) loadReleases();
   if (view === 'news') loadNews();
@@ -297,7 +301,8 @@ function renderChecks() {
   if (note) { note.hidden = !state.self_contained; note.textContent = t('own.note'); }
   const tf = $('#tables-field'); if (tf) tf.hidden = !state.tables_needed;
   for (const [ok, key, go] of items) {
-    const c = document.createElement('div');
+    // A failed check that leads somewhere is a button, so the keyboard reaches it too.
+    const c = document.createElement(!ok && go ? 'button' : 'div');
     c.className = `chip ${ok ? 'ok' : 'bad'}`;
     c.append(document.createElement('i'), document.createTextNode(t(key)));
     if (!ok && go) c.onclick = () => show(go);
