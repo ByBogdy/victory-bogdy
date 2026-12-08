@@ -1,5 +1,15 @@
 # Changelog
 
+## V1.5 (1.5.0) - 2026-12-08
+
+- Recommended release, the only one under Releases in the launcher (V1.4, V1.3 and older are under Betas).
+- AMD FSR 4 frame generation swap chain on by default on RX 9000 (larp-amd #622 flicker fix ported): frames shown late 5-6/s -> 0.
+- Quad-mask pipeline variants kept only when drawn (about 16,500 fewer PSOs, -1.2 to -1.5 GB VRAM), smooth kept-texture trim, empty texture heaps released: no mass texture drops.
+- larp ports #3700, #3571, #3568 (part; wide coalescing off), #3569 (opt-in), #3629 (opt-in), #2282, #3033, #3043 (part). Credits in docs/PROVENANCE.md.
+- RX 9060 XT + Ryzen 5 3600X, 1440p, max quality, RT on, FSR 4 quality + FSR FG: stutters over 100 ms 0.9% -> about 0.2%; light scenes 22.2 -> 24-25 FPS, medium 18.8 -> 22-23; very dense traffic similar to V1.4.
+- Bogdy Menu 0.3.0 (loads again, black and gold notifications, new logo). New logo on the website and README.
+- Download: https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.5.0
+
 ## V1.4 (1.4.0) - 2026-12-08
 
 - Recommended release. Object detail distance held for the whole session, 0.75 by default (larp #1937, VIctory-Hydra places); 0.85 and 0.9 added in F1.
