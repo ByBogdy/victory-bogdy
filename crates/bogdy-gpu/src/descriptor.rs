@@ -322,6 +322,58 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// `BOGDY_NULL_RELEASED=1` (opt-in): host slots that still show a texture the
+/// title released are made null a few seconds later. At a frame reset (a
+/// respawn, an upscaler change) the title makes its render targets anew in
+/// other slots and never writes the old ones again, which keeps the old ones
+/// on the card. From iceboerg00/larp-amd 88c323fc (GPL-3.0).
+fn null_released() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| bogdy_core::switches::var("BOGDY_NULL_RELEASED").is_some_and(|v| v.trim() == "1"))
+}
+
+/// Host textures of released title textures, held until their slots are made
+/// null so that no new resource takes their address before that.
+static RELEASED: std::sync::Mutex<Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The title released a texture whose host copy is `texture`.
+pub(crate) fn released(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    if !null_released() {
+        return;
+    }
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    RELEASED.lock().unwrap_or_else(|e| e.into_inner()).push(texture.clone());
+    THREAD.call_once(|| {
+        let _ = std::thread::Builder::new().name("bogdy-released-slots".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let gone = std::mem::take(&mut *RELEASED.lock().unwrap_or_else(|e| e.into_inner()));
+            if !gone.is_empty() {
+                let_go_released(&gone);
+            }
+        });
+    });
+}
+
+/// Makes null the slots of every shader heap that show one of `gone`.
+fn let_go_released(gone: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource]) {
+    use windows::core::Interface;
+    let ptrs: std::collections::HashSet<usize> = gone.iter().map(|t| t.as_raw() as usize).collect();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    for &(_, _, heap) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, under the
+        // write lock this read holds off).
+        if let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get() {
+            n += host.unmake_released(&ptrs);
+        }
+    }
+    drop(heaps);
+    if n >= 16 {
+        tracing::info!(slots = n, textures = gone.len(), "descriptors: slots that showed released textures made null");
+    }
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
@@ -334,10 +386,28 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// `BOGDY_HEAP_FORGET` (default on; `0` = V1.3, a bisect aid): a destroyed
+/// heap's buffer-view picks and run record are dropped with it (larp
+/// 3b064aeb, #1836). Off, they stay for the run, and a later heap at the
+/// same address can reuse stale ones (the bug the fix is for).
+fn heap_forget() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::perf_flags::env_off("BOGDY_HEAP_FORGET"))
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Both caches are keyed by the HostHeap's address, which a later
+        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        // `BOGDY_HEAP_FORGET=0` (bisect aid): kept for the run, as V1.3 did.
+        if let Some(Some(host)) = self.host.get()
+            && heap_forget()
+        {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 

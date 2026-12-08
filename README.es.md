@@ -49,7 +49,7 @@ original también se aceptan). Ver
 ## Compilar
 
 ```powershell
-scripts\BUILD_AMD.ps1 -CpuTarget znver2   # o generic
+scripts\BUILD_AMD.ps1 -CpuTarget x86-64-v3   # por defecto; o znver2 (solo Zen), generic
 ```
 
 ## Licencia

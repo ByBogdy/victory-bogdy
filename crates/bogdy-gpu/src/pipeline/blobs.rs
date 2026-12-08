@@ -576,6 +576,8 @@ fn pipeline_in<T>(
             ("its blob damaged".to_owned(), true)
         }
     };
+    // Waiters for the pipeline this thread makes may stop here (`super::make`).
+    super::make::driver_compile_begins();
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);

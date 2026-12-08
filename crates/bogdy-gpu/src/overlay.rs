@@ -148,9 +148,15 @@ const PLACES: [Place; 4] = [Place::Centre, Place::Top, Place::Corner, Place::Mid
 struct Slot {
     shown: AtomicBool,
     panel: Mutex<Option<(u64, Panel)>>,
+    /// One more each time the place is put away, and at a show after a
+    /// hide. Not when a panel replaces another while it shows (the
+    /// performance panel's refresh). A picture finished for another epoch is
+    /// not shown: see [`epoch_at`] (larp #2505).
+    epoch: AtomicU64,
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static SLOTS: [Slot; 4] =
+    [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None), epoch: AtomicU64::new(0) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -161,13 +167,25 @@ static NUMBER: AtomicU64 = AtomicU64::new(0);
 fn put(place: Place, panel: Panel) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
+    {
+        let mut held = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+        // A show after a hide is a new epoch: a making that read the epoch
+        // after the hide, with the old content still in the place, must not
+        // pass for the new content's (a new session of the panel).
+        if !slot.shown.load(Ordering::Acquire) {
+            slot.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        *held = Some((number, panel));
+    }
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
 }
 
 fn take_away(place: Place) {
+    // Before the flag: a picture whose making started before this is of an
+    // epoch gone, whenever it finishes.
+    SLOTS[place as usize].epoch.fetch_add(1, Ordering::AcqRel);
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
@@ -215,6 +233,143 @@ pub(crate) fn show_centred(panel: Panel) {
 /// Shows no card in the middle from the next present on.
 pub(crate) fn hide_centred() {
     take_away(Place::Centre);
+}
+
+/// The overlay thread's lanes ([`off_present`]): the panel's making, and
+/// the drawing of a place's picture (one lane per place).
+const LANE_PANEL: usize = 0;
+const fn lane_picture(place: Place) -> usize {
+    1 + place as usize
+}
+/// Lanes in all; the last five are the tests'.
+const LANES: usize = 10;
+const _: () = assert!(1 + PLACES.len() <= LANES - 5, "the code's lanes reach the tests'");
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The overlay's thread and what it has to do: a job per lane at most,
+/// a later one in place of one not started yet.
+struct Worker {
+    jobs: Mutex<[Option<Job>; LANES]>,
+    wake: std::sync::Condvar,
+    /// The thread is running (set once; it does not stop).
+    up: AtomicBool,
+    /// When the last try at starting the thread failed, while it has not
+    /// started since; also serialises the tries.
+    failed: Mutex<Option<std::time::Instant>>,
+    /// How long after a failed try the next is made.
+    retry_after: std::time::Duration,
+}
+
+impl Worker {
+    const fn new(retry_after: std::time::Duration) -> Self {
+        Self {
+            jobs: Mutex::new([const { None }; LANES]),
+            wake: std::sync::Condvar::new(),
+            up: AtomicBool::new(false),
+            failed: Mutex::new(None),
+            retry_after,
+        }
+    }
+}
+
+/// The pause between tries at starting the overlay's thread.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Starts the thread that runs `worker`'s jobs.
+fn spawn_thread(worker: &'static Worker) -> std::io::Result<()> {
+    std::thread::Builder::new().name("bogdy overlay".into()).spawn(move || {
+        loop {
+            let job = {
+                let mut jobs = worker.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(job) = jobs.iter_mut().find_map(Option::take) {
+                        break job;
+                    }
+                    jobs = worker.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                PANICKED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// `worker` with its thread running, started (by `spawn`) if it is not,
+/// unless a try failed less than `retry_after` ago. None: it is not running.
+/// Once it runs, this is one load.
+fn running(worker: &'static Worker, spawn: fn(&'static Worker) -> std::io::Result<()>) -> Option<&'static Worker> {
+    if worker.up.load(Ordering::Acquire) {
+        return Some(worker);
+    }
+    let mut failed = worker.failed.lock().unwrap_or_else(|e| e.into_inner());
+    if worker.up.load(Ordering::Acquire) {
+        return Some(worker);
+    }
+    if failed.is_some_and(|at| at.elapsed() < worker.retry_after) {
+        return None;
+    }
+    match spawn(worker) {
+        Ok(()) => {
+            *failed = None;
+            worker.up.store(true, Ordering::Release);
+            Some(worker)
+        }
+        Err(e) => {
+            *failed = Some(std::time::Instant::now());
+            tracing::warn!(error = %e, "overlay: its thread could not be started; its work runs on the present until it can be");
+            None
+        }
+    }
+}
+
+/// [`off_present`] on `worker`, its thread started by `spawn`.
+fn offer<F: FnOnce() + Send + 'static>(
+    worker: &'static Worker,
+    spawn: fn(&'static Worker) -> std::io::Result<()>,
+    lane: usize,
+    job: F,
+) -> Result<(), F> {
+    let Some(worker) = running(worker, spawn) else { return Err(job) };
+    worker.jobs.lock().unwrap_or_else(|e| e.into_inner())[lane % LANES] = Some(Box::new(job));
+    worker.wake.notify_one();
+    Ok(())
+}
+
+/// Runs `job` on the overlay's own thread, off the present
+/// (`crate::perf_flags::overlay_off_present`): the work of making and
+/// drawing a panel. A lane holds one job waiting at most: a job given while
+/// another of its lane waits takes its place (only the newest panel is
+/// worth making), so nothing piles up however far the thread falls behind.
+/// A job that panics is caught there and the thread goes on; that is no
+/// reason to run anything on the present. `Err(job)`: the thread is not
+/// running (it could not be started; the next try comes a second after a
+/// failed one, so a failure does not last) and `job` was not run: the
+/// caller does the work itself, on the present, as before the thread.
+pub(crate) fn off_present<F: FnOnce() + Send + 'static>(lane: usize, job: F) -> Result<(), F> {
+    static WORKER: Worker = Worker::new(RETRY_AFTER);
+    offer(&WORKER, spawn_thread, lane, job)
+}
+
+/// Jobs of the overlay's thread that panicked (caught; the thread goes on).
+static PANICKED: AtomicU64 = AtomicU64::new(0);
+
+/// The number of the panel shown at `place`, if one is.
+fn number_at(place: Place) -> Option<u64> {
+    SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.0)
+}
+
+/// The epoch of `place` ([`Slot::epoch`]). A picture made off the present is
+/// tagged with the epoch read before its making began (the content it draws
+/// is that of this epoch or a later one, never an earlier), and is taken only
+/// while that is still the place's: one made across a hide, or across a change
+/// of kind (the small panel's picture for the medium's place), or across a
+/// hide and the show after it (a session's figures for the next session's,
+/// which always begins with a hide), is dropped.
+fn epoch_at(place: Place) -> u64 {
+    SLOTS[place as usize].epoch.load(Ordering::Acquire)
 }
 
 /// Whether a panel is to be drawn.
@@ -1044,7 +1199,10 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Chrome, Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size, squeeze, squeeze_of, strips};
+    use super::{
+        Chrome, Look, PLACES, Panel, Picture, Place, SLOTS, Texel, encode, number_at, picture, scale, size, squeeze, squeeze_of,
+        strips,
+    };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -1052,6 +1210,8 @@ mod copy {
     /// on with the lists that copy from it.
     struct Drawn {
         output: (u32, u32, i32, (u32, u32)),
+        /// The place's epoch when this was made ([`super::epoch_at`]).
+        epoch: u64,
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
@@ -1078,6 +1238,82 @@ mod copy {
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+
+    /// A place's picture drawn on the overlay's thread, for `output`,
+    /// waiting for the present to take it; `encoded` its rows in the
+    /// output's format at the copy's pitch.
+    struct Ready {
+        output: (u32, u32, i32, (u32, u32)),
+        /// The place's epoch when its making began ([`super::epoch_at`]).
+        epoch: u64,
+        number: u64,
+        picture: Picture,
+        inset: u32,
+        encoded: Vec<u8>,
+    }
+
+    /// What the present does with a finished picture.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Verdict {
+        /// Draw it: it is of the output and epoch now and newer than what is drawn.
+        Take,
+        /// Leave it for later: nothing newer than what is drawn.
+        Keep,
+        /// Throw it away: made for another output, or for what the place
+        /// showed before it was put away or changed kind.
+        Drop,
+    }
+
+    /// Whether a picture made for `output` in `epoch` as panel `number` is
+    /// shown now, with the place's `output` and `epoch` now and `drawn` the
+    /// number of the picture it has drawn. The number alone does not say:
+    /// the panel's numbers run over all places and across hides.
+    pub(super) fn verdict(
+        made: ((u32, u32, i32, (u32, u32)), u64, u64),
+        output: (u32, u32, i32, (u32, u32)),
+        epoch: u64,
+        drawn: u64,
+    ) -> Verdict {
+        let (made_output, made_epoch, number) = made;
+        if made_epoch != epoch || made_output != output {
+            Verdict::Drop
+        } else if number > drawn {
+            Verdict::Take
+        } else {
+            Verdict::Keep
+        }
+    }
+
+    static READY: [Mutex<Option<Ready>>; 4] = [const { Mutex::new(None) }; 4];
+    /// A picture of the place is being drawn on the overlay's thread.
+    static MAKING: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+
+    /// The look `panel` is drawn with at `place` on an output `width` x
+    /// `height`; none if it does not fit.
+    fn look_of(place: Place, panel: &Panel, width: u32, height: u32) -> Option<Look> {
+        match place {
+            Place::Middle | Place::Centre => {
+                let s = scale(panel, width, height);
+                (s > 0).then(|| Look::of(panel.chrome, s as f32))
+            }
+            Place::Corner | Place::Top => {
+                let chrome = if panel.chrome == Chrome::Menu { Chrome::Hud } else { panel.chrome };
+                let look = Look::of(chrome, corner_scale(height));
+                let (w, h) = size(panel, &look);
+                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
+            }
+        }
+    }
+
+    /// The panel at `place` (unless it is the one numbered `drawn`) drawn for
+    /// an output `width` x `height` squeezed to `sq`: its number, its picture
+    /// and how far it stands in from the output's edges.
+    fn make(place: Place, drawn: u64, width: u32, height: u32, sq: (u32, u32)) -> Option<(u64, Picture, u32)> {
+        let (number, picture, look) = picture(place, drawn, |panel| look_of(place, panel, width, height))?;
+        let picture = squeeze(picture, sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+        let inset = if matches!(place, Place::Middle | Place::Centre) { 0 } else { look.px(CORNER_INSET) };
+        Some((number, picture, inset))
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1126,26 +1362,77 @@ mod copy {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
+        let off_present = place == Place::Corner && crate::perf_flags::overlay_off_present();
+        // Read before anything is made for it ([`super::epoch_at`]).
+        let epoch = super::epoch_at(place);
+        // On the overlay's thread path a picture of what the place showed
+        // before it was put away is not shown while the new one is made.
+        if drawn.as_ref().is_some_and(|d| d.output != output || (off_present && d.epoch != epoch)) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, strips: Vec::new() });
-        let look_of = |panel: &Panel| match place {
-            Place::Middle | Place::Centre => {
-                let s = scale(panel, width, height);
-                (s > 0).then(|| Look::of(panel.chrome, s as f32))
+        let d = drawn.get_or_insert_with(|| Drawn { output, epoch, buffer: None, number: 0, inset: 0, strips: Vec::new() });
+        let pitch_of =
+            move |w: u32| (w as u64 * texel.bytes() as u64).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        // The corner's panel (the performance panel, made anew four times a
+        // second) is drawn on the overlay's thread: the present takes the
+        // last finished picture and goes on with the one it has meanwhile
+        // (larp #2505, GPL-3.0).
+        let made = if off_present {
+            let ready = {
+                let mut ready = READY[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+                match ready.take() {
+                    Some(r) => match verdict((r.output, r.epoch, r.number), output, epoch, d.number) {
+                        Verdict::Take => Some(r),
+                        Verdict::Keep => {
+                            *ready = Some(r);
+                            None
+                        }
+                        Verdict::Drop => None,
+                    },
+                    None => None,
+                }
+            };
+            let have = ready.as_ref().map_or(d.number, |r| r.number);
+            let mut made = ready.map(|r| (r.number, r.picture, r.inset, Some(r.encoded)));
+            if number_at(place).is_some_and(|n| n != have)
+                && !MAKING[place as usize].swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                // Clears the flag however the job ends: done, panicked, or
+                // dropped unrun (put in place, or given back).
+                struct Making(Place);
+                impl Drop for Making {
+                    fn drop(&mut self) {
+                        MAKING[self.0 as usize].store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let making = Making(place);
+                let queued = super::off_present(super::lane_picture(place), move || {
+                    let _making = making;
+                    if let Some((number, picture, inset)) = make(place, 0, width, height, sq) {
+                        let pitch = pitch_of(picture.width);
+                        let mut encoded = vec![0u8; (pitch * u64::from(picture.height)) as usize];
+                        // SAFETY: `encoded` is `pitch` bytes a row for the picture's rows.
+                        unsafe { encode(&picture, texel, encoded.as_mut_ptr(), pitch as usize) };
+                        *READY[place as usize].lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Ready { output, epoch, number, picture, inset, encoded });
+                    }
+                });
+                if let Err(job) = queued {
+                    // The overlay's thread is not running: drawn here, as
+                    // before the thread (newer than any picture it left).
+                    // The job's drop clears `MAKING`.
+                    drop(job);
+                    made = make(place, d.number, width, height, sq)
+                        .map(|(number, picture, inset)| (number, picture, inset, None))
+                        .or(made);
+                }
             }
-            Place::Corner | Place::Top => {
-                let chrome = if panel.chrome == Chrome::Menu { Chrome::Hud } else { panel.chrome };
-                let look = Look::of(chrome, corner_scale(height));
-                let (w, h) = size(panel, &look);
-                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
-            }
+            made
+        } else {
+            make(place, d.number, width, height, sq).map(|(number, picture, inset)| (number, picture, inset, None))
         };
-        if let Some((number, picture, look)) = picture(place, d.number, look_of) {
-            let picture = squeeze(picture, sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-            let pitch = (picture.width as u64 * texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        if let Some((number, picture, inset, encoded)) = made {
+            let pitch = pitch_of(picture.width);
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
@@ -1159,10 +1446,15 @@ mod copy {
             };
             // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
             // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
+            match encoded.filter(|e| e.len() as u64 == pitch * u64::from(picture.height)) {
+                // SAFETY: as above; drawn on the overlay's thread at this pitch.
+                Some(e) => unsafe { std::ptr::copy_nonoverlapping(e.as_ptr(), data, e.len()) },
+                // SAFETY: as above.
+                None => unsafe { encode(&picture, texel, data, pitch as usize) },
+            }
             d.buffer = Some((resource, footprint));
             d.number = number;
-            d.inset = if matches!(place, Place::Middle | Place::Centre) { 0 } else { look.px(CORNER_INSET) };
+            d.inset = inset;
             d.strips = strips(picture.width, picture.height, picture.radius);
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
@@ -1205,6 +1497,100 @@ mod copy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests' lanes of the overlay's thread (above the code's), one set
+    /// per test: the tests run at once, and a job takes the place of
+    /// another of its lane that waits. The thread takes lower lanes first.
+    const RUNS: usize = super::LANES - 5;
+    const HOLD: usize = super::LANES - 4;
+    const BURST: usize = super::LANES - 3;
+    const PANICS: usize = super::LANES - 2;
+    const AFTER_PANIC: usize = super::LANES - 1;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[test]
+    fn off_present_runs_a_job_off_the_caller() {
+        let (to, from) = std::sync::mpsc::channel();
+        assert!(super::off_present(RUNS, move || to.send(std::thread::current().id()).expect("receiver alive")).is_ok());
+        let ran_on = from.recv_timeout(WAIT).expect("the job ran");
+        assert_ne!(ran_on, std::thread::current().id());
+    }
+
+    #[test]
+    fn off_present_keeps_only_the_newest_waiting_job_of_a_lane() {
+        // The thread held on a job of another lane while five jobs of one
+        // lane come: only the last of them is still there to run.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let (started, has_started) = std::sync::mpsc::channel();
+        assert!(super::off_present(HOLD, move || {
+            started.send(()).expect("receiver alive");
+            let _ = held.recv_timeout(WAIT);
+        }).is_ok());
+        has_started.recv_timeout(WAIT).expect("the holding job started");
+        let (to, from) = std::sync::mpsc::channel();
+        for i in 0..5 {
+            let to = to.clone();
+            assert!(super::off_present(BURST, move || to.send(i).expect("receiver alive")).is_ok());
+        }
+        drop(to);
+        hold.send(()).expect("the holding job waits");
+        assert_eq!(from.recv_timeout(WAIT), Ok(4));
+        assert!(from.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "an older job of the lane ran");
+    }
+
+    #[test]
+    fn off_present_goes_on_after_a_job_panics() {
+        let before = super::PANICKED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(super::off_present(PANICS, || panic!("a job that panics (expected by the test)")).is_ok());
+        let (to, from) = std::sync::mpsc::channel();
+        // (A higher lane: the panicking job runs first.)
+        assert!(super::off_present(AFTER_PANIC, move || to.send(std::thread::current().id()).expect("receiver alive")).is_ok());
+        let ran_on = from.recv_timeout(WAIT).expect("a job after the panic ran");
+        assert_ne!(ran_on, std::thread::current().id(), "the job after the panic ran on the caller");
+        assert!(super::PANICKED.load(std::sync::atomic::Ordering::Relaxed) > before);
+    }
+
+    /// A start of the thread that fails.
+    fn no_thread(_: &'static super::Worker) -> std::io::Result<()> {
+        Err(std::io::Error::other("no thread (the test's)"))
+    }
+
+    #[test]
+    fn off_present_gives_the_job_back_when_the_thread_is_not_running() {
+        // A worker of the test's own, not to touch the one the others share.
+        static WORKER: super::Worker = super::Worker::new(std::time::Duration::from_secs(3600));
+        let (to, from) = std::sync::mpsc::channel();
+        let given = move || to.send(std::thread::current().id()).expect("receiver alive");
+        let Err(job) = super::offer(&WORKER, no_thread, 0, given) else { panic!("a job queued with no thread") };
+        assert!(from.try_recv().is_err(), "the job ran though it was given back");
+        // The caller runs it, as it was done before the thread.
+        job();
+        assert_eq!(from.try_recv(), Ok(std::thread::current().id()));
+        // Within the pause no new try is made, whatever starts the thread.
+        let (to, from) = std::sync::mpsc::channel::<()>();
+        assert!(super::offer(&WORKER, super::spawn_thread, 0, move || drop(to)).is_err());
+        assert!(!WORKER.up.load(std::sync::atomic::Ordering::Acquire), "a try was made within the pause");
+        assert!(from.try_recv().is_err());
+    }
+
+    #[test]
+    fn off_present_starts_the_thread_on_a_try_after_a_failed_one() {
+        static WORKER: super::Worker = super::Worker::new(std::time::Duration::ZERO);
+        let (to, from) = std::sync::mpsc::channel();
+        let sent = to.clone();
+        assert!(super::offer(&WORKER, no_thread, 0, move || drop(sent)).is_err());
+        assert!(!WORKER.up.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            super::offer(&WORKER, super::spawn_thread, 0, move || {
+                to.send(std::thread::current().id()).expect("receiver alive")
+            })
+            .is_ok()
+        );
+        let ran_on = from.recv_timeout(WAIT).expect("the job ran");
+        assert_ne!(ran_on, std::thread::current().id());
+        // Running, it is not started again: a start that fails is not called.
+        assert!(super::offer(&WORKER, no_thread, 0, || ()).is_ok());
+    }
 
     fn span(column: u16, text: &str, tone: Tone) -> Span {
         Span { column, text: text.to_owned(), tone }
@@ -1301,6 +1687,45 @@ mod tests {
         assert!(ivory >= 4 * 20, "{ivory}");
     }
 
+    #[test]
+    fn a_finished_picture_is_taken_only_for_its_output_and_epoch() {
+        use super::copy::{Verdict, verdict};
+        let out = (3840, 2160, 28, (4096, 4096));
+        let other = (1920, 1080, 28, (4096, 4096));
+        // Newer than what is drawn, same output and epoch: shown.
+        assert_eq!(verdict((out, 5, 10), out, 5, 7), Verdict::Take);
+        // Not newer: kept, not shown.
+        assert_eq!(verdict((out, 5, 7), out, 5, 7), Verdict::Keep);
+        // Made across a hide or a change of kind: dropped, however new its number.
+        assert_eq!(verdict((out, 4, 99), out, 5, 7), Verdict::Drop);
+        // Another output: dropped.
+        assert_eq!(verdict((other, 5, 10), out, 5, 7), Verdict::Drop);
+    }
+
+    #[test]
+    fn a_place_changes_epoch_when_put_away_or_shown_again_not_when_refreshed() {
+        use super::{Chrome, Place, epoch_at, put, take_away};
+        // The top: no other test shows there (the corner is the performance tests').
+        let place = Place::Top;
+        let panel = || Panel { columns: 30, rows: Vec::new(), chrome: Chrome::Hud, sidebar: None };
+        take_away(place);
+        let hidden = epoch_at(place);
+        put(place, panel());
+        let text = epoch_at(place);
+        // Shown after a hide: another epoch.
+        assert_ne!(text, hidden);
+        // A refresh keeps it: its pictures are still taken.
+        put(place, panel());
+        assert_eq!(epoch_at(place), text);
+        take_away(place);
+        let away = epoch_at(place);
+        assert_ne!(away, text);
+        // Shown again after the hide, as a new session: another epoch again,
+        // so a picture made across the hide of the old panel is dropped.
+        put(place, panel());
+        assert_ne!(epoch_at(place), away);
+        take_away(place);
+    }
     #[test]
     fn should_write_a_valid_png_signature_and_size() {
         let png = preview::png(3, 2, &[[1, 2, 3]; 6]);

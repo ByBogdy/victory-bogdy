@@ -511,7 +511,8 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
 /// first half of an interpolation". The idea of larp PR #1353 (a half that
 /// is also read as data is no longer dropped); own code.
 pub fn io_half_fix() -> bool {
-    std::env::var("BOGDY_IO_HALF_FIX").is_ok_and(|v| v.trim() == "1")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_IO_HALF_FIX").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The first halves in `lone` (site, attribute, result) that no pair took

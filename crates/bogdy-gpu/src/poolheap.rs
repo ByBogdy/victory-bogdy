@@ -419,7 +419,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         // The title's render targets lie in it.
-        crate::residency::high(&heap);
+        crate::residency::high(&heap, crate::residency::Kind::Targets);
         held += desc.SizeInBytes;
         heaps.push(heap);
     }

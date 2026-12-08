@@ -2,7 +2,9 @@
 # (fat LTO, one code unit) for a processor target, into build\artifacts\<commit>-<time>\,
 # with its SHA-256 and a build-info.json the launcher and the start script read.
 param(
-    [ValidateSet('generic','znver2')][string]$CpuTarget = 'znver2'
+    # x86-64-v3 (AVX2/BMI2/FMA) runs on every Ryzen and on Intel since Haswell. znver2 also turns on
+    # AMD-only SSE4a, which LLVM may emit, so a znver2 build can fault on Intel processors: keep it for Zen-only tests.
+    [ValidateSet('generic','x86-64-v3','znver2')][string]$CpuTarget = 'x86-64-v3'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest

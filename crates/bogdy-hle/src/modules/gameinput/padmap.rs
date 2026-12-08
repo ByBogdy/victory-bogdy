@@ -292,7 +292,7 @@ fn load() {
                 other => other.map(|v| (v, from_env)),
             }
         },
-        |i| super::mouse::controls_ini().get(INI_KEYS[i]).cloned(),
+        |i| super::mouse::controls_ini_value(INI_KEYS[i]),
     );
     for b in &bad {
         tracing::warn!(

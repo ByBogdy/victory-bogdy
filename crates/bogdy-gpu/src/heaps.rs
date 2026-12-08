@@ -211,6 +211,43 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A heap of `kind` made: the driver call, counted and noted; `None` (and the kind committed from
+/// then on) where the host refuses.
+fn create(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: heap_size(),
+        Properties: match kind {
+            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            Kind::Shared => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let Some(heap) = made.ok().and(heap) else {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        if !pool.refused {
+            pool.refused = true;
+            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        }
+        return None;
+    };
+    crate::made::at("heap of placed buffers", heap_size());
+    crate::hostmem::heap_of_pieces(kind.place(), heap_size());
+    crate::host::name(&heap, || "a heap of placed buffers".into());
+    Some(heap)
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
@@ -243,43 +280,15 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
-            return Some((h.heap.clone(), i, at));
+            let found = (h.heap.clone(), i, at);
+            reserve_ahead(device, kind, pool);
+            return Some(found);
         }
         if pool.refused {
             return None;
         }
     }
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: heap_size(),
-        Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-            Kind::Shared => D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            },
-        },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-        }
-        return None;
-    };
-    crate::made::at("heap of placed buffers", heap_size());
-    crate::hostmem::heap_of_pieces(kind.place(), heap_size());
-    crate::host::name(&heap, || "a heap of placed buffers".into());
+    let heap = create(device, kind)?;
     let made = Heap { heap: heap.clone(), free: Free::first_taken(heap_size(), len) };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -293,7 +302,87 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
+    reserve_ahead(device, kind, pool);
     Some((heap, number, 0))
+}
+
+/// `BOGDY_UPLOAD_PRERESERVE`: makes the heaps of upload memory the flag asks for, empty, once, as the host
+/// starts (in the thread that makes it, before any scene).
+pub(crate) fn prereserve(device: &ID3D12Device) {
+    for _ in 0..crate::perf_flags::upload_prereserve() {
+        let Some(heap) = create(device, Kind::Upload) else { return };
+        install(Heap { heap, free: Free::first_taken(heap_size(), 0) });
+    }
+}
+
+/// Puts a made, empty heap of upload memory in the pool, in the first free number.
+fn install(made: Heap) {
+    let mut pools = pools();
+    put_in(&mut pools[Kind::Upload as usize], made);
+}
+
+fn put_in(pool: &mut Pool, made: Heap) {
+    match pool.heaps.iter().position(Option::is_none) {
+        Some(i) => pool.heaps[i] = Some(made),
+        None => pool.heaps.push(Some(made)),
+    }
+}
+
+/// At most this many heaps of upload memory (2 GiB of the PC's memory) are made ahead.
+const AHEAD_MOST: usize = 16;
+
+/// Set while a heap is being made ahead ([`reserve_ahead`]): one at a time.
+static AHEAD_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The thread of [`reserve_ahead`]: `make` makes the heap, and it is installed only if the pool is
+/// still under [`AHEAD_MOST`] (a `take` short of room may have installed its own meanwhile), else
+/// it is dropped (released). [`AHEAD_BUSY`] is let go on every way out, an unwind included, so a
+/// failed make does not stop the next.
+fn make_ahead(make: impl FnOnce() -> Option<ID3D12Heap>) {
+    let _busy = ResetOnDrop(&AHEAD_BUSY);
+    let Some(heap) = make() else { return };
+    let mut pools = pools();
+    let pool = &mut pools[Kind::Upload as usize];
+    if pool.heaps.iter().flatten().count() >= AHEAD_MOST {
+        // Released as `put_back` releases one: `create` counted it.
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, heap_size());
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    put_in(pool, Heap { heap, free: Free::first_taken(heap_size(), 0) });
+}
+
+/// Clears a busy flag when dropped (the thread's end or an unwind).
+pub(crate) struct ResetOnDrop(pub(crate) &'static std::sync::atomic::AtomicBool);
+
+impl Drop for ResetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// `BOGDY_UPLOAD_AHEAD`: where no other heap of upload memory has a piece of `MOST` bytes free, one
+/// is made on a thread of its own and left empty, so the next buffer finds it (`take` would
+/// make it, 16 to 74 ms, in the title's thread).
+fn reserve_ahead(device: &ID3D12Device, kind: Kind, pool: &Pool) {
+    // The caller holds the pools' lock, so the count and the flag are read together with any other
+    // `reserve_ahead`; `make_ahead` checks the count again when it installs.
+    if kind != Kind::Upload || !crate::perf_flags::upload_ahead() || pool.refused {
+        return;
+    }
+    if pool.heaps.iter().flatten().any(|h| h.free.pieces.values().any(|&n| n >= MOST)) {
+        return;
+    }
+    if pool.heaps.iter().flatten().count() >= AHEAD_MOST || AHEAD_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let device = device.clone();
+    let spawned = std::thread::Builder::new()
+        .name("bogdy-upload-heap".into())
+        .spawn(move || make_ahead(|| create(&device, Kind::Upload)));
+    if spawned.is_err() {
+        AHEAD_BUSY.store(false, Ordering::Release);
+    }
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -312,7 +401,10 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        // `BOGDY_UPLOAD_PRERESERVE`: the floor of upload heaps that live is not released.
+        let floor = kind == Kind::Upload as usize
+            && pool.heaps.iter().flatten().count() <= crate::perf_flags::upload_prereserve();
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() && !floor {
             pool.heaps[heap].take()
         } else {
             None
@@ -522,6 +614,25 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod reset_on_drop_tests {
+    use std::sync::atomic::Ordering;
+
+    /// The production flag of `reserve_ahead` is let go when the make unwinds, and the next make
+    /// can take it.
+    #[test]
+    fn cleared_on_unwind() {
+        super::AHEAD_BUSY.store(true, Ordering::Release);
+        let r = std::panic::catch_unwind(|| super::make_ahead(|| panic!("make failed")));
+        assert!(r.is_err());
+        assert!(!super::AHEAD_BUSY.load(Ordering::Acquire));
+        // A make that returns nothing lets it go too.
+        super::AHEAD_BUSY.store(true, Ordering::Release);
+        super::make_ahead(|| None);
+        assert!(!super::AHEAD_BUSY.load(Ordering::Acquire));
+    }
 }
 
 #[cfg(test)]

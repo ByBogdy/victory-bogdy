@@ -219,6 +219,9 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+    /// `half` / `i16` in the code (`BOGDY_NATIVE_F16_RNE`): LowPrecisionPresent (5) and
+    /// UseNativeLowPrecision (23), as DXC sets them with `-enable-16bit-types`; `SFI0` 0x4_0000.
+    pub const NATIVE_16: u64 = 1 << 5 | 1 << 23;
 }
 
 pub(crate) struct Types {
@@ -793,6 +796,17 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        // (`BOGDY_UNIFORM_LOADS`: before the clean-up, which takes away the
+        // first-lane reads nothing reads; compute programs only, as measured:
+        // in 3 of the 9 pixel programs cool_fox changed, the driver's code
+        // ran fewer waves)
+        if self.threads.is_some()
+            && self.mesh.is_none()
+            && super::uniform_loads()
+            && self.m.first_lane_loads() > 0
+        {
+            self.flags |= flags::WAVE_OPS;
+        }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
@@ -804,6 +818,7 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::NATIVE_16, used.native16),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -1169,6 +1184,9 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        if self.flags & flags::NATIVE_16 != 0 {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

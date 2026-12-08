@@ -1,6 +1,6 @@
 //! The mouse on the title's world map (build 1.0.2.1; RVAs from the
 //! preferred base `0x140000000`), with mouse and keyboard on (not
-//! `BOGDY_CONTROLS=pad`; `BOGDY_MAP_MOUSE=0` turns this part off).
+//! `BOGDY_CONTROLS=pad`; `BOGDY_MAP_MOUSE=0` turns this part off; `wheel` keeps only the wheel).
 //!
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs` and
 //! `modules/gameinput.rs`, GPL-3.0, TrustNo1, git.gtahub.st/trustno1/Darner,
@@ -101,6 +101,11 @@ fn var_is(name: &str, value: &str) -> bool {
 
 static ON: LazyLock<bool> =
     LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && !var_is("BOGDY_MAP_MOUSE", "0"));
+/// Whether the map takes only the wheel (`BOGDY_MAP_MOUSE=wheel`, from larp):
+/// the mouse is not let go when the map opens.
+pub(crate) fn wheel_only() -> bool {
+    *ON && var_is("BOGDY_MAP_MOUSE", "wheel")
+}
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("BOGDY_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("BOGDY_MAP_DRAG_INVERT", "1"));
 static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {

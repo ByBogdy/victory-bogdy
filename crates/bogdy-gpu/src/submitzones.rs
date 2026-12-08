@@ -40,7 +40,15 @@ pub(crate) enum Place {
     /// `ask_once_end`, `take_snapshots`, the settle for card results.
     Snapshots,
     PiecesSend,
+    /// `texture_send`: the mip handles' copies (`mips_send`).
     TextureSend,
+    /// `texture_send`: the texture events' drain (uploads, textures made
+    /// inline, mirrors).
+    TextureDrain,
+    /// `texture_send`: the due slot flips and the ended lingers.
+    TextureFlips,
+    /// The buffer objects used under an open write lock, sent up.
+    BufObjSend,
     SmallSend,
     CardBefore,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
@@ -106,7 +114,10 @@ fn of(place: Place) -> Zone {
         Place::Flush => at!("submit: flushes"),
         Place::Snapshots => at!("submit: snapshots"),
         Place::PiecesSend => at!("submit: pieces_send"),
-        Place::TextureSend => at!("submit: texture_send"),
+        Place::TextureSend => at!("submit: texture_send (mips)"),
+        Place::TextureDrain => at!("submit: texture_send (events drain)"),
+        Place::TextureFlips => at!("submit: texture_send (flips, lingers)"),
+        Place::BufObjSend => at!("submit: buffer objects under open locks"),
         Place::SmallSend => at!("submit: small_send"),
         Place::CardBefore => at!("submit: card_before"),
         Place::Execute => at!("submit: execute and signal"),
@@ -129,28 +140,34 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// `BOGDY_SUBMIT_TIMES`, for a submission.
+    _timed: Option<crate::submittimes::Submission>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    if matches!(place, Place::Present) {
+        crate::submittimes::presented();
+    }
     if !bogdy_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, _timed: None };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, _timed: None }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
     // `BOGDY_CORES=lane` (off by default): the first thread here gets a core to itself.
     crate::cores::lane_here();
+    let timed = crate::submittimes::submission();
     if !bogdy_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, _timed: timed };
     }
     let zone = bogdy_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, _timed: timed }
 }
 
 impl Drop for Opened {
@@ -169,6 +186,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    crate::submittimes::to(place);
     if !bogdy_tracy::ON {
         return;
     }
@@ -178,7 +196,22 @@ pub(crate) fn to(place: Place) {
 }
 
 /// A wait or host call, a zone until it goes.
-pub(crate) fn within(kind: Kind) -> Zone {
+pub(crate) fn within(kind: Kind) -> Within {
+    use crate::submittimes::What;
+    let what = match kind {
+        Kind::Host => What::Host,
+        Kind::Landings | Kind::Lock => What::Wait,
+    };
+    Within { _zone: zone_of(kind), _timed: crate::submittimes::timed(what) }
+}
+
+/// A wait's or host call's zone and time.
+pub(crate) struct Within {
+    _zone: Zone,
+    _timed: crate::submittimes::Timed,
+}
+
+fn zone_of(kind: Kind) -> Zone {
     use bogdy_tracy::location as at;
     if !bogdy_tracy::connected() {
         return Zone::off();

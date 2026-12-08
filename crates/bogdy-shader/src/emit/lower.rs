@@ -633,8 +633,12 @@ enum MaskData {
     /// Pixel and vertex programs: ballots over the host's wave, whatever its
     /// size. Only uses that mean the same on any wave are allowed: counts,
     /// the first lane, the count below a lane, equality (the HLSL wave
-    /// operations the console compiler expands). Lane numbers stay host
-    /// lanes throughout (`v_mbcnt`, `v_readlane` at a computed lane).
+    /// operations the console compiler expands). Lanes taken out of a mask
+    /// are host lanes (`s_ff1`, then `v_readlane` at a computed lane). The
+    /// lane's own number (`v_mbcnt` of all lanes) stays in the console's wave:
+    /// a wave32 program counts 0 to 31, and the host may run it in waves of 64
+    /// (RADV does with pixel programs, and neither a pixel nor a vertex
+    /// program can declare its wave size), which are then two of its waves.
     Host,
     /// Mesh programs: their lanes and waves (LDS per console wave) are the
     /// console's but no host wave size can be declared.
@@ -1028,7 +1032,7 @@ pub(super) fn branches_around_of(
     needs: &[usize],
 ) -> Option<Vec<usize>> {
     if super::by_hash::current_lowering().alike {
-        return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(st, needs);
+        return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);
     }
     branches_around(st, needs)
 }
@@ -1110,9 +1114,18 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    let reads_dst = matches!(
+                        name,
+                        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
+                    ) || name.starts_with("v_dot");
+                    let mut ops = v.src.clone();
+                    if reads_dst && let Some(dst) = v.dst {
+                        ops.push(dst);
+                    }
+                    ops
                 }
                 _ => continue,
             };
@@ -1120,18 +1133,26 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                 continue; // lanes outside EXEC keep another value
             }
             let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
-                }
-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                }
-                _ => true,
-            });
+                    Operand::Vector { reg, .. } => {
+                        // every dword of the operand the instruction reads from that register on
+                        let read: Vec<Value> = inst
+                            .reads
+                            .iter()
+                            .filter(|r| matches!(r.0, Reg::V(x) if x >= reg))
+                            .map(|r| r.1)
+                            .collect();
+                        !read.is_empty() && read.iter().all(|x| same.contains(x))
+                    }
+                    // a scalar is one value; a lane mask is not, unless a compare of such values made it
+                    Operand::Scalar { code, dwords } if code != NULL => {
+                        (code..code.saturating_add(dwords)).all(|c| {
+                            inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                        })
+                    }
+                    // VCCZ/EXECZ/SCC/LDS_DIRECT and interpolation attributes are not lane-uniform.
+                    Operand::Const(251..=254) | Operand::Attr { .. } => false,
+                    _ => true,
+                });
             if alike {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
             }
@@ -2100,11 +2121,25 @@ pub fn set_host_amd(on: bool) {
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
 /// on NVIDIA, and overrideable via `BOGDY_BVH_FENCES=0|1`.
 pub fn bvh_fences_enabled() -> bool {
-    match std::env::var("BOGDY_BVH_FENCES").ok().as_deref().map(str::trim) {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    match env_once(&ENV, "BOGDY_BVH_FENCES").map(str::trim) {
         Some("1") => true,
         Some("0") => false,
         _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
     }
+}
+
+/// `BOGDY_AMD_NO_WIDEN=0` (V1.4 FINAL, bisect aid): compute programs of one console
+/// wave are widened on AMD as in V1.3 (8a22fbc) instead of taking a non-uniform handle
+/// (larp-amd 9c7e9428 turned the widening off on AMD for an amdxc64 crash on RX 9000:
+/// `0` may bring that crash back). Default on.
+pub(super) fn amd_no_widen() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_AMD_NO_WIDEN").map_or(true, |v| v.trim() != "0"))
+}
+/// Whether [`set_host_amd`] said the host GPU is AMD.
+pub fn host_amd_now() -> bool {
+    HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2131,7 +2166,8 @@ pub fn set_host_rdna2(on: bool) {
 /// An index without the non-uniform mark is the same in every lane by D3D12's rules, so this
 /// changes no result where the rules hold.
 pub fn heap_first_lane() -> bool {
-    match std::env::var("BOGDY_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    match env_once(&ENV, "BOGDY_HEAP_FIRST_LANE").map(str::trim) {
         Some("1") => true,
         Some("0") => false,
         _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
@@ -2156,16 +2192,27 @@ pub fn heap_first_lane() -> bool {
 /// by commas, which replace the list (`default` among them adds the default list). A value with
 /// none of these keeps the default.
 pub fn heap_nonuniform_programs() -> Vec<u64> {
+    heap_nonuniform_list().to_vec()
+}
+
+/// [`heap_nonuniform_programs`] without a new list: the environment is read
+/// once a run, and the list made once for each host default (RDNA 2 AMD or not).
+fn heap_nonuniform_list() -> &'static [u64] {
     const RDNA2: &[u64] = &[0x3e28_ebd6_128b_d351];
-    let host = if HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
-        && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        RDNA2.to_vec()
-    } else {
-        Vec::new()
-    };
-    let value = std::env::var("BOGDY_HEAP_NONUNIFORM").unwrap_or_default();
-    parse_heap_nonuniform(&value, host, RDNA2)
+    static LISTS: std::sync::OnceLock<[Vec<u64>; 2]> = std::sync::OnceLock::new();
+    let lists = LISTS.get_or_init(|| {
+        let value = std::env::var("BOGDY_HEAP_NONUNIFORM").unwrap_or_default();
+        [parse_heap_nonuniform(&value, Vec::new(), RDNA2), parse_heap_nonuniform(&value, RDNA2.to_vec(), RDNA2)]
+    });
+    let rdna2 = HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+        && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed);
+    &lists[usize::from(rdna2)]
+}
+
+/// The value of environment switch `name`, read once a run into `cell` (the
+/// launch sets the environment before anything is translated).
+fn env_once(cell: &'static std::sync::OnceLock<Option<String>>, name: &str) -> Option<&'static str> {
+    cell.get_or_init(|| std::env::var(name).ok()).as_deref()
 }
 
 /// [`heap_nonuniform_programs`] of `value`, with `host` the host's default list and `forced`
@@ -2231,7 +2278,7 @@ mod heap_nonuniform_tests {
 /// [`heap_nonuniform_programs`].
 pub(super) fn heap_nonuniform_here() -> bool {
     let hash = super::by_hash::current_hash();
-    hash != 0 && heap_nonuniform_programs().contains(&hash)
+    hash != 0 && heap_nonuniform_list().contains(&hash)
 }
 
 /// Whether a pixel program's live-quad test (`quad_live`: helper lanes and quad reads ahead of a
@@ -2242,6 +2289,12 @@ pub(super) fn heap_nonuniform_here() -> bool {
 /// and with heap indices read as one value ([`heap_first_lane`]) an RX 6800 XT still lost the
 /// device some seconds into the world.
 pub fn quad_live_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(quad_live_from_env)
+}
+
+/// [`quad_live_on`] as the environment gives it.
+fn quad_live_from_env() -> bool {
     match std::env::var("BOGDY_QUAD_LIVE").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
@@ -2492,6 +2545,16 @@ pub fn hair_wave64_on() -> bool {
         && *SWITCH.get_or_init(|| std::env::var("BOGDY_HAIR_WAVE64").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Whether a wave32 pixel/vertex program's lane-mask reads (`s_bcnt1`,
+/// `s_ff1`, `s_cmp_eq/lg_u32`) take both dwords of the host's ballot, so a
+/// driver that runs it in waves of 64 asks the upper 32 lanes too (xmem #344:
+/// banding stripes). On by default; `BOGDY_WIDE_BALLOTS=0` restores the
+/// low-dword-only reads.
+pub(super) fn wide_ballots_on() -> bool {
+    static SWITCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SWITCH.get_or_init(|| std::env::var("BOGDY_WIDE_BALLOTS").map_or(true, |v| v.trim() != "0"))
+}
+
 thread_local! {
     /// See [`with_forced_wave32`].
     static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2499,7 +2562,8 @@ thread_local! {
 
 /// Whether `v_interp_p2_f16` honours omod, clamp and the high half (see below).
 pub(super) fn f16_high_interp_on() -> bool {
-    f16_high_interp_value(std::env::var("BOGDY_F16_HIGH_INTERP").ok().as_deref())
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| f16_high_interp_value(std::env::var("BOGDY_F16_HIGH_INTERP").ok().as_deref()))
 }
 
 /// Bug fix, on by default; `BOGDY_F16_HIGH_INTERP=0` restores the old low-half-only write
@@ -2524,7 +2588,8 @@ mod f16_high_interp_tests {
 /// Whether a compute program a 64-lane host refused is tried again (without its early-outs or
 /// skips, then with the 32-lane forms; iceboerg 750aabb). `BOGDY_REFUSED_RETRY=0` turns it off.
 pub(super) fn refused_retry_on() -> bool {
-    !std::env::var("BOGDY_REFUSED_RETRY").is_ok_and(|v| v.trim() == "0")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("BOGDY_REFUSED_RETRY").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// Whether the host runs waves of 64 lanes as its widest, and so (AMD RDNA) waves of 32
@@ -3767,9 +3832,12 @@ impl<'a> Lower<'a> {
     /// lane whose number differs in one bit, step by step; two host waves of 32 then exchange
     /// their halves' sums for the last addition. The high half of the result is lane 0's,
     /// which no `v_add_f16` writes.
-    /// That needs every lane of a full wave there to be read: refused where not every lane
-    /// runs, in a thread group that does not fill its waves, and for each half-wave on its
-    /// own (half a sum is no sum).
+    /// On a host wave of 64 lanes where not every lane runs, the lanes that are elsewhere
+    /// count as the console's do (it masks them to +0): a partner's partial sum is read from
+    /// the first lane there is of the partner's run of lanes, and is +0 without one. Two host
+    /// waves of 32 can only exchange where every lane runs: refused elsewhere, in a thread
+    /// group that does not fill its waves, and for each half-wave on its own (half a sum is
+    /// no sum).
     fn half_sum(&mut self, x: V) -> Result<V, Why> {
         const WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
         let threads = self.s.threads.ok_or("a wave sum of 16-bit floats outside compute")?;
@@ -3790,24 +3858,54 @@ impl<'a> Lower<'a> {
         } else {
             all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
         };
-        if !every {
-            if halves {
-                need(self.cur_ir);
-            }
+        if !every && halves {
+            need(self.cur_ir);
             return Err(WHERE);
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
         let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (high, low, zero) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF), self.s.m.i32(0));
+        // the lanes that are here, when not all are
+        let here = (!every).then(|| {
+            self.s.flags |= flags::WAVE_OPS;
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let yes = self.s.m.bool(true);
+            let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+            (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1))
+        });
+        // `v` of the first lane here of the `n` (a power of two) lanes from `base`: +0 of none
+        let first_of = |l: &mut Self, v: V, base: V, n: u32| {
+            let Some((lo, hi)) = here else {
+                return l.read_lane(v, base);
+            };
+            let (k31, k32) = (l.s.m.i32(31), l.s.m.i32(32));
+            let lower = l.s.m.cmp(c, pred::IULT, base, k32);
+            let word = l.s.m.select(c, lower, lo, hi);
+            let shift = l.s.m.bin(c, Bin::And, base, k31);
+            let word = l.s.m.bin(c, Bin::LShr, word, shift);
+            let run = l.s.m.i32(u32::MAX >> (32 - n));
+            let word = l.s.m.bin(c, Bin::And, word, run);
+            let any = l.s.m.cmp(c, pred::NE, word, zero);
+            let nth = l.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[word]);
+            let from = l.s.m.bin(c, Bin::Add, base, nth);
+            // (no lane there: this one, which is here; the read is not used)
+            let from = l.s.m.select(c, any, from, lane);
+            let got = l.read_lane(v, from);
+            l.s.m.select(c, any, got, zero)
+        };
         let mut sum = x;
         for step in 0..if halves { 5 } else { 6 } {
             let bit = self.s.m.i32(1 << step);
-            let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
-            let theirs = self.read_lane(sum, partner);
+            let mut partner = self.s.m.bin(c, Bin::Xor, lane, bit);
+            if !every {
+                let run = self.s.m.i32(!((1 << step) - 1));
+                partner = self.s.m.bin(c, Bin::And, partner, run);
+            }
+            let theirs = first_of(self, sum, partner, 1 << step);
             sum = self.add_halves(sum, theirs);
         }
-        let (high, low, zero) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF), self.s.m.i32(0));
-        let first = self.read_lane(x, zero);
+        let first = first_of(self, x, zero, 1);
         let first = self.s.m.bin(c, Bin::And, first, high);
         let sum = self.s.m.bin(c, Bin::And, sum, low);
         let mine = self.s.m.bin(c, Bin::Or, first, sum);
@@ -4921,6 +5019,65 @@ impl<'a> Lower<'a> {
         Ok(if high { y } else { x })
     }
 
+    /// The mask `op` reads, if the program is wave32 and takes it as a ballot
+    /// of the host's wave ([`MaskData::Host`]): lanes 32 and up, of a host
+    /// wave of 64, are in a dword the console's mask does not have
+    /// ([`Self::upper_lanes`]). From lobomfz/VIctory-xmem #344.
+    fn wide_ballot(&self, inst: &Inst, op: &Operand) -> Option<Value> {
+        let &Operand::Scalar { code, .. } = op else {
+            return None;
+        };
+        if self.mask_data != MaskData::Host || self.x.native.wave64 || !self.mask_ok || !wide_ballots_on() {
+            return None;
+        }
+        // As `get` decides it: a mask some path holds as a number is read as one.
+        let v = inst.read(Reg::S(code))?;
+        let number = matches!(self.vals.get(&v), Some(Val::I32(_) | Val::Bit(_)));
+        (self.x.st.masks.contains_key(&v) && !number).then_some(v)
+    }
+
+    /// Lanes 32 and up of a ballot ([`Self::wide_ballot`]); none where the
+    /// host's waves have 32.
+    fn upper_lanes(&mut self, mask: Value) -> Result<V, Why> {
+        self.mask_dword(mask)?;
+        Ok(self.ballots[&mask].1)
+    }
+
+    /// What lanes 32 and up of a ballot are compared with: those of `op`, if
+    /// it is a ballot too. Of numbers, 0 is "no lane" and all ones "every
+    /// lane" of a wave, the host's as well: in a host wave of 64 its upper
+    /// half is compared with them too. Any other number is a mask of the
+    /// console's 32 lanes, compared with the lower half alone, as before (the
+    /// upper half is given the lanes of `against`, the ballot on the other
+    /// side). In a host wave of 32 there is no upper half: its dword is 0.
+    fn upper_compared(&mut self, inst: &Inst, op: &Operand, against: Option<&Operand>) -> Result<V, Why> {
+        if let Some(mask) = self.wide_ballot(inst, op) {
+            return self.upper_lanes(mask);
+        }
+        let x = self.operand(inst, op)?;
+        let z = self.s.m.i32(0);
+        if x == z {
+            return Ok(z);
+        }
+        let ones = self.s.m.i32(u32::MAX);
+        let mut whole = x;
+        if x != ones {
+            let other = against.and_then(|op| self.wide_ballot(inst, op)).ok_or(LANE_MASK)?;
+            let upper = self.upper_lanes(other)?;
+            let c = self.cur;
+            let none = self.s.m.cmp(c, pred::EQ, x, z);
+            let every = self.s.m.cmp(c, pred::EQ, x, ones);
+            let rest = self.s.m.select(c, every, x, upper);
+            whole = self.s.m.select(c, none, x, rest);
+        }
+        let (c, i32t) = (self.cur, self.s.t.i32);
+        let lanes = self.s.op(c, "waveGetLaneCount", Attr::ReadNone, i32t, 112, &[]);
+        self.s.flags |= flags::WAVE_OPS;
+        let k32 = self.s.m.i32(32);
+        let two = self.s.m.cmp(c, pred::IUGT, lanes, k32);
+        Ok(self.s.m.select(c, two, whole, z))
+    }
+
     // ---- operands ----
 
     fn operand(&mut self, inst: &Inst, op: &Operand) -> Result<V, Why> {
@@ -5141,6 +5298,98 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
+    /// `f` (an f32) made a value an f16 holds exactly, as rounding it toward zero (`rtz`)
+    /// or to nearest even gives, so that the host's `f32tof16` has nothing left to round
+    /// (D3D leaves its rounding and overflow to the driver; AMD's and WARP's round toward
+    /// zero, `fptrunc` to `half` included): a normal half's mantissa cut, or rounded, to 10
+    /// bits (`(x + 0xFFF + lsb) & !0x1FFF` on the bits); a denormal half's value a multiple
+    /// of 2^-24 (`trunc` or `round_even(f * 2^24) * 2^-24`, exact; an f32 denormal gives a
+    /// zero of its sign); a finite overflow the largest half, 65504, toward zero, and
+    /// infinity from 65520 to nearest; infinities and NaN as they are.
+    fn f16_exact(&mut self, f: V, rtz: bool) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let magnitude = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, magnitude);
+        let cut = k(self, 0xFFFF_E000);
+        let normal = if rtz {
+            self.s.m.bin(c, Bin::And, x, cut)
+        } else {
+            let (k13, one, half) = (k(self, 13), k(self, 1), k(self, 0xFFF));
+            let lsb = self.s.m.bin(c, Bin::LShr, x, k13);
+            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
+            let up = self.s.m.bin(c, Bin::Add, x, half);
+            let up = self.s.m.bin(c, Bin::Add, up, lsb);
+            self.s.m.bin(c, Bin::And, up, cut)
+        };
+        let up = self.s.m.f32(0x4B80_0000); // 2^24
+        let scaled = self.s.m.bin(c, Bin::Mul, f, up);
+        let whole = self.unary(if rtz { 29 } else { 26 }, scaled); // Round_z, Round_ne
+        let down = self.s.m.f32(0x3380_0000); // 2^-24
+        let den = self.s.m.bin(c, Bin::Mul, whole, down);
+        let den = self.as_int(den);
+        let min_normal = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
+        let r = self.s.m.select(c, small, den, normal);
+        let sign_bit = k(self, 0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, x, sign_bit);
+        // 65504 toward zero, infinity to nearest.
+        let limit = k(self, if rtz { 0x477F_E000 } else { 0x7F80_0000 });
+        let limit = self.s.m.bin(c, Bin::Or, sign, limit);
+        let infinity = k(self, 0x7F80_0000);
+        let special = self.s.m.cmp(c, pred::IUGE, a, infinity);
+        let big = self.s.m.select(c, special, x, limit);
+        // From here the cut overflows (65536), or the rounding does (65520).
+        let first_over = k(self, if rtz { 0x4780_0000 } else { 0x477F_F000 });
+        let over = self.s.m.cmp(c, pred::IUGE, a, first_over);
+        let r = self.s.m.select(c, over, big, r);
+        self.as_float(r)
+    }
+
+    /// `BOGDY_NATIVE_F16_RNE`: [`Self::f16_bits`] of `rtz == false` in about 18 operations. A bare
+    /// `fptrunc` rounds toward zero on AMD's driver (measured on an RX 9060 XT), so the value is first
+    /// rounded to the half grid by the f32 adder, which rounds to nearest even: with `e` the exponent of
+    /// |f| (at least that of the least normal half, 2^-14), `(|f| + 2^(e+13)) - 2^(e+13)` is |f| rounded
+    /// to 10 fraction bits (to 2^-24 below the normal range), exactly a half; `fptrunc` of it is exact.
+    /// |f| from 65520 up to infinity is infinity (the sum would go past the largest half); a NaN goes
+    /// through the adder and `fptrunc` and keeps the top of its payload, quieted.
+    fn f16_bits_native_rne(&mut self, f: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let x = self.as_int(f);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let m = k(self, 0x7F80_0000);
+        let ex = self.s.m.bin(c, Bin::And, a, m);
+        let least = k(self, 0x3880_0000);
+        let low = self.s.m.cmp(c, pred::IULT, ex, least);
+        let ex = self.s.m.select(c, low, least, ex);
+        let thirteen = k(self, 13 << 23);
+        let kb = self.s.m.bin(c, Bin::Add, ex, thirteen);
+        let kf = self.as_float(kb);
+        let af = self.as_float(a);
+        let t = self.s.m.bin(c, Bin::Add, af, kf);
+        let r = self.s.m.bin(c, Bin::Sub, t, kf);
+        let (half, i16t) = (self.s.m.half(), self.s.m.int(16));
+        let h = self.s.m.cast(c, Cast::FpTrunc, r, half);
+        let h = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.flags |= flags::NATIVE_16;
+        let h = self.s.m.cast(c, Cast::ZExt, h, self.s.t.i32);
+        // 65520 <= |f| <= infinity (not a NaN): infinity.
+        let from = k(self, 0x477F_F000u32.wrapping_neg());
+        let off = self.s.m.bin(c, Bin::Add, a, from);
+        let span = k(self, 0x7F80_0001 - 0x477F_F000);
+        let over = self.s.m.cmp(c, pred::IULT, off, span);
+        let inf = k(self, 0x7C00);
+        let h = self.s.m.select(c, over, inf, h);
+        let k16 = k(self, 16);
+        let sign = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, sign, m);
+        self.s.m.bin(c, Bin::Or, h, sign)
+    }
+
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
     /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
@@ -5148,6 +5397,36 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        if !rtz && super::native_f16_rne() {
+            return self.f16_bits_native_rne(f);
+        }
+        if rdna4_f16_enabled() {
+            // On the RDNA4 path, the translator rounds the input before emitting
+            // `legacyF32ToF16`, so the host's conversion has nothing left to round (AMD's
+            // and WARP's round toward zero, `fptrunc` to `half` included: 65520 gave 65504,
+            // not infinity). A NaN takes the integer encoding below (its sign, the top of
+            // its payload, quieted), and every result the input's sign.
+            let p = self.f16_exact(f, rtz);
+            let h = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[p]);
+            let x = self.as_int(f);
+            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+            let (k13, k16) = (k(self, 13), k(self, 16));
+            let low15 = k(self, 0x7FFF);
+            let h = self.s.m.bin(c, Bin::And, h, low15);
+            let magnitude = k(self, 0x7FFF_FFFF);
+            let a = self.s.m.bin(c, Bin::And, x, magnitude);
+            let infinity = k(self, 0x7F80_0000);
+            let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+            let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+            let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+            let payload = self.s.m.bin(c, Bin::And, payload, low10);
+            let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+            let r = self.s.m.select(c, is_nan, nan, h);
+            let t = self.s.m.bin(c, Bin::LShr, x, k16);
+            let m = k(self, 0x8000);
+            let sign = self.s.m.bin(c, Bin::And, t, m);
+            return self.s.m.bin(c, Bin::Or, r, sign);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -7862,7 +8141,16 @@ impl<'a> Lower<'a> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
         };
-        let name = inst.name();
+        // A ballot of the host's wave takes the 64-bit form of what reads it (xmem #344).
+        let wide_form = match inst.name() {
+            "s_bcnt1_i32_b32" => Some("s_bcnt1_i32_b64"),
+            "s_ff1_i32_b32" => Some("s_ff1_i32_b64"),
+            "s_cmp_eq_u32" => Some("s_cmp_eq_u64"),
+            "s_cmp_lg_u32" => Some("s_cmp_lg_u64"),
+            _ => None,
+        }
+        .filter(|_| src.iter().any(|op| self.wide_ballot(inst, op).is_some()));
+        let name = wide_form.unwrap_or(inst.name());
         let scc = inst.write(Reg::Scc);
         let dst_code = match dst {
             Some(Operand::Scalar { code, .. }) => Some(*code),
@@ -7909,6 +8197,7 @@ impl<'a> Lower<'a> {
         // Dword `h` of 64-bit source `k` (inline constants sign-extend).
         let half = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
             match src.get(k) {
+                Some(op) if h == 1 && wide_form.is_some() => l.upper_compared(inst, op, src.get(k ^ 1)),
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
                     let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
                     l.i32_of(v)
@@ -8468,7 +8757,9 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
-            for k in 0..count {
+            let mut k = 0;
+            while k < count {
+                let n = (count - k).min(sbuffer_width());
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
@@ -8476,7 +8767,7 @@ impl<'a> Lower<'a> {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     b,
@@ -8486,9 +8777,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
+                for j in 0..n {
+                    let x = self.s.m.extract(b, r, j);
+                    let x = self.as_int(x);
+                    raw.push((x, zero));
+                }
+                k += n;
             }
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
@@ -8512,14 +8806,16 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
+            let mut k = 0;
+            while k < count {
+                let n = (count - k).min(sbuffer_width());
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     c,
@@ -8529,9 +8825,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                for j in 0..n {
+                    let x = self.s.m.extract(c, r, j);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + (k + j) as u8), x, None);
+                }
+                k += n;
             }
             return Ok(());
         }
@@ -8547,29 +8846,36 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let mut rows: HashMap<u32, V> = HashMap::new();
-            for k in 0..count {
-                let x = match constant {
-                    Some(base) => {
-                        let byte = base + 4 * k;
-                        let row = match rows.get(&(byte >> 4)) {
-                            Some(&r) => r,
-                            None => {
-                                let r = self.constants_row(h, at, byte >> 4);
-                                rows.insert(byte >> 4, r);
-                                r
-                            }
-                        };
-                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
+            if let Some(base) = constant {
+                let mut rows: HashMap<u32, V> = HashMap::new();
+                for k in 0..count {
+                    let byte = base + 4 * k;
+                    let row = match rows.get(&(byte >> 4)) {
+                        Some(&r) => r,
+                        None => {
+                            let r = self.constants_row(h, at, byte >> 4);
+                            rows.insert(byte >> 4, r);
+                            r
+                        }
+                    };
+                    let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            } else {
+                let mut k = 0;
+                while k < count {
+                    let n = (count - k).min(sbuffer_width());
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, addr, off);
+                    let r = self.constants_dwords(h, at, a, n);
+                    for j in 0..n {
+                        let x = self.s.m.extract(c, r, j);
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + (k + j) as u8), x, None);
                     }
-                    None => {
-                        let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
-                    }
-                };
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                    k += n;
+                }
             }
             return Ok(());
         }
@@ -9349,6 +9655,10 @@ impl<'a> Lower<'a> {
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            // Not on AMD: amdxc64.dll crashes on what the widening makes of such a program
+            // (access violation while the pipeline is made, RX 9000), where the same program
+            // with the handle non-uniform compiles (iceboerg00/larp-amd 9c7e9428, PR 419).
+            && !(HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed) && amd_no_widen())
             && self.whole_blocks.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
@@ -9602,23 +9912,30 @@ impl<'a> Lower<'a> {
     /// as a constant buffer's rows are read) of the constants at byte `at`
     /// of raw buffer `h` ([`Self::table_constants`]).
     fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
+        let r = self.constants_dwords(h, at, a, 1);
+        let x = self.s.m.extract(self.cur, r, 0);
+        self.as_int(x)
+    }
+
+    /// `n` (`1..=4`) consecutive dwords starting at computed byte `a` (taken
+    /// down to a dword's start, as a constant buffer's rows are read) of the
+    /// constants at byte `at` of raw buffer `h` ([`Self::table_constants`]).
+    fn constants_dwords(&mut self, h: V, at: V, a: V, n: u32) -> V {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
         let a = self.s.m.bin(c, Bin::And, a, whole);
         let byte = self.s.m.bin(c, Bin::Add, at, a);
         let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
+        let mask = self.s.m.i8((1u8 << n) - 1);
         let align = self.s.m.i32(4);
-        let r = self.s.op(
+        self.s.op(
             c,
             "rawBufferLoad.f32",
             Attr::ReadOnly,
             self.s.t.res_ret,
             139,
             &[h, byte, iu, mask, align],
-        );
-        let x = self.s.m.extract(c, r, 0);
-        self.as_int(x)
+        )
     }
 
     /// A read of the table's constant view `src` names, for
@@ -10244,11 +10561,14 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // Row (16 lanes, 0..3 across the 64-lane console wave) and bank
+            // (4 lanes of a row) write masks. Must use `console_lane()` so
+            // lanes 32..63 on wave32 test row_mask bits 2..3 instead of 0..1.
+            let clane = self.console_lane();
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, clane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
+            let bi = self.s.m.bin(c, Bin::LShr, clane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
             let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
             let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
@@ -12293,13 +12613,17 @@ impl<'a> Lower<'a> {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
+                let mut every_lane = false;
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
                     let host = match v.src.first() {
-                        Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Const(193)) => {
+                            every_lane = true;
+                            true
+                        }
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -12314,7 +12638,22 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if every_lane && !self.x.native.wave64 {
+                    // The lane's own number in a wave32 program is 0 to 31, and a
+                    // host wave of 64 is two of its waves: lanes 32 to 63 are 0 to
+                    // 31 of the second. Left as the host's lane, the count below
+                    // stopped at 32 in the whole upper half of a host wave. A pixel
+                    // program dithers with the number (the glass program
+                    // `b37565055f2f7d3b` adds a frame counter to it at 0x574c and
+                    // takes the sum's low three bits as the corner of the light
+                    // grid's cell it reads): on RADV, whose pixel waves are 64
+                    // lanes, the upper half of each wave, 4 rows of every 8, read
+                    // one corner in every pixel, another each frame, and windows
+                    // showed bands that flickered. Nothing changes in a host wave
+                    // of 32.
+                    lane = m31(self, lane);
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -15354,6 +15693,13 @@ mod int_image_load_tests {
         ]
     }
 
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0xD400_0000 | (op as u32) << 16 | vdst as u32,
+            (src0 as u32 & 0x1FF) | (src1 as u32 & 0x1FF) << 9 | (src2 as u32 & 0x1FF) << 18,
+        ]
+    }
+
     const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
         0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
     }
@@ -15469,9 +15815,10 @@ mod int_image_load_tests {
         lowered.dxil
     }
 
-    /// Extract symbol and named-struct strings from a DXIL bitcode stream
-    /// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    /// Calls `record` with the enclosing block's id, the code and the operands of
+    /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
+    /// (unabbreviated LLVM 3.7 records).
+    fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
@@ -15515,7 +15862,6 @@ mod int_image_load_tests {
         }
         let mut b = Bits { data: bc, pos: 0 };
         let mut stack: Vec<(u64, usize)> = Vec::new();
-        let mut names = Vec::new();
         while b.pos + 2 <= bc.len() * 8 {
             let width = stack.last().map_or(2, |s| s.1);
             let abbrev = b.read(width);
@@ -15540,21 +15886,126 @@ mod int_image_load_tests {
                     for _ in 0..n {
                         ops.push(b.vbr(6));
                     }
-                    let blk = stack.last().map(|s| s.0);
-                    if blk == Some(14) && code == 1 && ops.len() > 1 {
-                        // VALUE_SYMTAB_BLOCK: [val_id, chars...]
-                        let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
-                        names.push(s);
-                    } else if blk == Some(17) && code == 19 && !ops.is_empty() {
-                        // TYPE_BLOCK STRUCT_NAME: [chars...]
-                        let s: String = ops.iter().map(|&c| c as u8 as char).collect();
-                        names.push(s);
-                    }
+                    record(stack.last().map(|s| s.0), code, &ops);
                 }
                 _ => break,
             }
         }
+    }
+
+    /// Extract symbol and named-struct strings from a DXIL bitcode stream
+    /// ([`dxil_records`]).
+    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(14) && code == 1 && ops.len() > 1 {
+                // VALUE_SYMTAB_BLOCK: [val_id, chars...]
+                let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                names.push(s);
+            } else if blk == Some(17) && code == 19 && !ops.is_empty() {
+                // TYPE_BLOCK STRUCT_NAME: [chars...]
+                let s: String = ops.iter().map(|&c| c as u8 as char).collect();
+                names.push(s);
+            }
+        });
         names
+    }
+
+    /// The `and` instructions of the emitted function.
+    fn dxil_ands(dxil: &[u8]) -> usize {
+        let mut ands = 0;
+        dxil_records(dxil, |blk, code, ops| {
+            // FUNCTION_BLOCK INST_BINOP: [lhs, rhs, opcode(, flags)], opcode 10 = and
+            if blk == Some(12) && code == 2 && ops.get(2) == Some(&10) {
+                ands += 1;
+            }
+        });
+        ands
+    }
+
+    /// A pixel program that writes its lane's own number to its target, as a
+    /// console wave of 32 or of 64 lanes: the count of all lanes below this one
+    /// in the wave's low half (`lo`), in its high half (`hi`), or in both, which
+    /// is how the number of a lane of a 64-lane wave is taken.
+    fn emit_lane_number_ps(wave64: bool, lo: bool, hi: bool) -> Vec<u8> {
+        // (v_mbcnt_lo_u32_b32 v4, -1, 0;) (v_mbcnt_hi_u32_b32 v4, -1, 0 or v4;)
+        // v_cvt_f32_u32 v4, v4; exp mrt0 v4, v4, v4, v4 done vm
+        let mut words = Vec::new();
+        if lo {
+            words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128));
+        }
+        if hi {
+            words.extend_from_slice(&vop3(0x366, 4, 193, if lo { 256 + 4 } else { 128 }, 128));
+        }
+        words.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    #[test]
+    fn wave32_pixel_lane_number_stays_in_the_console_wave() {
+        // A pixel program cannot declare its wave size, and the host may run a
+        // wave32 one in waves of 64 lanes (RADV does). Its lane's own number,
+        // `v_mbcnt_lo_u32_b32 vN, -1, x`, is 0 to 31 on the console, so the host
+        // lane is masked to the console's wave: one `and` more than the same
+        // program as wave64, whose lanes count to 63. Without it lanes 32 to 63
+        // all get 32, and glass that dithers by lane number shows bands.
+        let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
+        let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
+        assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
+        // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
+        // It takes the same lane, so in a wave32 program it is masked too (one
+        // `and` more): no lane of the console's wave is past 31, and it adds
+        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
+        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
+        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        // The pair, low half then high half added to it, is how a 64-lane wave's
+        // lane number is taken. Both instructions use the one masked lane: one
+        // `and` more for the two of them.
+        let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
+        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
     }
 
     #[test]
@@ -15608,4 +16059,139 @@ mod int_image_load_tests {
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
+
+    #[test]
+    fn lane_uniform_rejects_v_fmac_with_per_lane_accumulator() {
+        // v_fmac_f32 v0, s0, v1 (VOP2 opcode 0x2b): v0 is an implicit VGPR read
+        // (initial per-lane thread ID). Even if src0/src1 were uniform, v0 is
+        // per-lane so the output of v_fmac_f32 must NOT be marked wave-uniform.
+        // Here: v_mov_b32 v1, 1.0 (uniform); v_fmac_f32 v0, 1.0, v1; s_endpgm
+        // VOP1 v_mov_b32 v1, 1.0 (inline const 0xf2 = 242):
+        let mov_uniform = vop1(0x001, 1, 242);
+        // VOP2 v_fmac_f32 v0, 1.0 (242), v1:
+        let fmac = vop2(0x2b, 0, 1, 242);
+        let bytes: Vec<u8> = [mov_uniform, fmac, S_ENDPGM]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let program = crate::ir::build(&bytes, true, 8).expect("ir");
+        let st = crate::structure::structure(&program).expect("structure");
+        let all = vec![true; program.blocks.len()];
+        let uniform = super::lane_uniform(&program, &st, &all);
+        let mov_val = program.blocks[0].insts[0].writes[0].1;
+        let fmac_val = program.blocks[0].insts[1].writes[0].1;
+        assert!(uniform.contains(&mov_val), "v_mov_b32 of constant should be uniform");
+        assert!(
+            !uniform.contains(&fmac_val),
+            "v_fmac_f32 reading per-lane accumulator v0 must not be marked uniform"
+        );
+    }
+}
+
+/// `BOGDY_RDNA4_F16=1`: f32 to f16 narrowing (`f16_bits`) as `dx.op.legacyF32ToF16` of a
+/// value made one an f16 holds exactly first (`Lower::f16_exact`), instead of the integer
+/// sequence. Opt-in here (upstream turns it on by default on RDNA4).
+fn rdna4_f16_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_RDNA4_F16").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// [`Lower::f16_bits_native_rne`]'s operations, in the same order, on the CPU: `(|x| + 2^(e+13)) - 2^(e+13)` rounds
+/// `|x|` onto the f16 grid with the f32 adder (round to nearest even), so the `fptrunc` after it is exact and its
+/// rounding mode (RTZ on AMD, RNE elsewhere) does not matter. The emitted float add and sub carry no fast-math
+/// flags (the DXIL `BINOP` record is `[a, b, opcode]`, see `bitcode.rs`), so the host may not reassociate them.
+#[cfg(test)]
+mod native_rne_tests {
+    /// The emitted sequence. `fptrunc` of the (exact) grid value is taken as `reference_rne`, which is exact on it.
+    fn native_rne(x: u32) -> u16 {
+        let a = x & 0x7FFF_FFFF;
+        let ex = (a & 0x7F80_0000).max(0x3880_0000);
+        let kf = f32::from_bits(ex + (13 << 23));
+        let r = (f32::from_bits(a) + kf) - kf;
+        let mut h = u32::from(reference_rne(r.to_bits()));
+        if a.wrapping_add(0x477F_F000u32.wrapping_neg()) < 0x7F80_0001 - 0x477F_F000 {
+            h = 0x7C00;
+        }
+        (h | ((x >> 16) & 0x8000)) as u16
+    }
+
+    /// f32 to f16, round to nearest even, on the bits (the IEEE conversion).
+    fn reference_rne(x: u32) -> u16 {
+        let sign = ((x >> 16) & 0x8000) as u16;
+        let a = x & 0x7FFF_FFFF;
+        if a > 0x7F80_0000 {
+            return sign | 0x7E00 | ((a >> 13) & 0x3FF) as u16;
+        }
+        if a >= 0x477F_F000 {
+            return sign | 0x7C00;
+        }
+        if a < 0x3880_0000 {
+            // f16 denormal (or zero): |x| / 2^-24 rounded to nearest even.
+            let v = f64::from(f32::from_bits(a)) * f64::from(1u32 << 24);
+            let n = v.round_ties_even() as u16;
+            return sign | n;
+        }
+        let m = a & 0x007F_FFFF;
+        let e = (a >> 23) - 112;
+        let mut h = (e << 10) | (m >> 13);
+        let rest = m & 0x1FFF;
+        if rest > 0x1000 || (rest == 0x1000 && h & 1 == 1) {
+            h += 1;
+        }
+        sign | h as u16
+    }
+
+    fn check(x: u32) {
+        let f = f32::from_bits(x);
+        if f.is_nan() {
+            return;
+        }
+        assert_eq!(native_rne(x), reference_rne(x), "{x:#010x} ({f:e})");
+    }
+
+    /// Every f16 value, its halfway points to its neighbours and one f32 ulp either side, both signs; the
+    /// largest finite, the overflow edge (65504, 65519.99, 65520), the smallest normal and the denormals.
+    #[test]
+    fn edges_match_ieee_rne() {
+        for h in 0u32..0x7C00 {
+            let lo = if h < 0x400 { h as f32 * 2f32.powi(-24) } else { half_value(h) };
+            let hi = if h + 1 < 0x400 { (h + 1) as f32 * 2f32.powi(-24) } else { half_value(h + 1) };
+            let mid = ((f64::from(lo) + f64::from(hi)) / 2.0) as f32;
+            for b in [lo.to_bits(), mid.to_bits()] {
+                for x in [b.wrapping_sub(1), b, b + 1] {
+                    check(x);
+                    check(x | 0x8000_0000);
+                }
+            }
+        }
+        for x in [0, 0x3380_0000, 0x3880_0000, 0x387F_FFFF, 0x477F_E000, 0x477F_EFFF, 0x477F_F000, 0x7F7F_FFFF, 0x7F80_0000] {
+            check(x);
+            check(x | 0x8000_0000);
+        }
+    }
+
+    /// A spread of all f32 bit patterns.
+    #[test]
+    fn sweep_matches_ieee_rne() {
+        let mut x = 0u32;
+        while x < 0x7F80_0001 {
+            check(x);
+            check(x | 0x8000_0000);
+            x += 4093;
+        }
+    }
+
+    fn half_value(h: u32) -> f32 {
+        if h >= 0x7C00 {
+            return 65536.0;
+        }
+        let e = (h >> 10) as i32 - 15;
+        (1.0 + (h & 0x3FF) as f32 / 1024.0) * 2f32.powi(e)
+    }
+}
+
+/// `BOGDY_VEC_SBUFFER=1`: `s_buffer_load` x2-x16 reads up to 4 dwords with one raw load; else 1.
+fn sbuffer_width() -> u32 {
+    static W: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *W.get_or_init(|| if std::env::var("BOGDY_VEC_SBUFFER").is_ok_and(|v| v.trim() == "1") { 4 } else { 1 })
 }

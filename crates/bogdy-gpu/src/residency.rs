@@ -20,10 +20,34 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::Interface;
 
 /// Whether priorities are set. Off by default (with it on the device was removed with INVALID_CALL at start on an RX 9060 XT,
-/// v1.0.2 test): `BOGDY_RESIDENCY_PRIORITY=1` turns them on.
+/// v1.0.2 test): `BOGDY_RESIDENCY_PRIORITY=1` turns them all on, `targets`
+/// or `heaps` one kind only (to find which one the device refuses).
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BOGDY_RESIDENCY_PRIORITY").map_or(false, |v| v.trim() == "1"))
+    chosen() != (false, false)
+}
+
+/// What an object is for, as the switch chooses between them.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    /// Render target and depth memory.
+    Targets,
+    /// Descriptor heaps.
+    Heaps,
+}
+
+/// Whether targets and descriptor heaps are raised.
+fn chosen() -> (bool, bool) {
+    static ON: OnceLock<(bool, bool)> = OnceLock::new();
+    *ON.get_or_init(|| parse(std::env::var("BOGDY_RESIDENCY_PRIORITY").ok().as_deref()))
+}
+
+fn parse(raw: Option<&str>) -> (bool, bool) {
+    match raw.map(str::trim) {
+        Some("1") => (true, true),
+        Some("targets") => (true, false),
+        Some("heaps") => (false, true),
+        _ => (false, false),
+    }
 }
 
 /// Objects given high priority since the start, and calls refused.
@@ -41,8 +65,12 @@ fn device1() -> Option<&'static ID3D12Device1> {
 
 /// `object` (a heap or a committed resource) gets high residency priority
 /// ([`on`]). A placed resource takes its heap's: not for those.
-pub(crate) fn high(object: &impl Interface) {
-    if !on() {
+pub(crate) fn high(object: &impl Interface, kind: Kind) {
+    let (targets, heaps) = chosen();
+    if !match kind {
+        Kind::Targets => targets,
+        Kind::Heaps => heaps,
+    } {
         return;
     }
     let Some(device) = device1() else {

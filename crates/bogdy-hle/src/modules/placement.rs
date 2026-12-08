@@ -209,20 +209,31 @@ enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("BOGDY_CORES").as_deref().map(str::trim) {
-            Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
-            Ok(other) => {
-                tracing::warn!("thread placement: BOGDY_CORES={other} is none of fast, title and free; fast is used");
-                Mode::Fast
-            }
-        };
+        let asked = bogdy_core::switches::var("BOGDY_CORES");
+        let (mode, known) = mode_of(asked.as_deref());
+        if !known {
+            tracing::warn!(
+                "thread placement: BOGDY_CORES={} is none of fast, title, free, lane and ccx; fast is used",
+                asked.as_deref().unwrap_or_default()
+            );
+        }
         if mode == Mode::Free {
             tracing::info!("thread placement: BOGDY_CORES=free; nothing is bound");
         }
         mode
     })
+}
+
+/// The mode `BOGDY_CORES` asks for, and whether the word is known. `lane`
+/// and `ccx` are the GPU crate's soft placements by CPU Sets (`cores.rs`):
+/// here they bind as `fast` does (nothing on a host whose cores are alike).
+fn mode_of(asked: Option<&str>) -> (Mode, bool) {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("title") => (Mode::Title, true),
+        Some("free") => (Mode::Free, true),
+        None | Some("" | "fast" | "lane" | "1" | "ccx" | "l3") => (Mode::Fast, true),
+        Some(_) => (Mode::Fast, false),
+    }
 }
 
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
@@ -793,6 +804,16 @@ mod priority_tests {
         // v1.2 batch 2: highest lifts idle and lowest to 2; cap holds 2 and 15 at normal.
         assert_eq!(by(TitlePriorities::Highest), [2, 2, -1, 0, 1, 2, 15]);
         assert_eq!(by(TitlePriorities::Cap), [-1, -1, -1, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn should_know_lane_and_ccx_as_fast_binding() {
+        assert!(mode_of(None) == (Mode::Fast, true));
+        assert!(mode_of(Some(" lane ")) == (Mode::Fast, true));
+        assert!(mode_of(Some("CCX")) == (Mode::Fast, true));
+        assert!(mode_of(Some("title")) == (Mode::Title, true));
+        assert!(mode_of(Some("free")) == (Mode::Free, true));
+        assert!(mode_of(Some("bogus")) == (Mode::Fast, false));
     }
 
     #[test]

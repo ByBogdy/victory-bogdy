@@ -297,23 +297,35 @@ impl Pass {
 /// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
 /// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
 /// already matches within 1% (all 16:9 monitors) or when `BOGDY_STRETCH=1` is set.
+#[cfg(test)]
 fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
+    aspect_viewport_in(buf, win, buf)
+}
+
+/// As [`aspect_viewport_for`], for a picture of `content`'s aspect in a
+/// buffer of `buf` that the window of `win` shows stretched: the buffer may
+/// have another aspect than the picture (a swap chain sized to the window,
+/// `crate::host`'s `BOGDY_SWAPCHAIN_WINDOW`). The viewport's width over its
+/// height, in buffer pixels, is the picture's aspect undone by the stretch.
+fn aspect_viewport_in(buf: [u32; 2], win: [u32; 2], content: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 || content[0] == 0 || content[1] == 0 {
         return None;
     }
     let buf_ar = buf[0] as f32 / buf[1] as f32;
     let win_ar = win[0] as f32 / win[1] as f32;
-    if (win_ar - buf_ar).abs() / buf_ar < 0.01 {
+    let content_ar = content[0] as f32 / content[1] as f32;
+    let need = content_ar * buf_ar / win_ar;
+    if (need - buf_ar).abs() / buf_ar < 0.01 {
         return None;
     }
     let (bw, bh) = (buf[0] as f32, buf[1] as f32);
-    let (x, y, w, h) = if win_ar < buf_ar {
+    let (x, y, w, h) = if need > buf_ar {
         // Taller monitor (e.g. 1920x1200 16:10): letterbox top & bottom.
-        let h = bh * (win_ar / buf_ar);
+        let h = bw / need;
         (0.0, (bh - h) * 0.5, bw, h)
     } else {
         // Wider monitor (e.g. 3440x1440 21:9, 5120x1440 32:9): pillarbox left & right.
-        let w = bw * (buf_ar / win_ar);
+        let w = bh * need;
         ((bw - w) * 0.5, 0.0, w, bh)
     };
     Some(D3D12_VIEWPORT {
@@ -332,13 +344,45 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
         return None;
     }
     let win = crate::host::shown_client_size()?;
-    aspect_viewport_for(buf, win)
+    let content = match CONTENT.load(Ordering::Relaxed) {
+        0 => buf,
+        v => [(v >> 32) as u32, v as u32],
+    };
+    aspect_viewport_in(buf, win, content)
+}
+
+/// The size of the title's picture as presented (its largest plane), whose
+/// aspect the window shows: set at each present (`crate::host`); 0 until then,
+/// when the buffer's own aspect is taken.
+static CONTENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The title presents a picture of `size` (its largest plane).
+pub(crate) fn set_content(size: [u32; 2]) {
+    CONTENT.store((u64::from(size[0]) << 32) | u64::from(size[1]), Ordering::Relaxed);
 }
 
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+) -> bool {
+    let target = host.rtv(0, Some(back), None);
+    record_to(host, list, target, size, format, plane, viewed, blend)
+}
+
+/// As [`record`], into a render target view the caller made of the back
+/// buffer: for a list of another thread's (AMD's swap chain's present
+/// callback, `crate::fsrfg`), which must not share the host's views.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_to(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
     size: [u32; 2],
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
@@ -358,7 +402,6 @@ pub(crate) fn record(
     };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let target = host.rtv(0, Some(back), None);
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
@@ -417,5 +460,20 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn should_box_the_picture_when_the_buffer_has_the_windows_size() {
+        // A 16:9 picture in a swap chain of the window's size: no stretch.
+        assert!(aspect_viewport_in([2560, 1440], [2560, 1440], [3840, 2160]).is_none());
+        // 21:9 window and buffer: pillarboxed to 2560x1440 in the middle.
+        let uw = aspect_viewport_in([3440, 1440], [3440, 1440], [3840, 2160]).unwrap();
+        assert_eq!(uw.TopLeftY, 0.0);
+        assert!((uw.Width - 2560.0).abs() < 1.0);
+        assert!((uw.TopLeftX - 440.0).abs() < 1.0);
+        // 16:10 window and buffer: letterboxed to 1920x1080.
+        let tall = aspect_viewport_in([1920, 1200], [1920, 1200], [2560, 1440]).unwrap();
+        assert!((tall.Height - 1080.0).abs() < 1.0);
+        assert!((tall.TopLeftY - 60.0).abs() < 1.0);
     }
 }

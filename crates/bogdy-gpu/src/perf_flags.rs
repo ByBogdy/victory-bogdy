@@ -21,16 +21,101 @@ pub(crate) fn heap_pass_fast() -> bool {
     *ON.get_or_init(|| std::env::var("BOGDY_HEAP_PASS_FAST").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `BOGDY_OVERLAY_OFF_PRESENT` (opt-in, `1`/`on`): the performance panel
+/// is made and drawn into a picture on a thread of its own
+/// (`crate::overlay::off_present`); the present takes the last finished
+/// picture and never waits for one. Off, both run on the present (about
+/// 15 ms at each refresh at 4K). For A/B runs.
+#[inline]
+pub(crate) fn overlay_off_present() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("BOGDY_OVERLAY_OFF_PRESENT").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        tracing::info!(on, "perf: overlay: the panel made and drawn off the present (BOGDY_OVERLAY_OFF_PRESENT)");
+        on
+    })
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "BOGDY_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
 }
 
+/// `BOGDY_UPLOAD_SINGLEFLIGHT` (`LARP_`, on by default since V1.4 FINAL, `0` off; larp #2578, measured on RX 9060 XT: frames over 100 ms 2-3 a run -> 0): of the threads that find
+/// no upload arena with room (`texevents::upload_then`), one makes it and the others wait for it,
+/// not each their own.
+#[inline]
+pub(crate) fn upload_singleflight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !env_off("BOGDY_UPLOAD_SINGLEFLIGHT"))
+}
+
+/// `BOGDY_UPLOAD_AHEAD` (`LARP_`, on by default since V1.4 FINAL, `0` off; larp #2578): the next upload arena of
+/// `texevents` is made on a thread of its own when the current one is three quarters used, and a
+/// heap of `crate::heaps` for upload memory is made ahead when no other has a 32 MiB piece free.
+#[inline]
+pub(crate) fn upload_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !env_off("BOGDY_UPLOAD_AHEAD"))
+}
+
+/// `BOGDY_UPLOAD_PRERESERVE=N` (`LARP_`, off by default; larp #2578): N heaps of upload memory, 1
+/// to 16 (`=1` is one heap, not "on"; `on`/`true` read as 6), made when the host starts, and
+/// `put_back` never releases one while that leaves fewer than N.
+#[inline]
+pub(crate) fn upload_prereserve() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let v = std::env::var("BOGDY_UPLOAD_PRERESERVE").unwrap_or_default();
+        match v.trim().parse::<usize>() {
+            Ok(n) => n.min(16),
+            Err(_) if env_on("BOGDY_UPLOAD_PRERESERVE") => 6,
+            Err(_) => 0,
+        }
+    })
+}
+
+/// `var` set to `0`, `off`, `false` or `no`.
+pub(crate) fn env_off(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `var` set to `1`, `on`, `true` or `yes` (larp's `switch::on` spelling).
+pub(crate) fn env_on(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `BOGDY_COALESCE_SENDS` (`LARP_COALESCE_SENDS`, larp #2581): pre-submission
+/// `GRAPHICS` helper lists ride the submission's `ExecuteCommandLists` batch.
+/// On by default since V1.4 FINAL (`0` off; measured upstream on a Ryzen 5 3600: ECL CPU -21 %,
+/// idle bubble after uploads 1.88 -> 0 ms).
+pub(crate) fn coalesce_sends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !env_off("BOGDY_COALESCE_SENDS");
+        tracing::info!(on, "perf: coalesce helper sends (BOGDY_COALESCE_SENDS)");
+        on
+    })
+}
+
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "BOGDY_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+}
+
+/// `BOGDY_SUBMIT_COALESCE` (on by default, `0` off; larp #3570): a released held part
+/// (`crate::queue::release_held`) takes in the `Held::Run` parts behind it that stand only at waits
+/// met already, as one host submission. Off, no part is joined to another (also the coalescing of
+/// `BOGDY_OPT_RELEASE_HELD`).
+pub(crate) fn submit_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !env_off("BOGDY_SUBMIT_COALESCE");
+        tracing::info!(on, "perf: coalesce held submissions (BOGDY_SUBMIT_COALESCE)");
+        on
+    })
 }
 
 #[inline]

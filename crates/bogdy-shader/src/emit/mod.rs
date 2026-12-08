@@ -121,7 +121,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, heap_first_lane, heap_nonuniform_programs, host_uses_wave32, hair_wave64_on, native_wave64_program, set_card_max_wave, quad_live_on, set_host_amd, set_host_max_wave, set_host_rdna2,
+    bvh_fences_enabled, host_amd_now, heap_first_lane, heap_nonuniform_programs, host_uses_wave32, hair_wave64_on, native_wave64_program, set_card_max_wave, quad_live_on, set_host_amd, set_host_max_wave, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -171,6 +171,32 @@ pub fn loop_report() -> bool {
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics") && std::env::var_os("BOGDY_LOOP_REPORT").is_some_and(|v| v != "0")
     })
+}
+
+/// `BOGDY_UNIFORM_LOADS`: in a compute program, each 32-bit element a buffer or texture read
+/// gives at a wave-uniform place goes through `WaveReadLaneFirst` at once
+/// ([`bitcode::Module::first_lane_loads`]), so that the AMD compiler keeps it, and what is
+/// computed from it, in scalar registers as the console's did (CS 6697dff1 198 -> 192 VGPRs,
+/// 7 -> 8 waves). Exact: a place is taken as uniform only where the module proves it (the
+/// lanes that run the read together read the same bytes). Off unless the variable is `1`
+/// (upstream turns it on by default on Windows). Part of the translation: the shader cache keys
+/// on it ([`crate::SWITCHES`]). Ported from cool_fox 1e316adbe.
+pub fn uniform_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BOGDY_UNIFORM_LOADS").is_some_and(|v| v == "1"))
+}
+
+/// `BOGDY_NATIVE_F16_RNE=1`: an f32 narrowed to f16 rounding to nearest even (`f16_bits` without
+/// `rtz`: about 42 integer operations on the bits) takes about 18 operations with the native
+/// half type (SM 6.2; the module already says SM 6.6): the f32 adder rounds the value to the half
+/// grid and `fptrunc float to half` (exact then) gives the bits (`f16_bits_native_rne`). A bare
+/// `fptrunc` is not used: AMD's driver rounds it toward zero. The shader then declares
+/// LowPrecisionPresent and UseNativeLowPrecision (`SFI0` 0x40000), only if a half or i16 is left
+/// in it after the clean-up. Off by default.
+/// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn native_f16_rne() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("BOGDY_NATIVE_F16_RNE").ok().as_deref().map(str::trim), Some("1")))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -446,6 +472,9 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
+    if safer_pixel_program(by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
     match translate_structured(c, native, p) {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {
             FELL_BACK.with(|f| f.set(Some(e)));
@@ -453,6 +482,30 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         }
         r => r,
     }
+}
+
+/// Pixel programs that device-removed reports name on AMD cards: they are translated with
+/// killed lanes leaving at the kill there (iceboerg00/larp-amd amd-4.6, 1b44bb3d and
+/// a36fdaf6). Sorted: it is searched.
+const AMD_SAFER_PIXEL_PROGRAMS: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// Whether `hash` is one of [`AMD_SAFER_PIXEL_PROGRAMS`] on an AMD host.
+/// `BOGDY_QUAD_LIVE=1` keeps them in the usual form.
+fn safer_pixel_program(hash: u64) -> bool {
+    lower::host_amd_now()
+        && std::env::var_os("BOGDY_QUAD_LIVE").is_none_or(|v| v != "1")
+        && AMD_SAFER_PIXEL_PROGRAMS.binary_search(&hash).is_ok()
+}
+
+#[test]
+fn safer_pixel_programs_are_sorted() {
+    assert!(AMD_SAFER_PIXEL_PROGRAMS.windows(2).all(|w| w[0] < w[1]));
 }
 
 thread_local! {

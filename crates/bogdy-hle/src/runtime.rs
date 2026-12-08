@@ -190,26 +190,76 @@ pub fn title() -> Title {
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
+    let high_qos = high_qos_on(bogdy_core::switches::var("BOGDY_HIGH_QOS").as_deref());
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: throttling_control(high_qos),
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
-        SetProcessInformation(
+    let set = unsafe {
+        let set = SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
-        );
+        ) != 0;
         timeBeginPeriod(1);
-    }
+        set
+    };
+    bogdy_gpu::v12::note(
+        "HIGH_QOS",
+        match (high_qos, set) {
+            (false, _) => "off",
+            (true, true) => "on",
+            (true, false) => "on (refused)",
+        },
+    );
     ahead_of_other_programs();
+}
+
+/// `BOGDY_HIGH_QOS` (v1.4, opt-in; `1`/`on`):
+/// the process opts out of execution-speed throttling (EcoQoS) along with
+/// the timer-resolution one, so Windows does not infer a low QoS for it
+/// (for instance while its window is not in front) and run its threads on
+/// parked or slowed cores. Microsoft: `SetProcessInformation`, "EcoQoS ...
+/// should not be used for performance critical or foreground" work; a
+/// `ControlMask` bit with its `StateMask` bit clear turns that throttling
+/// off.
+fn high_qos_on(asked: Option<&str>) -> bool {
+    matches!(asked.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
+}
+
+/// The power-throttling kinds the process turns off.
+fn throttling_control(high_qos: bool) -> u32 {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    };
+    if high_qos {
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+    } else {
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn should_opt_out_of_ecoqos_unless_switched_off() {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    };
+    assert!(!high_qos_on(None));
+    assert!(high_qos_on(Some("1")));
+    assert!(!high_qos_on(Some(" 0 ")));
+    assert!(!high_qos_on(Some("OFF")));
+    assert_eq!(throttling_control(false), PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+    assert_eq!(
+        throttling_control(true),
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+    );
 }
 
 /// The title's streaming thread runs below normal priority (on the console

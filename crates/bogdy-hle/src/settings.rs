@@ -23,7 +23,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use bogdy_game::hooks::SettingsManager;
 use bogdy_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -32,6 +32,8 @@ pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, is_open,
     is_open_relaxed,
 };
+#[cfg(test)]
+pub use menu::set_menu_open_for_test;
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -88,7 +90,7 @@ impl Seed {
 /// `textureQuality` +0x84, `treeQuality` +0x178, `imposterQuality` +0x180,
 /// each from the block's system part at +0x450).
 const DEFAULT_SEEDS: &str = "vehicle_lod_bias=0.5,shadow_grass_shadows=0,texture_quality>=2,\
-                             directional_shadow_quality=1,local_shadow_quality=1,reflection_quality=1,shadow_long_shadows=0";
+                             directional_shadow_quality=1,local_shadow_quality=1,reflection_quality=1,shadow_long_shadows=0,\n                             lod_scale=0.75";
 
 /// `BOGDY_TAA_BYPASS=1` (v1.2 experiment, default off): the title's own
 /// temporal anti-aliasing is seeded to 0 where the file and the menu leave it
@@ -249,6 +251,16 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// The settings manager update's condition was hooked: [`asking`] runs
+/// every frame (the LOD scale's hold rides on it).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// nothing asked). Port of larpcity/larp 58a733cb (#1937, GPL-3.0).
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps that scale in the image (`0` until installed).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections said so far, to the log's sixteen lines a run.
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -357,7 +369,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| v.is_finite() && *v > 0.05),
-        Target::MouseInvertY => Some(if text.trim() == "1" { 1.0 } else { 0.0 }),
+        Target::MouseInvertY => Some(if matches!(text.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") {
+            1.0
+        } else {
+            0.0
+        }),
         Target::DiscordPresence => Some(if crate::discord::enabled(Some(&text)) { 1.0 } else { 0.0 }),
         Target::Anisotropy => {
             let t = text.trim().trim_end_matches(['x', 'X']);
@@ -375,7 +391,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         Target::PadReset => None,
         // One of the modes, by its key (`series-s-fsr`, ...).
-        Target::PictureMode => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::PictureMode | Target::RtPreset => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -482,6 +500,12 @@ fn ours(target: Target, value: Option<f64>) {
                 .and_then(|v| bogdy_game::settings::PICTURE_MODES.get(v as usize))
                 .map(|m| m.key),
         ),
+        // The host's half of the preset (the title's fields are its picks).
+        Target::RtPreset => bogdy_gpu::rt_set_lite(
+            value
+                .and_then(|v| bogdy_game::settings::RT_PRESETS.get(v as usize))
+                .is_some_and(|p| p.lite),
+        ),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -493,7 +517,19 @@ fn picture_mode_picks(opts: &[Opt], mode: usize) -> Vec<(usize, Pick)> {
     let Some(m) = bogdy_game::settings::PICTURE_MODES.get(mode) else {
         return Vec::new();
     };
-    m.sets
+    sets_picks(opts, m.sets)
+}
+
+/// The options ray-tracing preset `preset` (an index of
+/// [`bogdy_game::settings::RT_PRESETS`]) sets, as [`picture_mode_picks`].
+fn rt_preset_picks(opts: &[Opt], preset: usize) -> Vec<(usize, Pick)> {
+    bogdy_game::settings::RT_PRESETS.get(preset).map_or_else(Vec::new, |p| sets_picks(opts, p.sets))
+}
+
+/// `sets` (the file's key and value) as (index into `opts`, pick); those a
+/// variable fixes are left out.
+fn sets_picks(opts: &[Opt], sets: &[(&str, &str)]) -> Vec<(usize, Pick)> {
+    sets
         .iter()
         .filter_map(|(key, value)| {
             let o = opts.iter().position(|o| o.def.key == *key)?;
@@ -616,6 +652,7 @@ fn ours_status(target: Target) -> String {
         Target::DiscordPresence => crate::discord::status(),
         Target::PadButton(n) => pad_status(n),
         Target::PictureMode => picture_status(),
+        Target::RtPreset => format!("host refits moving structures every {} frame(s)", bogdy_gpu::rt_refit_every()),
         Target::PadReset
         | Target::Language
         | Target::FirstPerson
@@ -757,6 +794,24 @@ pub fn load(path: PathBuf) {
                 .join(", ")
         );
     }
+    // A ray-tracing preset the environment fixes (`VICTORY_RT_PRESET`) sets
+    // its options over the file's, as the picture mode's.
+    if let Some(rp) = opts.iter().position(|o| o.def.target == Target::RtPreset)
+        && let Some((text, v)) = opts[rp].env.clone()
+    {
+        let picks = rt_preset_picks(&opts, v as usize);
+        for &(o, pick) in &picks {
+            opts[o].wanted = pick;
+        }
+        println!(
+            "settings       ray tracing {text} (VICTORY_RT_PRESET): {}",
+            picks
+                .iter()
+                .map(|&(o, pick)| format!("{}={}", opts[o].def.key, opts[o].text(pick)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     for o in &mut opts {
         o.running = o.wanted;
         // A variable its reader reads itself wins there: the settings give
@@ -824,6 +879,7 @@ pub fn load(path: PathBuf) {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -832,6 +888,73 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if live {
         let _ = count::TABLE.set(manager);
         bogdy_gpu::on_report(count::report);
+    }
+}
+
+/// Whether the title's update's condition is hooked ([`asking`] runs every
+/// frame, with the LOD scale's hold in it).
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image
+/// (`bogdy_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The value the `lod_scale` option asks this run for, `None` for the
+/// title's own (`0` = nothing asked).
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote. Nothing is touched while nothing
+/// is asked for, and an equal value is not written again.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (the table's
+    // RVA plus the base, stored before the title ran): a f32, read and
+    // written as the u32 the title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; the same width and alignment the title stores it with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Whether a correction may be said: sixteen lines a run, then silence.
+fn lod_say(said: &AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// asked for is put back whenever the title has replaced it (its LOD
+/// start-up stores 1.0, a subsystem init 0.0, and the per-frame consumer
+/// divides by it). Called at the entry of the settings manager update's
+/// condition (every frame in the world), or from a thread when that
+/// condition is not watched.
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say(&LOD_SAID) {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
     }
 }
 
@@ -987,7 +1110,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::SkipIntro
             | Target::PadButton(_)
             | Target::PadReset
-            | Target::PictureMode => None,
+            | Target::PictureMode
+            | Target::RtPreset => None,
         }
     }
 }
@@ -1036,7 +1160,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::SkipIntro
             | Target::PadButton(_)
             | Target::PadReset
-            | Target::PictureMode => {}
+            | Target::PictureMode
+            | Target::RtPreset => {}
         }
     }
 }
@@ -1055,6 +1180,11 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        if o.def.key == "lod_scale" {
+            // V1.4: the file's choice, else the default seed (0.75: about 2000
+            // fewer draws a frame in traffic, +1.2 to +4.2 fps against V1.3).
+            lod_want(o.written().or_else(|| o.seed.map(|seed| seed.resolve(None))));
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -1127,6 +1257,7 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1209,6 +1340,31 @@ fn thread() -> String {
 }
 
 #[cfg(test)]
+mod lod_tests {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use super::{lod_hold, lod_say};
+
+    #[test]
+    fn should_correct_only_a_differing_lod_value_and_say_it_sixteen_times() {
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        let read = || unsafe { (at as *const u32).read_volatile() };
+        assert_eq!(lod_hold(0.85f32.to_bits(), at), Some(1.0f32.to_bits()));
+        assert_eq!(f32::from_bits(read()), 0.85);
+        assert_eq!(lod_hold(0.85f32.to_bits(), at), None);
+        assert_eq!(lod_hold(0, at), None);
+        assert_eq!(lod_hold(0.85f32.to_bits(), 0), None);
+        let said = AtomicU8::new(0);
+        for _ in 0..16 {
+            assert!(lod_say(&said));
+        }
+        assert!(!lod_say(&said));
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+}
+
+#[cfg(test)]
 mod seed_tests {
     use super::{Seed, seeds};
 
@@ -1224,7 +1380,9 @@ mod seed_tests {
         assert_eq!(get("tree_quality"), None);
         assert_eq!(get("imposter_quality"), None);
         assert_eq!(get("reflection_quality"), Some(Seed { value: 1.0, floor: false }));
-        assert_eq!(s.len(), 7);
+        // V1.4: a shorter object detail distance by default.
+        assert_eq!(get("lod_scale"), Some(Seed { value: 0.75, floor: false }));
+        assert_eq!(s.len(), 8);
     }
 
     #[test]
@@ -1290,11 +1448,35 @@ mod picture_mode_tests {
             .collect()
     }
 
+    #[test]
+    fn should_write_the_menus_30_fps_cap_over_the_titles_own() {
+        let mut opts = opts();
+        let o = opts.iter_mut().find(|o| o.def.key == "frame_rate").unwrap();
+        o.running = o.def.choices.iter().position(|c| c.text == "30");
+        assert_eq!(o.put_value(Some(60.0)), Some(30.0));
+        // BOGDY_FRAME_RATE wins over the menu.
+        o.env = Some(("60".to_owned(), 60.0));
+        assert_eq!(o.put_value(Some(30.0)), Some(60.0));
+    }
+
     fn pick_of(opts: &[Opt], picks: &[(usize, super::Pick)], key: &str) -> Option<String> {
         picks
             .iter()
             .find(|(o, _)| opts[*o].def.key == key)
             .map(|&(o, p)| p.map_or_else(|| "default".to_owned(), |i| opts[o].def.choices[i].text.to_owned()))
+    }
+
+    #[test]
+    fn should_set_every_rt_option_of_each_preset() {
+        let opts = opts();
+        for (i, p) in bogdy_game::settings::RT_PRESETS.iter().enumerate() {
+            assert_eq!(super::rt_preset_picks(&opts, i).len(), p.sets.len(), "{}", p.key);
+        }
+        let off = super::rt_preset_picks(&opts, 0);
+        assert_eq!(pick_of(&opts, &off, "rt_dynamic_shadows").as_deref(), Some("off"));
+        assert_eq!(pick_of(&opts, &off, "bvh_quality").as_deref(), Some("low"));
+        let full = super::rt_preset_picks(&opts, 2);
+        assert_eq!(pick_of(&opts, &full, "rt_directional_shadows").as_deref(), Some("default"));
     }
 
     #[test]

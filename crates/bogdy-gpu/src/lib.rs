@@ -16,7 +16,9 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submittimes;
 mod cores;
+mod lean;
 mod lockwait;
 pub mod branding;
 pub mod framewaits;
@@ -39,6 +41,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -65,6 +68,7 @@ mod fsrfg;
 mod mvfg;
 pub mod capture;
 pub mod console;
+mod covered;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -78,6 +82,9 @@ mod own_heap;
 pub mod descriptor;
 pub mod device;
 mod draw;
+/// Set when the first slow descriptor pass (the log's `first_pass=true`) ran:
+/// the heavy scene began (read by dstorage's prefetch list; larp #2582).
+pub static HEAVY_SCENE_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -109,6 +116,8 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+/// The F1 ray-tracing preset's host half and the bottom-level update rate it gives.
+pub use rt::{refit_every as rt_refit_every, set_lite as rt_set_lite};
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
@@ -141,6 +150,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use cores::ccx_bulk_thread;
 pub use host::{alt_enter, device_removed_summary, on_every_report, on_failure, on_frame_thread, on_report, on_submit_thread};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

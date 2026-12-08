@@ -136,6 +136,8 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Its place in a heap shared with other copies (`crate::ownedslab`).
+    slab: Option<crate::ownedslab::Placed>,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -800,6 +802,48 @@ struct Workers {
 struct WideBatch {
     id: u64,
     jobs: std::collections::VecDeque<Job>,
+    /// `BOGDY_LEAN_STEPS`: the call's count of jobs not done, counted down
+    /// by whoever ran one (the jobs are not wrapped). `None`: each job
+    /// counts itself down (wrapped, as before).
+    left: Option<Arc<WideLeft>>,
+}
+
+/// A lean call's jobs not yet done; the caller sleeps on `done` until 0.
+struct WideLeft {
+    n: std::sync::atomic::AtomicUsize,
+    lock: Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+impl WideLeft {
+    /// One job done: the last one wakes the caller. (The caller checks the
+    /// count under `lock` before it sleeps, and the last job takes `lock`
+    /// before it wakes it, so the wake is not lost.)
+    fn one_done(&self) {
+        if self.n.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.n.load(Ordering::Acquire) > 0 {
+            held = self.done.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// A job taken from the line, with the lean call's count to bring down
+/// once it has run.
+type Taken = (Job, Option<Arc<WideLeft>>);
+
+/// Runs a taken job and counts it down (lean calls).
+fn run_taken((job, left): Taken) {
+    job();
+    if let Some(left) = left {
+        left.one_done();
+    }
 }
 
 thread_local! {
@@ -827,17 +871,50 @@ pub(crate) fn wide_stats() -> [u64; 7] {
 }
 
 /// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
+fn next_job(batches: &mut Vec<WideBatch>) -> Option<Taken> {
     let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
     let job = batches[pick].jobs.pop_front();
+    let left = batches[pick].left.clone();
     batches.retain(|b| !b.jobs.is_empty());
-    job
+    job.map(|job| (job, left))
 }
 
-/// How many threads [`wide`] keeps: a quarter of the processors, 2 to 6.
+/// How many threads [`wide`] keeps: a quarter of the processors the process
+/// may run on, 2 to 6 (3 on a Ryzen 5 3600X); `BOGDY_WIDE_THREADS=<n>` (1
+/// to 12) for an A/B. The processors are counted in the process's affinity
+/// mask (Rust's `available_parallelism` does not read it on Windows), as
+/// KyleS98/VIctory-Neo 26cabca1 + e2ccecf6 size their pools (GPL-3.0; idea).
 fn wide_threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
+    *N.get_or_init(|| {
+        let asked = bogdy_core::switches::var("BOGDY_WIDE_THREADS");
+        let n = wide_threads_for(process_processors(), asked.as_deref());
+        crate::v12::note("WIDE_THREADS", n.to_string());
+        n
+    })
+}
+
+/// [`wide_threads`] for `processors` and the switch's text.
+fn wide_threads_for(processors: usize, asked: Option<&str>) -> usize {
+    asked
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map_or_else(|| (processors / 4).clamp(2, 6), |n| n.min(12))
+}
+
+/// The processors the process may run on: its affinity mask's count (group
+/// 0), else what the standard library says.
+pub(crate) fn process_processors() -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: our own process (pseudo handle), two out pointers.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0;
+    let counted = process.count_ones() as usize;
+    if ok && counted > 0 {
+        counted
+    } else {
+        std::thread::available_parallelism().map_or(16, std::num::NonZero::get)
+    }
 }
 
 fn workers() -> &'static Workers {
@@ -864,7 +941,7 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _zone = bogdy_tracy::zone!("refresh job");
-                    job();
+                    run_taken(job);
                 }
             });
         }
@@ -900,23 +977,30 @@ fn wide_with(small: bool, work: Work, jobs: Vec<Job>) {
     let started = std::time::Instant::now();
     let workers = workers();
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    // `BOGDY_LEAN_STEPS`: the jobs as they are, counted down by an atomic.
+    let lean = crate::lean::steps().then(|| {
+        Arc::new(WideLeft { n: std::sync::atomic::AtomicUsize::new(jobs.len()), lock: Mutex::new(()), done: std::sync::Condvar::new() })
+    });
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let jobs = jobs
-            .into_iter()
-            .map(|job| {
-                let left = left.clone();
-                Box::new(move || {
-                    job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
-                }) as Job
-            })
-            .collect();
-        queue.push(WideBatch { id, jobs });
+        let jobs = if lean.is_some() {
+            jobs.into()
+        } else {
+            jobs.into_iter()
+                .map(|job| {
+                    let left = left.clone();
+                    Box::new(move || {
+                        job();
+                        let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+                        *n -= 1;
+                        if *n == 0 {
+                            left.1.notify_all();
+                        }
+                    }) as Job
+                })
+                .collect()
+        };
+        queue.push(WideBatch { id, jobs, left: lean.clone() });
     }
     if !small || wake >= threads {
         workers.more.notify_all();
@@ -937,18 +1021,23 @@ fn wide_with(small: bool, work: Work, jobs: Vec<Job>) {
         match job {
             Some(job) => {
                 let _zone = bogdy_tracy::zone!("refresh job");
-                job()
+                run_taken(job);
             }
             None => break,
         }
     }
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    if let Some(lean) = &lean {
+        let _noted = crate::stall::doing(crate::stall::Doing::WideWait, lean.n.load(Ordering::Relaxed) as u64);
+        lean.wait();
+    } else {
+        let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
+        while *n > 0 {
+            n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(n);
     }
-    drop(n);
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1287,7 +1376,7 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -1309,6 +1398,95 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         runs.push((first, i - first));
     }
     runs
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+
+    let n = now.len().min(was.len());
+    let now_ptr = now.as_ptr();
+    let was_ptr = was.as_ptr();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        // Skip equal bytes 32 at a time using AVX2 unaligned loads.
+        while i + 32 <= n {
+            // SAFETY: i + 32 <= n <= now.len(), was.len(), and _mm256_loadu_si256
+            // permits arbitrary byte alignment.
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
+                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if eq == u32::MAX {
+                i += 32;
+            } else {
+                i += (!eq).trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        // Skip differing bytes 32 at a time using AVX2 unaligned loads.
+        while i + 32 <= n {
+            // SAFETY: i + 32 <= n <= now.len(), was.len().
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
+                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if eq == 0 {
+                i += 32;
+            } else {
+                i += eq.trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
+/// `BOGDY_SHADOW_AVX2=1`: [`changed_runs`] compares 32 bytes at a time.
+fn avx2_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_SHADOW_AVX2").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The switch line's word for `BOGDY_SHADOW_AVX2`.
+pub(crate) fn avx2_name() -> &'static str {
+    if !avx2_asked() {
+        return "off";
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return "on";
+    }
+    "asked (no AVX2: off)"
+}
+
+fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if now.len().min(was.len()) >= 32 && avx2_asked() && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime AVX2 feature check succeeded above.
+            return unsafe { changed_runs_avx2(now, was) };
+        }
+    }
+    changed_runs_scalar(now, was)
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
@@ -1789,6 +1967,7 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            slab: None,
         }
     }
 
@@ -1824,7 +2003,9 @@ impl Shadow {
     /// A buffer of the title's alias pool is placed in the pool's heap
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
-    /// console, and it is not zeroed.
+    /// console, and it is not zeroed. Another copy of 1 MiB or less is
+    /// placed in a heap shared with other such copies, in a range never
+    /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
@@ -1833,6 +2014,17 @@ impl Shadow {
                 crate::poolheap::refused();
             }
             buffer
+        });
+        // Else placed with other copies (`crate::ownedslab`), zeroed as a
+        // committed buffer is.
+        let mut slab = None;
+        let pooled = pooled.or_else(|| {
+            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let buffer = host()?
+                .owned_title_buffer(size, Some((&heap, offset)))
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            slab = Some(placed);
+            Some(buffer)
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
@@ -1845,6 +2037,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4771,6 +4964,139 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::*;
+
+    /// Every job of a wide call has run when it returns, on the kept threads
+    /// and the caller alike (the lean count or the wrapped one).
+    #[test]
+    fn should_run_every_job_before_returning() {
+        for _ in 0..20 {
+            let ran = Arc::new(AtomicU64::new(0));
+            let jobs: Vec<Job> = (0..64)
+                .map(|_| {
+                    let ran = ran.clone();
+                    Box::new(move || {
+                        std::hint::black_box((0..200).sum::<u64>());
+                        ran.fetch_add(1, Ordering::Relaxed);
+                    }) as Job
+                })
+                .collect();
+            wide_with(false, Work::refreshes(64, 64 << 20), jobs);
+            assert_eq!(ran.load(Ordering::Relaxed), 64);
+        }
+    }
+
+    #[test]
+    fn should_keep_three_wide_threads_on_twelve_processors_unless_asked() {
+        assert_eq!(wide_threads_for(12, None), 3);
+        assert_eq!(wide_threads_for(12, Some("4")), 4);
+        assert_eq!(wide_threads_for(12, Some(" 2 ")), 2);
+        assert_eq!(wide_threads_for(12, Some("0")), 3);
+        assert_eq!(wide_threads_for(12, Some("x")), 3);
+        assert_eq!(wide_threads_for(12, Some("99")), 12);
+        assert_eq!(wide_threads_for(4, None), 2);
+        assert_eq!(wide_threads_for(32, None), 6);
+        assert!(process_processors() >= 1);
+    }
+
+    #[test]
+    fn should_wake_the_waiter_when_the_last_job_is_done() {
+        let left = Arc::new(WideLeft { n: std::sync::atomic::AtomicUsize::new(8), lock: Mutex::new(()), done: std::sync::Condvar::new() });
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let left = left.clone();
+                std::thread::spawn(move || left.one_done())
+            })
+            .collect();
+        left.wait();
+        assert_eq!(left.n.load(Ordering::Relaxed), 0);
+        threads.into_iter().for_each(|t| t.join().unwrap());
+    }
+
+    #[test]
+    fn changed_runs_matches_scalar_across_edge_cases_and_fuzz() {
+        // Empty, short, and exact-boundary lengths.
+        for len in [0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 95, 96, 128, 257] {
+            let a = vec![0x5Au8; len];
+            let b = vec![0x5Au8; len];
+            assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
+
+            let c = vec![0xA5u8; len];
+            assert_eq!(changed_runs(&a, &c), changed_runs_scalar(&a, &c));
+        }
+
+        // Single-byte diff at every offset 0..72 and unaligned sub-slice offsets 0..32.
+        let base = vec![0x11u8; 104];
+        for start in 0..32 {
+            let a = &base[start..start + 72];
+            for pos in 0..72 {
+                let mut b = a.to_vec();
+                b[pos] ^= 0xFF;
+                assert_eq!(changed_runs(a, &b), changed_runs_scalar(a, &b));
+                assert_eq!(changed_runs(a, &b), vec![(pos, 1)]);
+            }
+        }
+
+        // Unequal slice lengths: must stop at min(now.len(), was.len()).
+        let short = vec![1u8; 40];
+        let long = vec![2u8; 96];
+        assert_eq!(changed_runs(&short, &long), changed_runs_scalar(&short, &long));
+        assert_eq!(changed_runs(&long, &short), changed_runs_scalar(&long, &short));
+
+        // Deterministic fuzz across 4 KiB buffers with sparse, dense, and alternating runs.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..64 {
+            let len = 4096 - (case % 33);
+            let mut a = vec![0u8; len];
+            for byte in &mut a {
+                *byte = (next() & 0xFF) as u8;
+            }
+            let mut b = a.clone();
+            match case % 4 {
+                0 => {
+                    // Sparse 1..64 byte runs.
+                    for _ in 0..12 {
+                        let off = (next() as usize) % len;
+                        let run = 1 + ((next() as usize) % 64).min(len - off);
+                        for j in off..off + run {
+                            b[j] ^= 1;
+                        }
+                    }
+                }
+                1 => {
+                    // Alternating equal/diff every few bytes (float-like pattern).
+                    for j in (0..len).step_by(4) {
+                        b[j] ^= 0x0F;
+                        if j + 1 < len {
+                            b[j + 1] ^= 0xF0;
+                        }
+                    }
+                }
+                2 => {
+                    // Long contiguous diff crossing multiple 32-byte boundaries.
+                    let off = 17 + (case % 31);
+                    let end = (len - 19).max(off);
+                    for j in off..end {
+                        b[j] = b[j].wrapping_add(1);
+                    }
+                }
+                _ => {
+                    // Identical buffer (hot unchanged-page fast path).
+                }
+            }
+            assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
+        }
+    }
 }
 
 #[cfg(test)]

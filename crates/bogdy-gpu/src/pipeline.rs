@@ -1050,6 +1050,14 @@ fn stream_truncated_kept() -> bool {
     std::env::var("BOGDY_STREAM_TRUNCATED").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"))
 }
 
+pub(crate) fn note_gameplay_frames(frames: u64) {
+    make::note_gameplay_frames(frames);
+}
+
+pub(crate) fn note_non_gameplay_window() {
+    make::note_non_gameplay_window();
+}
+
 #[cfg(test)]
 mod stream_tests {
     use super::subobject_end;

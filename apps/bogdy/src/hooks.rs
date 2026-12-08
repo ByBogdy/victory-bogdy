@@ -2117,6 +2117,33 @@ extern "C" fn first_person_select() {
     )
 }
 
+/// Holds the title's world LOD scale at the value the layer's `lod_scale`
+/// option asked for (`bogdy_game::hooks::LodScale`): the title's LOD
+/// start-up stores 1.0 over it and a subsystem init 0.0, so the setting was
+/// ignored about 40 s into a run. The check rides on the settings manager
+/// update's condition (every frame in the world); without that hook, a
+/// thread every half second. Port of larpcity/larp 58a733cb (#1937,
+/// GPL-3.0). Call before the title runs, after `settings`.
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the title's LOD start-up wins after it runs";
+    let Some(r) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
+        tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
+        return;
+    };
+    bogdy_hle::settings::lod_scale_at(base + r.scale);
+    if bogdy_hle::settings::live() {
+        return;
+    }
+    tracing::info!("settings: the update's condition is not watched: object detail distance held by a thread");
+    let started = std::thread::Builder::new().name("bogdy-lod".to_owned()).spawn(|| loop {
+        bogdy_hle::settings::lod_scale_once();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        tracing::warn!("settings: object detail distance is not held, its thread did not start: {error}");
+    }
+}
+
 /// Detours the title's camera selector in the image at `base`, if it is a
 /// build we have it for: the `first_person` option (the settings file, the
 /// menu's row, F7) then switches the title's first-person view. Call

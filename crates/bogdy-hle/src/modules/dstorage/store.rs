@@ -179,6 +179,7 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
+    let dir = per_identity_dir(dir);
     let cap = parse_cap_bytes(std::env::var("BOGDY_DSTORAGE_CACHE_GB").ok().as_deref());
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
@@ -202,6 +203,90 @@ pub(crate) fn open(dir: PathBuf) {
         });
     if started.is_err() {
         STATE.store(FAILED, Release);
+    }
+}
+
+/// Other identities' folders kept beside this one (the newest first).
+const OTHER_IDENTITIES_KEPT: usize = 2;
+
+/// The folder's name for an identity: its first 8 bytes in hex.
+fn identity_dir_name(id: &[u8; 32]) -> String {
+    id[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `name` is a folder [`identity_dir_name`] makes.
+fn is_identity_dir_name(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// V1.4 FINAL: each decoder identity keeps its own store in a folder of
+/// `base` named by it, so two builds run in turn (an A/B, or a release and a
+/// beta from the launcher) no longer empty each other's store and start the
+/// next run cold (decoding on the CPU in play: 50 ms hitches). A store of
+/// this identity left in `base` itself by an earlier build is moved in; the
+/// newest [`OTHER_IDENTITIES_KEPT`] other identities' folders are kept, older
+/// ones are removed. `BOGDY_DSTORAGE_STORE_PER_BUILD=0`: one store in `base`,
+/// as before.
+fn per_identity_dir(base: PathBuf) -> PathBuf {
+    if std::env::var("BOGDY_DSTORAGE_STORE_PER_BUILD").is_ok_and(|v| v.trim() == "0") {
+        return base;
+    }
+    let id = identity();
+    let name = identity_dir_name(&id);
+    let dir = base.join(&name);
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(dir = %dir.display(), %error, "dstorage store: no folder of its own; the shared one is used");
+        return base;
+    }
+    adopt_flat(&base, &dir, &id);
+    prune_other_identities(&base, &name);
+    dir
+}
+
+/// Moves `base`'s own `data.bin`/`index.bin` into `dir` when they are this
+/// identity's and `dir` has none yet.
+fn adopt_flat(base: &Path, dir: &Path, id: &[u8; 32]) {
+    let mut header = [0u8; HEADER as usize];
+    header[..16].copy_from_slice(MAGIC);
+    header[16..].copy_from_slice(id);
+    let ours = |name: &str| {
+        let mut found = [0u8; HEADER as usize];
+        std::fs::File::open(base.join(name)).is_ok_and(|f| read_all_at(&f, &mut found, 0).is_ok() && found == header)
+    };
+    if dir.join("data.bin").exists() || !(ours("data.bin") && ours("index.bin")) {
+        return;
+    }
+    let moved = std::fs::rename(base.join("data.bin"), dir.join("data.bin"))
+        .and_then(|()| std::fs::rename(base.join("index.bin"), dir.join("index.bin")));
+    match moved {
+        Ok(()) => tracing::info!(dir = %dir.display(), "dstorage store: this decoder's store moved into its own folder"),
+        Err(error) => tracing::warn!(%error, "dstorage store: this decoder's shared store not moved"),
+    }
+}
+
+/// Removes identity folders of `base` other than `mine` past the newest
+/// [`OTHER_IDENTITIES_KEPT`].
+fn prune_other_identities(base: &Path, mine: &str) {
+    let Ok(entries) = std::fs::read_dir(base) else { return };
+    let mut others: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n != mine && is_identity_dir_name(n)))
+        .map(|e| {
+            // Last used: when its data was last written.
+            let at = std::fs::metadata(e.path().join("data.bin"))
+                .or_else(|_| e.metadata())
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (at, e.path())
+        })
+        .collect();
+    others.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old) in others.into_iter().skip(OTHER_IDENTITIES_KEPT) {
+        match std::fs::remove_dir_all(&old) {
+            Ok(()) => tracing::info!(dir = %old.display(), "dstorage store: an old decoder's store removed"),
+            Err(error) => tracing::warn!(dir = %old.display(), %error, "dstorage store: an old decoder's store not removed"),
+        }
     }
 }
 
@@ -787,7 +872,6 @@ impl Wanted<'_> {
 }
 
 /// The store's line of the diagnostics report.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     let take = |a: &AtomicU64| a.swap(0, Relaxed);
     let state = match STATE.load(Acquire) {
@@ -799,7 +883,7 @@ pub(crate) fn report() {
         _ => "failed",
     };
     let mb = |b: u64| b as f64 / 1e6;
-    tracing::debug!(
+    let line = format!(
         "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
@@ -821,6 +905,11 @@ pub(crate) fn report() {
         take(&CHECKED),
         take(&DIFFERENT),
     );
+    if super::stats::env_enabled() {
+        tracing::info!("{line}");
+    } else {
+        tracing::debug!("{line}");
+    }
 }
 
 #[cfg(test)]
@@ -856,6 +945,32 @@ mod tests {
             });
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn should_give_each_identity_a_folder_and_keep_only_the_newest_others() {
+        let id = identity();
+        let name = identity_dir_name(&id);
+        assert!(is_identity_dir_name(&name));
+        assert!(!is_identity_dir_name("shaders"));
+        let base = TempDir::new("per-identity");
+        // A flat store of this identity is moved in.
+        let mut header = [0u8; HEADER as usize];
+        header[..16].copy_from_slice(MAGIC);
+        header[16..].copy_from_slice(&id);
+        std::fs::write(base.0.join("data.bin"), header).unwrap();
+        std::fs::write(base.0.join("index.bin"), header).unwrap();
+        for other in ["0000000000000001", "0000000000000002", "0000000000000003"] {
+            std::fs::create_dir_all(base.0.join(other)).unwrap();
+        }
+        let dir = per_identity_dir(base.0.clone());
+        assert_eq!(dir, base.0.join(&name));
+        assert!(dir.join("data.bin").exists() && !base.0.join("data.bin").exists());
+        let left = ["0000000000000001", "0000000000000002", "0000000000000003"]
+            .iter()
+            .filter(|o| base.0.join(o).exists())
+            .count();
+        assert_eq!(left, OTHER_IDENTITIES_KEPT);
     }
 
     fn fake_file(path: &str) -> FileId {

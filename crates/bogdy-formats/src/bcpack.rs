@@ -411,13 +411,60 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
+    if records_reuse() {
+        let mut records = RECORDS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+        let result = decode_with(bc, block, widths, per, blocks, src, dst, tables, &mut records);
+        if records.capacity() <= RECORDS_KEEP_MAX {
+            RECORDS.with(|r| *r.borrow_mut() = records);
+        }
+        result
+    } else {
+        let mut records = Vec::new();
+        decode_with(bc, block, widths, per, blocks, src, dst, tables, &mut records)
+    }
+}
+
+/// The largest records buffer a thread keeps between calls (64 MiB: a 4K
+/// BC7 needs about 32 MB). Larger ones are freed after their call.
+const RECORDS_KEEP_MAX: usize = 64 << 20;
+
+thread_local! {
+    /// Per-thread records buffer, reused across calls ([`records_reuse`]).
+    static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// VIctory Bogdy v1.4 (opt-in, `BOGDY_BCPACK_REUSE=1`): [`decode`] keeps its records buffer per
+/// thread instead of allocating (and zeroing) `blocks * stride` bytes at
+/// every call. Without it each call allocates a new zeroed one each call,
+/// as before. The buffer is re-zeroed to its new length before each use,
+/// so the lanes see exactly the bytes a fresh buffer would give.
+fn records_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BOGDY_BCPACK_REUSE").is_some_and(|v| v == "1"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_with(
+    bc: u8,
+    block: usize,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    records: &mut Vec<u8>,
+) -> Result<(), Error> {
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+    // Same contents as `vec![0u8; blocks * stride]`, without a new
+    // allocation when the kept buffer is large enough.
+    records.clear();
+    records.resize(blocks * stride, 0);
     if avx2::on() {
-        avx2::lanes(tables, widths, per, blocks, src, &mut records)?;
+        avx2::lanes(tables, widths, per, blocks, src, records)?;
     } else {
         let mut next = src.iter().copied();
-        lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+        lanes(tables, widths, per, blocks, |_| next.next(), records)?;
     }
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
@@ -1776,6 +1823,39 @@ mod avx2_tests {
         }
         // Both outcomes were exercised.
         assert!(errors > 0 && errors < runs, "{errors} errors in {runs}");
+    }
+
+    /// `BOGDY_BCPACK_REUSE`: a kept (dirty, larger or smaller) records
+    /// buffer gives the same result and the same output bytes as a new
+    /// zeroed one, for every layout, including bad and short streams.
+    #[test]
+    fn reused_records_buffer_is_byte_exact() {
+        let mut rng = Rng(0x5eed_0bcb_ac4e_0001);
+        let t = Tables::builtin().unwrap();
+        let mut kept: Vec<u8> = vec![0xc3; 1 << 16];
+        for (bc, widths, per) in LAYOUTS {
+            let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
+            for blocks in [1, 17, 257, 3000, 2] {
+                let (src, _) = random_stream(&t, widths, per, blocks, bc == 7, &mut rng);
+                let mut bad = src.clone();
+                let k = rng.below(bad.len() as u64) as usize;
+                bad[k] ^= 0x10;
+                for input in [&src, &bad, &src[..src.len() / 2].to_vec()] {
+                    let (mut want, mut got, mut public) =
+                        (vec![0u8; blocks * block], vec![0u8; blocks * block], vec![0u8; blocks * block]);
+                    let mut fresh = Vec::new();
+                    let w = decode_with(bc, block, widths, per, blocks, input, &mut want, &t, &mut fresh);
+                    kept.iter_mut().for_each(|b| *b = 0xc3);
+                    let g = decode_with(bc, block, widths, per, blocks, input, &mut got, &t, &mut kept);
+                    assert_eq!(g, w, "BC{bc}, {blocks} blocks");
+                    assert!(got == want, "BC{bc}, {blocks} blocks: output bytes");
+                    // The public entry (kept per-thread buffer by default).
+                    let p = decode(bc, input, &mut public, &t);
+                    assert_eq!(p, w, "BC{bc}, {blocks} blocks: decode()");
+                    assert!(public == want, "BC{bc}, {blocks} blocks: decode() bytes");
+                }
+            }
+        }
     }
 
     /// Scalar against AVX2 lanes on synthetic streams (no game data):

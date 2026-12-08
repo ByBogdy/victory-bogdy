@@ -538,14 +538,34 @@ pub(crate) enum Op {
 unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+/// Whether `OPS` may hold anything: [`take`] skips the lock when not
+/// (larp #3570). Set under `OPS` by every producer ([`queue_with`]).
+static HAS_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `f` adds to the queued ops under `OPS`; `HAS_OPS` follows (the one way
+/// ops are queued, so the flag is never left behind).
+fn queue_with<R>(f: impl FnOnce(&mut Vec<Op>) -> R) -> R {
+    let mut g = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = g.len();
+    let r = f(&mut g);
+    if g.len() > before {
+        HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+    }
+    r
+}
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    queue_with(|q| q.extend(ops));
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    if !HAS_OPS.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut g = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    HAS_OPS.store(false, std::sync::atomic::Ordering::Release);
+    std::mem::take(&mut *g)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -810,6 +830,25 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is resolved when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    // When a change has no pending storage reads (e.g. a mip-level drop that
+    // only copies kept levels on the GPU), pre-create its host texture here
+    // off the submit thread before `advance` queues `Op::Copy`, so
+    // `Host::mips_send` does not stall on D3D12MA / CreateHeap.
+    let precreate = with_mips(|m| {
+        if !mip_precreate() {
+            return None;
+        }
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        let c = r.changes.iter().rev().find(|c| !c.issued)?;
+        if c.open == 0 && !c.found {
+            c.hosted.as_ref().filter(|h| h.made().is_none()).cloned()
+        } else {
+            None
+        }
+    });
+    if let Some(hosted) = precreate {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -992,6 +1031,12 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
 /// buffer whose every byte has then landed is detiled here and its uploads
 /// queued, and any changes ready to resolve are resolved here. The request's
 /// hold on the buffer's memory goes at the end.
+/// Host textures of mip changes made ahead (larp #2694). Opt-in: `BOGDY_MIP_PRECREATE=1`.
+fn mip_precreate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| bogdy_core::switches::var("BOGDY_MIP_PRECREATE").is_some_and(|v| v == "1"))
+}
+
 pub fn landed(into: Destination, ok: bool) {
     let Destination::Buffer(hold) = into else { return };
     if hold.len == 0 {
@@ -1097,6 +1142,13 @@ pub fn landed(into: Destination, ok: bool) {
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+            // Pre-create the host texture here on the IO completion thread
+            // (outside `MIPS` and `Host::submit`) so `Host::mips_send` never
+            // stalls the submit thread on D3D12MA / CreateHeap for streamed
+            // mip upgrades.
+            if mip_precreate() && hosted.made().is_none() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
@@ -1546,9 +1598,10 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    queue_with(|queued| {
+        crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
+        queued.extend(ops);
+    });
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1791,10 +1844,91 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// The latest title frame a submission checked the store in, plus one; zero
+/// before the first check.
+static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// `BOGDY_TRIM_ONCE` (default on; `0` turns it off): the submissions after
+/// the first of a title frame do not take the handles' lock for the store's
+/// look at the card's memory. [`Store::trim`] looks once a frame anyway, and
+/// [`Store::release`] trims at each texture it keeps, so only the lock wait
+/// goes (one submission waited 17 ms on it while a loaded texture's update
+/// held it).
+pub(crate) fn trim_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::lean::on_off(bogdy_core::switches::var("BOGDY_TRIM_ONCE").as_deref(), true))
+}
+
+/// The store's look at the card's memory: at the first submission of each
+/// title frame (`Host::mips_send`).
+/// Port of gamingwithhomie/larp PR #3035 ("skip repeated mip store trims
+/// within a title frame", GPL-3.0).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    if !trim_once() {
+        with_mips(|m| m.store.trim());
+        return;
+    }
+    if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
+        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+    }
+}
+
+fn trim_store_for_submission(
+    mips: &Mutex<Option<Mips>>,
+    trimmed: &AtomicU64,
+    frame: impl FnOnce() -> u64,
+    trim: impl FnOnce(&mut Store),
+) {
+    let mut mips = mips.lock().unwrap_or_else(|e| e.into_inner());
+    // The frame may have gone on while this waited for the lock.
+    let checked = frame() + 1;
+    if trimmed.load(Relaxed) < checked {
+        trim(&mut mips.get_or_insert_with(Mips::default).store);
+        trimmed.store(checked, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod trim_once_tests {
+    use super::*;
+
+    #[test]
+    fn should_check_the_store_once_when_submissions_share_a_title_frame() {
+        let mips = Mutex::new(None);
+        let trimmed = AtomicU64::new(0);
+        let mut checks = 0;
+        for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
+            trim_store_for_submission(&mips, &trimmed, || frame, |_| checks += 1);
+        }
+        assert_eq!(checks, 3);
+    }
+
+    #[test]
+    fn should_recheck_under_the_lock_when_two_callers_miss_together() {
+        let mips = Mutex::new(None);
+        let trimmed = AtomicU64::new(0);
+        let frame = AtomicU64::new(0);
+        let checks = AtomicU64::new(0);
+        let ready = std::sync::Barrier::new(3);
+        let wait = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    assert!(trimmed.load(Relaxed) <= frame.load(Relaxed));
+                    ready.wait();
+                    wait.wait();
+                    trim_store_for_submission(&mips, &trimmed, || frame.load(Relaxed), |_| {
+                        checks.fetch_add(1, Relaxed);
+                    });
+                });
+            }
+            ready.wait();
+            frame.store(1, Relaxed);
+            wait.wait();
+        });
+        assert_eq!(checks.load(Relaxed), 1);
+        assert_eq!(trimmed.load(Relaxed), 2);
+    }
 }
 
 /// Diagnostics builds with `BOGDY_KEPT_CHECK=1` (read once): a change
@@ -1993,9 +2127,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-            crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            queue_with(|queued| {
+                crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
+                queued.extend(ops);
+            });
         }
         handle
     });

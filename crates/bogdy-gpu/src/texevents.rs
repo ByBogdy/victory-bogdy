@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -718,6 +718,7 @@ fn ahead_send(hosted: &Arc<Hosted>) {
         for i in 0..2 {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("textures ahead {i}")).spawn(move || {
+                crate::cores::ccx_bulk_thread();
                 loop {
                     let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok(hosted) = next else { return };
@@ -1087,6 +1088,10 @@ struct Arena {
     data: *mut u8,
     used: u64,
 }
+// SAFETY: the mapping is process memory written only by the holder of the cut (as `Queue`'s,
+// which holds one). An arena is only moved between threads (made on one, installed by another),
+// never shared: it is not `Sync`.
+unsafe impl Send for Arena {}
 
 #[derive(Default)]
 struct Queue {
@@ -1159,7 +1164,11 @@ impl Queue {
         let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
-                _ => return Err(Want::Arena),
+                // `BOGDY_UPLOAD_AHEAD`: the one a thread of its own made meanwhile.
+                _ => match take_next() {
+                    Some(a) => self.arena.replace(a).map(Made::Arena),
+                    None => return Err(Want::Arena),
+                },
             }
         } else {
             made
@@ -1167,6 +1176,9 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
+        if a.used * 4 > ARENA * 3 {
+            make_next();
+        }
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
@@ -1191,30 +1203,124 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
+            Ok((cut, _)) => {
+                let r = then(q, cut);
+                sync_queue_flags(q);
+                return Some(r);
+            }
             Err(want) => want,
         }
     };
+    // `BOGDY_UPLOAD_SINGLEFLIGHT` (larp #2578): one thread at a time makes an arena. The others
+    // block on `CREATE`, and when they have it they cut again (the arena made is installed before
+    // the thread that made it lets `CREATE` go): they make one only if there is still no room.
+    let mut want = want;
+    let mut create = None;
+    if crate::perf_flags::upload_singleflight() && matches!(want, Want::Arena) {
+        let guard = match CREATE.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => CREATE.lock().unwrap_or_else(|e| e.into_inner()),
+        };
+        let mut g = crate::lockwait::lock(crate::lockwait::Site::TexQueue, &QUEUE);
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            return None;
+        }
+        match q.cut(len, None) {
+            Ok((cut, _)) => {
+                let r = then(q, cut);
+                sync_queue_flags(q);
+                return Some(r);
+            }
+            Err(w) => want = w,
+        }
+        drop(g);
+        create = Some(guard);
+    }
     let made = make_upload(want)?;
     let mut g = crate::lockwait::lock(crate::lockwait::Site::TexQueue, &QUEUE);
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
+        // Not wanted any more, but made. With `BOGDY_UPLOAD_SINGLEFLIGHT` or `BOGDY_UPLOAD_AHEAD`
+        // it goes in as the arena if the current one has no room (the next cut finds it);
+        // otherwise it is let go, as before these switches.
+        let keep = crate::perf_flags::upload_singleflight() || crate::perf_flags::upload_ahead();
+        let spare = match made {
+            Made::Arena(a) if keep && q.arena.as_ref().is_none_or(|c| c.used + PLACEMENT > ARENA) => {
+                q.arena.replace(a).map(Made::Arena)
+            }
+            other => Some(other),
+        };
         drop(g);
-        drop(made);
+        drop(create);
+        drop(spare);
         return None;
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    // The arena is in the queue: those that waited for it may cut from it.
+    drop(create);
     let r = then(q, cut);
+    sync_queue_flags(q);
     drop(g);
     drop(spare);
     Some(r)
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+/// Whether `QUEUE` holds uploads, mirrors or unbinds ([`take`]) and object
+/// uploads ([`take_objects`]): their empty fast paths skip the lock (larp
+/// #3570). Kept by [`sync_queue_flags`] under `QUEUE` by every way into it.
+static QUEUE_HAS_WORK: AtomicBool = AtomicBool::new(false);
+static OBJECTS_HAS_WORK: AtomicBool = AtomicBool::new(false);
+
+/// Mirrors the queue's non-emptiness into `QUEUE_HAS_WORK` /
+/// `OBJECTS_HAS_WORK` while `QUEUE` is held ([`with_queue`],
+/// [`upload_then`]), so no change to it is missed by the fast paths.
+#[inline]
+fn sync_queue_flags(q: &Queue) {
+    QUEUE_HAS_WORK.store(!q.uploads.is_empty() || !q.mirrors.is_empty() || !q.unbind.is_empty(), Release);
+    OBJECTS_HAS_WORK.store(!q.objects.is_empty(), Release);
+}
+
+/// `BOGDY_UPLOAD_AHEAD`: the arena made ahead, for the cut that finds the current one full.
+static NEXT: Mutex<Option<Arena>> = Mutex::new(None);
+
+fn take_next() -> Option<Arena> {
+    NEXT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// `BOGDY_UPLOAD_AHEAD`: when the current arena is three quarters used, one is made on a thread of
+/// its own (once at a time, none if one is waiting already) and left in [`NEXT`].
+fn make_next() {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !crate::perf_flags::upload_ahead()
+        || NEXT.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || BUSY.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("bogdy-upload-arena".into()).spawn(|| {
+        // Let go on every way out, an unwind included, so a failed make does not stop the next.
+        let _busy = crate::heaps::ResetOnDrop(&BUSY);
+        if let Some(Made::Arena(a)) = make_upload(Want::Arena) {
+            *NEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
+        }
+    });
+    if spawned.is_err() {
+        BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// `BOGDY_UPLOAD_SINGLEFLIGHT`: held by the thread that makes an upload arena until it is in the queue.
+static CREATE: Mutex<()> = Mutex::new(());
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = crate::lockwait::lock(crate::lockwait::Site::TexQueue, &QUEUE);
-    f(g.get_or_insert_with(Queue::default))
+    let q = g.get_or_insert_with(Queue::default);
+    let r = f(q);
+    sync_queue_flags(q);
+    r
 }
 
 /// One event at a time: its registry decision, host texture and upload.
@@ -3708,6 +3814,9 @@ fn fed_check(resource: crate::object::This) {
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
+    if !OBJECTS_HAS_WORK.load(Acquire) {
+        return Vec::new();
+    }
     with_queue(|q| std::mem::take(&mut q.objects))
 }
 
@@ -3771,6 +3880,9 @@ pub(crate) fn take() -> Option<Drained> {
             check(frame);
             mips::frame();
         }
+    }
+    if !QUEUE_HAS_WORK.load(Acquire) {
+        return None;
     }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -5050,5 +5162,25 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+
+    /// Every change made through `with_queue` (an unbind- or mirror-only one
+    /// included, the case larp #3570's review caught) publishes
+    /// `QUEUE_HAS_WORK`, so `take`'s lock-free empty check never misses it.
+    #[test]
+    fn should_publish_queue_has_work_when_with_queue_adds_a_mirror() {
+        let handle = 0xDEAD_BEEF_7357_u64;
+        with_queue(|q| q.mirrors.push(handle));
+        assert!(QUEUE_HAS_WORK.load(Acquire));
+        let empty = with_queue(|q| {
+            q.mirrors.retain(|&h| h != handle);
+            q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty()
+        });
+        assert_eq!(QUEUE_HAS_WORK.load(Acquire), !empty);
     }
 }

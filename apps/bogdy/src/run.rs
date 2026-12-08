@@ -229,8 +229,11 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // The title's range allocator: slot ensure under its lock, -1 never a free node (xmem #466).
+    crate::range_allocator::install(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { bogdy_hle::mapmouse::install(image.base()) };
@@ -244,6 +247,10 @@ pub fn run(
     // Direct 1:1 mouse camera (`BOGDY_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { bogdy_hle::mousehook::install(image.base()) };
+    // Keyboard driving, the vehicle camera auto-center switch and the
+    // pilot-seat keys (ported from larp, Darner lineage).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { bogdy_hle::vehicle::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

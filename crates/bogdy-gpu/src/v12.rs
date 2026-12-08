@@ -155,15 +155,13 @@ fn resolved() -> Vec<(&'static str, String)> {
         "KEPT_MIPS_MB",
         crate::mips::kept_cap().map_or_else(|| "none".to_owned(), |b| (b >> 20).to_string()),
     ));
-    v.push((
-        "CORES",
-        if crate::cores::enabled() {
-            "lane"
-        } else {
-            "off"
-        }
-        .to_owned(),
-    ));
+    v.push(("CORES", crate::cores::mode_name().to_owned()));
+    v.push(("LEAN_STEPS", on_off(crate::lean::steps())));
+    v.push(("FTZ", on_off(crate::lean::ftz())));
+    v.push(("SHADOW_AVX2", crate::shadow::avx2_name().to_owned()));
+    v.push(("TRIM_ONCE", on_off(crate::mips::trim_once())));
+    v.push(("SUBMIT_TIMES", on_off(crate::submittimes::on())));
+    v.push(("RT_REFIT_EVERY", crate::rt::refit_every().to_string()));
     crate::pipeline::switches(&mut v);
     v
 }
@@ -206,6 +204,7 @@ struct Counts {
     kept_dropped: u64,
     ff_skipped: u64,
     ff_made: u64,
+    refits_skipped: u64,
     refused_budget: u64,
     refused_room: u64,
     pool_used: u64,
@@ -223,7 +222,7 @@ impl Counts {
         };
         format!(
             "copy slab {} taken, {} committed instead; BC7 blocks through the dictionary {}; quad variants drawn whole {}; \
-             kept textures dropped {}; fixed-function calls skipped {} of {}; stream loads refused {} for the title's budget, {} for room in the arena; title's \
+             kept textures dropped {}; fixed-function calls skipped {} of {}; ray-tracing refits left for a later frame {}; stream loads refused {} for the title's budget, {} for room in the arena; title's \
              stream pool {} MB now, {} MB most ({pct}%) of {} MB",
             self.slab,
             self.slab_committed,
@@ -232,6 +231,7 @@ impl Counts {
             self.kept_dropped,
             self.ff_skipped,
             self.ff_skipped + self.ff_made,
+            self.refits_skipped,
             self.refused_budget,
             self.refused_room,
             mb(self.pool_used),
@@ -252,6 +252,7 @@ pub fn report_counters() {
         kept_dropped: KEPT_DROPPED.swap(0, Relaxed),
         ff_skipped: ff.0,
         ff_made: ff.1,
+        refits_skipped: crate::rt::refits_skipped_take(),
         refused_budget: PAGER_REFUSED_BUDGET.swap(0, Relaxed),
         refused_room: PAGER_REFUSED_ROOM.swap(0, Relaxed),
         pool_used: PAGER_USED.load(Relaxed),
@@ -318,6 +319,7 @@ mod tests {
             kept_dropped: 5,
             ff_skipped: 8,
             ff_made: 2,
+            refits_skipped: 0,
             refused_budget: 6,
             refused_room: 7,
             pool_used: 512 << 20,
@@ -352,6 +354,7 @@ mod tests {
             kept_dropped: 0,
             ff_skipped: 0,
             ff_made: 0,
+            refits_skipped: 0,
             refused_budget: 0,
             refused_room: 0,
             pool_used: 0,

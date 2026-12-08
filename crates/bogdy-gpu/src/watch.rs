@@ -613,11 +613,47 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
             }
         }
         if let Some(from) = run.take() {
-            protect(&mut g, from, block);
+            match guard_chunk() {
+                Some(chunk) if block - from > chunk => {
+                    // `BOGDY_GUARD_CHUNK`: a long run in pieces, the lock let
+                    // go between them, so a title thread that faults on a
+                    // guarded block waits for one piece, not a run of many
+                    // MB. What another thread changes meanwhile is its own
+                    // block's state: a block opened by a fault is open (and
+                    // reported at the next asking), a block protected twice
+                    // is read-only either way.
+                    let mut at = from;
+                    while at < block {
+                        let end = (at + chunk).min(block);
+                        protect(&mut g, at, end);
+                        at = end;
+                        if at < block {
+                            drop(g);
+                            std::thread::yield_now();
+                            g = guards();
+                        }
+                    }
+                }
+                _ => protect(&mut g, from, block),
+            }
         }
     }
     drop(g);
     written
+}
+
+/// `BOGDY_GUARD_CHUNK=<blocks>` (v1.4, default off; 32 to try): the most
+/// blocks [`guard_view`] protects under one holding of the guards' lock.
+/// Idea from lobomfz/VIctory-xmem PR #513 (GPL-3.0; rewritten here).
+fn guard_chunk() -> Option<usize> {
+    static CHUNK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let n = bogdy_core::switches::var("BOGDY_GUARD_CHUNK")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0);
+        crate::v12::note("GUARD_CHUNK", n.map_or_else(|| "off".to_owned(), |n| n.to_string()));
+        n
+    })
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
