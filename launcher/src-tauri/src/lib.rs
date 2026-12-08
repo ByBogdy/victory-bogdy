@@ -18,6 +18,7 @@ mod perf;
 mod prepare;
 mod providers;
 mod saves;
+mod storage;
 mod selfupdate;
 mod settings;
 mod cachestate;
@@ -897,7 +898,43 @@ fn zip_asset_for(r: &GhRelease, znver2: bool) -> Option<&GhAsset> {
         })
     };
     let wanted = format!("{head}{}.zip", if znver2 { "znver2" } else { "generic" });
-    zips().find(|a| a.name == wanted).or_else(|| zips().next())
+    // Since V1.4 there is one build for x86-64-v3 (AVX2, BMI2, FMA, MOVBE): Ryzen and Intel Haswell on.
+    let v3 = format!("{head}x86-64-v3.zip");
+    zips().find(|a| a.name == wanted).or_else(|| zips().find(|a| a.name == v3)).or_else(|| zips().next())
+}
+
+#[cfg(test)]
+#[test]
+fn should_take_the_x86_64_v3_zip_when_the_release_has_only_that_one() {
+    let asset = |name: &str| GhAsset { name: name.into(), size: 1, digest: Some(format!("sha256:{}", "0".repeat(64))), browser_download_url: String::new() };
+    let release = |names: &[&str]| GhRelease {
+        tag_name: "v1.5.0".into(),
+        name: None,
+        prerelease: false,
+        draft: false,
+        published_at: None,
+        body: None,
+        html_url: String::new(),
+        assets: names.iter().map(|n| asset(n)).collect(),
+    };
+    let v3 = "victory-bogdy-v1.5.0-windows-x64-x86-64-v3.zip";
+    let only_v3 = release(&["victory-amd.exe", v3]);
+    assert_eq!(zip_asset_for(&only_v3, true).unwrap().name, v3);
+    assert_eq!(zip_asset_for(&only_v3, false).unwrap().name, v3);
+    let all = release(&[v3, "victory-bogdy-v1.5.0-windows-x64-generic.zip", "victory-bogdy-v1.5.0-windows-x64-znver2.zip"]);
+    assert_eq!(zip_asset_for(&all, true).unwrap().name, "victory-bogdy-v1.5.0-windows-x64-znver2.zip");
+    assert_eq!(zip_asset_for(&all, false).unwrap().name, "victory-bogdy-v1.5.0-windows-x64-generic.zip");
+}
+
+/// Whether this processor runs x86-64-v3 builds (what Rust's `x86-64-v3` target asks for).
+fn runs_x86_64_v3() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        has!("avx2") && has!("bmi1") && has!("bmi2") && has!("fma") && has!("lzcnt") && has!("movbe") && has!("f16c") && has!("xsave")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 /// What would stop this version on this PC: "vcruntime" (Visual C++ runtime
@@ -912,9 +949,12 @@ fn preflight(tag: String) -> Result<Vec<&'static str>, String> {
     let mut out = Vec::new();
     if let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
         let system = root.join("System32");
-        if ["vcruntime140.dll", "vcruntime140_1.dll"].iter().any(|d| !system.join(d).is_file() && !dir.join(d).is_file()) {
+        if ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"].iter().any(|d| !system.join(d).is_file() && !dir.join(d).is_file()) {
             out.push("vcruntime");
         }
+    }
+    if built_for(&dir).as_deref() == Some("x86-64-v3") && !runs_x86_64_v3() {
+        out.push("cpu3");
     }
     if built_for(&dir).as_deref() == Some("znver2") && !runs_znver2() {
         out.push("cpu");
@@ -1517,10 +1557,11 @@ async fn preplay_checks(tag: String) -> Result<Vec<preplay::Check>, String> {
             Some((dir, script)) => Some(prepare::is_prepared(dir, &start_mode(&c, script))),
             None => None,
         };
-        let sdl3 = found.as_ref().filter(|_| own).map(|(dir, _)| dir.join("SDL3.dll").is_file());
+        let system32 = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32"));
+        let missing_dlls = found.as_ref().filter(|_| own).map(|(dir, _)| preplay::missing_dlls(dir, system32.as_deref()));
         preplay::checks(&preplay::Facts {
             pipelines_in_game: own,
-            sdl3,
+            missing_dlls,
             prepare_first,
             game_running: prepare::game_running(),
             game_folder_ok: game_ok(&c.game_dir),
@@ -2182,16 +2223,114 @@ fn open_link(app: AppHandle, which: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_folder(app: AppHandle, which: String) -> Result<(), String> {
+fn open_folder(app: AppHandle, which: String, path: Option<String>) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     let path = match which.as_str() {
         "versions" => versions_dir()?,
         "logs" => local_app_data()?.join("VIctoryBogdy").join("amd-preload-v1").join("logs"),
         "game" => PathBuf::from(read_config().game_dir),
-        _ => return Err("unknown folder".into()),
+        "saves" => storage::title_dir(&private_dir()?).join("saves"),
+        "settings" => storage::title_dir(&private_dir()?),
+        // The backup folder the player chose (an existing folder only), else the Documents one.
+        "backups" => match path.map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir()) {
+            Some(own) => own,
+            None => storage::default_backups().ok_or("no Documents folder")?,
+        },
+        other => match storage::cache_dirs(&private_dir()?).into_iter().find(|(id, _)| format!("cache-{id}") == other) {
+            Some((_, path)) => path,
+            None => return Err("unknown folder".into()),
+        },
     };
     std::fs::create_dir_all(&path).ok();
     app.opener().open_path(path.display().to_string(), None::<&str>).map_err(|e| e.to_string())
+}
+
+fn private_dir() -> Result<PathBuf, String> {
+    Ok(local_app_data()?.join("VIctoryBogdy"))
+}
+
+/// Whether an image named `exe` runs (Windows' own list of processes).
+fn process_running(exe: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from) else { return false };
+    std::process::Command::new(root.join("System32").join("tasklist.exe"))
+        .args(["/FI", &format!("IMAGENAME eq {exe}"), "/NH", "/FO", "CSV"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains(&exe.to_ascii_lowercase()))
+}
+
+/// The game (the port's program or the title's own executable) or a preparation runs: the
+/// caches and the saved games are not to be touched then.
+fn game_busy() -> Option<&'static str> {
+    if prepare::running() {
+        Some("a shader preparation is running: wait for it or cancel it first")
+    } else if prepare::game_running() || process_running("game_scarlett_master.exe") {
+        Some("close the game first")
+    } else {
+        None
+    }
+}
+
+/// The Storage page: places, and their sizes when `measure` (off the UI thread).
+#[tauri::command]
+async fn storage_state(measure: bool, backups: Option<String>) -> Result<storage::StorageState, String> {
+    let private = private_dir()?;
+    let folder = backups.filter(|b| !b.trim().is_empty()).map(PathBuf::from).or_else(storage::default_backups).ok_or("no Documents folder")?;
+    tauri::async_runtime::spawn_blocking(move || storage::state(&private, &folder, measure)).await.map_err(|e| e.to_string())
+}
+
+/// Deletes one cache (asked first on the page). The next start prepares again: deleting the
+/// engine's cache takes its "prepared" marks with it; deleting the older versions' cache forgets
+/// the launcher's own marks for them.
+#[tauri::command]
+async fn storage_delete_cache(id: String) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(why) = game_busy() {
+            return Err(why.to_string());
+        }
+        stop_background();
+        let private = private_dir()?;
+        let freed = storage::delete_cache(&private, &id)?;
+        if id == "preload" {
+            prepare::forget_all_marks()?;
+        }
+        Ok(freed)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Zips the saved games into `folder` (the Documents one when empty); the file's path.
+#[tauri::command]
+async fn storage_backup(folder: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(why) = game_busy() {
+            return Err(why.to_string());
+        }
+        let folder = folder.filter(|f| !f.trim().is_empty()).map(PathBuf::from).or_else(storage::default_backups).ok_or("no Documents folder")?;
+        let zip = storage::backup(&private_dir()?, &folder, "")?.ok_or("there are no saved games yet")?;
+        Ok(zip.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Puts a backup in place of the saved games (asked first on the page); the path of the automatic
+/// backup of the saves that were there (empty when there were none).
+#[tauri::command]
+async fn storage_restore(path: String, folder: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(why) = game_busy() {
+            return Err(why.to_string());
+        }
+        let folder = folder.filter(|f| !f.trim().is_empty()).map(PathBuf::from).or_else(storage::default_backups).ok_or("no Documents folder")?;
+        let auto = storage::restore(&private_dir()?, Path::new(&path), &folder)?;
+        Ok(auto.map(|p| p.display().to_string()).unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Deserialize)]
@@ -2369,7 +2508,11 @@ pub fn run() {
             cache_sizes,
             last_run,
             apply_recommendation,
-            preplay_checks
+            preplay_checks,
+            storage_state,
+            storage_delete_cache,
+            storage_backup,
+            storage_restore
         ])
         .run(tauri::generate_context!())
         .expect("error while running the launcher");
