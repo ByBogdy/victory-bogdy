@@ -1,5 +1,7 @@
 # VIctory Bogdy
 
+<p align="center"><img src="site/logo.svg" alt="Logo de BY BOGDY" width="180" height="180"></p>
+
 [![Validación](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml/badge.svg)](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml) · [English](README.md) · [Web](https://bybogdy.github.io/victory-bogdy/) · [Inicio rápido](docs/QUICK_START.es.md) · [Discord](https://discord.gg/Q2qbVBvW9c)
 
 VIctory Bogdy adapta el entorno de ejecución de consola VIctory a Windows x64, con especial atención a los procesadores AMD Ryzen y las gráficas Radeon. El proyecto mide cómo afectan la compilación de shaders, la decodificación de texturas y la presentación de fotogramas a la imagen y al rendimiento del título compatible. Necesitas tu propia instalación autorizada del juego y tus tablas de texturas BCPack.
@@ -11,8 +13,7 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 | Descarga | Cuándo elegirla |
 | --- | --- |
 | [**Lanzador 1.0.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.0.0/VIctory-Bogdy-Launcher.exe) | Recomendado para la primera instalación. Verifica las descargas, recuerda tus ajustes e instala la versión del juego por ti. |
-| [**Recomendada · V1.4** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.4.0/victory-bogdy-v1.4.0-windows-x64-x86-64-v3.zip) | Para instalar a mano, en cualquier Ryzen o en Intel desde Haswell. SHA-256 `267a757f3221086f7a9c56872c7892e55f3e751f93d84130c51c91bf89cb35b2`. |
-| [**V1.3** (anterior) · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.3.0/victory-bogdy-v1.3.0-windows-x64-znver2.zip) | Para instalar a mano, en procesadores AMD Ryzen Zen 2 o posteriores. SHA-256 `97df3ef65e18c080161a25b0e81aa84a33f69d8b558078d3e914d254187bd81f`. |
+| [**Recomendada · V1.5** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.5.0/victory-bogdy-v1.5.0-windows-x64-x86-64-v3.zip) | Para instalar a mano, en cualquier Ryzen o en Intel desde Haswell. SHA-256 `675235eb80b43f566a4072e13b6934c6ff6ebeba942eadfd58d586f901defcc3`. |
 
 Las versiones antiguas y las betas no se recomiendan; siguen en la página de versiones: [todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases).
 
@@ -25,9 +26,9 @@ Las versiones antiguas y las betas no se recomiendan; siguen en la página de ve
 ### Primer inicio con el lanzador
 
 1. Abre `VIctory-Bogdy-Launcher.exe`. En **Ajustes**, selecciona la carpeta que contiene `game_scarlett_master.exe` y el archivo de tablas BCPack.
-2. En **Versiones**, instala la V1.4. El lanzador comprueba el ZIP con el SHA-256 publicado por GitHub y el ejecutable extraído con `build-info.json`.
+2. En **Versiones**, instala la V1.5. El lanzador comprueba el ZIP con el SHA-256 publicado por GitHub y el ejecutable extraído con `build-info.json`.
 3. Abre **Mi PC** para revisar el modo de imagen, la calidad de FSR y los ajustes de texturas que recomienda para tu equipo. Pulsa **Aplicar** si quieres usarlos.
-4. Abre **Jugar**, elige la V1.4 y deja que termine la primera preparación de shaders y pipelines. El lanzador recuerda la preparación de cada versión y modo.
+4. Abre **Jugar**, elige la V1.5 y deja que termine la primera preparación de shaders y pipelines. El lanzador recuerda la preparación de cada versión y modo.
 5. Pulsa **F1** en el juego para ajustar la imagen o la generación de fotogramas. Guarda la partida antes de elegir **Guardar y reiniciar**. Al salir, abre **Rendimiento** para comparar partidas.
 
 ### Instalación manual con el ZIP
@@ -39,15 +40,23 @@ pwsh -NoProfile -File .\scripts\PREPARE_AMD.ps1
 pwsh -NoProfile -File .\scripts\PLAY_AMD.ps1
 ```
 
-Para verificar el archivo, ejecuta esto en la carpeta de descargas y compara el resultado con `267a757f3221086f7a9c56872c7892e55f3e751f93d84130c51c91bf89cb35b2`.
+Para verificar el archivo, ejecuta esto en la carpeta de descargas y compara el resultado con `675235eb80b43f566a4072e13b6934c6ff6ebeba942eadfd58d586f901defcc3`.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v1.4.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v1.5.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
 ```
 
 ## Rendimiento en el equipo de pruebas
 
 Componentes, Windows y ajustes de AMD Adrenalin: **[equipo de pruebas](docs/TEST_PC.md)**. Siguen pendientes unos 30 FPS base estables, las sesiones largas y la fiabilidad al guardar y cargar.
+
+## Novedades de la V1.5
+
+- **Generación de fotogramas más fluida.** Las RX 9000 usan por defecto la cadena de presentación de AMD FSR 4: los fotogramas mostrados tarde pasan de 5-6 por segundo a 0.
+- **Menos tirones.** Los fotogramas de más de 100 ms pasan del 0,9 % a más o menos el 0,2 %.
+- **Menos memoria de la gráfica.** Ya no se guardan unas 16.500 variantes de pipeline sin usar (entre 1,2 y 1,5 GB menos) y las texturas se liberan poco a poco en vez de todas de golpe.
+- **Medido** a calidad máxima con ray tracing, FSR 4 calidad y generación de fotogramas FSR a 1440p (RX 9060 XT + Ryzen 5 3600X): 24-25 FPS en escenas ligeras (V1.4: 22,2) y 22-23 en medias (V1.4: 18,8); con tráfico muy denso, parecido a la V1.4.
+- Arreglos de memoria y ray tracing de larp (#3700, #3571, #3568, #3569, #3629, #2282, #3033, #3043) y Bogdy Menu 0.3.0 (F2) con el logo nuevo. En el launcher solo la V1.5 queda en Versiones; las demás, en Betas. [Notas](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.5.0)
 
 ## Novedades de la V1.4
 

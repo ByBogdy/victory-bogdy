@@ -1,5 +1,7 @@
 # VIctory Bogdy
 
+<p align="center"><img src="site/logo.svg" alt="BY BOGDY logo" width="180" height="180"></p>
+
 [![Source checks](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml/badge.svg)](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml) · [Español](README.es.md) · [Website](https://bybogdy.github.io/victory-bogdy/) · [Quick start](docs/QUICK_START.en.md) · [Discord](https://discord.gg/Q2qbVBvW9c)
 
 VIctory Bogdy adapts the open-source VIctory console runtime for Windows x64, with a focus on AMD Ryzen and Radeon hardware. The project tests how changes to shader compilation, texture decoding and frame presentation affect image quality and performance in the supported title. You supply your own authorized game installation and BCPack texture tables.
@@ -11,8 +13,7 @@ Independent community project under GPL-3.0-or-later. Not affiliated with or end
 | Download | When to use it |
 | --- | --- |
 | [**Launcher 1.0.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.0.0/VIctory-Bogdy-Launcher.exe) | Recommended for a first install. It verifies downloads, remembers your settings and installs the game version for you. |
-| [**Recommended · V1.4** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.4.0/victory-bogdy-v1.4.0-windows-x64-x86-64-v3.zip) | For manual setup, on any Ryzen or an Intel processor since Haswell. SHA-256 `267a757f3221086f7a9c56872c7892e55f3e751f93d84130c51c91bf89cb35b2`. |
-| [**V1.3** (previous) · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.3.0/victory-bogdy-v1.3.0-windows-x64-znver2.zip) | For manual setup, on an AMD Ryzen Zen 2 or newer processor. SHA-256 `97df3ef65e18c080161a25b0e81aa84a33f69d8b558078d3e914d254187bd81f`. |
+| [**Recommended · V1.5** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.5.0/victory-bogdy-v1.5.0-windows-x64-x86-64-v3.zip) | For manual setup, on any Ryzen or an Intel processor since Haswell. SHA-256 `675235eb80b43f566a4072e13b6934c6ff6ebeba942eadfd58d586f901defcc3`. |
 
 Older versions and betas are not recommended; they stay on the releases page: [all releases](https://github.com/ByBogdy/victory-bogdy/releases).
 
@@ -25,9 +26,9 @@ Older versions and betas are not recommended; they stay on the releases page: [a
 ### First run with the launcher
 
 1. Open `VIctory-Bogdy-Launcher.exe`. Under **Settings**, select the folder containing `game_scarlett_master.exe` and your BCPack tables file.
-2. Under **Versions**, install V1.4. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
+2. Under **Versions**, install V1.5. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
 3. Open **My PC** to review the suggested picture mode, FSR quality and texture settings. Select **Apply** to use them.
-4. Open **Play**, select V1.4 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
+4. Open **Play**, select V1.5 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
 5. Press **F1** in game to adjust the picture or frame generation. Save your game before choosing **Save and restart**. After exiting, open **Performance** to compare sessions.
 
 ### Manual setup with the ZIP
@@ -39,17 +40,25 @@ pwsh -NoProfile -File .\scripts\PREPARE_AMD.ps1
 pwsh -NoProfile -File .\scripts\PLAY_AMD.ps1
 ```
 
-To verify the archive, run this in your download folder and compare the result with `267a757f3221086f7a9c56872c7892e55f3e751f93d84130c51c91bf89cb35b2`.
+To verify the archive, run this in your download folder and compare the result with `675235eb80b43f566a4072e13b6934c6ff6ebeba942eadfd58d586f901defcc3`.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v1.4.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v1.5.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
 ```
 
 ## Performance on the test PC
 
 Components, Windows and AMD Adrenalin settings: **[test PC](docs/TEST_PC.md)**. Sustained 30 base FPS, long-session stability and save/reload reliability remain open goals.
 
-## What is new in V1.4
+## What is new in V1.5
+
+- **Smoother frame generation.** RX 9000 cards use AMD's own FSR 4 frame generation swap chain by default: frames shown late drop from 5-6 a second to 0.
+- **Fewer stutters.** Frames over 100 ms go from 0.9% to about 0.2%.
+- **Less graphics card memory.** About 16,500 unused pipeline variants are no longer kept (1.2 to 1.5 GB less), and textures are released gradually instead of all at once.
+- **Measured** at max quality with ray tracing, FSR 4 quality and FSR frame generation at 1440p (RX 9060 XT + Ryzen 5 3600X): 24-25 FPS in light scenes (V1.4: 22.2) and 22-23 in medium ones (V1.4: 18.8); very dense traffic is similar to V1.4.
+- Memory and ray tracing fixes ported from larp (#3700, #3571, #3568, #3569, #3629, #2282, #3033, #3043) and Bogdy Menu 0.3.0 (F2) with the new logo. In the launcher only V1.5 is under Releases; everything else is under Betas. [Notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.5.0)
+
+## What was new in V1.4
 
 - **More FPS in traffic.** The object detail distance now holds (the game reset it about 40 seconds in) and is 0.75 by default: about 2,000 fewer objects a frame. Pick 0.85, 0.9, 1 or more in F1 to see further.
 - **Less CPU work** sending work to the graphics card (joined submissions, removed waits).
