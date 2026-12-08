@@ -1,5 +1,13 @@
 # Changelog
 
+## V1.4 (1.4.0) - 2026-12-08
+
+- Recommended release. Object detail distance held for the whole session, 0.75 by default (larp #1937, VIctory-Hydra places); 0.85 and 0.9 added in F1.
+- Less submit CPU work (larp #3570, #3326, #3035, #3072), frame generation pacing and the FSR flicker fixed, a DirectStorage store per build, shader and crash fixes from larp and larp-amd.
+- Same traffic area on RX 9060 XT + Ryzen 5 3600X: 19.0 FPS average, p10 14.6 (V1.3: 16.5, 12.9).
+- `x86-64-v3` ZIP: any Ryzen, Intel since Haswell.
+- Download: https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.4.0
+
 ## Launcher 1.0.0 - 2026-12-07
 
 - A new dark design on every screen; switches and the mod menu choice work from the keyboard. Same features as 0.5.0.

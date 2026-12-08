@@ -11,7 +11,8 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 | Descarga | Cuándo elegirla |
 | --- | --- |
 | [**Lanzador 1.0.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.0.0/VIctory-Bogdy-Launcher.exe) | Recomendado para la primera instalación. Verifica las descargas, recuerda tus ajustes e instala la versión del juego por ti. |
-| [**Recomendada · V1.3** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.3.0/victory-bogdy-v1.3.0-windows-x64-znver2.zip) | Para instalar a mano, en procesadores AMD Ryzen Zen 2 o posteriores. SHA-256 `97df3ef65e18c080161a25b0e81aa84a33f69d8b558078d3e914d254187bd81f`. |
+| [**Recomendada · V1.4** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.4.0/victory-bogdy-v1.4.0-windows-x64-x86-64-v3.zip) | Para instalar a mano, en cualquier Ryzen o en Intel desde Haswell. SHA-256 `267a757f3221086f7a9c56872c7892e55f3e751f93d84130c51c91bf89cb35b2`. |
+| [**V1.3** (anterior) · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.3.0/victory-bogdy-v1.3.0-windows-x64-znver2.zip) | Para instalar a mano, en procesadores AMD Ryzen Zen 2 o posteriores. SHA-256 `97df3ef65e18c080161a25b0e81aa84a33f69d8b558078d3e914d254187bd81f`. |
 
 Las versiones antiguas y las betas no se recomiendan; siguen en la página de versiones: [todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases).
 
@@ -24,9 +25,9 @@ Las versiones antiguas y las betas no se recomiendan; siguen en la página de ve
 ### Primer inicio con el lanzador
 
 1. Abre `VIctory-Bogdy-Launcher.exe`. En **Ajustes**, selecciona la carpeta que contiene `game_scarlett_master.exe` y el archivo de tablas BCPack.
-2. En **Versiones**, instala la V1.3. El lanzador comprueba el ZIP con el SHA-256 publicado por GitHub y el ejecutable extraído con `build-info.json`.
+2. En **Versiones**, instala la V1.4. El lanzador comprueba el ZIP con el SHA-256 publicado por GitHub y el ejecutable extraído con `build-info.json`.
 3. Abre **Mi PC** para revisar el modo de imagen, la calidad de FSR y los ajustes de texturas que recomienda para tu equipo. Pulsa **Aplicar** si quieres usarlos.
-4. Abre **Jugar**, elige la V1.3 y deja que termine la primera preparación de shaders y pipelines. El lanzador recuerda la preparación de cada versión y modo.
+4. Abre **Jugar**, elige la V1.4 y deja que termine la primera preparación de shaders y pipelines. El lanzador recuerda la preparación de cada versión y modo.
 5. Pulsa **F1** en el juego para ajustar la imagen o la generación de fotogramas. Guarda la partida antes de elegir **Guardar y reiniciar**. Al salir, abre **Rendimiento** para comparar partidas.
 
 ### Instalación manual con el ZIP
@@ -38,15 +39,23 @@ pwsh -NoProfile -File .\scripts\PREPARE_AMD.ps1
 pwsh -NoProfile -File .\scripts\PLAY_AMD.ps1
 ```
 
-Para verificar el archivo, ejecuta esto en la carpeta de descargas y compara el resultado con `97df3ef65e18c080161a25b0e81aa84a33f69d8b558078d3e914d254187bd81f`.
+Para verificar el archivo, ejecuta esto en la carpeta de descargas y compara el resultado con `267a757f3221086f7a9c56872c7892e55f3e751f93d84130c51c91bf89cb35b2`.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v1.3.0-windows-x64-znver2.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v1.4.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
 ```
 
 ## Rendimiento en el equipo de pruebas
 
 Componentes, Windows y ajustes de AMD Adrenalin: **[equipo de pruebas](docs/TEST_PC.md)**. Siguen pendientes unos 30 FPS base estables, las sesiones largas y la fiabilidad al guardar y cargar.
+
+## Novedades de la V1.4
+
+- **Más FPS con tráfico.** La distancia de detalle ya se mantiene (el juego la reiniciaba a los 40 segundos) y por defecto es 0.75: unos 2000 objetos menos por fotograma. En F1 puedes elegir 0.85, 0.9, 1 o más para ver más lejos.
+- **Menos trabajo de CPU** al mandar el trabajo a la gráfica (envíos juntados, esperas quitadas).
+- **Generación de fotogramas arreglada:** ya no parpadea con FSR y el ritmo es mucho más regular.
+- **Medido** en la misma zona con tráfico: 19,0 FPS de media y p10 14,6, frente a 16,5 y 12,9 de la V1.3; de 1 a 4 FPS más con los mismos objetos en pantalla.
+- El primer inicio puede tardar mientras se preparan los shaders. Solo pasa una vez. [Notas](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.4.0)
 
 ## Novedades de la V1.3
 

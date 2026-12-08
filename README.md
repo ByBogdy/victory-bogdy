@@ -11,7 +11,8 @@ Independent community project under GPL-3.0-or-later. Not affiliated with or end
 | Download | When to use it |
 | --- | --- |
 | [**Launcher 1.0.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.0.0/VIctory-Bogdy-Launcher.exe) | Recommended for a first install. It verifies downloads, remembers your settings and installs the game version for you. |
-| [**Recommended · V1.3** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.3.0/victory-bogdy-v1.3.0-windows-x64-znver2.zip) | For manual setup, on an AMD Ryzen Zen 2 or newer processor. SHA-256 `97df3ef65e18c080161a25b0e81aa84a33f69d8b558078d3e914d254187bd81f`. |
+| [**Recommended · V1.4** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.4.0/victory-bogdy-v1.4.0-windows-x64-x86-64-v3.zip) | For manual setup, on any Ryzen or an Intel processor since Haswell. SHA-256 `267a757f3221086f7a9c56872c7892e55f3e751f93d84130c51c91bf89cb35b2`. |
+| [**V1.3** (previous) · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.3.0/victory-bogdy-v1.3.0-windows-x64-znver2.zip) | For manual setup, on an AMD Ryzen Zen 2 or newer processor. SHA-256 `97df3ef65e18c080161a25b0e81aa84a33f69d8b558078d3e914d254187bd81f`. |
 
 Older versions and betas are not recommended; they stay on the releases page: [all releases](https://github.com/ByBogdy/victory-bogdy/releases).
 
@@ -24,9 +25,9 @@ Older versions and betas are not recommended; they stay on the releases page: [a
 ### First run with the launcher
 
 1. Open `VIctory-Bogdy-Launcher.exe`. Under **Settings**, select the folder containing `game_scarlett_master.exe` and your BCPack tables file.
-2. Under **Versions**, install V1.3. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
+2. Under **Versions**, install V1.4. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
 3. Open **My PC** to review the suggested picture mode, FSR quality and texture settings. Select **Apply** to use them.
-4. Open **Play**, select V1.3 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
+4. Open **Play**, select V1.4 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
 5. Press **F1** in game to adjust the picture or frame generation. Save your game before choosing **Save and restart**. After exiting, open **Performance** to compare sessions.
 
 ### Manual setup with the ZIP
@@ -38,17 +39,25 @@ pwsh -NoProfile -File .\scripts\PREPARE_AMD.ps1
 pwsh -NoProfile -File .\scripts\PLAY_AMD.ps1
 ```
 
-To verify the archive, run this in your download folder and compare the result with `97df3ef65e18c080161a25b0e81aa84a33f69d8b558078d3e914d254187bd81f`.
+To verify the archive, run this in your download folder and compare the result with `267a757f3221086f7a9c56872c7892e55f3e751f93d84130c51c91bf89cb35b2`.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v1.3.0-windows-x64-znver2.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v1.4.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
 ```
 
 ## Performance on the test PC
 
 Components, Windows and AMD Adrenalin settings: **[test PC](docs/TEST_PC.md)**. Sustained 30 base FPS, long-session stability and save/reload reliability remain open goals.
 
-## What is new in V1.3
+## What is new in V1.4
+
+- **More FPS in traffic.** The object detail distance now holds (the game reset it about 40 seconds in) and is 0.75 by default: about 2,000 fewer objects a frame. Pick 0.85, 0.9, 1 or more in F1 to see further.
+- **Less CPU work** sending work to the graphics card (joined submissions, removed waits).
+- **Frame generation fixed:** no more flicker with FSR and much steadier frame pacing.
+- **Measured** in the same traffic area: 19.0 FPS average and p10 14.6, against 16.5 and 12.9 on V1.3; 1 to 4 FPS more at the same number of objects.
+- The first start can take long while shaders are prepared. It happens once. [Notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.4.0)
+
+## What was new in V1.3
 
 - **Textures.** They unpack faster (AVX2; about 1.6 times faster in an isolated benchmark) and texture reads that could come out wrong are fixed.
 - **Trees and small props** no longer build up in front of you: we stopped forcing the settings that caused it.
