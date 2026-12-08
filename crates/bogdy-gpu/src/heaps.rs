@@ -123,6 +123,121 @@ impl Kind {
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    /// Since when every piece of it is free (`None`: a piece is taken). Read only
+    /// with [`hold`] on.
+    empty_since: Option<std::time::Instant>,
+}
+
+/// `BOGDY_HEAP_HOLD_S` (V1.5, default 60; `0` = as before): an extra empty heap of
+/// the PC's memory (upload, read-back, shared) is released only once it has stayed
+/// empty this many seconds (by [`put_back`] or [`trim_idle`]), the newest empty one
+/// always kept; the card's heaps go as before. Streaming bursts made and dropped
+/// 128 MiB upload heaps within a second, each a fresh zeroed commit of the PC's
+/// memory (page faults, 250-386 ms frames). [larpcity/larp PR #3571, GPL-3.0]
+fn hold() -> Option<std::time::Duration> {
+    static HOLD: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *HOLD.get_or_init(|| hold_of(bogdy_core::switches::var("BOGDY_HEAP_HOLD_S").as_deref()))
+}
+
+fn hold_of(asked: Option<&str>) -> Option<std::time::Duration> {
+    let secs = asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60).min(3600);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
+/// `BOGDY_HEAP_MAKE_ONE` (V1.5, default on; `0` = as before): one heap of a kind
+/// made at a time; a take short of room that waited for it looks again first, so
+/// takes at once no longer make a 128 MiB heap each. `POOLS` is still not held
+/// across the driver call. [larpcity/larp PR #3571, GPL-3.0]
+fn make_one() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::lean::on_off(bogdy_core::switches::var("BOGDY_HEAP_MAKE_ONE").as_deref(), true))
+}
+
+/// One making of a heap per kind ([`make_one`]). Order: `MAKING` before `POOLS`.
+static MAKING: [Mutex<()>; 4] = [Mutex::new(()), Mutex::new(()), Mutex::new(()), Mutex::new(())];
+
+/// `BOGDY_UPLOAD_ARENA_MB` (V1.5, 16 by default; 32 = as before): the upload
+/// buffers the texture events and the pieces cut their memory from
+/// (`texevents::ARENA`, `pieces::UPLOAD`). 16 MiB fits the holes the 16 MiB
+/// staging arenas leave in a 128 MiB heap, where 32 MiB made a new heap.
+/// [larpcity/larp PR #3571, GPL-3.0]
+pub(crate) fn upload_arena() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| upload_arena_of(bogdy_core::switches::var("BOGDY_UPLOAD_ARENA_MB").as_deref()))
+}
+
+fn upload_arena_of(asked: Option<&str>) -> u64 {
+    match asked.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(32) => 32 << 20,
+        _ => 16 << 20,
+    }
+}
+
+/// Of the empty heaps (number, since when empty), those to release at `now`: the
+/// ones empty `hold` or longer, oldest first, never the newest empty one and at
+/// most `room`.
+fn expired(
+    mut empty: Vec<(usize, std::time::Instant)>,
+    now: std::time::Instant,
+    hold: std::time::Duration,
+    room: usize,
+) -> Vec<usize> {
+    if empty.len() <= 1 {
+        return Vec::new();
+    }
+    empty.sort_by_key(|&(_, since)| since);
+    let most = (empty.len() - 1).min(room);
+    empty
+        .into_iter()
+        .take(most)
+        .filter(|&(_, since)| now.saturating_duration_since(since) >= hold)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The heaps of `pool` (of kind number `kind`) to release under [`hold`], taken out of it.
+fn take_expired(
+    pool: &mut Pool,
+    kind: usize,
+    now: std::time::Instant,
+    hold: std::time::Duration,
+) -> Vec<Heap> {
+    let empty: Vec<_> = pool
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| h.as_ref().filter(|h| h.empty()).and_then(|h| Some((i, h.empty_since?))))
+        .collect();
+    if empty.len() <= 1 {
+        return Vec::new();
+    }
+    // `BOGDY_UPLOAD_PRERESERVE`: the floor of upload heaps that live is not released.
+    let room = if kind == Kind::Upload as usize {
+        pool.heaps.iter().flatten().count().saturating_sub(crate::perf_flags::upload_prereserve())
+    } else {
+        usize::MAX
+    };
+    expired(empty, now, hold, room).into_iter().filter_map(|i| pool.heaps[i].take()).collect()
+}
+
+/// Releases the PC memory heaps [`hold`] lets go though no piece came back: from
+/// the host's sweep, about once a second; skipped while `POOLS` is busy.
+pub(crate) fn trim_idle() {
+    let Some(hold) = hold() else { return };
+    let released = {
+        let Ok(mut pools) = POOLS.try_lock() else { return };
+        let now = std::time::Instant::now();
+        let mut out = Vec::new();
+        for (kind, pool) in pools.iter_mut().enumerate().skip(1) {
+            out.extend(take_expired(pool, kind, now, hold));
+        }
+        out
+    };
+    for h in released {
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, heap_size());
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
 }
 
 impl Heap {
@@ -248,6 +363,25 @@ fn create(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     Some(heap)
 }
 
+/// A piece of `len` bytes cut from the fullest heap of `pool` with a free piece
+/// that long (first fit within it): the heap, its number and the offset.
+fn cut_fullest(pool: &mut Pool, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let (_, i, at, n) = pool
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let h = h.as_ref()?;
+            let (at, n) = h.free.fit(len)?;
+            Some((h.free.bytes, i, at, n))
+        })
+        .min_by_key(|&(free, ..)| free)?;
+    let h = pool.heaps[i].as_mut()?;
+    h.free.take(at, n, len);
+    h.empty_since = None;
+    Some((h.heap.clone(), i, at))
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
@@ -266,21 +400,20 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (at, n) = h.free.fit(len)?;
-                Some((h.free.bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.take(at, n, len);
-            let found = (h.heap.clone(), i, at);
+        if let Some(found) = cut_fullest(pool, len) {
+            reserve_ahead(device, kind, pool);
+            return Some(found);
+        }
+        if pool.refused {
+            return None;
+        }
+    }
+    // `BOGDY_HEAP_MAKE_ONE`: one making per kind; a take that waited for another's looks again.
+    let _making = make_one().then(|| MAKING[kind as usize].lock().unwrap_or_else(|e| e.into_inner()));
+    if _making.is_some() {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        if let Some(found) = cut_fullest(pool, len) {
             reserve_ahead(device, kind, pool);
             return Some(found);
         }
@@ -289,7 +422,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     }
     let heap = create(device, kind)?;
-    let made = Heap { heap: heap.clone(), free: Free::first_taken(heap_size(), len) };
+    let made = Heap { heap: heap.clone(), free: Free::first_taken(heap_size(), len), empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -311,7 +444,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 pub(crate) fn prereserve(device: &ID3D12Device) {
     for _ in 0..crate::perf_flags::upload_prereserve() {
         let Some(heap) = create(device, Kind::Upload) else { return };
-        install(Heap { heap, free: Free::first_taken(heap_size(), 0) });
+        install(Heap { heap, free: Free::first_taken(heap_size(), 0), empty_since: Some(std::time::Instant::now()) });
     }
 }
 
@@ -349,7 +482,7 @@ fn make_ahead(make: impl FnOnce() -> Option<ID3D12Heap>) {
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         return;
     }
-    put_in(pool, Heap { heap, free: Free::first_taken(heap_size(), 0) });
+    put_in(pool, Heap { heap, free: Free::first_taken(heap_size(), 0), empty_since: Some(std::time::Instant::now()) });
 }
 
 /// Clears a busy flag when dropped (the thread's end or an unwind).
@@ -393,25 +526,38 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
+/// "Heaps go back"); with [`hold`], a heap of the PC's memory only once it
+/// has stayed empty that long.
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
-    let released = {
+    let held = if kind == Kind::Card as usize { None } else { hold() };
+    let released: Vec<Heap> = {
         let mut pools = pools();
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        // `BOGDY_UPLOAD_PRERESERVE`: the floor of upload heaps that live is not released.
-        let floor = kind == Kind::Upload as usize
-            && pool.heaps.iter().flatten().count() <= crate::perf_flags::upload_prereserve();
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() && !floor {
-            pool.heaps[heap].take()
+        if let Some(hold) = held {
+            let now = std::time::Instant::now();
+            if h.empty() {
+                h.empty_since.get_or_insert(now);
+                take_expired(pool, kind, now, hold)
+            } else {
+                Vec::new()
+            }
         } else {
-            None
+            let other_empty =
+                || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+            // `BOGDY_UPLOAD_PRERESERVE`: the floor of upload heaps that live is not released.
+            let floor = kind == Kind::Upload as usize
+                && pool.heaps.iter().flatten().count() <= crate::perf_flags::upload_prereserve();
+            if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() && !floor {
+                pool.heaps[heap].take().into_iter().collect()
+            } else {
+                Vec::new()
+            }
         }
     };
     // Dropped outside the lock: the host's release of the heap.
-    if let Some(h) = released {
+    for h in released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, heap_size());
         COUNT[3].fetch_add(1, Ordering::Relaxed);
@@ -638,6 +784,46 @@ mod reset_on_drop_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hold_is_60_s_by_default_and_0_turns_it_off() {
+        use std::time::Duration;
+        assert_eq!(hold_of(None), Some(Duration::from_secs(60)));
+        assert_eq!(hold_of(Some("abc")), Some(Duration::from_secs(60)));
+        assert_eq!(hold_of(Some(" 5 ")), Some(Duration::from_secs(5)));
+        assert_eq!(hold_of(Some("0")), None);
+        assert_eq!(hold_of(Some("99999")), Some(Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn upload_arena_is_16_mib_unless_32_asked() {
+        assert_eq!(upload_arena_of(None), 16 << 20);
+        assert_eq!(upload_arena_of(Some("32")), 32 << 20);
+        assert_eq!(upload_arena_of(Some("64")), 16 << 20);
+        // Divides every heap size, so arenas fill the holes.
+        for size in [32u64 << 20, 64 << 20, 128 << 20] {
+            assert_eq!(size % upload_arena_of(None), 0);
+        }
+    }
+
+    #[test]
+    fn expired_keeps_the_newest_empty_heap_and_the_hold() {
+        use std::time::{Duration, Instant};
+        let hold = Duration::from_secs(60);
+        let now = Instant::now() + Duration::from_secs(200);
+        let ago = |s| now - Duration::from_secs(s);
+        // One empty heap is the spare, however old.
+        assert!(expired(vec![(1, ago(190))], now, hold, usize::MAX).is_empty());
+        // Two fresh: both kept for the burst.
+        assert!(expired(vec![(0, ago(15)), (1, ago(1))], now, hold, usize::MAX).is_empty());
+        // The oldest expired goes, the newest stays.
+        assert_eq!(expired(vec![(0, ago(1)), (2, ago(61))], now, hold, usize::MAX), vec![2]);
+        // All expired: all but the newest, oldest first.
+        assert_eq!(expired(vec![(0, ago(75)), (1, ago(60)), (2, ago(90))], now, hold, usize::MAX), vec![2, 0]);
+        // The prereserve floor leaves room for one only.
+        assert_eq!(expired(vec![(0, ago(75)), (1, ago(60)), (2, ago(90))], now, hold, 1), vec![2]);
+        assert!(expired(vec![(0, ago(75)), (1, ago(60))], now, hold, 0).is_empty());
+    }
 
     #[test]
     fn heap_size_takes_32_64_or_128_mib() {

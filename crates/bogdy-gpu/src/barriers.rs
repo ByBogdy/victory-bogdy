@@ -81,8 +81,11 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_UAV_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
+    ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -1091,6 +1094,106 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// `BOGDY_TARGETED_BARRIERS=1` (V1.5, opt-in; off = global barriers as before):
+/// the layer's own waits around its copies of buffers (`list::copy_owned`) are
+/// buffer barriers on the buffers copied, and its UAV barriers before the
+/// copies of shadow buffers (readback objects up, late fills, constants, read
+/// backs) name each buffer, instead of a barrier on all work, so the card does
+/// not drain unrelated work at each. Opt-in until a debug-layer and in-game A/B
+/// run: a write to the same memory through another resource is not ordered by
+/// them. [larpcity/larp PR #3569 (ce3feb53), GPL-3.0; adapted: its depth-twin
+/// change, read-back and footprint sites not taken]
+pub(crate) fn targeted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::lean::on_off(bogdy_core::switches::var("BOGDY_TARGETED_BARRIERS").as_deref(), false))
+}
+
+/// A UAV barrier on `resource` (borrowed: the barrier holds no reference).
+pub(crate) fn uav_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a pointer-sized interface copied without AddRef into a
+                // `ManuallyDrop` that is never dropped; `resource` outlives the call.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
+/// The UAV barriers before copies of `resources`: one on all resources (as
+/// before), or with [`targeted`] one on each distinct resource.
+pub(crate) fn uavs<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    if !targeted() {
+        return vec![D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
+    }
+    let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
+    let mut out = Vec::new();
+    for r in resources {
+        let raw = r.as_raw();
+        if !seen.contains(&raw) {
+            seen.push(raw);
+            out.push(uav_for(r));
+        }
+    }
+    out
+}
+
+/// [`wait`] scoped to `buffers` (with [`targeted`]; else [`wait`] itself): a
+/// buffer barrier with the wait's sync and access on each distinct buffer.
+pub(crate) fn wait_buffers(list: &HostList, wait: Wait, buffers: &[&ID3D12Resource]) {
+    if !targeted() || buffers.is_empty() || buffers.len() > 4 {
+        self::wait(list, wait);
+        return;
+    }
+    list.must_run();
+    let g = wait.global();
+    #[cfg(feature = "diagnostics")]
+    {
+        let line = || format!("wait (ours, {}): {} buffer barriers {}", wait.name(), buffers.len(), g.text());
+        list.note_op(line);
+        recorded(list, wait.site());
+        crate::passes::by(wait.site());
+    }
+    /// `D3D12_BUFFER_BARRIER`'s layout, its resource borrowed.
+    #[repr(C)]
+    struct Buffer {
+        sync: [u32; 2],
+        access: [u32; 2],
+        resource: *mut std::ffi::c_void,
+        offset: u64,
+        size: u64,
+    }
+    const _: () = assert!(std::mem::size_of::<Buffer>() == std::mem::size_of::<D3D12_BUFFER_BARRIER>());
+    let mut entries: [Buffer; 4] = std::array::from_fn(|_| Buffer {
+        sync: [0; 2],
+        access: [0; 2],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: 0,
+    });
+    let mut count = 0;
+    for b in buffers {
+        let raw = b.as_raw();
+        if entries[..count].iter().any(|e| e.resource == raw) {
+            continue;
+        }
+        // The whole buffer: offset 0, size UINT64_MAX.
+        entries[count] = Buffer { sync: g.sync, access: g.access, resource: raw, offset: 0, size: u64::MAX };
+        count += 1;
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: count as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: entries.as_ptr().cast() },
+    };
+    // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout and the
+    // buffers outlive the call.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
@@ -1837,5 +1940,20 @@ mod discard_tests {
         assert!(!discard_first_use([LAYOUT_UNDEFINED, 2], 0, 0x4, || true));
         assert!(!discard_first_use([LAYOUT_UNDEFINED, 8], 0, 0x1, || true));
         assert!(!discard_first_use([LAYOUT_UNDEFINED, 0], 0, 0x7, || true));
+    }
+}
+
+#[cfg(test)]
+mod targeted_tests {
+    use super::*;
+
+    #[test]
+    fn uavs_are_one_barrier_on_all_resources_unless_targeted() {
+        if targeted() {
+            return;
+        }
+        let b = uavs(std::iter::empty());
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
     }
 }

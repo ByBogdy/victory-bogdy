@@ -1017,6 +1017,8 @@ public:
     UINT32 LarpMakeReady();
     /// bogdy: lets go of the heap made ahead if it has been there `idleMs` or more (0: whatever its age).
     UINT32 LarpDropReady(UINT64 idleMs);
+    /// bogdy V1.5: gives back the pool's empty heaps above its least count (the allocator keeps one); how many.
+    UINT32 LarpFreeEmpty();
 
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 

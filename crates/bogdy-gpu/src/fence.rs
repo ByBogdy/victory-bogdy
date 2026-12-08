@@ -74,6 +74,54 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// `BOGDY_FENCE_HOLD` (V1.5, default on; `0` = as before, the address only):
+/// a wait or signal a queue holds back, and a signal set behind the flights
+/// in the air (`host::late_signal`), keep a reference to their fence, so a
+/// title that releases the fence first does not leave them reading or
+/// setting freed memory. [larpcity/larp 6e1c82a2 (#3033), GPL-3.0]
+fn hold_refs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::lean::on_off(bogdy_core::switches::var("BOGDY_FENCE_HOLD").as_deref(), true))
+}
+
+/// A fence named by a held wait or signal: a reference of its own with
+/// [`hold_refs`] (released when dropped), else its address only.
+pub(crate) struct FenceRef {
+    this: usize,
+    owned: bool,
+}
+
+impl FenceRef {
+    /// `this`, a live fence, taken with a reference of its own ([`hold_refs`]).
+    pub(crate) fn retain(this: This) -> Self {
+        Self::retain_if(this, hold_refs())
+    }
+
+    fn retain_if(this: This, owned: bool) -> Self {
+        if owned {
+            object::add_ref(this);
+        }
+        Self { this: this as usize, owned }
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.this as This
+    }
+
+    pub(crate) fn addr(&self) -> usize {
+        self.this
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        if self.owned {
+            release(self.as_this());
+        }
+    }
+}
+
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = bogdy_tracy::zone_fine!("fence: completed value");
@@ -198,6 +246,32 @@ mod tests {
         fn ptr(&self) -> This {
             self.0
         }
+    }
+
+    /// `BOGDY_FENCE_HOLD`: a held fence outlives the title's release and is
+    /// freed with the hold; without it only the address is kept.
+    #[test]
+    fn a_held_fence_outlives_the_titles_release() {
+        let mut out: This = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut out), S_OK);
+        let refs = |this: This| {
+            let n = object::add_ref(this);
+            release(this);
+            n - 1
+        };
+        let held = FenceRef::retain_if(out, true);
+        assert_eq!(refs(out), 2);
+        // The title lets its reference go: the fence lives on for the hold.
+        assert_eq!(release(out), 1);
+        set(held.as_this(), 5);
+        assert_eq!(value(held.as_this()), 5);
+        assert_eq!(held.addr(), out as usize);
+        drop(held);
+        let plain = TestFence::new(0);
+        let address_only = FenceRef::retain_if(plain.ptr(), false);
+        assert_eq!(refs(plain.ptr()), 1);
+        drop(address_only);
+        assert_eq!(refs(plain.ptr()), 1);
     }
 
     impl Drop for TestFence {

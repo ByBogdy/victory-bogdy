@@ -219,6 +219,26 @@ const SMALL_MAX: usize = 4096;
 /// (from CPU title memory, only when outside `cards_own`) into a single
 /// sequential staging write and `CopyBufferRegion`.
 const COALESCE_GAP: u64 = 512;
+/// With [`coalesce_wide`]: the gap bridged, and the most bytes one coalesced block
+/// spans (inside a 16 MiB staging arena, under its 4 MiB piece bound, so no block
+/// gets an upload buffer of its own).
+const WIDE_GAP: u64 = 4096;
+const WIDE_BLOCK_MOST: u64 = 2 << 20;
+
+/// `BOGDY_HEAP_COALESCE_WIDE` (V1.5, default OFF: broke textures in game, gap bytes read from title memory at flush; `1` = on; off = as before: 512-byte gaps, no
+/// block bound): small fed-heap writes 4 KiB apart or less (gap outside
+/// `cards_own`) go up as one copy, each block at most 2 MiB; overlapping writes
+/// always join. [larpcity/larp PR #3568 (f2d20c99), GPL-3.0; its gap and block
+/// bound only: here writes are still taken at their announcement]
+fn coalesce_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::lean::on_off(bogdy_core::switches::var("BOGDY_HEAP_COALESCE_WIDE").as_deref(), false))
+}
+
+/// The gap bridged and the block bound ([`coalesce_wide`]).
+fn coalesce_bounds() -> (u64, u64) {
+    if coalesce_wide() { (WIDE_GAP, WIDE_BLOCK_MOST) } else { (COALESCE_GAP, u64::MAX) }
+}
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 4 << 20;
 
@@ -249,12 +269,15 @@ fn intersects_sorted(from: usize, to: usize, skip: &[(usize, usize)]) -> bool {
 /// or touching writes always merge; gaps up to `max_gap` merge when the gap in
 /// title memory `[heap_start + span_end, heap_start + next_at)` does not
 /// intersect `cards_own`. Writes inside each returned block are ordered by
-/// `seq` (chronological last-writer-wins).
+/// `seq` (chronological last-writer-wins). A touching write or a gap joins only
+/// while the block spans at most `max_block` bytes; an overlapping write always
+/// joins (its order against the block's writes is kept only inside one block).
 fn coalesce_spans(
     mut writes: Vec<SmallWrite>,
     heap_start: usize,
     cards_own: &[(usize, usize)],
     max_gap: u64,
+    max_block: u64,
 ) -> Vec<(u64, u64, Vec<SmallWrite>)> {
     if writes.is_empty() {
         return Vec::new();
@@ -263,8 +286,12 @@ fn coalesce_spans(
     let mut blocks: Vec<(u64, u64, Vec<SmallWrite>)> = Vec::new();
     for w in writes {
         let w_end = w.at + w.len as u64;
-        let can_merge = if let Some(&(_, span_end, _)) = blocks.last() {
-            if w.at <= span_end {
+        let can_merge = if let Some(&(span_start, span_end, _)) = blocks.last() {
+            if w.at < span_end {
+                true
+            } else if w_end.max(span_end) - span_start > max_block {
+                false
+            } else if w.at == span_end {
                 true
             } else if w.at - span_end <= max_gap {
                 let gap_from = heap_start.saturating_add(span_end as usize);
@@ -421,7 +448,8 @@ impl Feed {
         };
         let heap_start = heap.start;
         let writes = std::mem::take(&mut self.pending_small);
-        let blocks = coalesce_spans(writes, heap_start, &self.cards_own, COALESCE_GAP);
+        let (gap, block_most) = coalesce_bounds();
+        let blocks = coalesce_spans(writes, heap_start, &self.cards_own, gap, block_most);
         for (idx, (span_start, span_end, group)) in blocks.iter().enumerate() {
             let block_len = (*span_end - *span_start) as usize;
             let Piece { buffer, offset, data, arena } = match self.staging.cut_from(block_len as u64, made) {
@@ -1902,12 +1930,27 @@ mod coalesce_tests {
             // Gap > 512 -> separate block
             SmallWrite { at: 2000, len: 16, scratch_off: 256, seq: 5 },
         ];
-        let blocks = coalesce_spans(writes, heap_start, &cards_own, 512);
+        let blocks = coalesce_spans(writes.clone(), heap_start, &cards_own, 512, u64::MAX);
         assert_eq!(blocks.len(), 3);
+        // Wide (`BOGDY_HEAP_COALESCE_WIDE`): the 1316-byte gap to 2000 joins too.
+        let wide = coalesce_spans(writes, heap_start, &cards_own, WIDE_GAP, WIDE_BLOCK_MOST);
+        assert_eq!(wide.iter().map(|b| (b.0, b.1)).collect::<Vec<_>>(), vec![(0, 288), (620, 2016)]);
         assert_eq!((blocks[0].0, blocks[0].1), (0, 288));
         assert_eq!(blocks[0].2.iter().map(|w| w.seq).collect::<Vec<_>>(), vec![0, 1, 2]);
         assert_eq!((blocks[1].0, blocks[1].1), (620, 684));
         assert_eq!(blocks[1].2.iter().map(|w| w.seq).collect::<Vec<_>>(), vec![3, 4]);
         assert_eq!((blocks[2].0, blocks[2].1), (2000, 2016));
+    }
+
+    #[test]
+    fn a_block_stops_at_its_bound_but_overlaps_always_join() {
+        let w = |at, len, seq| SmallWrite { at, len, scratch_off: 0, seq };
+        // Touching and gapped writes split at a 100-byte bound.
+        let writes = vec![w(0, 60, 0), w(60, 30, 1), w(100, 20, 2), w(130, 10, 3)];
+        let blocks = coalesce_spans(writes, 0, &[], 4096, 100);
+        assert_eq!(blocks.iter().map(|b| (b.0, b.1)).collect::<Vec<_>>(), vec![(0, 90), (100, 140)]);
+        // An overlapping write joins past the bound (its order needs one block).
+        let blocks = coalesce_spans(vec![w(0, 90, 0), w(80, 40, 1)], 0, &[], 4096, 100);
+        assert_eq!(blocks.iter().map(|b| (b.0, b.1)).collect::<Vec<_>>(), vec![(0, 120)]);
     }
 }

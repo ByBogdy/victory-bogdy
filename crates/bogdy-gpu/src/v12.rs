@@ -29,6 +29,14 @@ pub static COPY_SLAB_COMMITTED: AtomicU64 = AtomicU64::new(0);
 pub static QUAD_WHOLE: AtomicU64 = AtomicU64::new(0);
 /// Kept mip textures dropped for the card's budget or the kept cap.
 pub static KEPT_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// V1.5 memory line ([`report_memory`]): the bytes of the kept textures
+/// dropped; trims a frame's cap ended, and trims that stopped at a texture
+/// kept too recently (`crate::mips` `TrimPolicy`); empty texture heaps given
+/// back (`crate::texheap::free_empty`).
+pub static KEPT_DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static TRIM_CAPPED: AtomicU64 = AtomicU64::new(0);
+pub static TRIM_YOUNG: AtomicU64 = AtomicU64::new(0);
+pub static HEAPS_FREED: AtomicU64 = AtomicU64::new(0);
 
 /// Loads the title's stream budget refused and refused for room in the arena,
 /// summed since the last line.
@@ -160,6 +168,21 @@ fn resolved() -> Vec<(&'static str, String)> {
     v.push(("FTZ", on_off(crate::lean::ftz())));
     v.push(("SHADOW_AVX2", crate::shadow::avx2_name().to_owned()));
     v.push(("TRIM_ONCE", on_off(crate::mips::trim_once())));
+    v.push(("TRIM_SMOOTH", {
+        let p = crate::mips::trim_policy();
+        if p.smooth {
+            format!(
+                "on (hyst {} MB, {}/frame, {} MB/frame, age {} frames)",
+                p.hysteresis >> 20,
+                p.frame_count,
+                p.frame_bytes >> 20,
+                p.min_age
+            )
+        } else {
+            "off".to_owned()
+        }
+    }));
+    v.push(("TEX_FREE_EMPTY", on_off(crate::texheap::free_empty_on())));
     v.push(("SUBMIT_TIMES", on_off(crate::submittimes::on())));
     v.push(("RT_REFIT_EVERY", crate::rt::refit_every().to_string()));
     crate::pipeline::switches(&mut v);
@@ -262,9 +285,78 @@ pub fn report_counters() {
     tracing::info!("v1.2 counters (last 5 s): {}", c.text());
 }
 
-/// Both lines, from the frame meter's five-second report.
+/// What the V1.5 memory line says ([`report_memory`]).
+struct Memory {
+    /// The card's use, budget and target (bytes); none without figures.
+    card: Option<[u64; 3]>,
+    /// The texture heaps' bytes and those taken.
+    heaps: Option<[u64; 2]>,
+    kept: u64,
+    dropped: u64,
+    dropped_bytes: u64,
+    capped: u64,
+    young: u64,
+    heaps_freed: u64,
+    /// Host pipelines live: all, compute, quad mask variants; released at once.
+    pipelines: [u64; 4],
+}
+
+impl Memory {
+    fn text(&self) -> String {
+        let mb = |b: u64| b >> 20;
+        let card = self.card.map_or_else(
+            || "VRAM used ? MB (no figures)".to_owned(),
+            |[used, budget, target]| {
+                format!(
+                    "VRAM used {} MB of budget {} MB ({}%), target {} MB",
+                    mb(used),
+                    mb(budget),
+                    used.saturating_mul(100).checked_div(budget).unwrap_or(0),
+                    mb(target)
+                )
+            },
+        );
+        let heaps = self.heaps.map_or_else(String::new, |[all, taken]| {
+            format!("; texture heaps {} MB, {} MB free", mb(all), mb(all.saturating_sub(taken)))
+        });
+        let [live, compute, quad, released] = self.pipelines;
+        format!(
+            "{card}{heaps}; kept textures {} MB, dropped {} ({} MB), trims capped {}, stopped at recent {}, empty heaps \
+             given back {}; live PSOs {live} (compute {compute}, quad variants {quad}), made and released {released}",
+            mb(self.kept),
+            self.dropped,
+            mb(self.dropped_bytes),
+            self.capped,
+            self.young,
+            self.heaps_freed,
+        )
+    }
+}
+
+/// The V1.5 memory line (every five seconds): the card's use, the kept
+/// textures dropped and the live host pipelines, so a run shows what
+/// `BOGDY_KEEP_QUAD` and `BOGDY_TRIM_SMOOTH` did. Counts are since the last
+/// line, except the live pipelines (totals). Reads [`KEPT_DROPPED`] before
+/// [`report_counters`] takes it.
+pub fn report_memory() {
+    let m = Memory {
+        card: crate::cardmem::figures().map(|f| [f.used, f.budget, f.target()]),
+        heaps: crate::texheap::bytes(),
+        kept: crate::mips::kept_bytes(),
+        dropped: KEPT_DROPPED.load(Relaxed),
+        dropped_bytes: KEPT_DROPPED_BYTES.swap(0, Relaxed),
+        capped: TRIM_CAPPED.swap(0, Relaxed),
+        young: TRIM_YOUNG.swap(0, Relaxed),
+        heaps_freed: HEAPS_FREED.swap(0, Relaxed),
+        pipelines: crate::pipeline::live_counts(),
+    };
+    tracing::info!("v1.5 memory (last 5 s): {}", m.text());
+}
+
+/// The lines, from the frame meter's five-second report.
 pub(crate) fn report() {
     report_switches();
+    report_memory();
     report_counters();
 }
 
@@ -342,6 +434,29 @@ mod tests {
             text.contains("512 MB now, 768 MB most (75%) of 1024 MB"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn should_say_vram_drops_and_live_pipelines_in_the_memory_line() {
+        let mb = 1u64 << 20;
+        let m = Memory {
+            card: Some([12_000 * mb, 14_793 * mb, 13_869 * mb]),
+            heaps: Some([4_096 * mb, 3_584 * mb]),
+            kept: 900 * mb,
+            dropped: 40,
+            dropped_bytes: 120 * mb,
+            capped: 3,
+            young: 1,
+            heaps_freed: 2,
+            pipelines: [5_100, 2_700, 300, 88_000],
+        };
+        let text = m.text();
+        assert!(text.contains("VRAM used 12000 MB of budget 14793 MB (81%), target 13869 MB"), "{text}");
+        assert!(text.contains("texture heaps 4096 MB, 512 MB free"), "{text}");
+        assert!(text.contains("dropped 40 (120 MB), trims capped 3, stopped at recent 1, empty heaps given back 2"), "{text}");
+        assert!(text.contains("live PSOs 5100 (compute 2700, quad variants 300), made and released 88000"), "{text}");
+        let none = Memory { card: None, heaps: None, ..m }.text();
+        assert!(none.starts_with("VRAM used ? MB (no figures); kept textures 900 MB"), "{none}");
     }
 
     #[test]

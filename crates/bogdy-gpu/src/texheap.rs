@@ -203,6 +203,7 @@ fn init_switches() {
             bogdy_d3d12ma_prereserve(u32::from(prereserve()));
             bogdy_d3d12ma_size_once(u32::from(size_once()));
         }
+        crate::tlsf::apply();
         if prereserve() {
             tracing::info!("placed textures: a heap is made ahead for each pool's next block (BOGDY_TEX_PRERESERVE)");
         }
@@ -244,6 +245,34 @@ unsafe extern "C" {
     fn bogdy_d3d12ma_ready(heaps: *mut c_void, which: i32) -> u32;
     fn bogdy_d3d12ma_unready(heaps: *mut c_void, which: i32, idle_ms: u64) -> u32;
     fn bogdy_d3d12ma_wait(ms: u32);
+    fn bogdy_d3d12ma_free_empty(heaps: *mut c_void) -> u32;
+}
+
+/// Gives the pools' empty heaps back to the system (the allocator keeps one
+/// empty heap a pool for the next texture), and the heap made ahead
+/// (`BOGDY_TEX_PRERESERVE`), so the card's memory in use goes down: for
+/// `crate::mips` `Store::trim` while the use is past its line. How many
+/// heaps went; 0 before the first texture or with `BOGDY_TEX_FREE_EMPTY=0`.
+pub(crate) fn free_empty() -> u32 {
+    if !free_empty_on() {
+        return 0;
+    }
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return 0 };
+    // SAFETY: the allocator lives for the run; its pools lock for themselves.
+    let mut freed = unsafe { bogdy_d3d12ma_free_empty(allocator.0) };
+    if prereserve() {
+        for which in 0..3 {
+            // SAFETY: as above.
+            freed += unsafe { bogdy_d3d12ma_unready(allocator.0, which, 0) };
+        }
+    }
+    freed
+}
+
+/// `BOGDY_TEX_FREE_EMPTY` (V1.5, on unless `0`/`off`): [`free_empty`].
+pub(crate) fn free_empty_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_TEX_FREE_EMPTY").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
 }
 
 /// How long a heap made ahead may wait for a block to take it before it is let go.

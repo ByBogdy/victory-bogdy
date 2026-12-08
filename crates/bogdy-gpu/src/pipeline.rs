@@ -659,10 +659,17 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 pub(crate) fn switches(out: &mut Vec<(&'static str, String)>) {
     use crate::v12::{on_off, ms};
     out.push(("COMPILE_BOOST", on_off(boost::on())));
+    out.push(("KEEP_QUAD", make::keep_quad_mode().name().to_owned()));
     out.push(("QUAD_HOLD", ms(make::quad_hold_budget())));
     out.push(("QUAD_WAIT", on_off(make::quad_waits())));
     out.push(("KEEP_WORLD_LOAD", on_off(make::keep_world_load())));
     out.push(("QUAD_PREWARM", on_off(make::quad_prewarm())));
+}
+
+/// Host pipelines live now: all, compute, quad mask variants; and those
+/// made and released at once ([`make::live_counts`]).
+pub(crate) fn live_counts() -> [u64; 4] {
+    make::live_counts()
 }
 
 /// Host pipelines queued and not made yet.

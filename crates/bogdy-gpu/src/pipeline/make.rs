@@ -176,10 +176,15 @@ impl Pending {
         // (`BOGDY_KEEP_WORLD_LOAD`) is made and kept below, as if a draw had
         // asked for it.
         let world = self.world.load(Ordering::Relaxed);
-        // A quad mask variant is kept once made (larp d241fd1): released and
-        // made again at its first draw, it left that draw whole meanwhile
-        // (dithered clouds flickering). The runs list a few hundred.
-        let keep_quad = self.base.is_some() && keeps_quad_variants();
+        // V1.4 kept every quad mask variant once made (larp d241fd1, here
+        // `BOGDY_KEEP_QUAD=all`): released and made again at its first draw,
+        // it left that draw whole meanwhile (dithered clouds flickering). But
+        // the prewarm queues some 16,500 of them, and kept they held 1.2 to
+        // 1.5 GB of the card (menu 1.7-2.0 GB in V1.3, 2.9-3.4 GB in V1.4).
+        // V1.5 (default): a prewarmed one is made for its blob only, as in
+        // V1.3; a draw keeps the ones it asks for, and its first ask waits a
+        // little for a worker to make it from that blob ([`quad_hold_budget`]).
+        let keep_quad = self.base.is_some() && keep_quad_mode() == KeepQuad::All;
         let warming = !self.computes() && !world && !keep_quad && self.asked.load(Ordering::Relaxed) == u64::MAX;
         // Named in the log every 5 s once past 10 s (v1.0.1: quad variants
         // with pixel 134379ec4e54d218 took 129 s in the driver, unnamed).
@@ -233,6 +238,9 @@ impl Pending {
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if self.base.is_some() {
+                KEPT_QUAD.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            }
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -359,6 +367,20 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Of [`KEPT_FOR_DRAWS`], the quad mask variants.
+static KEPT_QUAD: AtomicU64 = AtomicU64::new(0);
+
+/// Host pipelines live now (made and kept: none is let go once kept): all,
+/// compute, quad mask variants; and those released as soon as made.
+pub(crate) fn live_counts() -> [u64; 4] {
+    let compute = KEPT_COMPUTE.load(Ordering::Relaxed);
+    [
+        KEPT_FOR_DRAWS.load(Ordering::Relaxed) + compute,
+        compute,
+        KEPT_QUAD.load(Ordering::Relaxed),
+        RELEASED.load(Ordering::Relaxed),
+    ]
+}
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -540,11 +562,70 @@ fn skips_wait(quad_variant: bool, quad_wait: bool) -> bool {
     quad_variant && !quad_wait
 }
 
-/// `BOGDY_KEEP_QUAD=0`: a quad mask variant nothing has asked for yet is
-/// released once made, as before.
-fn keeps_quad_variants() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_on_unless_zero(std::env::var("BOGDY_KEEP_QUAD").ok().as_deref()))
+/// What becomes of a quad mask variant made with nothing asking for it
+/// (`BOGDY_KEEP_QUAD`, [`Pending::make`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeepQuad {
+    /// `0`: released once made, its first draw drawn whole until a worker
+    /// makes it again (V1.3).
+    Off,
+    /// Default (unset, `1`): released once made, as V1.3; kept from a draw's
+    /// first ask on, which waits up to [`DRAWN_QUAD_HOLD`] a frame (unless
+    /// `BOGDY_QUAD_HOLD` says otherwise) for a worker to make it from its blob.
+    Drawn,
+    /// `all` (or `2`): every one made is kept for the run (V1.4; +1.2-1.5 GB
+    /// of the card with the prewarm's 16,500).
+    All,
+}
+
+impl KeepQuad {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            KeepQuad::Off => "off",
+            KeepQuad::Drawn => "drawn",
+            KeepQuad::All => "all",
+        }
+    }
+}
+
+fn parse_keep_quad(raw: Option<&str>) -> KeepQuad {
+    match raw.map(str::trim) {
+        Some("0" | "off") => KeepQuad::Off,
+        Some("all" | "2") => KeepQuad::All,
+        _ => KeepQuad::Drawn,
+    }
+}
+
+pub(super) fn keep_quad_mode() -> KeepQuad {
+    static MODE: OnceLock<KeepQuad> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_keep_quad(std::env::var("BOGDY_KEEP_QUAD").ok().as_deref());
+        tracing::info!(
+            mode = mode.name(),
+            "pipelines: quad mask variants kept: {} (BOGDY_KEEP_QUAD=0 V1.3, unset drawn, all V1.4)",
+            match mode {
+                KeepQuad::Off => "those a draw asked for",
+                KeepQuad::Drawn => "those a draw asked for, a first ask held briefly for its making",
+                KeepQuad::All => "every one made",
+            }
+        );
+        mode
+    })
+}
+
+/// The hold of a first ask for a quad mask variant with
+/// [`KeepQuad::Drawn`] and no `BOGDY_QUAD_HOLD`, per title frame
+/// ([`quad_hold_budget`]): a worker makes one from its blob in a few ms.
+const DRAWN_QUAD_HOLD: Duration = Duration::from_millis(4);
+
+/// The hold budget from `BOGDY_QUAD_HOLD` (`raw`) and the keep mode: a set
+/// value wins (`0`: none); unset, [`DRAWN_QUAD_HOLD`] with
+/// [`KeepQuad::Drawn`], else none.
+fn hold_budget_for(raw: Option<&str>, mode: KeepQuad) -> Option<Duration> {
+    match raw {
+        None if mode == KeepQuad::Drawn => Some(DRAWN_QUAD_HOLD),
+        raw => parse_wait_budget(raw),
+    }
 }
 
 fn parse_quad_wait(raw: Option<&str>) -> bool {
@@ -566,7 +647,8 @@ pub(super) fn quad_waits() -> bool {
     })
 }
 
-/// `BOGDY_QUAD_HOLD=<ms>` (VIctory v1.0.2, default 0 = off): a draw that asks
+/// `BOGDY_QUAD_HOLD=<ms>` (VIctory v1.0.2; unset: 4 ms with the V1.5 default
+/// `BOGDY_KEEP_QUAD`, else off; `0` = off): a draw that asks
 /// for a quad mask variant still being made waits up to this many
 /// milliseconds per title frame (one budget for all threads, workers only:
 /// never makes it on the title thread) for a worker to finish it, so the
@@ -577,7 +659,7 @@ pub(super) fn quad_waits() -> bool {
 pub(super) fn quad_hold_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("BOGDY_QUAD_HOLD").ok().as_deref());
+        let budget = hold_budget_for(std::env::var("BOGDY_QUAD_HOLD").ok().as_deref(), keep_quad_mode());
         if let Some(d) = budget {
             tracing::info!(
                 ms = d.as_millis() as u64,
@@ -2618,6 +2700,26 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("3")), Some(Duration::from_millis(3)));
         assert_eq!(parse_wait_budget(Some("0")), None);
         assert_eq!(parse_wait_budget(None), None);
+    }
+
+    #[test]
+    fn should_keep_only_drawn_quad_variants_unless_all_is_asked() {
+        assert_eq!(parse_keep_quad(None), KeepQuad::Drawn);
+        assert_eq!(parse_keep_quad(Some("1")), KeepQuad::Drawn);
+        assert_eq!(parse_keep_quad(Some(" 0 ")), KeepQuad::Off);
+        assert_eq!(parse_keep_quad(Some("off")), KeepQuad::Off);
+        assert_eq!(parse_keep_quad(Some("all")), KeepQuad::All);
+        assert_eq!(parse_keep_quad(Some("2")), KeepQuad::All);
+        assert_eq!(parse_keep_quad(Some("yes")), KeepQuad::Drawn);
+    }
+
+    #[test]
+    fn should_hold_first_quad_asks_by_default_only_when_drawn_and_unset() {
+        assert_eq!(hold_budget_for(None, KeepQuad::Drawn), Some(DRAWN_QUAD_HOLD));
+        assert_eq!(hold_budget_for(None, KeepQuad::Off), None);
+        assert_eq!(hold_budget_for(None, KeepQuad::All), None);
+        assert_eq!(hold_budget_for(Some("0"), KeepQuad::Drawn), None);
+        assert_eq!(hold_budget_for(Some("7"), KeepQuad::Off), Some(Duration::from_millis(7)));
     }
 
     #[test]

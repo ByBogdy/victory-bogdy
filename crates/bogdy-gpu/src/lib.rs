@@ -28,6 +28,7 @@ mod adapter;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod tlsf;
 mod barriers;
 mod byteviews;
 mod pix;

@@ -622,6 +622,8 @@ pub(crate) fn line() {
     }
     *last = Some(now);
     drop(last);
+    // The path most pictures reached the screen by, for the counters' line.
+    let mut shown: Option<(usize, f64, f64)> = None;
     for (path, name) in SHOWN_PATHS.iter().enumerate() {
         let mut us = {
             let mut times = held(&SHOWN_TIMES[path]);
@@ -637,8 +639,14 @@ pub(crate) fn line() {
                  8 ms, {long} over 25 ms, median {median:.1} ms, p95 {p95:.1} ms",
                 n as f64 / seconds
             );
+            // Our Presents into AMD's swap chain are the title's own only.
+            if path != SHOWN_INTO_AMD && shown.is_none_or(|(most, _, _)| n > most) {
+                shown = Some((n, median, p95));
+            }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    let _ = shown;
     #[cfg(not(feature = "diagnostics"))]
     {
         let take = |v: &AtomicU64| v.swap(0, Relaxed);
@@ -650,16 +658,19 @@ pub(crate) fn line() {
         let failed: u64 = FAILED.iter().map(take).sum();
         let resets = take(&RESETS);
         let kept = take(&CAMERA_KEPT);
-        let (shown_present, shown_waited) = present_waits();
+        let (shown_present, shown_waited) = present_waits(seconds);
         if generated_each() == 0 && title == 0 {
             return;
         }
         let per_second = |v: u64| v as f64 / seconds;
+        let intervals = shown.map_or_else(String::new, |(_, median, p95)| {
+            format!("; shown pictures' intervals median {median:.1} ms, p95 {p95:.1} ms")
+        });
         tracing::info!(
             "frame generation {}: per second {:.1} of the title's frames, {:.1} presented by it ({:.1} generated), \
              {:.1} generated let go, {:.1} title frames shown late, {:.1} resets, {:.1} with the last good camera; \
              presented as they are per second: \
-             {:.1} no inputs, {:.1} no camera, {:.1} read back, {:.1} failed{shown_present}{shown_waited}",
+             {:.1} no inputs, {:.1} no camera, {:.1} read back, {:.1} failed{intervals}{shown_present}{shown_waited}",
             match (running(), generated_each()) {
                 (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
                 _ => "off".to_owned(),
@@ -683,17 +694,20 @@ pub(crate) fn line() {
 /// long the title's present waited for the presenting side; empty until
 /// they are measured.
 #[cfg(not(feature = "diagnostics"))]
-fn present_waits() -> (String, String) {
+fn present_waits(seconds: f64) -> (String, String) {
     let take = |v: &AtomicU64| v.swap(0, Relaxed);
     let waits: [u64; 5] = std::array::from_fn(|i| take(&WAITS_US[i]));
     let stamped: [[u64; 3]; 2] = std::array::from_fn(|k| std::array::from_fn(|i| take(&STAMPED[k][i])));
     let mean_ms = |total: u64, n: u64| if n == 0 { 0.0 } else { total as f64 / n as f64 / 1000.0 };
+    let (median, p95) = median_p95(&mut std::mem::take(&mut *held(&PRESENT_US))).unwrap_or((0.0, 0.0));
     (
         format!(
-            "; our Present {:.2} ms mean, {:.1} ms longest; the title's present waited for the presenting side {:.2} ms \
-             mean, {:.1} ms longest",
+            "; our Present {:.2} ms mean, median {median:.2} ms, p95 {p95:.1} ms, {:.1} ms longest, {:.1}/s generated \
+             ones with the card two or more of our shows behind; the title's present waited for the presenting side \
+             {:.2} ms mean, {:.1} ms longest",
             mean_ms(waits[0], waits[4]),
             waits[1] as f64 / 1000.0,
+            CARD_BEHIND.swap(0, Relaxed) as f64 / seconds.max(1e-3),
             mean_ms(waits[2], TITLE_WAITS.swap(0, Relaxed)),
             waits[3] as f64 / 1000.0,
         ),
@@ -1315,6 +1329,9 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// Our fence's values behind the lists that put a picture into the swap
+    /// chain's buffer, until the card has run them ([`Presenting::shows_behind`]).
+    shows: VecDeque<u64>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1382,7 +1399,18 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            shows: VecDeque::new(),
         })
+    }
+
+    /// How many of our lists that put a picture into the swap chain's buffer
+    /// the card has not run yet: each is a Present of ours still queued
+    /// behind the title's work on the graphics queue.
+    fn shows_behind(&mut self) -> usize {
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        self.shows.retain(|&value| value > finished);
+        self.shows.len()
     }
 
     /// Records with `record` into a list of ours whose last run has
@@ -1470,8 +1498,18 @@ impl Presenting {
     /// Puts one of our pictures into the swap chain's buffer on a list of
     /// ours, with the planes over it; the swap chain to present it on and
     /// whether it is a generated one, if the list ran ([`present_on`]).
-    /// Under [`SHOWING`], held until that Present has returned.
-    fn show(&mut self, host: &Host, pictures: Arc<Pictures>, shown: Shown) -> Option<(IDXGISwapChain3, bool)> {
+    /// Under [`SHOWING`], held until that Present has returned. With
+    /// `proxy_ui` (AMD's swap chain) the title's planes and the layer's panels
+    /// are left to its present callback, which draws them over every picture
+    /// it shows, and the picture is drawn with the viewport they were taken
+    /// with (iceboerg00/larp-amd a4d98c24, GPL-3.0).
+    fn show(
+        &mut self,
+        host: &Host,
+        pictures: Arc<Pictures>,
+        shown: Shown,
+        proxy_ui: Option<crate::fsrfg::PresentUi>,
+    ) -> Option<(IDXGISwapChain3, bool)> {
         let generated = matches!(shown, Shown::Generated(_));
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1484,10 +1522,12 @@ impl Presenting {
         };
         let Ok(back) = back else { return None };
         let (size, format) = self.window;
+        let amd_ui = proxy_ui.is_some();
+        let viewport = proxy_ui.as_ref().map_or_else(|| crate::planes::aspect_viewport(size), |ui| ui.viewport);
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport(size).is_none();
+            && viewport.is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, STAMP_SHOW, |list| {
@@ -1508,28 +1548,23 @@ impl Presenting {
                     list.CopyResource(&back, source);
                 }
                 // Under AMD's swap chain the planes over the picture (the interface)
-                // are drawn by its present callback over every picture it shows
-                // (`crate::fsrfg::set_interface`), so they go through no generation.
-                let amd_ui = crate::fsrfg::proxy() && running() == Some(Generator::Fsr);
-                if amd_ui {
-                    crate::fsrfg::set_interface(Some(crate::fsrfg::UiPlanes {
-                        planes: pictures.over.clone(),
-                        size,
-                        format,
-                    }));
-                }
+                // and the layer's panels are drawn by its present callback over
+                // every picture it shows (`crate::fsrfg::set_interface`, below), so
+                // they go through no generation.
                 if !whole || (!amd_ui && !pictures.over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    let target = host.rtv(0, Some(&back), None);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        let viewed = DXGI_FORMAT(pictures.made_for.2);
+                        crate::planes::record_to(host, list, target, size, format, source, viewed, false, viewport);
                     }
                     if !amd_ui {
                         for (plane, viewed) in &pictures.over {
-                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                            crate::planes::record_to(host, list, target, size, format, plane, *viewed, true, viewport);
                         }
                     }
                 }
-                if crate::overlay::shown() {
+                if !amd_ui && crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
@@ -1542,6 +1577,17 @@ impl Presenting {
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
+        }
+        if ran && amd_ui {
+            crate::fsrfg::set_interface(proxy_ui);
+        }
+        if ran {
+            // Bounded: the card runs them, and [`Presenting::shows_behind`]
+            // lets the run ones go.
+            if self.shows.len() >= 64 {
+                self.shows.pop_front();
+            }
+            self.shows.push_back(self.sent);
         }
         ran.then(|| (self.swap_chain.clone(), generated))
     }
@@ -1601,8 +1647,22 @@ impl Presenting {
         if skipped != 0 {
             DROPPED.fetch_add(skipped, Relaxed);
         }
+        // A generated picture while the card has not yet run two or more of
+        // our shows (the queue more than a title frame behind): counted, and
+        // let go with `BOGDY_FG_CARD_BEHIND` (its Present would only queue
+        // behind them and hold the title's own picture after it).
+        if matches!(shown, Shown::Generated(_)) {
+            let behind = self.shows_behind();
+            if behind >= 2 {
+                CARD_BEHIND.fetch_add(1, Relaxed);
+            }
+            if skip_behind(behind, card_behind_limit()) {
+                DROPPED.fetch_add(1, Relaxed);
+                return None;
+            }
+        }
         let _zone = bogdy_tracy::zone!("frame generation: show a waiting picture");
-        let chain = self.show(host, pictures, shown)?;
+        let chain = self.show(host, pictures, shown, None)?;
         if shown == Shown::Generated(0) && pace_from_made() {
             // The steps start when the card has made it: our fence's value
             // behind the list that shows it, from the title's present.
@@ -2178,9 +2238,16 @@ fn queue_shown(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    // Under AMD's swap chain: before our copies of the title's planes are
-    // written again, its presents that draw the last ones have been made.
-    if amd_path && let Err(result) = crate::fsrfg::finish_interface() {
+    // Under AMD's swap chain the layer's panels are drawn by its present
+    // callback (prepared here, at the window's size); before our copies of the
+    // title's planes are written again, or other panels taken, its presents
+    // that draw the last ones have been made.
+    let proxy_panels = if amd_path && crate::overlay::shown() {
+        crate::overlay::prepare(host, format, window[0], window[1])
+    } else {
+        None
+    };
+    if amd_path && let Err(result) = crate::fsrfg::finish_interface(proxy_panels.as_ref()) {
         give_up(generator, format_args!("AMD's swap chain's presents could not be waited for (FidelityFX {result})"));
         return aside(p, failed);
     }
@@ -2406,7 +2473,14 @@ fn queue_shown(
     // here, on the thread that configured and prepared the frame, so its callbacks
     // see this frame's inputs (iceboerg00/larp-amd PR #622).
     if amd_path {
-        let Some((chain, _)) = p.show(host, pictures, Shown::Kept) else {
+        let ui = crate::fsrfg::PresentUi {
+            planes: pictures.over.clone(),
+            panels: proxy_panels,
+            size: window,
+            format,
+            viewport: proxy_viewport,
+        };
+        let Some((chain, _)) = p.show(host, pictures, Shown::Kept, Some(ui)) else {
             return aside(p, failed);
         };
         if proxy_rect_changed {
@@ -2488,6 +2562,65 @@ fn spin_tail() -> Duration {
     Duration::from_micros(u64::from(*US.get_or_init(|| env_u32("BOGDY_FG_SPIN_US", 200).min(4000))))
 }
 
+/// Generated pictures the pacer was about to show while the card had not
+/// yet run two or more of our earlier shows, since the last line.
+static CARD_BEHIND: AtomicU64 = AtomicU64::new(0);
+
+/// `BOGDY_FG_CARD_BEHIND=N` (2 to 8; unset or `0`: off, as V1.4): a
+/// generated picture is let go while N or more of our earlier shows wait on
+/// the card. Off by default: the count is in the 5 s line
+/// ([`CARD_BEHIND`]) to measure first whether our late Presents come from
+/// the title's work queued before them (V1.4 log: our Present 3.7 -> 10.8 ms
+/// mean over a session while our own lists took 0.28 ms on the card).
+fn card_behind_limit() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| match env_u32("BOGDY_FG_CARD_BEHIND", 0) {
+        0 => 0,
+        n => n.clamp(2, 8) as usize,
+    })
+}
+
+/// Whether a generated picture is let go with `behind` shows of ours not yet
+/// run by the card, at limit `limit` (0: never).
+fn skip_behind(behind: usize, limit: usize) -> bool {
+    limit != 0 && behind >= limit
+}
+
+#[cfg(test)]
+#[test]
+fn should_let_a_generated_picture_go_only_when_the_card_is_the_limit_behind() {
+    assert!(!skip_behind(5, 0));
+    assert!(!skip_behind(1, 2));
+    assert!(skip_behind(2, 2));
+    assert!(skip_behind(3, 2));
+}
+
+/// The durations of our swap chain Present calls since the last line, in
+/// microseconds (bounded).
+static PRESENT_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The median and 95th percentile of `us` in milliseconds (sorted here);
+/// none if empty.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn median_p95(us: &mut [u32]) -> Option<(f64, f64)> {
+    if us.is_empty() {
+        return None;
+    }
+    us.sort_unstable();
+    let at = |share: f64| f64::from(us[((us.len() - 1) as f64 * share).round() as usize]) / 1e3;
+    Some((at(0.5), at(0.95)))
+}
+
+#[cfg(test)]
+#[test]
+fn should_give_median_and_p95_of_present_times() {
+    let mut us: Vec<u32> = (1..=100).map(|i| i * 1000).collect();
+    let (median, p95) = median_p95(&mut us).unwrap();
+    assert!((median - 51.0).abs() < 1e-9 || (median - 50.0).abs() < 1e-9);
+    assert!((p95 - 95.0).abs() < 1.01);
+    assert!(median_p95(&mut []).is_none());
+}
+
 /// Frames in a row whose viewport record is not the dispatch's camera that
 /// the last good camera stands in for before such frames are presented as
 /// they are (`BOGDY_FG_CAMERA_MISSES`, 8; `0`: none, as before V1.4).
@@ -2534,7 +2667,15 @@ fn present_on(swap_chain: &IDXGISwapChain3, generated: Option<bool>) {
     let started = Instant::now();
     // SAFETY: our swap chain, whose current buffer a list on the queue writes.
     crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
-    note_wait(0, started.elapsed());
+    let took = started.elapsed();
+    note_wait(0, took);
+    {
+        let mut times = held(&PRESENT_US);
+        // Bounded: a line takes them every few seconds.
+        if times.len() < 8192 {
+            times.push(took.as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+    }
     WAITS_US[4].fetch_add(1, Relaxed);
     PRESENTED.fetch_add(1, Relaxed);
     note_shown(if crate::fsrfg::proxy() { SHOWN_INTO_AMD } else { SHOWN_OURS });
