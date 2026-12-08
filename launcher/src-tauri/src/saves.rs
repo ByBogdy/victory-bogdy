@@ -334,7 +334,7 @@ fn known_container(name: &str) -> bool {
 }
 
 /// The game's containers anywhere below `dir` (not looked into), at most `IMPORT_MAX_DEPTH` deep.
-fn find_containers(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+pub(crate) fn find_containers(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > IMPORT_MAX_DEPTH {
         return;
     }
@@ -368,7 +368,7 @@ fn import_size(dir: &Path, files: &mut usize, bytes: &mut u64) -> Result<(), Str
 }
 
 /// Unpacks a `.zip` into `to`: names that would leave `to` and links are refused, as are huge archives.
-fn unzip(file: &Path, to: &Path) -> Result<(), String> {
+pub(crate) fn unzip(file: &Path, to: &Path) -> Result<(), String> {
     let f = std::fs::File::open(file).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("not a zip file the launcher can read: {e}"))?;
     if zip.len() > IMPORT_MAX_FILES {

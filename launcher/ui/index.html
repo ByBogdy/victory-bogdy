@@ -13,7 +13,7 @@
 
   <header class="titlebar" data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region>
-      <span class="vi-mark">VI</span>
+      <img class="vi-mark" src="logo-64.png" alt="" width="26" height="26">
       <span class="brand-text" data-tauri-drag-region>BY BOGDY <em>AMD PORT PC EDITION</em></span>
     </div>
     <div class="win-buttons">
@@ -27,6 +27,7 @@
     <nav class="sidebar">
       <button class="nav active" data-view="play" aria-current="page"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg><span data-i18n="nav.play">Jugar</span></button>
       <button class="nav" data-view="saves"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h12V21l-6-4.2L6 21z"/></svg><span data-i18n="nav.saves">Partidas</span></button>
+      <button class="nav" data-view="storage"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg><span data-i18n="nav.storage">Almacenamiento</span></button>
       <button class="nav" data-view="versions"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l9 4.5-9 4.5L3 8z"/><path d="M3 12.5l9 4.5 9-4.5"/><path d="M3 16.5l9 4.5 9-4.5"/></svg><span data-i18n="nav.versions">Versiones</span></button>
       <button class="nav" data-view="pc"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="1.5"/><path d="M8.5 20.5h7M12 16.5v4"/></svg><span data-i18n="nav.pc">Mi PC</span></button>
       <button class="nav" data-view="perf"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19a9 9 0 1 1 16 0"/><path d="M12 15l4.5-5"/></svg><span data-i18n="nav.perf">Rendimiento</span></button>
@@ -47,7 +48,7 @@
       <!-- PLAY -->
       <section class="view active" id="view-play">
         <div class="hero">
-          <div class="hero-logo" aria-hidden="true">VI</div>
+          <img class="hero-logo" src="logo.png" alt="" width="96" height="96">
           <div class="hero-copy">
             <p class="tag">BY BOGDY · <span data-i18n="hero.sub">Port experimental para AMD</span></p>
             <h1>BY BOGDY AMD PORT PC EDITION</h1>
@@ -128,6 +129,32 @@
         </div>
       </section>
 
+      <!-- STORAGE -->
+      <section class="view" id="view-storage">
+        <div class="view-head">
+          <h2 data-i18n="st.title">Almacenamiento</h2>
+          <button class="ghost" id="st-measure" data-i18n="st.measure">Medir otra vez</button>
+        </div>
+        <p class="muted small" data-i18n="st.note"></p>
+        <div class="panel">
+          <h3 data-i18n="st.caches">Caché del juego</h3>
+          <p class="muted small" data-i18n="st.cachenote"></p>
+          <div id="st-caches"></div>
+        </div>
+        <div class="panel">
+          <h3 data-i18n="st.saves">Partidas guardadas</h3>
+          <p class="muted small" data-i18n="st.savesnote"></p>
+          <div id="st-saves"></div>
+          <div class="field st-backups">
+            <label data-i18n="st.backupdir">Carpeta de copias de seguridad</label>
+            <div class="pick"><input id="st-backup-dir" readonly><button class="ghost" id="st-backup-pick" data-i18n="pick">Elegir…</button><button class="ghost" id="st-backup-default" data-i18n="st.default">Predeterminada</button></div>
+          </div>
+        </div>
+        <div class="panel">
+          <h3 data-i18n="st.settings">Archivo de ajustes (menú F1)</h3>
+          <div id="st-settings"></div>
+        </div>
+      </section>
       <!-- VERSIONS -->
       <section class="view" id="view-versions">
         <div class="view-head">
@@ -225,15 +252,16 @@
               <input type="range" id="texture-room" min="50" max="97" step="1"><span class="value" id="texture-room-v"></span></div>
             <div class="field"><label data-i18n="settings.reserve">Reserva de VRAM (MiB)</label>
               <input type="range" id="texture-reserve" min="0" max="8192" step="256"><span class="value" id="texture-reserve-v"></span></div>
-            <label class="switch" style="margin-top:14px"><input type="checkbox" id="ray-tracing"><span></span><b data-i18n="s.rt">Ray tracing (experimental)</b></label>
-            <p class="muted small" data-i18n="settings.rtnote">Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.</p>
+            <label class="switch" id="rt-switch" style="margin-top:14px"><input type="checkbox" id="ray-tracing"><span></span><b data-i18n="s.rt">Ray tracing (experimental)</b></label>
+            <p class="muted small" id="rt-note" data-i18n="settings.rtnote">Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.</p>
             <p class="muted small" id="rt-wins" data-i18n="settings.rtwins" hidden>El ray tracing está activado: el modo de prueba no se usa.</p>
-            <p class="muted small" id="rt-missing" data-i18n="settings.rtmissing" hidden>La versión elegida no tiene ray tracing: arranca sin él.</p>
+            <p class="muted small" id="rt-missing" data-i18n="settings.rtmissing" hidden>La versión elegida no tiene ningún interruptor de ray tracing que el launcher pueda activar.</p>
           </div>
 
           <div class="panel">
             <h3 data-i18n="g.perf">Rendimiento</h3>
-            <div class="field"><label data-i18n="s.cap">Límite de FPS (fotogramas reales; la generación de fotogramas muestra el doble)</label>
+            <p class="muted small" id="cap-own" data-i18n="cap.own" hidden></p>
+            <div class="field" id="cap-field"><label data-i18n="s.cap">Límite de FPS (fotogramas reales; la generación de fotogramas muestra el doble)</label>
               <select data-key="VICTORY_FPS_CAP" data-default=""><option value="" data-i18n="cap.none">Sin límite</option><option value="20">20</option><option value="24">24</option><option value="30">30</option><option value="40">40</option><option value="50">50</option><option value="60">60</option><option value="90">90</option><option value="120">120</option><option value="144">144</option></select></div>
             <label class="switch"><input type="checkbox" data-key="VICTORY_FPS_LINE" data-on="1" data-off="0" data-default="on"><span></span><b data-i18n="s.fps">FPS arriba</b></label>
             <label class="switch"><input type="checkbox" data-key="VICTORY_PANEL" data-on="1" data-off="0"><span></span><b data-i18n="s.panel">Panel de estadísticas</b></label>

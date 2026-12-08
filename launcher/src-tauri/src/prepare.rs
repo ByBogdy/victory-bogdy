@@ -181,6 +181,15 @@ pub fn orphan_marks(versions: &Path) -> usize {
     orphans_of(&read_markers(), &installed_shas(versions)).len()
 }
 
+/// Forgets every mark (the older versions' cache was deleted): each version prepares again.
+pub fn forget_all_marks() -> Result<(), String> {
+    let file = markers_file()?;
+    if file.exists() {
+        std::fs::remove_file(&file).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Forgets those marks (the caches themselves stay); how many went.
 pub fn forget_orphan_marks(versions: &Path) -> Result<usize, String> {
     let mut marks = read_markers();

@@ -23,7 +23,7 @@ use windows::Win32::System::SystemInformation::{
     GetLogicalProcessorInformation, GlobalMemoryStatusEx, RelationProcessorCore, MEMORYSTATUSEX, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
 };
 
-fn reg_string(key: HKEY, sub: &str, value: &str) -> Option<String> {
+pub(crate) fn reg_string(key: HKEY, sub: &str, value: &str) -> Option<String> {
     let (sub, value) = (HSTRING::from(sub), HSTRING::from(value));
     let mut buf = [0u16; 512];
     let mut size = (buf.len() * 2) as u32;
