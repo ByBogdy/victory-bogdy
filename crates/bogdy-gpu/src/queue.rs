@@ -259,8 +259,9 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        // Large submissions go in closed groups (`host::sendprep`, larp
+        // #3326): the card starts on the first while the rest is prepared.
+        crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -405,7 +406,14 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                             // When enabled, coalesce consecutive ready `Held::Run`
                             // parts separated only by already-met waits into a single
                             // `execute_late` submission (stopping at unmet waits or signals).
-                            if crate::perf_flags::opt_release_held() {
+                            // `BOGDY_SUBMIT_COALESCE=0` joins none.
+                            let coalesce = crate::perf_flags::submit_coalesce();
+                            if coalesce && !crate::perf_flags::opt_release_held() && crate::host::late() {
+                                // SAFETY: a live queue, as above.
+                                let kind = unsafe { (*(q as *const Queue)).kind };
+                                let hq = crate::queues::for_kind(kind);
+                                coalesce_runs(q, &mut held, all, hq, &mut lists, &mut order, &mut after);
+                            } else if coalesce && crate::perf_flags::opt_release_held() {
                                 loop {
                                     let mut next_run_at = None;
                                     let mut extra_after = after;
@@ -603,6 +611,81 @@ fn value_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
     if crate::host::late() { crate::host::late_met(wait) } else { None }
 }
 
+/// Port of larp #3570 (GPL-3.0, `BOGDY_SUBMIT_COALESCE`): the released part
+/// `lists`/`order`/`after` of queue `q` (for host queue `hq`) takes in the
+/// `Held::Run` parts behind it that stand only at waits met already (any
+/// with `all`), as one host submission. Never across a `Held::Signal`, an
+/// unmet wait, or a part that goes behind a later submission of the other
+/// host queue than this one does. The waits passed go into `after` as their
+/// release would have put them on the part behind them.
+fn coalesce_runs(
+    q: usize,
+    held: &mut Vec<Held>,
+    all: bool,
+    hq: usize,
+    lists: &mut Vec<crate::list::Detached>,
+    order: &mut Vec<usize>,
+    after: &mut [u64; 2],
+) {
+    let other = 1 - hq;
+    loop {
+        let mut peek = 0usize;
+        let mut gate_after = [0u64; 2];
+        let can_merge = loop {
+            match held.get(peek) {
+                Some(&Held::Wait(fence, value)) => {
+                    if !all && crate::fence::value(fence as This) < value {
+                        break false;
+                    }
+                    peek += 1;
+                }
+                Some(Held::Value(wait)) => match value_met(wait) {
+                    Some(a) => {
+                        gate_after[0] = gate_after[0].max(a[0]);
+                        gate_after[1] = gate_after[1].max(a[1]);
+                        peek += 1;
+                    }
+                    None if all => peek += 1,
+                    None => break false,
+                },
+                Some(Held::Run(_, _, next_after)) => {
+                    break gate_after[other].max(next_after[other]) <= after[other];
+                }
+                _ => break false,
+            }
+        };
+        if !can_merge {
+            break;
+        }
+        #[cfg(feature = "diagnostics")]
+        if peek > 0 {
+            crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+        }
+        for _ in 0..peek {
+            if let Held::Value(wait) = held.remove(0)
+                && all
+                && value_met(&wait).is_none()
+            {
+                static SEEN: AtomicU64 = AtomicU64::new(0);
+                if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                    tracing::warn!(
+                        queue = format_args!("{q:#x}"),
+                        ?wait,
+                        "queues: a wait for a memory value was not met at a present; the queue runs on"
+                    );
+                }
+            }
+        }
+        if let Held::Run(more_lists, more_order, more_after) = held.remove(0) {
+            after[0] = after[0].max(gate_after[0]).max(more_after[0]);
+            after[1] = after[1].max(gate_after[1]).max(more_after[1]);
+            let base = lists.len();
+            lists.extend(more_lists);
+            order.extend(more_order.into_iter().map(|i| i + base));
+        }
+    }
+}
+
 fn queue<'a>(this: This) -> &'a Queue {
     // SAFETY: called from queue methods only.
     unsafe { &*this.cast::<Queue>() }
@@ -697,6 +780,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    let _titles = crate::submittimes::call(crate::submittimes::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
@@ -792,6 +876,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
+    let _titles = crate::submittimes::call(crate::submittimes::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(fence as usize, value)) {
@@ -818,6 +903,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    let _titles = crate::submittimes::call(crate::submittimes::Call::Wait);
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -989,6 +1075,7 @@ extern "system" fn present(
     bogdy_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    let _titles = crate::submittimes::call(crate::submittimes::Call::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]

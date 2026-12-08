@@ -11,6 +11,7 @@ use bogdy_game::settings::{Page, Target, When};
 use bogdy_gpu::overlay::{self, Band, Chrome, Panel, Row, Sidebar, Span, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
+use crate::modules::gameinput::mouse;
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -51,8 +52,11 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; PAGES.len()],
-    top: [usize; PAGES.len()],
+    cursor: [usize; PAGE_COUNT],
+    top: [usize; PAGE_COUNT],
+    /// Waiting for the key of a control: whether everything has been let go
+    /// since it was asked for.
+    capture: Option<bool>,
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -67,11 +71,15 @@ pub(super) struct Menu {
 }
 
 const PAGES: [Page; 3] = [Page::Picture, Page::Untested, Page::Controls];
+/// After the settings' pages: the keyboard and mouse keys (`controls.ini`,
+/// `super::keys`).
+const KEYS_PAGE: usize = PAGES.len();
+const PAGE_COUNT: usize = PAGES.len() + 1;
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page])
+        .filter(|&i| PAGES.get(page) == Some(&s.opts[i].def.page))
         .collect()
 }
 
@@ -86,7 +94,22 @@ fn pick(index: usize) -> Pick {
 
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
 pub fn is_open() -> bool {
+    #[cfg(test)]
+    if TEST_OPEN.get() {
+        return true;
+    }
     state().as_ref().is_some_and(|s| s.menu.open)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lets a test of the window messages stand behind an open menu.
+#[cfg(test)]
+pub fn set_menu_open_for_test(open: bool) {
+    TEST_OPEN.set(open);
 }
 
 /// [`is_open`] without taking the settings' lock: a mirror of the flag,
@@ -102,13 +125,17 @@ pub fn is_open_relaxed() -> bool {
 /// The menu's share of a poll of the input: `held`, the actions held now,
 /// and whether anything at all is pressed. True if the title is to get no
 /// input from this poll.
-pub fn input(held: u32, anything: bool) -> bool {
+pub fn input(held: u32, anything: bool, keys: &[u8]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    if let Some(armed) = s.menu.capture {
+        capture(s, armed, held, anything, keys);
+        return true;
+    }
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -165,12 +192,19 @@ fn close(s: &mut State) {
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
+    if s.menu.capture.take().is_some() {
+        mouse::set_capturing_rebind(false);
+    }
     s.menu.swallow = true;
     overlay::hide();
 }
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if page == KEYS_PAGE {
+        act_on_keys(s, act);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
@@ -194,9 +228,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 && s.opts[o].def.target == Target::PadReset {
         reset_pads(s);
         s.menu.note = Some(bogdy_core::i18n::text("menu.note.pad_reset").to_owned());
@@ -211,7 +245,11 @@ fn act_on(s: &mut State, act: u32) {
         close(s);
         return;
     }
-    // The cursor's row stays in view.
+    keep_in_view(s);
+}
+
+/// The cursor's row stays in view.
+fn keep_in_view(s: &mut State) {
     let page = s.menu.page;
     let at = s.menu.cursor[page];
     let top = &mut s.menu.top[page];
@@ -219,6 +257,176 @@ fn act_on(s: &mut State, act: u32) {
         *top = at;
     } else if at >= *top + VISIBLE {
         *top = at + 1 - VISIBLE;
+    }
+}
+
+/// The keys page's rows before the controls: the layout, keyboard driving
+/// and the reset.
+const KEY_HEAD: usize = 3;
+const KEY_ROWS: usize = KEY_HEAD + mouse::CONTROLS.len();
+
+/// What a poll means while the menu waits for a control's key.
+#[derive(Debug, PartialEq, Eq)]
+enum Capture {
+    Wait(bool),
+    Cancel,
+    Clear,
+    Bind(u8),
+}
+
+/// `armed` is false until everything (the Enter or the A that asked) has been
+/// let go. Escape, F1 or a pad's B cancel, Delete unbinds.
+fn capture_step(armed: bool, held: u32, anything: bool, keys: &[u8], mouse_vk: Option<u8>) -> Capture {
+    if !armed {
+        return Capture::Wait(!anything && mouse_vk.is_none());
+    }
+    match mouse_vk.or_else(|| keys.first().copied()) {
+        Some(0x1B | 0x70) => Capture::Cancel,
+        Some(0x2E) => Capture::Clear,
+        Some(vk) => Capture::Bind(vk),
+        None if held & BACK != 0 => Capture::Cancel,
+        None => Capture::Wait(true),
+    }
+}
+
+fn capture(s: &mut State, armed: bool, held: u32, anything: bool, keys: &[u8]) {
+    let row = s.menu.cursor[KEYS_PAGE];
+    let Some(meta) = row.checked_sub(KEY_HEAD).and_then(|i| mouse::CONTROLS.get(i)) else {
+        s.menu.capture = None;
+        return;
+    };
+    let done = match capture_step(armed, held, anything, keys, mouse::take_rebind_mouse_vk()) {
+        Capture::Wait(armed) => {
+            s.menu.capture = Some(armed);
+            return;
+        }
+        Capture::Cancel => Ok(None),
+        Capture::Clear => mouse::clear_control(meta.key).map(|_| Some(format!("{}: unbound", meta.label))),
+        Capture::Bind(vk) => mouse::rebind_control(meta.key, vk).map(|(name, _)| {
+            let also: Vec<&str> = mouse::CONTROLS
+                .iter()
+                .filter(|m| m.key != meta.key && mouse::format_binding(m.key).split(", ").any(|k| k == name))
+                .map(|m| m.label)
+                .collect();
+            let mut line = format!("{}: {name}", meta.label);
+            if !also.is_empty() {
+                line.push_str(&format!(" (also: {})", also.join(", ")));
+            }
+            Some(line)
+        }),
+    };
+    s.menu.capture = None;
+    mouse::set_capturing_rebind(false);
+    s.menu.note = done.unwrap_or_else(|e| Some(format!("controls.ini not saved: {e}")));
+    show(s);
+}
+
+fn act_on_keys(s: &mut State, act: u32) {
+    let at = s.menu.cursor[KEYS_PAGE];
+    s.menu.note = None;
+    if act & UP != 0 {
+        s.menu.cursor[KEYS_PAGE] = (at + KEY_ROWS - 1) % KEY_ROWS;
+    } else if act & DOWN != 0 {
+        s.menu.cursor[KEYS_PAGE] = (at + 1) % KEY_ROWS;
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = KEYS_PAGE - 1;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = 0;
+    } else if act & CONFIRM != 0 {
+        let saved = match at {
+            0 => mouse::set_profile(if mouse::profile() == mouse::Profile::Classic {
+                mouse::Profile::Modern
+            } else {
+                mouse::Profile::Classic
+            }),
+            1 => mouse::set_keyboard_driving(!mouse::keyboard_driving_wanted()),
+            2 => mouse::reset_defaults(),
+            _ => {
+                mouse::set_capturing_rebind(true);
+                s.menu.capture = Some(false);
+                return;
+            }
+        };
+        if let Err(e) = saved {
+            s.menu.note = Some(format!("controls.ini not saved: {e}"));
+        }
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    keep_in_view(s);
+}
+
+/// Label, value and description of row `i` of the keys page.
+fn key_row(i: usize) -> (&'static str, String, &'static str) {
+    match i {
+        0 => (
+            "Layout",
+            mouse::profile().label().to_owned(),
+            "Enter switches between Classic PC and Modern PC. Replaces every key below.",
+        ),
+        1 => (
+            "Keyboard driving",
+            if mouse::keyboard_driving_wanted() { "on" } else { "off" }.to_owned(),
+            "At the wheel W / S are gas / brake, Shift / Ctrl lean.",
+        ),
+        2 => ("Reset keys", "Enter".to_owned(), "Classic PC keys, sensitivity 1, nothing inverted."),
+        _ => mouse::CONTROLS
+            .get(i - KEY_HEAD)
+            .map_or(("", String::new(), ""), |m| (m.label, mouse::format_binding(m.key), m.about)),
+    }
+}
+
+/// The keys page, row for row like [`panel`]'s others.
+fn keys_panel(s: &State, mut rows: Vec<Row>, page_names: &[&str]) -> Panel {
+    let at = s.menu.cursor[KEYS_PAGE];
+    let top = s.menu.top[KEYS_PAGE];
+    let count = format!("{} / {KEY_ROWS}", at + 1);
+    let count_at = CONTENT.saturating_sub(bogdy_core::i18n::display_width(&count) as u16 + 1);
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, page_names[KEYS_PAGE], Tone::Caps), span(count_at, count, Tone::Dim)],
+    ));
+    rows.push(row(Band::Plain, vec![span(1, "Saved to controls.ini, takes effect at once.", Tone::Dim)]));
+    rows.push(rule());
+    for slot in 0..VISIBLE {
+        let i = top + slot;
+        if i >= KEY_ROWS {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        }
+        let (label, mut value, _) = key_row(i);
+        let selected = i == at;
+        if selected && s.menu.capture.is_some() {
+            value = "< press a key >".to_owned();
+        }
+        let tone = if selected { Tone::Heading } else { Tone::Text };
+        rows.push(row(
+            if selected { Band::Selected } else { Band::Plain },
+            vec![span(LABEL_AT, label, tone), span(VALUE_AT, value, Tone::Value)],
+        ));
+    }
+    rows.push(rule());
+    let mut about = wrap(key_row(at).2, (CONTENT - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let effect = ["Enter: change. Then press a key or mouse button.", "Delete unbinds, Escape cancels."];
+    for line in effect {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Now)]));
+    }
+    rows.push(row(Band::Plain, vec![span(1, s.menu.note.clone().unwrap_or_default(), Tone::Later)]));
+    rows.push(row(Band::Footer, vec![span(1, bogdy_core::i18n::text("menu.hints.browse"), Tone::Dim)]));
+    Panel {
+        columns: COLUMNS,
+        rows,
+        chrome: Chrome::Menu,
+        sidebar: Some(Sidebar {
+            columns: SIDEBAR,
+            items: page_names.iter().map(|n| (*n).to_owned()).collect(),
+            active: KEYS_PAGE,
+        }),
     }
 }
 
@@ -271,6 +479,16 @@ fn change(s: &mut State, o: usize, to: Pick) {
     {
         for (o, pick) in super::picture_mode_picks(&s.opts, mode) {
             change(s, o, pick);
+        }
+    }
+    // A ray-tracing preset picked sets the title's ray-tracing options (each
+    // its own change, at once) and the host's update rate (`ours`).
+    if def.target == Target::RtPreset {
+        super::ours(def.target, to.map(|i| def.choices[i].value));
+        if let Some(preset) = to {
+            for (o, pick) in super::rt_preset_picks(&s.opts, preset) {
+                change(s, o, pick);
+            }
         }
     }
 }
@@ -401,15 +619,19 @@ fn show(s: &State) {
 /// options beside it, and the key hints in a footer band.
 fn panel(s: &State) -> Panel {
     let page = s.menu.page;
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page];
     let mut rows = vec![header()];
     let page_names = [
         bogdy_core::i18n::text("menu.page.picture"),
         bogdy_core::i18n::text("menu.page.untested"),
         bogdy_core::i18n::text("menu.page.controls"),
+        "Keys & mouse",
     ];
+    if page == KEYS_PAGE {
+        return keys_panel(s, rows, &page_names);
+    }
+    let list = on_page(s, page);
+    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let top = s.menu.top[page];
     let about_page = match PAGES[page] {
         Page::Picture => bogdy_core::i18n::text("menu.page_about.picture"),
         Page::Untested => bogdy_core::i18n::text("menu.page_about.untested"),
@@ -561,7 +783,7 @@ mod tests {
         assert_eq!(p.rows.first().map(|r| &r.band), Some(&Band::Title));
         assert_eq!(p.rows.last().map(|r| &r.band), Some(&Band::Footer));
         let side = p.sidebar.as_ref().expect("a sidebar");
-        assert_eq!(side.items.len(), PAGES.len());
+        assert_eq!(side.items.len(), PAGES.len() + 1);
         assert_eq!(side.active, 0);
         assert_eq!(p.columns, side.columns + CONTENT);
         // The monogram and the brand head the panel.
@@ -571,6 +793,18 @@ mod tests {
         let selected = p.rows.iter().filter(|r| r.band == Band::Selected).count();
         assert_eq!(selected, 1);
         assert!(p.rows.iter().filter(|r| matches!(r.band, Band::Plain | Band::Selected)).count() >= VISIBLE);
+    }
+
+    #[test]
+    fn should_lay_out_the_keys_page_like_the_others() {
+        let mut s = sample();
+        let rows = panel(&s).rows.len();
+        s.menu.page = PAGES.len();
+        s.menu.cursor[PAGES.len()] = 3;
+        let p = panel(&s);
+        assert_eq!(p.rows.len(), rows);
+        assert_eq!(p.rows.iter().filter(|r| r.band == Band::Selected).count(), 1);
+        assert!(preview::whole(&p, 1280, 720).is_some());
     }
 
     #[test]
@@ -614,5 +848,22 @@ mod tests {
             }
         }
         bogdy_core::i18n::set_language(Some("en"));
+    }
+}
+#[cfg(test)]
+mod capture_tests {
+    use super::{BACK, CONFIRM, Capture, capture_step};
+
+    #[test]
+    fn should_bind_the_next_key_after_the_enter_is_let_go() {
+        assert_eq!(capture_step(false, CONFIRM, true, &[0x0D], None), Capture::Wait(false));
+        assert_eq!(capture_step(false, 0, false, &[], None), Capture::Wait(true));
+        assert_eq!(capture_step(true, 0, false, &[], None), Capture::Wait(true));
+        assert_eq!(capture_step(true, CONFIRM, true, &[0x0D], None), Capture::Bind(0x0D));
+        assert_eq!(capture_step(true, 0, true, &[b'K'], None), Capture::Bind(b'K'));
+        assert_eq!(capture_step(true, 0, false, &[], Some(0x05)), Capture::Bind(0x05));
+        assert_eq!(capture_step(true, 0, true, &[0x2E], None), Capture::Clear);
+        assert_eq!(capture_step(true, BACK, true, &[0x1B], None), Capture::Cancel);
+        assert_eq!(capture_step(true, BACK, true, &[], None), Capture::Cancel);
     }
 }

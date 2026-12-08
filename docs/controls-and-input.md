@@ -8,38 +8,28 @@ Stock `bogdy` only supported keyboard-as-gamepad buttons with no mouse input. Ou
 
 ### Capturing & Releasing the Mouse
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `BOGDY_CONTROLS=mnk`).
-- **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **Release mouse:** **`F1`** (settings menu), **`F6`** or **`Alt+Tab`**.
 
-### Default PC Keyboard & Mouse Bindings
+### Default keys (Classic PC layout)
 
-| Action | Default Key / Mouse Button | Xbox Equivalent |
-|---|---|---|
-| **Move / Steer** | `W` `A` `S` `D` | Left Stick |
-| **Camera Look / Aim** | **Mouse Movement** *(or `I` `J` `K` `L`)* | Right Stick |
-| **Shoot / Accelerate (Gas)** | **Left Mouse Button** *(or `X`)* | Right Trigger (`RT`) |
-| **Aim / Brake / Reverse** | **Right Mouse Button** *(or `Z`)* | Left Trigger (`LT`) |
-| **Sprint** | `Left Shift` | `A` |
-| **Confirm / Accept** | `Enter` | `A` |
-| **Jump / Handbrake** | `Space` | `X` |
-| **Reload / Cancel / Back** | `R` / `Backspace` | `B` |
-| **Enter / Exit Vehicle** | `F` | `Y` |
-| **Interact / Context** | `E` | D-Pad Right |
-| **Weapon Wheel** | `Tab` / **Mouse Side Button 4** | Left Bumper (`LB`) |
-| **Take Cover** | `Q` / **Mouse Side Button 5** | Right Bumper (`RB`) |
-| **Cycle Weapons / D-Pad Left-Right** | **Mouse Scroll Wheel** | D-Pad Left / Right |
-| **Crouch / Stealth** | `Left Ctrl` | Left Stick Click (`L3`) |
-| **Look Behind** | `C` / **Middle Mouse Click** | Right Stick Click (`R3`) |
-| **Phone / D-Pad** | `1` `2` `3` `4` *(or Arrow Keys)* | D-Pad Up / Down / Left / Right |
-| **Camera Mode / View** | `V` | View / Select |
-| **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
-| **Bogdy Settings Menu** | **`F10`** | — |
-| **Bogdy Performance Overlay** | **`F9`** | — |
-| **Borderless Window Toggle** | **`Alt + Enter`** | — |
+| Action | Key / mouse |
+|---|---|
+| Move | `W` `A` `S` `D` (at the wheel `W` / `S` are gas / brake) |
+| Camera / aim | Mouse |
+| Shoot / aim | Left / right button (or `X` / `Z`) |
+| Run | `Shift` |
+| Jump / handbrake | `Space` |
+| Crouch | `Ctrl` |
+| Melee | `B` |
+| Interact / enter / exit | `F` or `E` |
+| Weapon wheel | `Tab` |
+| Cover | `Q` or middle button |
+| Look behind | `C` |
+| Pause / map and view | `Esc`, `P` / `V`, `M` |
+| Settings menu | `F1` |
 
-### Customizing Keybinds & Sensitivity (`controls.ini`)
-`controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
-1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Bogdy\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
-2. Edit any key or sensitivity value and restart the game.
+### Changing keys
+Open **`F1`** and go to the **Keys & mouse** page: pick a control, press `Enter`, then the new key or mouse button (`Delete` unbinds, `Escape` cancels). Changes apply at once and are saved to `controls.ini`. The same page switches the layout (Classic / Modern), keyboard driving and resets the keys. Mouse sensitivity and inverted Y are on the **Controls** page. [`controls.example.ini`](controls.example.ini) lists the file's keys.
 
 ### Gamepad Button Remaps
 Any gamepad button (XInput, SDL and PlayStation pads) can give the game another button: the F1 menu's **Controls** page has one entry per button (takes effect at once) and **Reset gamepad buttons** puts them all back. The same values can be set as `pad_a = B` ... in `controls.ini` (see the example file), in the settings file's `[controls]` section, or with `VICTORY_PAD_<BUTTON>` (environment wins, then the settings file, then `controls.ini`). The F1 menu itself always reads the buttons as they are. `VICTORY_PAD_REMAP=0` turns every remap off.

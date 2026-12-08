@@ -98,6 +98,11 @@ pub enum Target {
     /// the index of a mode, which sets the console the launcher starts the
     /// title as and the picture options of [`PictureMode::sets`] together.
     PictureMode,
+    /// VIctory Bogdy's ray-tracing preset (`VICTORY_RT_PRESET`, [`RT_PRESETS`]):
+    /// the index of a preset, which sets the title's ray-tracing options of
+    /// [`RtPreset::sets`] together and the host's bottom-level update rate
+    /// (`bogdy_gpu::rt::set_lite`). Never removes ray tracing from the build.
+    RtPreset,
 }
 
 /// The gamepad buttons a [`Target::PadButton`] remaps, by index: the
@@ -134,6 +139,7 @@ impl Target {
             Target::PadButton(n) => Some(PAD_BUTTON_NAMES[n as usize]),
             Target::PadReset => Some("reset"),
             Target::PictureMode => Some("custom"),
+            Target::RtPreset => Some("custom"),
         }
     }
 
@@ -185,7 +191,8 @@ impl Target {
             | Target::SkipIntro
             | Target::PadButton(_)
             | Target::PadReset
-            | Target::PictureMode => false,
+            | Target::PictureMode
+            | Target::RtPreset => false,
         }
     }
 }
@@ -270,6 +277,61 @@ pub const PICTURE_MODES: &[PictureMode] = &[
             ("scaling_mode", "default"),
             ("frame_generation", "off"),
         ],
+    },
+];
+
+/// One of VIctory Bogdy's ray-tracing presets: the title's ray-tracing
+/// options it sets (the file's key and value) and whether the host updates
+/// moving bottom levels every other frame (`lite`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtPreset {
+    /// The `ray_tracing` choice's text.
+    pub key: &'static str,
+    pub sets: &'static [(&'static str, &'static str)],
+    /// Bottom-level updates (refits) every other frame on the host.
+    pub lite: bool,
+}
+
+/// The presets, in the order of the `ray_tracing` choices. The title's
+/// `rt_*` fields are untested (their offsets are the settings block's, what
+/// each value does in the renderer was not read): `off` sets every one of
+/// them to its lowest value and `bvh_quality` to low; `lite` keeps the
+/// sun's ray-traced shadows at medium and turns the rest down, and refits
+/// moving structures every other frame; `full` gives the fields back to
+/// the title (its own values) and refits every frame.
+pub const RT_PRESETS: &[RtPreset] = &[
+    RtPreset {
+        key: "off",
+        sets: &[
+            ("rt_directional_shadows", "low"),
+            ("rt_local_shadows", "low"),
+            ("rt_lod_light_shadows", "off"),
+            ("rt_dynamic_shadows", "off"),
+            ("bvh_quality", "low"),
+        ],
+        lite: true,
+    },
+    RtPreset {
+        key: "lite",
+        sets: &[
+            ("rt_directional_shadows", "medium"),
+            ("rt_local_shadows", "low"),
+            ("rt_lod_light_shadows", "off"),
+            ("rt_dynamic_shadows", "off"),
+            ("bvh_quality", "low"),
+        ],
+        lite: true,
+    },
+    RtPreset {
+        key: "full",
+        sets: &[
+            ("rt_directional_shadows", "default"),
+            ("rt_local_shadows", "default"),
+            ("rt_lod_light_shadows", "default"),
+            ("rt_dynamic_shadows", "default"),
+            ("bvh_quality", "default"),
+        ],
+        lite: false,
     },
 ];
 
@@ -459,6 +521,18 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("VICTORY_PICTURE_MODE"),
     },
     Setting {
+        key: "ray_tracing",
+        page: Page::Picture,
+        label: "Ray tracing",
+        about: "Ray-tracing preset, at once: off (the title's ray-traced shadows at their lowest, structures at low quality), lite (sun shadows at medium, the rest low, moving structures updated every other frame: less GPU and CPU) or full (the title's own). Custom: each option as set.",
+        // RT_PRESETS: a pick in the menu sets the title's rt_* fields and
+        // the host's update rate (bogdy_gpu::rt::set_lite).
+        target: Target::RtPreset,
+        choices: &[c("off", 0.0), c("lite", 1.0), c("full", 2.0)],
+        when: When::Now,
+        env: Some("VICTORY_RT_PRESET"),
+    },
+    Setting {
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
@@ -623,16 +697,6 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("BOGDY_REFLEX"),
     },
     Setting {
-        key: "antilag2",
-        page: Page::Picture,
-        label: "AMD Radeon Anti-Lag 2",
-        about: "The driver holds each game tick until the card can take its frame, so the pad and the mouse answer sooner. Latency only, no extra frames. AMD Radeon RX 5000 or newer with a recent driver; elsewhere it stays off.",
-        target: Target::AntiLag2,
-        choices: SWITCH,
-        when: When::Now,
-        env: Some("VICTORY_ANTILAG2"),
-    },
-    Setting {
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
@@ -676,7 +740,7 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         key: "mouse_sensitivity",
-        page: Page::Picture,
+        page: Page::Controls,
         label: "Mouse sensitivity",
         about: "How fast the mouse turns the camera, a factor on the layer's own speed. Default: controls.ini's sensitivity, else 1. Wins over controls.ini.",
         target: Target::MouseSensitivity,
@@ -686,7 +750,7 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         key: "mouse_invert_y",
-        page: Page::Picture,
+        page: Page::Controls,
         label: "Invert mouse Y",
         about: "Moving the mouse forward looks down instead of up. Default: controls.ini's invert_y, else off. Wins over controls.ini.",
         target: Target::MouseInvertY,
@@ -839,7 +903,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
     untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
-    untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("0.85", 0.85), c("0.9", 0.9), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_mat_high", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("tex_lod_scale_mat_med", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),

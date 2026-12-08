@@ -104,6 +104,7 @@ impl Fence {
 
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = bogdy_tracy::zone!("fence: SetEventOnCompletion");
+    let _titles = crate::submittimes::call(crate::submittimes::Call::FenceWait);
     let fence = fence(this);
     if event.is_null() {
         return fence.wait_null_event_with(value, || {

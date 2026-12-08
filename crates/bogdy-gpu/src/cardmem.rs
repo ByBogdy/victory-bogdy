@@ -118,7 +118,7 @@ impl Figures {
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
         let target = self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST));
-        match target_percent() {
+        match target_percent().or_else(|| small_card_percent(self.system).filter(|_| small_card_asked())) {
             Some(pct) => target.min(self.budget / 100 * pct),
             None => target,
         }
@@ -133,14 +133,81 @@ impl Figures {
     }
 }
 
+/// The target of a card of 8 GB or less (system budget up to
+/// [`SMALL_CARD`]), as a share of the budget, where none is asked for:
+/// 85%. Larger cards: none.
+fn small_card_percent(system: u64) -> Option<u64> {
+    (system > 0 && system <= SMALL_CARD).then_some(85)
+}
+
+/// [`small_card_percent`] is opt-in here: `BOGDY_SMALL_CARD_TARGET=1`.
+fn small_card_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_SMALL_CARD_TARGET").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The largest system budget [`small_card_percent`] holds at.
+const SMALL_CARD: u64 = 8704 << 20;
+
 /// A lower target as a share of the budget (`BOGDY_VRAM_TARGET_PCT`, 50 to
-/// 95; AMD advises staying under 80%). Unset: the target above. Opt-in
-/// only: a lower target drops the kept mip textures sooner.
+/// 95; AMD advises staying under 80%). Unset: the target above, or
+/// [`small_card_percent`]'s. A lower target drops the kept mip textures
+/// sooner; 95 keeps the usual target on a small card.
 fn target_percent() -> Option<u64> {
     static PCT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *PCT.get_or_init(|| {
         std::env::var("BOGDY_VRAM_TARGET_PCT").ok()?.trim().parse::<u64>().ok().map(|p| p.clamp(50, 95))
     })
+}
+
+/// The most looks [`BudgetMean`] averages.
+const BUDGET_MEAN_MOST: usize = 32;
+
+/// VIctory Bogdy v1.4 (opt-in), idea from JustNowaa/JustCity e4016e7d
+/// (GPL-3.0, Darner lineage): `BOGDY_VRAM_BUDGET_MEAN=<n>` (2 to 32; JustCity
+/// uses 32) — the budget the layer goes by rises only as the mean of the
+/// system's last `n` budgets does, so a budget that swings up and down does
+/// not make the kept textures shed and grow back. A lower budget is taken
+/// at once (never above the system's current one). Unset: the system's.
+fn budget_mean_looks() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = bogdy_core::switches::var("BOGDY_VRAM_BUDGET_MEAN")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(0, |n| if n < 2 { 0 } else { n.min(BUDGET_MEAN_MOST) });
+        if n != 0 {
+            tracing::info!(looks = n, "card memory: budget smoothed over the last looks (BOGDY_VRAM_BUDGET_MEAN)");
+        }
+        n
+    })
+}
+
+/// The system's budget at the last looks, oldest overwritten.
+struct BudgetMean {
+    budgets: [u64; BUDGET_MEAN_MOST],
+    len: usize,
+    next: usize,
+}
+
+impl BudgetMean {
+    const fn new() -> BudgetMean {
+        BudgetMean { budgets: [0; BUDGET_MEAN_MOST], len: 0, next: 0 }
+    }
+
+    /// Notes `system` and returns the budget to go by over the last `n`
+    /// looks: the lower of `system` and their mean. `n == 0`: `system`.
+    fn smoothed(&mut self, system: u64, n: usize) -> u64 {
+        if n == 0 {
+            return system;
+        }
+        let n = n.min(BUDGET_MEAN_MOST);
+        self.budgets[self.next % n] = system;
+        self.next = (self.next + 1) % n;
+        self.len = (self.len + 1).min(n);
+        let sum: u128 = self.budgets[..self.len].iter().map(|&b| u128::from(b)).sum();
+        let mean = (sum / self.len as u128) as u64;
+        system.min(mean)
+    }
 }
 
 /// The least margin between the budget and the target.
@@ -159,9 +226,12 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// The system's budget at the last looks ([udget_mean_looks]).
+    budgets: BudgetMean,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> =
+    Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, budgets: BudgetMean::new() });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -173,8 +243,13 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
+    let l = &mut *l;
+    let budgets = &mut l.budgets;
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: {
+            let system = budgets.smoothed(system, budget_mean_looks());
+            if asked == 0 { system } else { system.min(asked) }
+        },
         system,
         used,
     });
@@ -365,4 +440,27 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod budget_mean_tests {
+    use super::*;
+
+    #[test]
+    fn off_gives_the_system_budget() {
+        let mut m = BudgetMean::new();
+        assert_eq!(m.smoothed(100, 0), 100);
+        assert_eq!(m.smoothed(50, 0), 50);
+    }
+
+    #[test]
+    fn rises_with_the_mean_and_drops_at_once() {
+        let mut m = BudgetMean::new();
+        assert_eq!(m.smoothed(100, 4), 100);
+        assert_eq!(m.smoothed(200, 4), 150);
+        assert_eq!(m.smoothed(200, 4), 166);
+        assert_eq!(m.smoothed(200, 4), 175);
+        assert_eq!(m.smoothed(200, 4), 200);
+        assert_eq!(m.smoothed(80, 4), 80);
+    }
 }

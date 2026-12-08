@@ -2400,7 +2400,7 @@ fn host_texture(
                 // A committed render target or depth texture (`d.flags`:
                 // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, _DEPTH_STENCIL).
                 if d.flags & 0x3 != 0 {
-                    crate::residency::high(&t);
+                    crate::residency::high(&t, crate::residency::Kind::Targets);
                 }
             }
             name(&t, !casts.is_empty());
@@ -2585,6 +2585,11 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some(Made { copy, twin, .. }) = made {
+            // Opt-in: slots the title never writes again let go of it.
+            crate::descriptor::released(&copy.texture);
+            if let Some(twin) = &twin {
+                crate::descriptor::released(&twin.colour.texture);
+            }
             crate::host::retire(copy);
             if let Some(twin) = twin {
                 crate::host::retire(twin);

@@ -37,53 +37,35 @@ pub(super) enum Served {
     Failed,
 }
 
-#[cfg(feature = "diagnostics")]
-pub(super) use on::*;
+pub(crate) use on::*;
 
-#[cfg(not(feature = "diagnostics"))]
-pub(super) use off::*;
-
-#[cfg(not(feature = "diagnostics"))]
-mod off {
-    use super::{Phase, Served};
-
-    /// When a request or status entry was submitted (nothing kept).
-    #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
-
-    impl Stamp {
-        pub(crate) fn now() -> Stamp {
-            Stamp
-        }
-    }
-
-    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
-        f()
-    }
-    pub(crate) fn started(_: Stamp) {}
-    pub(crate) fn finished(_: &super::super::Request, _: Served) {}
-    pub(crate) fn status_written(_: Stamp) {}
-    pub(crate) fn depth(_: usize) {}
-    pub(crate) fn refused() {}
-}
-
-#[cfg(feature = "diagnostics")]
 mod on {
     use std::cell::Cell;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
     use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
     use super::{Phase, Served};
 
+    pub(crate) fn env_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("BOGDY_DSTORAGE_STATS").is_some_and(|v| v == "1")
+        })
+    }
+
+    pub(crate) fn enabled() -> bool {
+        cfg!(feature = "diagnostics") || env_enabled()
+    }
+
     /// When a request or status entry was submitted.
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp(Instant);
+    pub(crate) struct Stamp(Option<Instant>);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp(Instant::now())
+            Stamp(enabled().then(Instant::now))
         }
     }
 
@@ -113,6 +95,17 @@ mod on {
     static QUEUE_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static STATUS_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    static RF_CALLS: AtomicU64 = AtomicU64::new(0);
+    static RF_BYTES: AtomicU64 = AtomicU64::new(0);
+    static RF_NS: AtomicU64 = AtomicU64::new(0);
+    static RF_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn record_readfile(bytes: u64, elapsed_ns: u64) {
+        RF_CALLS.fetch_add(1, Relaxed);
+        RF_BYTES.fetch_add(bytes, Relaxed);
+        RF_NS.fetch_add(elapsed_ns, Relaxed);
+        RF_MAX_US.fetch_max(elapsed_ns / 1000, Relaxed);
+    }
 
     thread_local! {
         /// The phase this worker is in and since when, and the nanoseconds
@@ -136,7 +129,10 @@ mod on {
     }
 
     /// Runs `f` in `phase`; a phase inside it takes its own stretch.
-    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+    pub(in crate::modules::dstorage) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        if !enabled() {
+            return f();
+        }
         let outer = boundary(Some(phase));
         let result = f();
         boundary(outer);
@@ -145,7 +141,10 @@ mod on {
 
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
-        push(&QUEUE_US, queued.0.elapsed().as_micros());
+        let Some(t0) = queued.0 else {
+            return;
+        };
+        push(&QUEUE_US, t0.elapsed().as_micros());
         SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
     }
 
@@ -156,7 +155,10 @@ mod on {
     }
 
     /// A worker has run `request`.
-    pub(crate) fn finished(request: &Request, served: Served) {
+    pub(in crate::modules::dstorage) fn finished(request: &Request, served: Served) {
+        if !enabled() {
+            return;
+        }
         boundary(None);
         let spent = SPENT.replace([0; PHASES]);
         let options = request.options;
@@ -190,16 +192,25 @@ mod on {
     }
 
     pub(crate) fn status_written(submitted: Stamp) {
-        push(&STATUS_US, submitted.0.elapsed().as_micros());
+        let Some(t0) = submitted.0 else {
+            return;
+        };
+        push(&STATUS_US, t0.elapsed().as_micros());
     }
 
     /// Requests waiting for a worker after a submission.
     pub(crate) fn depth(waiting: usize) {
+        if !enabled() {
+            return;
+        }
         DEPTH.fetch_max(waiting as u64, Relaxed);
     }
 
     /// A start waited for staging space.
     pub(crate) fn refused() {
+        if !enabled() {
+            return;
+        }
         REFUSED.fetch_add(1, Relaxed);
     }
 
@@ -232,6 +243,28 @@ mod on {
     /// starts at the first request after an idle one, else at the last
     /// report.
     pub(crate) fn report() {
+        if !enabled() {
+            return;
+        }
+        let rf_calls = take(&RF_CALLS);
+        let rf_bytes = take(&RF_BYTES);
+        let rf_ns = take(&RF_NS);
+        let rf_max_us = take(&RF_MAX_US);
+        if rf_calls > 0 && env_enabled() {
+            tracing::info!(
+                "ReadFile, last 5s: calls={} ({:.1} MB), total {:.1} ms, avg {:.2} ms, worst {:.1} ms",
+                rf_calls,
+                mb(rf_bytes),
+                rf_ns as f64 / 1e6,
+                rf_ns as f64 / 1e6 / rf_calls as f64,
+                rf_max_us as f64 / 1e3,
+            );
+        }
+        if env_enabled()
+            && let Some(line) = super::super::prefetch::line()
+        {
+            tracing::info!("{line}");
+        }
         let mut interval = SINCE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(since) = interval.take() else {
             return;
@@ -254,7 +287,7 @@ mod on {
             .map(|k| format!("{} {} ({:.1} MB)", name(k), requests[k], mb(bytes[k])))
             .collect();
         let sources = SOURCES.each_ref().map(take);
-        tracing::debug!(
+        let req_line = format!(
             "dstorage requests, last {seconds:.1} s: {} ({:.1} MB of destination; file sources {}, memory {}), \
              failed {}; by kind: {}",
             requests.iter().sum::<u64>(),
@@ -265,7 +298,7 @@ mod on {
             kinds.join(", ")
         );
         let sizes = BY_SIZE.each_ref().map(take);
-        tracing::debug!(
+        let size_line = format!(
             "dstorage destination sizes: to 4 KiB {}, 4-16 KiB {}, 16-64 KiB {}, 64-256 KiB {}, 256 KiB-1 MiB {}, \
              1-4 MiB {}, 4-16 MiB {}, over 16 MiB {}",
             sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6], sizes[7]
@@ -293,13 +326,13 @@ mod on {
                 )
             })
             .collect();
-        tracing::debug!(
+        let time_line = format!(
             "dstorage time per request, ms by phase (workers busy on average {:.2}): {}",
             busy as f64 / 1e9 / seconds,
             served.join("; ")
         );
         let (waiting, running) = super::super::depth_now();
-        tracing::debug!(
+        let wait_line = format!(
             "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
              running, most waiting after a Submit {}; staging refusals {}",
             spread(&QUEUE_US),
@@ -307,6 +340,16 @@ mod on {
             take(&DEPTH),
             take(&REFUSED)
         );
+        if env_enabled() {
+            tracing::info!("{req_line}");
+            tracing::info!("{time_line}");
+            tracing::info!("{wait_line}");
+        } else {
+            tracing::debug!("{req_line}");
+            tracing::debug!("{size_line}");
+            tracing::debug!("{time_line}");
+            tracing::debug!("{wait_line}");
+        }
         store::report();
     }
 }

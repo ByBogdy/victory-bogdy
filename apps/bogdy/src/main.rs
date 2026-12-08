@@ -8,6 +8,7 @@ mod agility;
 mod census;
 mod console_ctrl;
 mod copyback;
+mod cpu_check;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -18,6 +19,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod range_allocator;
 mod run;
 mod shader;
 mod subrender;
@@ -192,9 +194,68 @@ fn accept_upstream_switch_names() {
     }
 }
 
+/// The physical processor cores (`GetLogicalProcessorInformationEx`, one
+/// record per core), or `None` where the system does not say.
+#[cfg(windows)]
+fn physical_cores() -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore};
+    let mut size = 0u32;
+    // SAFETY: a size query with no buffer.
+    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut size) };
+    if size == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+    // SAFETY: a buffer of `size` bytes, 8-aligned.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, buffer.as_mut_ptr().cast(), &mut size) };
+    if ok == 0 {
+        return None;
+    }
+    let bytes = buffer.as_ptr().cast::<u8>();
+    let (mut at, mut cores) = (0usize, 0usize);
+    while at + 8 <= size as usize {
+        // SAFETY: inside the written part of the buffer; each record begins
+        // with its relationship and its size in bytes (two u32).
+        let record = unsafe { bytes.add(at + 4).cast::<u32>().read_unaligned() } as usize;
+        if record == 0 {
+            break;
+        }
+        cores += 1;
+        at += record;
+    }
+    (cores > 0).then_some(cores)
+}
+
+#[cfg(not(windows))]
+fn physical_cores() -> Option<usize> {
+    None
+}
+
+/// V1.4 FINAL: the 6-core switch set as the default on processors with at
+/// most 8 physical cores (`bogdy_core::cpu_defaults`). Returns the line to
+/// log once logging is up.
+fn apply_cpu_defaults() -> String {
+    use bogdy_core::cpu_defaults::{Action, describe, plan};
+    let physical = physical_cores();
+    let actions = plan(physical, |n| std::env::var(n).ok());
+    for action in &actions {
+        // SAFETY: called first in `main`, before any thread is started.
+        match action {
+            Action::Set(name, value) => unsafe { std::env::set_var(name, value) },
+            Action::Clear(name) => unsafe { std::env::remove_var(name) },
+        }
+    }
+    describe(physical, &actions)
+}
+
 fn main() -> Result<()> {
+    // First: an x86-64-v3 build on a processor without AVX2 must say so, not
+    // crash with an illegal instruction later on.
+    cpu_check::require();
     accept_upstream_switch_names();
+    let cpu_defaults = apply_cpu_defaults();
     bogdy_core::logging::init();
+    tracing::info!("{cpu_defaults}");
     bogdy_tracy::thread_name("bogdy-main");
     bogdy_tracy::wait_for_profiler();
     let cli = Cli::parse();

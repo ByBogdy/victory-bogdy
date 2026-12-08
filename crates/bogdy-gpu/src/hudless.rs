@@ -18,7 +18,7 @@
 //! for it since the target's last present.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -37,25 +37,40 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
-/// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), and the capture has not been
-/// switched off with `BOGDY_FG_HUDLESS=0` (the escape hatch if the composite
-/// detection ever misbehaves on a machine: frame generation then works
-/// exactly as it did before this capture existed).
+/// Whether draws are looked at for the colour without the interface: frame
+/// generation is on (`crate::dlssfg`) and its generator takes the capture.
+/// By default only DLSS does: given to FSR it made the whole picture flicker
+/// (RX 9060 XT, FSR 4.0.2; gone without it), and MVFG reads none.
+/// `BOGDY_FG_HUDLESS=0` switches the capture off, `=1` gives it to any generator.
 #[inline]
 pub(crate) fn wanted() -> bool {
-    static OFF: AtomicBool = AtomicBool::new(false);
-    static CHECKED: AtomicBool = AtomicBool::new(false);
-    if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("BOGDY_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-        OFF.store(off, Ordering::Relaxed);
-        CHECKED.store(true, Ordering::Relaxed);
-        if off {
-            tracing::info!("hudless: BOGDY_FG_HUDLESS=0, interface capture off");
-        }
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| parse_switch(std::env::var("BOGDY_FG_HUDLESS").ok().as_deref()));
+    crate::dlssfg::generated_each() != 0 && takes_capture(asked, crate::dlssfg::running())
+}
+
+/// `BOGDY_FG_HUDLESS`: off, on, or not said.
+fn parse_switch(value: Option<&str>) -> Option<bool> {
+    match value?.trim() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+}
+
+fn takes_capture(asked: Option<bool>, running: Option<crate::dlssfg::Generator>) -> bool {
+    asked.unwrap_or(running == Some(crate::dlssfg::Generator::Dlss))
+}
+
+#[cfg(test)]
+#[test]
+fn should_give_capture_only_to_dlss_unless_switched() {
+    use crate::dlssfg::Generator;
+    assert!(takes_capture(None, Some(Generator::Dlss)));
+    assert!(!takes_capture(None, Some(Generator::Fsr)));
+    assert!(!takes_capture(None, Some(Generator::Mvfg)));
+    assert!(takes_capture(parse_switch(Some("1")), Some(Generator::Fsr)));
+    assert!(!takes_capture(parse_switch(Some("0")), Some(Generator::Dlss)));
 }
 
 /// The host textures of the last presents (their addresses): the textures

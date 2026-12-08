@@ -90,3 +90,67 @@ Ported from GPL-3.0 upstreams, one line per change (`larp` = gamingwithhomie/lar
 - perf(gpu): signal copy fence immediately after submission uploads to overlap with prep (#1161) [larpcity/larp 04020574]
 
 The BCPack AVX2 lanes come from RicerBoy/DropItLikeItsHot (`bcpack/avx2.rs`), which ported DropItLikeItsHot e4d8ad75c, itself from readmet3xt-lab/foxhound 2262afb by Texbirds (GPL-3.0).
+
+## v14 keyboard and mouse
+
+From gamingwithhomie/larp (GPL-3.0), whose input code descends from TrustNo1's Darner (GPL-3.0): `gameinput/mouse.rs` (live `controls.ini`, Classic PC layout, keyboard driving), `vehicle.rs`, the `mousehook.rs` changes (direct camera on by default) and `PadActivity`. The F1 **Keys & mouse** page is our own.
+## V1.4
+
+Ported from GPL-3.0 upstreams (`larp` = gamingwithhomie/larp / larpcity/larp; many are open pull requests), adapted by hand; several are opt-in here.
+
+- perf(gpu): start copy-queue uploads ahead of texture_send in Host::submit [larp #2253]
+- perf(gpu): coalesce pre-submission GRAPHICS helper lists into ExecuteCommandLists batch [larp #2581]
+- perf(rt): allocate RT counts buffer in DEFAULT VRAM for non-diagnostics builds [larp #2335]
+- perf(gpu/overlay): make and draw the perf panel off the present thread [larp #2505]
+- perf(gpu): place small GPU-owned host copies in shared heaps [larp #1717]
+- perf(gpu): opt-in upload heaps made ahead (LARP_UPLOAD_AHEAD, LARP_UPLOAD_SINGLEFLIGHT, LARP_UPLOAD_PRERESERVE) [larp #2578]
+- perf(dstorage): opt-in prefetch of recorded reads into the OS file cache (BOGDY_DSTORAGE_PREFETCH_MB), stats with BOGDY_DSTORAGE_STATS=1 [larp #2582]
+- fix(shader): keep a wave32 program's own lane number below 32 on 64-lane host waves [larp #2257, covers the v_mbcnt part of xmem #344]
+- perf(pipeline): opt-in BOGDY_ASYNC_PIPELINES builds graphics pipelines off the render thread after world load [larp #2673]
+- feat(pager): automatic stream budget on cards under 10 GiB [larp a0864080 #1122]
+- fix(pager): keep the title's streaming category budgets when the pool is lowered (BOGDY_STREAM_CATEGORIES=scale for the old way) [larp #2689]
+- fix(pager): floor the automatic stream budget at 1536 MiB [larp #2136, floor only]
+- perf(shader): opt-in BOGDY_UNIFORM_LOADS keeps wave-uniform loads scalar in compute programs [larp #1001, from cool_fox 1e316adbe]
+- perf(shader): opt-in BOGDY_RDNA4_F16 narrows f16 through f32tof16 of an exact value [larp #2580]
+- perf(shader): opt-in BOGDY_NATIVE_F16_RNE narrows f32 to f16 with native half [larp #2575]
+- perf(shader): opt-in BOGDY_VEC_SBUFFER vectorizes s_buffer_load x2-x16 [larp #2691]
+- Null raw slot shift order: Androtim/MiniVI 0c335c92 (GPL-3.0), ordering only
+- fix(audio): XMA carry host-side (#722) [larp 29ba7abf]
+- fix(shader): exact wave32 reflection/probe/shadow passes and Shade widening [larp 3782be1c]
+- fix(pipeline): quad mask variant stays made (#1640) [larp d241fd1]; the no-wait half was already here (BOGDY_QUAD_WAIT)
+- 85% card-memory target on <=8 GB cards and BOGDY_RESIDENCY_PRIORITY=targets/heaps: own code (v14 local code audit P5, P10)
+- BOGDY_FORMAT_CAST=0 (formatviews.rs): the report that motivates it is JustNowaa/JustCity e8e761ea/7b4e8883 (Darner lineage, GPL-3.0, user-approved); own code, nothing copied
+- fix(gpu): empty top level holds one unreachable instance (RDNA 2 hang with RT off) [TrinityForever15/larp-amd-rdna2 8d0b95e2, GPL-3.0]; BOGDY_RT_EMPTY_TOP=0 = old
+
+- Slots of released textures made null (opt-in BOGDY_NULL_RELEASED): iceboerg00/larp-amd 88c323fc (GPL-3.0)
+- Sparse unmaps after copy-queue writes (opt-in): larp #2378 (GPL-3.0)
+- Reallocated big block entry dropped before the realloc: larp #2537 (GPL-3.0)
+
+Performance and memory-placement items are off by default in V1.4 (docs/environment-variables.md).
+- fix(shader): on AMD a descriptor joined after a per-lane skip stays non-uniform (RX 9000 amdxc64 crash) and five pixel programs take the safer form [iceboerg00/larp-amd 9c7e9428 (PR 419, DanOSG), 1b44bb3d, a36fdaf6]; per-wave heap index on all AMD was already here
+- opt-in BOGDY_FSR_FG_PROXY=1: FSR frame generation through AMD's FidelityFX swap chain (3.1 unless asked) [iceboerg00/larp-amd 72e34e07, 2d8dbefa, 7c64f489, 7fdb03ca, from larp-linux]; b4cab91f (rework of our own pacer) not taken
+- opt-in BOGDY_SHADOW_AVX2=1: AVX2 shadow compare [iceboerg00/larp-amd 4215f136, from gamingwithhomie/larp v1.1.9]. The rest of that set (buffer once per submission, lock-free ranges, DirectStorage scratch reuse, title TAA bypass as BOGDY_TAA_BYPASS) was already here
+- opt-in BOGDY_RELAY_PRIORITY=1 [lobomfz/VIctory-xmem PR #369, commit 678716c8, GPL-3.0]. Not taken: #369 memo fast path (its invalidation epoch assumes xmem's memory.rs; stale-copy risk), UM residency knobs (Linux), shader loop elision (shader output risk), jobs/thin parts (no such modules here); #364 (pool.rs absent), #368 (1200-line rewrite of a diverged shadow.rs), #381 (no clean-guard path here), #713 (no meshlet upload path); 443cac05 b6bfb707 d50eae9d (built on xmem's descriptor stand-ins and ahead-upload, high texture risk), cd7ed51a (waits.rs/enhanced-barrier scheme absent)
+- several keys per movement direction in controls.ini [gamingwithhomie/larp #2045, RussianSanta12 / vanya890]
+- first V1.4 batch brought back (same-scene A/B showed no regression): larp #2694, #1065, #1836, #1064, #1735, #2456, draw scratch reuse, shader #2096/#2207/#2586; #2694, #1065 and #2456 now opt-in
+- opt-in BOGDY_REFRESH_COVERED: own code (v14 item 6b)
+- opt-in BOGDY_AMD_COMPILE_CAP [iceboerg00/larp-amd 76d0bb80, from gamingwithhomie/larp #208]. XeSS frame generation (larp-amd e1a7de8a) not taken: needs Intel's proprietary XeSS DLLs shipped or downloaded
+- BOGDY_SUBMIT_TIMES also times the title's own calls and what follows each execute (stage E0, own code). P3 inline small copies not done: later copy-queue writes and compute readers would need new cross-queue ordering (stale-data risk)
+
+## V1.4 frame generation (feat/v14-fg2)
+
+- release-log FG lines every 5 s: shown-picture intervals (<8 ms, >25 ms, median, p95) for our pacer, AMD's swap chain callback and our Presents into it, plus counters: own code; idea of the release `line()` from iceboerg00/larp-amd b4cab91f (GPL-3.0), interval metric from iceboerg00/larp-amd issue #5 (PresentMon numbers)
+- swap chain sized to the window's client area (DPI-aware, at most the monitor), picture boxed to its own aspect (`BOGDY_SWAPCHAIN_WINDOW`, on; `0` = largest plane): idea from iceboerg00/larp-amd PR #218 (GPL-3.0), own code
+- frame generation: only the pacer presents, 3 swap chain buffers, no Present under the presenting lock (`SHOWING`), late title picture kept for the pacer, GPU timestamps and Present/wait times in the 5 s line: iceboerg00/larp-amd b4cab91f (from missionaryj PR 384), GPL-3.0; anchor taken when the first generated picture is shown and Anti-Lag 2 frame type paired with the Present: adapted here. Switches `BOGDY_SWAP_BUFFERS` (3), `BOGDY_FG_PACER_ONLY` (on)
+- pacer: mean of 8 frame steps, spun last 1 ms, smoothed FSR frame time: own code after AMD's frame-interpolation-swap-chain.md (moving average, busy wait) and ReTerryDavis/ReVIctory PR #262 (idea: smoothed frame_ms, GPL-3.0). Switches `BOGDY_FG_PACE_FRAMES` (8), `BOGDY_FG_SPIN_US` (200 since V1.4 FINAL, was 1000), `BOGDY_FG_SMOOTH_MS` (on)
+- frame generation keeps the last good camera for up to 8 frames without one, no clip-to-clip step after them, reset on render/motion-vector/picture size change: gamingwithhomie/larp 6b3e6c00 (#590) and ReTerryDavis/ReVIctory 02baf5cd (fallback camera, generation never stops), GPL-3.0; adapted (last good camera, not a fixed one). Switch `BOGDY_FG_CAMERA_MISSES` (8)
+- AMD swap chain (opt-in `BOGDY_FSR_FG_PROXY=1`) redone: context sized to the back buffer, generation rect = scene viewport, reset on rect change or new context, configure/prepare/Present serialised on the title thread, generation paused (configured off + presents waited for) for aside frames, generator switch, resize and context change, title planes rewritten only after AMD's presents that draw them: iceboerg00/larp-amd PR #622 (2629ebfe, open), GPL-3.0; layer panels in AMD's callback and proxy hudless copy not taken (hudless stays off for FSR). 4.0.0 swap chain + FG 4.0.2 by default where the runtime offers FG 4.x (RX 9000), 3.1 otherwise: from iceboerg00/larp-amd issue #5 (measured) and AMD's frame-interpolation docs
+- perf(mips): BOGDY_TRIM_ONCE (default on, 0 = old): the mip store's trim lock taken once per title frame, not per submission [gamingwithhomie/larp PR #3035, GPL-3.0]
+- perf(dstorage): opt-in BOGDY_DSTORAGE_FILE_READS caps concurrent archive reads [iceboerg00/larp-amd 40a2ad98, pull request 323, GPL-3.0]
+- perf(gpu): large late submissions sent in closed groups while the rest is prepared (`host/sendprep.rs`, `BOGDY_SENDPREP`, on; `0` = one group as before) [larpcity/larp PR #3326 by larping-clanker, GPL-3.0; ported near verbatim, kill switch added]
+- fix(fg): picture pool (each waiting picture names its own set, a new frame never writes over a late title picture still waiting), catch-up keeps only the newest late title picture due now, new pictures spaced after it (`BOGDY_FG_PICTURE_POOL`, on; `0` = one set) [movrren/larped b8337245, GPL-3.0; adapted to our pacer (skip-late, anchor, 8-frame mean); its HDR10 part not taken]
+- perf(gpu/submit): held `Held::Run` parts behind met waits joined into one host submission (`BOGDY_SUBMIT_COALESCE`, on; `0` = none joined), copyback visits list writes in place, `SMALL_LISTS` leases let go outside the lock, lock-free empty checks in `texevents::take`/`take_objects` and `mips::take` [larpcity/larp PR #3570 (open), GPL-3.0; adapted: its review's `HAS_OPS` fix for `exchange`/`hand_out_loaded` included; its `sent_objects`, `mips::submission`, diagnostics-only `bytes` and `retire_release` hunks not taken (different or missing here)]
+
+- V1.4 FINAL: `crates/bogdy-gpu/src/draw.rs` `SlotTable::used`/`reuse` and the `takes_slots` skip are ported from larp PR #3072 (muffincobra, gamingwithhomie/larp), adapted to this tree; kill switch `BOGDY_SLOT_REUSE_ALL=1`. The PR's `is_texture` caching in descriptor/stage.rs was not taken.
+- feat(hle): world LOD scale held at the `lod_scale` option (default 0.75 in V1.4): place and globals from ToLIManl/VIctory-Hydra ecbd78be7, code ported from larpcity/larp 58a733cb (#1937, deebsy), GPL-3.0
+- perf(gpu): copyback dedupe without a scratch Vec [larpcity/larp 3e6c00c0, GPL-3.0]

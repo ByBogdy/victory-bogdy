@@ -197,9 +197,11 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// Reads the switches again (the settings changed them): from any thread,
 /// taken at the next game tick.
 pub fn changed() {
+    // V1.4: Anti-Lag 2 is always off. Turned on it cost a lot of frames a
+    // second, so the menu row is gone and the switch is no longer read.
     WANTED.store(
         word(
-            asked(bogdy_core::switches::var(SWITCH).as_deref()),
+            false,
             max_fps(bogdy_core::switches::var(MAX_FPS_SWITCH).as_deref()),
         ),
         Relaxed,

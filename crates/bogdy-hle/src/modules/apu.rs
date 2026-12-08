@@ -298,6 +298,7 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                 std::thread::Builder::new()
                     .name(format!("victory audio {i}"))
                     .spawn(move || {
+                        bogdy_gpu::ccx_bulk_thread();
                         raise_priority();
                         while let Ok(job) = rx.recv() {
                             run_job(job);

@@ -39,14 +39,114 @@ fn toggles() -> u32 {
 /// Shows the panel if it is hidden, hides it if it shows.
 pub fn toggle() {
     toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
+    // Under the sampler's lock, which the panel's job holds from its check to
+    // its show ([`sampler::publish`]), so that a panel being made as it is
+    // hidden is not shown after.
     let _sampler = sampler::lock();
     if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
         super::hide_corner();
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::sampler::{lock, publish};
+    use super::{Ordering, TOGGLES, toggle};
+    use crate::overlay::{Chrome, Panel, Place, SLOTS};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    /// The tests share the sampler, F9's count and the corner: one at a time.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// How long the held job waits for the other side to get ahead of it.
+    const LONG_ENOUGH: Duration = Duration::from_millis(300);
+
+    fn panel() -> Panel {
+        Panel { columns: 30, rows: Vec::new(), chrome: Chrome::Hud, sidebar: None }
+    }
+
+    fn corner_shown() -> bool {
+        SLOTS[Place::Corner as usize].shown.load(Ordering::Acquire)
+    }
+
+    /// The panel shown (F9 pressed once), the corner empty; its session.
+    fn shown_and_empty() -> u32 {
+        TOGGLES.store(1, Ordering::Release);
+        crate::overlay::hide_corner();
+        *lock() = None;
+        1
+    }
+
+    #[test]
+    fn a_panel_put_away_between_the_check_and_the_show_stays_away() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = shown_and_empty();
+        let (checked, is_checked) = channel();
+        let (toggled, is_toggled) = channel();
+        let job = std::thread::spawn(move || {
+            publish(session, panel(), || {
+                checked.send(()).expect("receiver alive");
+                // F9 gets this long to turn the panel off before the show; held by
+                // the sampler's lock it cannot, and is done after.
+                let _ = is_toggled.recv_timeout(LONG_ENOUGH);
+            });
+        });
+        is_checked.recv_timeout(Duration::from_secs(5)).expect("the check passed");
+        let f9 = std::thread::spawn(move || {
+            toggle();
+            let _ = toggled.send(());
+        });
+        job.join().expect("the job");
+        f9.join().expect("F9");
+        assert_eq!(TOGGLES.load(Ordering::Acquire) % 2, 0);
+        assert!(!corner_shown(), "the panel was shown after F9 put it away");
+    }
+
+    #[test]
+    fn a_panel_of_a_session_gone_is_not_shown_in_the_next() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = shown_and_empty();
+        // Off and on again: the next session.
+        toggle();
+        toggle();
+        let next = TOGGLES.load(Ordering::Acquire);
+        assert_ne!(next, session);
+        crate::overlay::hide_corner();
+        publish(session, panel(), || panic!("the check passed for a session gone"));
+        assert!(!corner_shown(), "a panel of the session before was shown");
+        // (And its own session's panel is shown.)
+        publish(next, panel(), || ());
+        assert!(corner_shown());
+        crate::overlay::hide_corner();
+    }
+
+    #[test]
+    fn a_picture_of_a_session_gone_is_dropped_after_off_and_on() {
+        use crate::overlay::copy::{Verdict, verdict};
+        use crate::overlay::epoch_at;
+        const OUTPUT: (u32, u32, i32, (u32, u32)) = (3840, 2160, 28, (4096, 4096));
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = shown_and_empty();
+        publish(session, panel(), || ());
+        assert!(corner_shown());
+        let made_in_a = epoch_at(Place::Corner);
+        // Same session: another refresh keeps the epoch and the picture is taken.
+        publish(session, panel(), || ());
+        assert_eq!(epoch_at(Place::Corner), made_in_a);
+        assert_eq!(verdict((OUTPUT, made_in_a, 50), OUTPUT, epoch_at(Place::Corner), 10), Verdict::Take);
+        // Off and on: session B, shown anew.
+        toggle();
+        toggle();
+        let next = TOGGLES.load(Ordering::Acquire);
+        publish(next, panel(), || ());
+        assert!(corner_shown());
+        let now = epoch_at(Place::Corner);
+        assert_ne!(now, made_in_a);
+        assert_eq!(verdict((OUTPUT, made_in_a, 9999), OUTPUT, now, 0), Verdict::Drop, "session A's picture was taken in session B");
+        assert_eq!(verdict((OUTPUT, now, 1), OUTPUT, now, 0), Verdict::Take);
+        crate::overlay::hide_corner();
+    }
+}
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
@@ -96,6 +196,7 @@ mod sampler {
     const PRESENT_SAMPLES: usize = 5;
 
     /// What the panel is made from, kept while it shows.
+    #[derive(Clone)]
     pub(super) struct Sampler {
         /// The [`TOGGLES`] it was started at: shown again, it starts anew.
         toggles: u32,
@@ -162,7 +263,36 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
+        if crate::perf_flags::overlay_off_present() {
+            // Made on the overlay's thread from a copy of the figures; shown
+            // unless the panel was put away or shown anew meanwhile. With no
+            // such thread running, made here, as before it (larp #2505).
+            let figures = s.clone();
+            drop(held);
+            let queued = super::super::off_present(super::super::LANE_PANEL, move || {
+                let panel = figures.panel();
+                publish(figures.toggles, panel, || ());
+            });
+            if let Err(job) = queued {
+                job();
+            }
+            return;
+        }
         super::super::show_in_corner(s.panel());
+    }
+
+    /// Shows `panel`, made from the figures of the session started at
+    /// `toggles`, unless the panel was put away or shown anew since. The check
+    /// and the show are made under the sampler's lock, which F9 holds while it
+    /// hides the panel: a panel is not shown after it was put away. `between`
+    /// runs after the check and before the show: nothing, but for the tests.
+    pub(super) fn publish(toggles: u32, panel: Panel, between: impl FnOnce()) {
+        let _held = lock();
+        if TOGGLES.load(Ordering::Acquire) != toggles || toggles % 2 == 0 {
+            return;
+        }
+        between();
+        super::super::show_in_corner(panel);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -290,7 +420,11 @@ mod sampler {
             let each = crate::dlssfg::generated_each();
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
+                    // Under AMD's swap chain the layer presents only the title's own
+                    // pictures; the swap chain shows the generated ones besides.
+                    let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
+                    Some(if amd { rate * f64::from(each + 1) } else { rate })
                 }
                 _ => None,
             };

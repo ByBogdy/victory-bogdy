@@ -64,6 +64,9 @@ pub(crate) struct Pending {
     /// budget, so a one-time draw unknown to [`Pending::lasting`] is lost
     /// once per pipeline at most, not forever (larp fea84bb, #335).
     dropped_once: AtomicBool,
+    /// Its making left the library (no usable blob) for the driver's
+    /// compile ([`driver_compile_begins`], [`compile_grace`]).
+    compiling: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -90,6 +93,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            compiling: AtomicBool::new(false),
             base: None,
         }
     }
@@ -110,6 +114,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            compiling: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -138,6 +143,10 @@ impl Pending {
             done.notify_all();
             return;
         }
+        // The driver's compile, if it comes to one, is told to waiters
+        // ([`driver_compile_begins`]) while this thread makes `self`.
+        let _making = MakingNow::set(self);
+        self.compiling.store(false, Ordering::Relaxed);
         // VIctory Bogdy: which pipelines are slow, and where (translation or the driver).
         let began = Instant::now();
         for s in &self.shaders {
@@ -167,7 +176,11 @@ impl Pending {
         // (`BOGDY_KEEP_WORLD_LOAD`) is made and kept below, as if a draw had
         // asked for it.
         let world = self.world.load(Ordering::Relaxed);
-        let warming = !self.computes() && !world && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // A quad mask variant is kept once made (larp d241fd1): released and
+        // made again at its first draw, it left that draw whole meanwhile
+        // (dithered clouds flickering). The runs list a few hundred.
+        let keep_quad = self.base.is_some() && keeps_quad_variants();
+        let warming = !self.computes() && !world && !keep_quad && self.asked.load(Ordering::Relaxed) == u64::MAX;
         // Named in the log every 5 s once past 10 s (v1.0.1: quad variants
         // with pixel 134379ec4e54d218 took 129 s in the driver, unnamed).
         let named = format!("{:?}", self.shaders);
@@ -208,7 +221,7 @@ impl Pending {
         if kept_world {
             WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
         }
-        let keep = made.is_none() || compute || kept_world || {
+        let keep = made.is_none() || compute || kept_world || keep_quad || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -361,6 +374,111 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+thread_local! {
+    /// The pipeline this thread is making ([`Pending::make`]), as an address
+    /// ([`MakingNow`]); 0: none.
+    static MAKING_NOW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets [`MAKING_NOW`] for the life of a [`Pending::make`] call, and puts
+/// back what was there before.
+struct MakingNow(usize);
+
+impl MakingNow {
+    fn set(p: &Pending) -> MakingNow {
+        MakingNow(MAKING_NOW.replace(std::ptr::from_ref(p) as usize))
+    }
+}
+
+impl Drop for MakingNow {
+    fn drop(&mut self) {
+        MAKING_NOW.set(self.0);
+    }
+}
+
+/// The pipeline this thread makes found no blob the host takes and goes to
+/// the driver's compile (`super::blobs`): marked, and waiters told
+/// ([`compile_grace`]). Nothing when this thread makes no pipeline.
+pub(crate) fn driver_compile_begins() {
+    let at = MAKING_NOW.get();
+    if at == 0 {
+        return;
+    }
+    // SAFETY: set by [`MakingNow::set`] from a `&Pending` that outlives the
+    // guard, which clears it before that borrow ends.
+    let p = unsafe { &*(at as *const Pending) };
+    p.compiling.store(true, Ordering::Relaxed);
+    if compile_grace().is_some() || compile_drop_on() {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
+
+/// VIctory Bogdy v1.4 (opt-in), idea from KyleS98/VIctory-Neo 7071795a
+/// (GPL-3.0): `BOGDY_COMPILE_GRACE_MS=<ms>` (Neo uses 50) — a draw that
+/// waits for a worker to make its graphics pipeline stops waiting `<ms>`
+/// after the making left the library for the driver's compile (hundreds of
+/// ms to seconds) and is dropped meanwhile, as a budgeted wait drops it.
+/// Never for pipelines whose loss lasts ([`Pending::lasting`]: compute,
+/// the decoration bake) nor quad mask variants (drawn with their base).
+/// Off by default here: our cold runs showed graphics draws the title
+/// carries across frames (sky, light caches) staying wrong when dropped
+/// (see [`waits_for_all`]).
+fn compile_grace() -> Option<Duration> {
+    static GRACE: OnceLock<Option<Duration>> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let grace = parse_wait_budget(bogdy_core::switches::var("BOGDY_COMPILE_GRACE_MS").as_deref());
+        if let Some(g) = grace {
+            tracing::info!(
+                ms = g.as_millis() as u64,
+                "pipelines (BOGDY_COMPILE_GRACE_MS): draws stop waiting this long after a driver compile begins"
+            );
+        }
+        grace
+    })
+}
+
+/// The grace a wait for `p` gets once its driver compile began, if any.
+fn grace_for(p: &Pending) -> Option<Duration> {
+    compile_grace().filter(|_| p.base.is_none() && !p.lasting())
+}
+
+/// VIctory Bogdy v1.4 (default on), from readmet3xt-lab/foxhound ef0b06b6
+/// (GPL-3.0): a pipeline a draw or dispatch waits for and no worker has
+/// taken moves to the front of the workers' queue ([`bump`]).
+/// `BOGDY_PIPELINE_BUMP=0`: it keeps its place among the asked-for ones.
+fn bump_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| bogdy_core::switches::var("BOGDY_PIPELINE_BUMP").is_some_and(|v| v.trim() == "1"))
+}
+
+/// VIctory Bogdy v1.4 (default on within `BOGDY_PIPELINE_WAIT_MS`), from
+/// foxhound aa50ac36 via Neo b28b1d88 (GPL-3.0): a budgeted wait is not
+/// spent on a pipeline no worker has taken while every worker is busy (it
+/// would only run the budget out). `BOGDY_PIPELINE_WAIT_FREE=0` waits anyway.
+fn wait_free_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| bogdy_core::switches::var("BOGDY_PIPELINE_WAIT_FREE").is_none_or(|v| v.trim() != "0"))
+}
+
+/// Whether `p` waits in the queue with every worker busy.
+fn no_worker_free_for(p: &Pending) -> bool {
+    let state = p.queue_state.load(Ordering::Relaxed);
+    let workers = WORKERS.load(Ordering::Relaxed);
+    (state == QUEUED || state == REQUESTED) && workers > 0 && BUSY.load(Ordering::Relaxed) >= workers
+}
+
+/// Whether a wait for `p` ends now: its driver compile began at least the
+/// grace ago (`seen`: when this waiter first saw it begin).
+fn grace_over(p: &Pending, grace: Option<Duration>, seen: &mut Option<Instant>) -> bool {
+    let Some(grace) = grace else { return false };
+    if !p.compiling.load(Ordering::Relaxed) {
+        return false;
+    }
+    seen.get_or_insert_with(Instant::now).elapsed() >= grace
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -386,7 +504,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             return p.made.get()?.as_ref();
         }
-        if !p.lasting()
+        if compile_drop_on() && !p.lasting() {
+            // (quad variants returned above)
+            wait_drop(p, frame);
+        } else if !p.lasting()
             && !p.dropped_once.load(Ordering::Relaxed)
             && let Some(budget) = pipeline_wait_budget()
         {
@@ -396,7 +517,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 p.dropped_once.store(true, Ordering::Relaxed);
             }
         } else if waits_for_all() {
-            wait_for(p, frame);
+            // `BOGDY_ASYNC_PIPELINES=1`: once the world is loaded, a draw
+            // goes on without a graphics pipeline still being made (compute
+            // and skin-bake work, `lasting()`, is always waited for).
+            if !should_skip_wait_in_play(p.lasting(), world_loaded(), async_pipelines_opt_in()) {
+                wait_for(p, frame);
+            }
         } else {
             wait(p, frame);
             if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -412,6 +538,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// with `BOGDY_QUAD_WAIT=1`. Compute and base pipelines are always waited for.
 fn skips_wait(quad_variant: bool, quad_wait: bool) -> bool {
     quad_variant && !quad_wait
+}
+
+/// `BOGDY_KEEP_QUAD=0`: a quad mask variant nothing has asked for yet is
+/// released once made, as before.
+fn keeps_quad_variants() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_on_unless_zero(std::env::var("BOGDY_KEEP_QUAD").ok().as_deref()))
 }
 
 fn parse_quad_wait(raw: Option<&str>) -> bool {
@@ -499,6 +632,102 @@ fn pipeline_wait_budget() -> Option<Duration> {
         }
         budget
     })
+}
+
+/// Gameplay frames (>= 500 draws) rendered in the current world. Once a world
+/// has finished loading (120 gameplay frames), non-lasting graphics pipelines
+/// build asynchronously on background workers. Returning to a menu/loading
+/// screen (3 consecutive <500-draw windows) resets the counter so a newly
+/// loaded world/mission gets synchronous first-frame waits again.
+static GAMEPLAY_FRAMES: AtomicU64 = AtomicU64::new(0);
+static NON_GAMEPLAY_WINDOWS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_gameplay_frames(frames: u64) {
+    NON_GAMEPLAY_WINDOWS.store(0, Ordering::Relaxed);
+    GAMEPLAY_FRAMES.fetch_add(frames, Ordering::Relaxed);
+}
+
+pub(crate) fn note_non_gameplay_window() {
+    if NON_GAMEPLAY_WINDOWS.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+        GAMEPLAY_FRAMES.store(0, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn world_loaded() -> bool {
+    PHASES_DONE.load(Ordering::Relaxed) && GAMEPLAY_FRAMES.load(Ordering::Relaxed) >= 120
+}
+
+fn async_pipelines_opt_in() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("BOGDY_ASYNC_PIPELINES")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    })
+}
+
+fn should_skip_wait_in_play(lasting: bool, loaded: bool, opt_in: bool) -> bool {
+    opt_in && !lasting && loaded
+}
+
+#[cfg(test)]
+mod world_load_tests {
+    use super::{
+        GAMEPLAY_FRAMES, NON_GAMEPLAY_WINDOWS, PHASES_DONE, note_gameplay_frames, note_non_gameplay_window,
+        should_skip_wait_in_play, world_loaded,
+    };
+    use std::sync::{Mutex, atomic::Ordering};
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ResetGuard {
+        prev_frames: u64,
+        prev_non_gp: u64,
+        prev_phases: bool,
+    }
+
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            GAMEPLAY_FRAMES.store(self.prev_frames, Ordering::Relaxed);
+            NON_GAMEPLAY_WINDOWS.store(self.prev_non_gp, Ordering::Relaxed);
+            PHASES_DONE.store(self.prev_phases, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn world_loaded_resets_across_menu_and_world_reload() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetGuard {
+            prev_frames: GAMEPLAY_FRAMES.swap(0, Ordering::Relaxed),
+            prev_non_gp: NON_GAMEPLAY_WINDOWS.swap(0, Ordering::Relaxed),
+            prev_phases: PHASES_DONE.swap(false, Ordering::Relaxed),
+        };
+
+        // Even >=120 high-draw frames before PHASES_DONE must not unlock async skips.
+        note_gameplay_frames(150);
+        assert!(!world_loaded());
+
+        PHASES_DONE.store(true, Ordering::Relaxed);
+        assert!(world_loaded());
+
+        note_non_gameplay_window();
+        note_non_gameplay_window();
+        assert!(world_loaded());
+        note_non_gameplay_window();
+        assert!(!world_loaded());
+
+        note_gameplay_frames(60);
+        assert!(!world_loaded());
+        note_gameplay_frames(60);
+        assert!(world_loaded());
+    }
+
+    #[test]
+    fn only_opted_in_graphics_pipelines_skip_in_play() {
+        assert!(!should_skip_wait_in_play(false, false, true));
+        assert!(!should_skip_wait_in_play(true, true, true));
+        assert!(!should_skip_wait_in_play(false, true, false));
+        assert!(should_skip_wait_in_play(false, true, true));
+    }
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -632,8 +861,21 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let mut said = Duration::from_secs(60);
         // The window's own thread waits in short slices and tells Windows it
         // is alive between them ([`crate::host::keep_window_responsive`]).
-        let slice = if crate::host::owns_shown_window() { WINDOW_SLICE } else { Duration::from_secs(1) };
+        let mut slice = if crate::host::owns_shown_window() { WINDOW_SLICE } else { Duration::from_secs(1) };
+        if bump_on() {
+            drop(held);
+            bump(p);
+            held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        let grace = grace_for(p);
+        if let Some(g) = grace {
+            slice = slice.min(g.max(Duration::from_millis(1)));
+        }
+        let mut compile_seen = None;
         while p.made.get().is_none() {
+            if grace_over(p, grace, &mut compile_seen) {
+                break;
+            }
             held = done.wait_timeout(held, slice).unwrap_or_else(|e| e.into_inner()).0;
             crate::host::keep_window_responsive();
             if started.elapsed() >= said {
@@ -697,6 +939,33 @@ fn long_wait_log_on() -> bool {
 #[cfg(test)]
 mod long_wait_tests {
     use super::*;
+
+    #[test]
+    fn grace_ends_a_wait_only_after_the_compile_began() {
+        let p = Pending::new(Vec::new(), None);
+        let mut seen = None;
+        assert!(!grace_over(&p, None, &mut seen));
+        assert!(!grace_over(&p, Some(Duration::ZERO), &mut seen));
+        assert!(seen.is_none());
+        p.compiling.store(true, Ordering::Relaxed);
+        assert!(!grace_over(&p, None, &mut seen));
+        assert!(!grace_over(&p, Some(Duration::from_secs(60)), &mut seen));
+        assert!(seen.is_some());
+        assert!(grace_over(&p, Some(Duration::ZERO), &mut seen));
+    }
+
+    #[test]
+    fn driver_compile_marks_only_the_pipeline_being_made() {
+        let p = Pending::new(Vec::new(), None);
+        driver_compile_begins();
+        assert!(!p.compiling.load(Ordering::Relaxed));
+        {
+            let _making = MakingNow::set(&p);
+            driver_compile_begins();
+        }
+        assert!(p.compiling.load(Ordering::Relaxed));
+        assert_eq!(MAKING_NOW.get(), 0);
+    }
 
     #[test]
     fn a_wait_is_said_only_when_long_and_in_play() {
@@ -988,22 +1257,63 @@ const WINDOW_SLICE: Duration = Duration::from_millis(100);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
+    until_made_with(p, left, grace_for(p));
+}
+
+/// [`until_made`], ending also `grace` after `p`'s driver compile began.
+fn until_made_with(p: &Pending, left: Duration, grace: Option<Duration>) {
     let _boost = super::boost::waiting_for_pipeline();
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     let window = crate::host::owns_shown_window();
+    let mut compile_seen = None;
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
+        if rest.is_zero() || grace_over(p, grace, &mut compile_seen) {
             break;
         }
-        let slice = if window { rest.min(WINDOW_SLICE) } else { rest };
+        let mut slice = if window { rest.min(WINDOW_SLICE) } else { rest };
+        // (The compile's start wakes waiters; a grace past it needs a timed wake.)
+        if let Some(g) = grace.filter(|g| !g.is_zero()) {
+            slice = slice.min(g);
+        }
         held = done.wait_timeout(held, slice).unwrap_or_else(|e| e.into_inner()).0;
         if window {
             crate::host::keep_window_responsive();
         }
     }
+}
+
+/// VIctory Bogdy v1.4 (opt-in), idea from JustNowaa/JustCity 6070dd28
+/// (GPL-3.0, Darner lineage): `BOGDY_COMPILE_DROP=1` — a draw whose graphics
+/// pipeline is not made is never made on the title's thread: it is put at
+/// the front of the workers' queue and the draw waits (within the frame's
+/// wait) only while the worker loads it from its blob; once the driver's
+/// compile begins, or with every worker busy, the draw is dropped until the
+/// pipeline is made. Not for pipelines whose loss lasts nor quad variants.
+fn compile_drop_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bogdy_core::switches::var("BOGDY_COMPILE_DROP").is_some_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("pipelines (BOGDY_COMPILE_DROP): draws are dropped while their pipeline is compiled");
+        }
+        on
+    })
+}
+
+/// [`compile_drop_on`]'s wait for `p`.
+fn wait_drop(p: &Arc<Pending>, frame: u64) {
+    let _zone = bogdy_tracy::zone!("pipeline: wait unless compiled");
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    bump(p);
+    if no_worker_free_for(p) || p.compiling.load(Ordering::Relaxed) {
+        return;
+    }
+    run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+        until_made_with(p, left, Some(Duration::ZERO));
+    });
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
@@ -1661,7 +1971,7 @@ fn run_with_frame_budget(
     );
 }
 
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = bogdy_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -1672,6 +1982,9 @@ fn wait(p: &Pending, frame: u64) {
         if !p.computes() && claim(p) {
             make_here(p);
         } else {
+            if bump_on() {
+                bump(p);
+            }
             until_made(p, left);
         }
     });
@@ -1679,9 +1992,16 @@ fn wait(p: &Pending, frame: u64) {
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
-fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+fn wait_budgeted(p: &Arc<Pending>, frame: u64, budget: Duration) {
     let _zone = bogdy_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    if bump_on() {
+        bump(p);
+    }
+    if wait_free_on() && no_worker_free_for(p) {
+        // Every worker is busy: nothing would take it within the budget.
+        return;
+    }
     run_with_frame_budget(&SPENT, budget, frame, |left| {
         until_made(p, left);
     });
@@ -1866,6 +2186,12 @@ fn worker_count() -> (usize, usize) {
             (steady, held)
         }
     };
+    // `BOGDY_AMD_COMPILE_CAP=1`: on AMD at most 8 default workers, its compiler (amdxc64)
+    // crashes more under parallel load; a count asked for wins.
+    let capped = asked.is_none()
+        && bogdy_shader::emit::host_amd_now()
+        && std::env::var("BOGDY_AMD_COMPILE_CAP").is_ok_and(|v| v.trim() == "1");
+    let (workers, while_held) = if capped { (workers.min(8), while_held.min(8)) } else { (workers, while_held) };
     tracing::info!(
         workers,
         while_held,
@@ -2044,6 +2370,7 @@ fn workers() -> bool {
             let spawned = builder.spawn(move || {
                     // (Its handle is in `boost::WORKERS` for a waiting draw to
                     // raise it, `BOGDY_COMPILE_BOOST`.)
+                    crate::cores::ccx_bulk_thread();
                     let registered = super::boost::WORKERS.add_current(i);
                     let mut raised: Option<i32> = None;
                     loop {

@@ -127,6 +127,71 @@ impl PadState {
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per host slot: until when (`now()` microseconds) its last press keeps the
+/// keyboard and mouse from pressing the pads. Replaces the latch that turned
+/// the keyboard off for the whole session after one touch of any pad (a
+/// drifting stick, a virtual pad): the last device used drives, 300 ms after
+/// the pad goes quiet the keyboard and mouse work again (`BOGDY_CONTROLS=auto`).
+/// Ported from larp (gamingwithhomie/larp, `PadActivity`).
+struct PadActivity([AtomicU64; PADS]);
+
+impl PadActivity {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; PADS])
+    }
+
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
+        if pad.pressed() {
+            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+        }
+    }
+
+    fn gone(&self, slot: usize) {
+        self.0[slot].store(0, Ordering::Relaxed);
+    }
+
+    fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
+        match mode {
+            mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
+            mouse::ControlsMode::Mnk => true,
+            // The old keyboard stand-in in pad mode: until a pad is used.
+            mouse::ControlsMode::Pad => !ever_used,
+        }
+    }
+}
+
+static ACTIVITY: PadActivity = PadActivity::new();
+
+/// Whether the keyboard and mouse press the pads now.
+fn maps_keys() -> bool {
+    ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+}
+
+#[cfg(test)]
+#[test]
+fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
+    use mouse::ControlsMode::{Auto, Mnk, Pad};
+    let activity = PadActivity::new();
+    let pressed = PadState { buttons: A, ..Default::default() };
+    // A stick resting inside the dead zone takes nothing.
+    activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
+    assert!(activity.maps_keys(Auto, false, 10));
+    activity.observe(0, &pressed, 100);
+    assert!(!activity.maps_keys(Auto, true, 101));
+    assert!(activity.maps_keys(Mnk, true, 101));
+    // A held press renews its priority at each poll.
+    activity.observe(0, &pressed, 290_100);
+    activity.observe(1, &pressed, 300_000);
+    activity.gone(0);
+    assert!(!activity.maps_keys(Auto, true, 599_999));
+    assert!(activity.maps_keys(Auto, true, 600_000));
+    activity.observe(1, &pressed, 610_000);
+    activity.gone(1);
+    assert!(activity.maps_keys(Auto, true, 610_001));
+    assert!(!activity.maps_keys(Pad, true, 610_001));
+}
+
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -172,6 +237,7 @@ impl Packets {
             );
             self.down[slot] = down;
         }
+        ACTIVITY.observe(slot, pad, now());
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
@@ -180,6 +246,7 @@ impl Packets {
 
     /// `slot` was found empty: the next pad there starts a count of its own.
     fn gone(&mut self, slot: usize) {
+        ACTIVITY.gone(slot);
         self.packet[slot] = None;
     }
 }
@@ -347,7 +414,8 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         held &= !menu::TOGGLE;
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    let vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    if menu::input(held, anything, &vks) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
@@ -771,9 +839,17 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
-        // Until a host pad has pressed something: with a pad in the user's
-        // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
+        // While a host pad is in use (pressed in the last 300 ms) the keyboard
+        // is a keyboard; after that the keyboard and mouse press the pads
+        // again (`maps_keys`).
+        static MAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        let mapped = maps_keys();
+        if MAPPED.swap(mapped, Ordering::Relaxed) != mapped {
+            // Mouse motion from the other device's turn must not become one
+            // turn of the camera on the hand-off.
+            mouse::discard_motion();
+        }
+        let typed = if mapped { fallback(&keys) } else { PadState::default() };
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick

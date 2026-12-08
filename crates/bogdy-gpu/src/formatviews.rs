@@ -23,9 +23,17 @@ const CASTS: [(u32, u32); 1] = [(42, 67)];
 
 /// The host device to make castable textures with: if the host has
 /// `ID3D12Device10` and reports relaxed format casting. Asked once
-/// (`Host::format_casting`), and said.
+/// (`Host::format_casting`), and said. `BOGDY_FORMAT_CAST=0`: none, the
+/// views get textures of their own and a copy (to rule the shared texture
+/// out on a card that removes the device; JustNowaa/JustCity e8e761ea
+/// saw that on an RX 6700 XT with Darner's form of this sharing).
 pub(crate) fn casting() -> Option<&'static ID3D12Device10> {
     static SAID: std::sync::Once = std::sync::Once::new();
+    static OFF: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("BOGDY_FORMAT_CAST").is_ok_and(|v| v.trim() == "0"));
+    if *OFF {
+        return None;
+    }
     let host = crate::host::host()?;
     let (device, relaxed, device10) = host.format_casting();
     SAID.call_once(|| {

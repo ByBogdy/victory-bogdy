@@ -165,6 +165,29 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
+/// The pool budget to lower the title's to: the launch's own where it asked
+/// for one, else — on a card whose dedicated memory is under 10 GiB — a
+/// third of the smaller of that and the process's current card budget,
+/// else none (the title's stands). The classification is by the adapter's
+/// physical memory, not the process budget (which moves with other
+/// processes and `--card-budget`): a large card under pressure is not a
+/// small card. The title's budgets are sized for a console's memory and
+/// it asks the system nothing, so on an 8 GB card the unasked-for budget
+/// streams past what the card can hold beside the title's other memory
+/// and the layer's own heaps; a third leaves that memory its room while
+/// staying near the 2500 MB the setup guide recommends there.
+/// [`lower_budget`] still only ever lowers.
+fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+    if asked != 0 {
+        return asked;
+    }
+    if physical == 0 || physical >= (10 << 30) || process_budget == 0 {
+        return 0;
+    }
+    // Never under 1536 MiB: lower starves textures and models.
+    ((process_budget.min(physical) / 3) & !0xFFFF).max(1536 << 20)
+}
+
 /// The budget the launch asked for (`bogdy run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio.
@@ -188,6 +211,15 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// the title's leaves the title's.
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    // The automatic budget is opt-in here (`BOGDY_AUTO_STREAM_BUDGET=1`).
+    let asked = if std::env::var("BOGDY_AUTO_STREAM_BUDGET").is_ok_and(|v| v.trim() == "1") {
+        auto_stream_budget(asked, process, physical)
+    } else {
+        asked
+    };
     if asked == 0 {
         return;
     }
@@ -198,10 +230,12 @@ fn lower_budget() {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
+            source
         );
         return;
     }
+    let scale = std::env::var("BOGDY_STREAM_CATEGORIES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("scale"));
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -210,20 +244,38 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
+            c[1] = category_budget(c[0], asked, own, scale);
+            if c[1] != c[0] {
+                at.write_volatile(c[1]);
+            }
         }
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
+        source,
         mb(0),
         mb(1)
     );
+}
+
+/// One of the title's category budgets (`category`) once the pool's goes
+/// from `own` to `asked` ([`lower_budget`]). By default a category keeps
+/// the title's budget, capped at the new pool budget: lowering the small
+/// categories with the pool (1 to 16 MB at the title's) left the map
+/// screen waiting on its loading screen forever at 2000 MB. `scale`
+/// (`BOGDY_STREAM_CATEGORIES=scale`) lowers each by the pool's ratio, as
+/// before, a multiple of 64 KiB.
+fn category_budget(category: u64, asked: u64, own: u64, scale: bool) -> u64 {
+    if scale {
+        ((u128::from(category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+    } else {
+        category.min(asked)
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1110,4 +1162,44 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn category_budgets_keep_the_titles_by_default() {
+        const MB: u64 = 1 << 20;
+        let (own, asked) = (3977 * MB, 2000 * MB);
+        for c in [1029 * MB, 96 * MB, 16 * MB, 8 * MB, MB, 0] {
+            assert_eq!(category_budget(c, asked, own, false), c);
+        }
+        assert_eq!(category_budget(4000 * MB, asked, own, false), asked);
+        assert_eq!(category_budget(MB, asked, own, true), 512 * 1024);
+        assert_eq!(category_budget(16 * MB, asked, own, true) & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
+        const MIB: u64 = 1 << 20;
+        // An asked-for budget always stands, whatever the card.
+        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
+        // No ask: a third of the smaller of process budget and the adapter's
+        // physical memory, gated on the physical size being under 10 GiB.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 6 << 30), 1536 * MIB);
+        // A larger adapter whose process budget currently sits below the
+        // gate (pressure, or a low --card-budget) is not a small card.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
+        // At and above the physical gate, and with either figure unknown,
+        // nothing is asked for.
+        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 0, 0), 0);
+        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
 }

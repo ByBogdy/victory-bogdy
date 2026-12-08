@@ -46,7 +46,7 @@ engine's switch names are still accepted). See
 ## Build
 
 ```powershell
-scripts\BUILD_AMD.ps1 -CpuTarget znver2   # or generic
+scripts\BUILD_AMD.ps1 -CpuTarget x86-64-v3   # default; or znver2 (Zen only), generic
 ```
 
 ## License

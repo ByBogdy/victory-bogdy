@@ -70,7 +70,7 @@ debug = "line-tables-only"
 lto = "thin"
 
 # VIctory Bogdy AMD: the published build (scripts/BUILD_AMD.ps1, which also
-# passes `-C target-cpu=znver2` or `generic`). Whole-program optimization:
+# passes `-C target-cpu=x86-64-v3` (default), `znver2` or `generic`). Whole-program optimization:
 # the title's calls cross bogdy-hle into bogdy-gpu, whose small helpers inline
 # across crates only with fat LTO and one code unit (as in VIctory Bogdy beta22).
 [profile.amd]

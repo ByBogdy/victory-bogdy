@@ -35,6 +35,7 @@ pub mod mousehook;
 pub mod modules;
 mod registry;
 pub mod rainrange;
+pub mod vehicle;
 pub mod runtime;
 pub mod mapmouse;
 pub mod menu_hold;

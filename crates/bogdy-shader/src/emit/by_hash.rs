@@ -258,8 +258,65 @@ pub(super) fn idle_lds_reads(c: &Container) -> bool {
 }
 
 fn idle_lds_reads_of(h: u64) -> bool {
-    IDLE_LDS_READS.contains(&h)
+    IDLE_LDS_READS.contains(&h) && !(v13_rules() && V14_IDLE_LDS_READS.contains(&h))
 }
+
+/// `BOGDY_V14_SHADER_RULES=0` (V1.4 FINAL, for the V1.3 -> V1.4 heavy-scene
+/// bisect): the rules by hash V1.4 added (ce759e73, bfb586b8: the tiled shadow
+/// variants as lane pairs, shadow masks, deferred fallback, gather and
+/// vbuffer probe walks wave-wide) are left out, so those programs translate
+/// as in V1.3 (8a22fbc). Their cache keys follow ([`rules_for`] reads the same
+/// lookups). Default on: those are correctness fixes; `0` is a bisect aid only.
+fn v13_rules() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("BOGDY_V14_SHADER_RULES").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The [`WHOLE`] entries V1.4 added.
+const V14_WHOLE: [u64; 19] = [
+    0xbc76_c37f_9fa3_672b,
+    0x12b0_005a_30bc_18a9,
+    0x65de_113e_23fa_4fdd,
+    0x466e_c41d_3f9d_24c0,
+    0x56f3_bf2d_9388_e5a7,
+    0x31d7_0320_7b51_549a,
+    0x240c_b516_c1af_0bc3,
+    0x1d44_a723_bdeb_bf27,
+    0xb4b0_4272_3270_7598,
+    0xabd7_a221_0689_8c66,
+    0xab54_55fc_6abb_804f,
+    0xd7db_5773_1ada_919b,
+    0x40bc_5fd0_52ac_fdf4,
+    0xf8f7_1293_0c60_6707,
+    0x294e_7cdd_91eb_d1f1,
+    0xb271_1644_ca55_66cc,
+    0x0903_8027_4598_5664,
+    0xa893_b565_f109_94b2,
+    0x55d2_bce9_1ec9_abcc,
+];
+
+/// The [`IDLE_LDS_READS`] entries V1.4 added.
+const V14_IDLE_LDS_READS: [u64; 4] = [
+    0xbc76_c37f_9fa3_672b,
+    0x12b0_005a_30bc_18a9,
+    0x5dc3_b259_8662_2949,
+    0x6f22_5b64_1c5b_0708,
+];
+
+/// The [`STRIPPED_GONE`] entries V1.4 removed (V1.3 had them).
+const V13_STRIPPED_GONE: [u64; 11] = [
+    0xd7db_5773_1ada_919b,
+    0xab54_55fc_6abb_804f,
+    0x31d7_0320_7b51_549a,
+    0x56f3_bf2d_9388_e5a7,
+    0x804b_342c_b4b9_d1e9,
+    0xabd7_a221_0689_8c66,
+    0x1d44_a723_bdeb_bf27,
+    0xb4b0_4272_3270_7598,
+    0x240c_b516_c1af_0bc3,
+    0x466e_c41d_3f9d_24c0,
+    0x65de_113e_23fa_4fdd,
+];
 
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
 /// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
@@ -416,7 +473,7 @@ pub(super) fn stripped_gone(c: &Container) -> bool {
 }
 
 fn stripped_gone_of(h: u64) -> bool {
-    STRIPPED_GONE.contains(&h)
+    STRIPPED_GONE.contains(&h) || (v13_rules() && V13_STRIPPED_GONE.contains(&h))
 }
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
@@ -431,6 +488,9 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    if v13_rules() && V14_WHOLE.contains(&h) {
+        return None;
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -569,6 +629,50 @@ impl Feed {
         self.usize(items.len());
         for item in items {
             each(self, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
+    /// twice only the first entry would be read, and a list that names one twice holds a copy
+    /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
+    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
+    /// depend on the order.
+    #[test]
+    fn should_name_only_entries_of_the_tables_in_the_v13_rule_lists() {
+        assert!(V14_WHOLE.iter().all(|h| WHOLE.iter().any(|e| e.0 == *h)));
+        assert!(V14_IDLE_LDS_READS.iter().all(|h| IDLE_LDS_READS.contains(h)));
+        assert!(V13_STRIPPED_GONE.iter().all(|h| !STRIPPED_GONE.contains(h)));
+    }
+
+    #[test]
+    fn tables_name_each_program_once() {
+        let tables: [(&str, Vec<u64>); 12] = [
+            ("TABLE", TABLE.iter().map(|e| e.0).collect()),
+            ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
+            ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
+            ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
+            ("ALIKE", ALIKE.to_vec()),
+            ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
+            ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
+            ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
+            ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
+            ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
+            ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+        ];
+        for (name, table) in tables {
+            let mut seen = std::collections::HashSet::new();
+            let twice: Vec<String> = table
+                .iter()
+                .filter(|&&h| !seen.insert(h))
+                .map(|h| format!("{h:016x}"))
+                .collect();
+            assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
     }
 }

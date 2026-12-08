@@ -34,7 +34,8 @@ use bogdy_formats::bcpack::{self, Tables};
 use bogdy_gpu::mips::Destination;
 
 mod destinations;
-mod stats;
+mod prefetch;
+pub(crate) mod stats;
 mod store;
 
 use stats::{Phase, Served, Stamp};
@@ -157,7 +158,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id, readers: Mutex::new(Vec::new()) });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id, readers: Mutex::new(Vec::new()), name: name.into() });
     put(out, file)
 }
 
@@ -257,7 +258,11 @@ fn staging_wanted(requested: u64) -> u64 {
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     let effective = staging_wanted(u64::from(size));
-    tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
+    if stats::env_enabled() {
+        tracing::info!(requested = size, effective, "dstorage: staging buffer size");
+    } else {
+        tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
+    }
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
     }
@@ -303,6 +308,8 @@ struct File {
     /// A handle of each worker that read the file ([`File::reader`]),
     /// closed with the file object.
     readers: Mutex<Vec<(std::thread::ThreadId, std::sync::Arc<std::fs::File>)>>,
+    /// The path as the title gave it (the prefetch list's key; larp #2582).
+    name: Box<str>,
 }
 
 impl File {
@@ -571,6 +578,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(|| {
+                        bogdy_gpu::ccx_bulk_thread();
                         if let Some(priority) = worker_priority(std::env::var("BOGDY_DSTORAGE_PRIORITY").ok().as_deref()) {
                             // SAFETY: a plain call on our own thread.
                             unsafe {
@@ -585,7 +593,17 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        if stats::env_enabled() {
+            tracing::info!(workers = started, "dstorage: workers");
+            let _ = std::thread::Builder::new().name("dstorage stats".into()).spawn(|| {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    stats::report();
+                }
+            });
+        } else {
+            tracing::debug!(workers = started, "dstorage: workers");
+        }
         bogdy_gpu::v12::note("DSTORAGE_WORKERS", started.to_string());
         bogdy_gpu::v12::note(
             "DSTORAGE_PRIORITY",
@@ -626,11 +644,11 @@ impl Scheduler {
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    prefetch::start(dir.clone());
     store::open(dir);
 }
 
 /// Requests waiting for a worker and running, over every queue.
-#[cfg(feature = "diagnostics")]
 fn depth_now() -> (usize, usize) {
     let Some(scheduler) = scheduler() else {
         return (0, 0);
@@ -1591,18 +1609,110 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
+/// Concurrent archive reads, limited apart from the workers that decode
+/// them. Port of iceboerg00/larp-amd 40a2ad98 (`LARP_DSTORAGE_FILE_READS`,
+/// pull request 323, GPL-3.0).
+struct FileReadLimit {
+    available: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl FileReadLimit {
+    fn new(reads: usize) -> Self {
+        Self { available: Mutex::new(reads), ready: Condvar::new() }
+    }
+
+    fn acquire(&self) -> FileReadPermit<'_> {
+        let available = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        let mut available = self.ready.wait_while(available, |n| *n == 0).unwrap_or_else(|e| e.into_inner());
+        *available -= 1;
+        FileReadPermit(self)
+    }
+}
+
+struct FileReadPermit<'a>(&'a FileReadLimit);
+
+impl Drop for FileReadPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.available.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.ready.notify_one();
+    }
+}
+
+/// `BOGDY_DSTORAGE_FILE_READS=<1..64>`: unset (or out of range), no limit
+/// beyond the workers' count.
+fn parse_file_reads(value: Option<&str>) -> Option<usize> {
+    match value?.trim().parse::<usize>() {
+        Ok(reads @ 1..=64) => Some(reads),
+        _ => None,
+    }
+}
+
+fn file_read_limit() -> Option<&'static FileReadLimit> {
+    static LIMIT: OnceLock<Option<FileReadLimit>> = OnceLock::new();
+    LIMIT
+        .get_or_init(|| {
+            let value = std::env::var("BOGDY_DSTORAGE_FILE_READS").ok()?;
+            let Some(reads) = parse_file_reads(Some(&value)) else {
+                tracing::warn!(%value, "dstorage: BOGDY_DSTORAGE_FILE_READS must be between 1 and 64");
+                return None;
+            };
+            tracing::info!(reads, "dstorage: concurrent archive reads limited");
+            bogdy_gpu::v12::note("DSTORAGE_FILE_READS", reads.to_string());
+            Some(FileReadLimit::new(reads))
+        })
+        .as_ref()
+}
+
+#[cfg(test)]
+mod file_read_limit_tests {
+    use super::*;
+
+    #[test]
+    fn should_accept_one_to_sixty_four_reads_only() {
+        assert_eq!(parse_file_reads(None), None);
+        assert_eq!(parse_file_reads(Some("0")), None);
+        assert_eq!(parse_file_reads(Some(" 4 ")), Some(4));
+        assert_eq!(parse_file_reads(Some("64")), Some(64));
+        assert_eq!(parse_file_reads(Some("65")), None);
+        assert_eq!(parse_file_reads(Some("many")), None);
+    }
+
+    #[test]
+    fn should_never_run_more_reads_than_the_limit() {
+        let limit = FileReadLimit::new(2);
+        let running = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let _permit = limit.acquire();
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(most.load(Ordering::SeqCst) <= 2);
+        assert_eq!(*limit.available.lock().unwrap(), 2);
+    }
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    // `BOGDY_DSTORAGE_FILE_READS` (opt-in): at most that many reads at once.
+    let permit = file_read_limit().map(FileReadLimit::acquire);
     // SAFETY: a file object we created; the title keeps it open.
     let object = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let own = object.reader();
     let file: &std::fs::File = own.as_deref().unwrap_or(&object.file);
     let mut done = 0;
-    loop {
+    let result = loop {
         if done == out.len() {
             break Ok(());
         }
@@ -1611,7 +1721,12 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
+    };
+    drop(permit);
+    if result.is_ok() && prefetch::active() {
+        prefetch::on_read(&object.name, request.offset, out.len() as u64);
     }
+    result
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how

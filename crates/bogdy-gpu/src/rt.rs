@@ -109,6 +109,67 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+/// The F1 ray-tracing preset's host half (`lite`/`off`, `bogdy-hle` settings): moving
+/// bottom levels are refitted every other frame.
+static LITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Bottom-level updates left for a later frame ([`skip_refit`]).
+static REFITS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The ray-tracing preset's host half, at once: `true` refits moving bottom levels every
+/// other frame (`BOGDY_RT_REFIT_EVERY` wins where set).
+pub fn set_lite(on: bool) {
+    if LITE.swap(on, Ordering::Relaxed) != on {
+        tracing::info!(lite = on, every = refit_every(), "host ray tracing: bottom-level update rate");
+    }
+}
+
+/// Frames between two updates (refits) of one bottom level: `BOGDY_RT_REFIT_EVERY=N` (1 to 8),
+/// else 2 with the lite preset, else 1 (every frame, as the title asks).
+pub fn refit_every() -> u64 {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("BOGDY_RT_REFIT_EVERY").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|n| n.clamp(1, 8))
+    });
+    asked.unwrap_or(if LITE.load(Ordering::Relaxed) { 2 } else { 1 })
+}
+
+/// Whether this frame's update of the bottom level at `dest` waits for a later frame: with
+/// [`refit_every`] `n` above 1, each structure is refitted on one frame in `n`, the frames
+/// staggered by its address so the work is spread. The structure stays as last built (a valid
+/// structure of a moment before: a moving object's ray-traced shadow lags it by a frame).
+/// Only updates of bottom levels: full builds, top levels and rehydrates always run.
+fn skip_refit(dest: u64, frame: u64) -> bool {
+    skip_refit_with(refit_every(), dest, frame)
+}
+
+fn skip_refit_with(every: u64, dest: u64, frame: u64) -> bool {
+    every > 1 && (frame + (dest >> 8)) % every != 0
+}
+
+/// Bottom-level updates left for a later frame since the last call.
+pub(crate) fn refits_skipped_take() -> u64 {
+    REFITS_SKIPPED.swap(0, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod lite_tests {
+    use super::skip_refit_with;
+
+    #[test]
+    fn should_refit_every_frame_when_not_lite() {
+        assert!((0..8).all(|f| !skip_refit_with(1, 0x1000, f)));
+    }
+
+    #[test]
+    fn should_refit_each_structure_once_in_n_frames_staggered() {
+        for dest in [0x0u64, 0x100, 0x2300] {
+            let done = (0..8).filter(|&f| !skip_refit_with(2, dest, f)).count();
+            assert_eq!(done, 4);
+        }
+        assert_ne!(skip_refit_with(2, 0x000, 0), skip_refit_with(2, 0x100, 0));
+    }
+}
+
 /// The pool's size, `BOGDY_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -164,6 +225,10 @@ struct Ready {
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
     empty_gpu: u64,
+    /// The bottom level its one instance names, held for the process's life
+    /// ([`make_empty`]); `None` with `BOGDY_RT_EMPTY_TOP=0`.
+    #[allow(dead_code)]
+    empty_bottom: Option<ID3D12Resource>,
     /// The sites' counters (`bogdy_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
@@ -251,12 +316,25 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    // Only diagnostics builds read the counts on the CPU; elsewhere they are a GPU-only
+    // root UAV and may be kept in device-local memory (larp #2335, GPL-3.0). Default on
+    // since V1.4 FINAL (upstream: one RT pass 4.15 -> 0.19 ms, graphics queue -11.5%);
+    // BOGDY_RT_COUNTS_VRAM=0 keeps the shared buffer of V1.3.
+    let local = counts_heap_for(
+        cfg!(feature = "diagnostics") || bogdy_core::switches::var("BOGDY_RT_COUNTS_VRAM").is_some_and(|v| v.trim() == "0"),
+    ) == CountsHeap::DeviceLocal;
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (counts, counts_data) = if local {
+        // (A committed device-local buffer starts zeroed.)
+        (host.uav_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?, 0usize)
+    } else {
+        let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?;
+        // SAFETY: the mapping of a buffer of that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, COUNTS_BYTES as usize) };
+        (counts, data as usize)
+    };
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
-    let empty = make_empty(host, &device)?;
+    let (empty, empty_bottom) = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -266,10 +344,11 @@ fn make_ready() -> Option<Ready> {
         positions,
         empty,
         empty_gpu,
+        empty_bottom,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data,
         copies,
     })
 }
@@ -319,6 +398,25 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+
+/// Byte size of the counts buffer (`u252`).
+const COUNTS_BYTES: u64 = (COUNTS_DWORDS as u64) * 4;
+
+/// Heap selection for `Ready::counts` (`u252`).
+///
+/// Only `diagnostics` builds read `counts_data` on the CPU. Non-diagnostics builds bind
+/// `counts` exclusively as a GPU root UAV, so allocating it in device-local `DEFAULT`
+/// memory avoids PCIe atomic serialization when the RT replacement shaders and
+/// `INSTANCES` execute `InterlockedAdd` on `u252`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountsHeap {
+    DeviceLocal,
+    CpuShared,
+}
+
+const fn counts_heap_for(diagnostics: bool) -> CountsHeap {
+    if diagnostics { CountsHeap::CpuShared } else { CountsHeap::DeviceLocal }
+}
 
 // ---- the pool ----
 
@@ -524,28 +622,144 @@ const X_WITHOUT: usize = 8;
 const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
-/// The empty top level, built on a list of ours and run now.
-fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+/// The empty top level, built on a list of ours and run now; and the bottom level it names.
+///
+/// "Empty" for the title, not for the card: one instance (mask 0xFF) of a bottom level of one
+/// triangle of 1 m, 17 000 km from the origin, far past any t max the title gives
+/// (10 km), so no ray hits it. A top level of no instances hung the RX 6650 XT (RDNA 2,
+/// `DXGI_ERROR_DEVICE_HUNG` ~3 s into the world with `BOGDY_RT=off`, where every query
+/// traces it): the driver's walk of a structure with no root. `BOGDY_RT_EMPTY_TOP=0` builds
+/// the top level of no instances, as before.
+fn make_empty(
+    host: &'static crate::host::Host,
+    device: &ID3D12Device5,
+) -> Option<(ID3D12Resource, Option<ID3D12Resource>)> {
+    let bare = std::env::var("BOGDY_RT_EMPTY_TOP").is_ok_and(|v| v.trim() == "0");
+    // The inputs: 3 vertices (36 bytes) then, at 64, the instance (64 bytes, 16-aligned).
+    let (inputs_buffer, data) = if bare {
+        (None, std::ptr::null_mut())
+    } else {
+        let (b, d) = host.shared_buffer(crate::hostmem::Pool::RayTracing, 128)?;
+        (Some(b), d)
+    };
+    let inputs_gpu = inputs_buffer.as_ref().map_or(0, |b| {
+        // SAFETY: a live buffer.
+        unsafe { b.GetGPUVirtualAddress() }
+    });
+    let mut bottom_inputs = None;
+    // Read by the bottom level's prebuild and build (through `bottom_inputs`) only.
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 0,
+                VertexCount: 3,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: inputs_gpu,
+                    StrideInBytes: 12,
+                },
+            },
+        },
+    };
+    if !bare {
+        const FAR: f32 = 1.0e7;
+        let vertices: [f32; 9] = [FAR, -FAR, FAR, FAR + 1.0, -FAR, FAR, FAR, -FAR, FAR + 1.0];
+        // SAFETY: the mapping of a buffer of 128 bytes; 36 bytes at its start.
+        unsafe { std::ptr::copy_nonoverlapping(vertices.as_ptr().cast::<u8>(), data, 36) };
+        bottom_inputs = Some(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                pGeometryDescs: &geometry,
+            },
+            ..Default::default()
+        });
+    }
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        NumDescs: u32::from(!bare),
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            InstanceDescs: if bare { 0 } else { inputs_gpu + 64 },
+        },
         ..Default::default()
     };
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: plain inputs, no descriptions.
+    // SAFETY: plain inputs; the instance's address is only read by the build.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    let mut scratch_size = info.ScratchDataSizeInBytes;
+    let bottom = match &bottom_inputs {
+        Some(b) => {
+            let mut binfo = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs naming one geometry description that lives through the call.
+            unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(b, &mut binfo) };
+            scratch_size = scratch_size.max(binfo.ScratchDataSizeInBytes);
+            let made = buffer(
+                binfo.ResultDataMaxSizeInBytes,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                "ray tracing structure",
+            )?;
+            crate::host::name(&made, || {
+                "host ray tracing: the empty top level's bottom level".into()
+            });
+            Some(made)
+        }
+        None => None,
+    };
     let structure = buffer(
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         "ray tracing structure",
     )?;
-    let scratch =
-        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
-    crate::host::name(&structure, || "host ray tracing: the empty top level".into());
+    let scratch = buffer(
+        scratch_size.max(256),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing scratch",
+    )?;
+    crate::host::name(&structure, || {
+        "host ray tracing: the empty top level".into()
+    });
+    if let (Some(b), false) = (&bottom, bare) {
+        // SAFETY: a live buffer.
+        let bottom_gpu = unsafe { b.GetGPUVirtualAddress() };
+        let instance = D3D12_RAYTRACING_INSTANCE_DESC {
+            Transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            // InstanceID 0, InstanceMask 0xFF.
+            _bitfield1: 0xFF << 24,
+            // Hit group 0, flags: none.
+            _bitfield2: 0,
+            AccelerationStructure: bottom_gpu,
+        };
+        const _: () = assert!(size_of::<D3D12_RAYTRACING_INSTANCE_DESC>() == 64);
+        // SAFETY: the mapping of a buffer of 128 bytes; 64 bytes at 64.
+        unsafe {
+            std::ptr::write_unaligned(
+                data.add(64).cast::<D3D12_RAYTRACING_INSTANCE_DESC>(),
+                instance,
+            )
+        };
+    }
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
+        if let (Some(b), Some(bi)) = (&bottom, &bottom_inputs) {
+            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: b.GetGPUVirtualAddress(),
+                Inputs: *bi,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+            };
+            l4.BuildRaytracingAccelerationStructure(&desc, None);
+            // The top level reads the bottom one and reuses the scratch.
+            l4.ResourceBarrier(&[uav_barrier()]);
+        }
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
             Inputs: inputs,
@@ -553,11 +767,25 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
+        // Whatever binds it next is on another list of the same queue or of another queue,
+        // behind this submission's end: no barrier more is needed.
     }
     list.keep(&scratch);
+    if let Some(b) = &inputs_buffer {
+        list.keep(b);
+    }
     list.close();
     host.execute(&[&list]);
-    Some(structure)
+    if bare {
+        tracing::info!(
+            "host ray tracing: the empty top level has no instances (BOGDY_RT_EMPTY_TOP=0)"
+        );
+    } else {
+        tracing::info!(
+            "host ray tracing: the empty top level holds one instance that no ray reaches"
+        );
+    }
+    Some((structure, bottom))
 }
 
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
@@ -3216,6 +3444,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updating = flags & 0x20 != 0;
+            // The lite preset: a bottom level's update waits for its frame ([`skip_refit`]).
+            if updating && !job.top && skip_refit(job.dest, crate::queue::presented()) {
+                REFITS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
@@ -5145,5 +5378,22 @@ mod live_parts_tests {
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+}
+
+#[cfg(test)]
+mod counts_heap_tests {
+    use super::{COUNT_DWORDS, COUNTS_BYTES, COUNTS_DWORDS, CountsHeap, POSITION_COUNTS, POSITION_COUNTS_AT, counts_heap_for};
+
+    #[test]
+    fn counts_buffer_uses_device_local_vram_without_diagnostics_and_covers_all_slots() {
+        assert_eq!(counts_heap_for(false), CountsHeap::DeviceLocal);
+        assert_eq!(counts_heap_for(true), CountsHeap::CpuShared);
+        // The buffer covers the sites' and instance-miss counters and the 16 replacement
+        // position counters from byte 34000 (`RT_COUNTS_AT`).
+        assert_eq!(COUNTS_BYTES, u64::from(COUNTS_DWORDS) * 4);
+        assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
+        assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
+        assert_eq!(POSITION_COUNTS_AT * 4, 34000);
     }
 }
