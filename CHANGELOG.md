@@ -1,5 +1,13 @@
 # Changelog
 
+## Launcher 1.1.0 - 2026-12-08
+
+- New BY BOGDY logo as the launcher icon.
+- Storage page: the game's caches (engine shaders/pipelines, preload, old) with size, open folder and safe delete (game closed, after confirming); saved games folder with open, backup to a ZIP (Documents\BY BOGDY Backups) and restore (current saves backed up first); the F1 settings folder.
+- x86-64-v3 ZIPs (V1.4 and newer) installed, with a warning before PLAY if the processor lacks AVX2/BMI2/FMA; FPS cap shown only for versions that apply it; missing required DLL named before PLAY.
+- 1.0.0 offers the update itself.
+- Download: https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v1.1.0
+
 ## V1.5 (1.5.0) - 2026-12-08
 
 - Recommended release, the only one under Releases in the launcher (V1.4, V1.3 and older are under Betas).
