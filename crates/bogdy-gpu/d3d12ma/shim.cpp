@@ -246,3 +246,11 @@ extern "C" UINT32 bogdy_d3d12ma_ready(Heaps* heaps, int which) {
 extern "C" UINT32 bogdy_d3d12ma_unready(Heaps* heaps, int which, UINT64 idle_ms) {
     return heaps->pools[which]->LarpDropReady(idle_ms);
 }
+
+// The pools' empty heaps given back to the system (the allocator keeps one empty heap a pool for the next texture;
+// over the card's target that one is memory in use for nothing). How many.
+extern "C" UINT32 bogdy_d3d12ma_free_empty(Heaps* heaps) {
+    UINT32 freed = 0;
+    for (D3D12MA::Pool* pool : heaps->pools) freed += pool->LarpFreeEmpty();
+    return freed;
+}

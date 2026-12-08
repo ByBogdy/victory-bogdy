@@ -1651,6 +1651,8 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// The title frame it was last kept in ([`TrimPolicy::min_age`]).
+    kept_at: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1669,6 +1671,11 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    /// The use went past the trim's start line and has not come down to
+    /// its stop line since ([`TrimPolicy`]).
+    trimming: bool,
+    /// The frame empty texture heaps were last given back in.
+    freed_heaps_at: u64,
 }
 
 impl Store {
@@ -1718,7 +1725,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_at: 0, hashes });
         true
     }
 
@@ -1736,7 +1743,7 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.bytes, s.kept_at) = (self.tick, bytes, crate::frame::current());
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -1776,16 +1783,44 @@ impl Store {
             }
         }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
+        let policy = trim_policy();
+        let (asked, urgent) = trim_goal(policy, &mut self.trimming, f.used, f.target(), f.reserve());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        let (mut count, mut dropped) = (0u32, 0u64);
         while free < asked {
+            if !urgent {
+                if count >= policy.frame_count || dropped >= policy.frame_bytes {
+                    crate::v12::TRIM_CAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                if self.oldest_kept_at().is_some_and(|at| frame.saturating_sub(at) < policy.min_age) {
+                    crate::v12::TRIM_YOUNG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+            count += 1;
+            dropped += bytes;
         }
+        // Over the line, a heap left empty is memory in use for nothing: given back, so the use can come down
+        // (the allocator keeps one empty heap a pool for the next texture). Once in [`FREE_EMPTY_FRAMES`].
+        if policy.smooth && frame >= self.freed_heaps_at + FREE_EMPTY_FRAMES {
+            self.freed_heaps_at = frame;
+            let freed = crate::texheap::free_empty();
+            crate::v12::HEAPS_FREED.fetch_add(u64::from(freed), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The frame the least recently kept texture was kept in; none with
+    /// nothing kept.
+    fn oldest_kept_at(&self) -> Option<u64> {
+        let (_, name) = self.kept.first_key_value()?;
+        self.by_name.get(name).map(|s| s.kept_at)
     }
 
     /// The least recently kept texture leaves the store (counted): its
@@ -1798,6 +1833,7 @@ impl Store {
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::v12::KEPT_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::v12::KEPT_DROPPED_BYTES.fetch_add(s.bytes, std::sync::atomic::Ordering::Relaxed);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
@@ -1820,6 +1856,149 @@ pub(crate) fn kept_cap() -> Option<u64> {
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
+}
+
+/// Frames between two gives-back of empty texture heaps ([`Store::trim`]).
+const FREE_EMPTY_FRAMES: u64 = 30;
+
+/// How [`Store::trim`] drops kept textures for the card's budget (V1.5).
+///
+/// V1.4 (`BOGDY_TRIM_SMOOTH=0`) held the heaps' free space at the use plus
+/// the reserve less the target from the moment the use passed the target
+/// less the reserve (87.5% of the budget), dropping as many as that took in
+/// one frame. Since a dropped texture frees space inside a heap and a heap
+/// goes back only when empty, the use did not come down: once memory that
+/// is no kept texture had pushed it past that line, the kept textures were
+/// held near none for the rest of the run, and each one shown again was
+/// made and uploaded anew (one run: 1,500-3,700 drops in 5 s, 69% of the
+/// frames over 100 ms in those windows).
+///
+/// V1.5 (default): trimming starts when the use passes the target and stops
+/// once it is back at the target less `hysteresis`; while on, the heaps'
+/// free space is held at the use less that stop line. A frame drops at most
+/// `frame_count` textures and `frame_bytes`, and none kept fewer than
+/// `min_age` frames ago, unless the use is past the target by half the
+/// reserve (then as V1.4). Empty heaps are given back while on
+/// (`crate::texheap::free_empty`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrimPolicy {
+    pub(crate) smooth: bool,
+    pub(crate) hysteresis: u64,
+    pub(crate) frame_count: u32,
+    pub(crate) frame_bytes: u64,
+    pub(crate) min_age: u64,
+}
+
+impl TrimPolicy {
+    /// V1.5's defaults: 256 MB, 32 textures, 64 MB, 120 frames.
+    const DEFAULT: TrimPolicy =
+        TrimPolicy { smooth: true, hysteresis: 256 << 20, frame_count: 32, frame_bytes: 64 << 20, min_age: 120 };
+}
+
+/// The policy from `BOGDY_TRIM_SMOOTH` (`0`/`off`: V1.4), `BOGDY_TRIM_HYST_MB`,
+/// `BOGDY_TRIM_FRAME_COUNT`, `BOGDY_TRIM_FRAME_MB` and `BOGDY_TRIM_MIN_AGE`
+/// (frames), each read by `var`; an unreadable value keeps the default.
+fn parse_trim_policy(var: impl Fn(&str) -> Option<String>) -> TrimPolicy {
+    let d = TrimPolicy::DEFAULT;
+    let num = |name: &str| var(name).and_then(|v| v.trim().parse::<u64>().ok());
+    TrimPolicy {
+        smooth: var("BOGDY_TRIM_SMOOTH").is_none_or(|v| !matches!(v.trim(), "0" | "off")),
+        hysteresis: num("BOGDY_TRIM_HYST_MB").map_or(d.hysteresis, |mb| mb.min(4096) << 20),
+        frame_count: num("BOGDY_TRIM_FRAME_COUNT").map_or(d.frame_count, |n| n.clamp(1, 100_000) as u32),
+        frame_bytes: num("BOGDY_TRIM_FRAME_MB").map_or(d.frame_bytes, |mb| mb.clamp(1, 65_536) << 20),
+        min_age: num("BOGDY_TRIM_MIN_AGE").map_or(d.min_age, |n| n.min(100_000)),
+    }
+}
+
+pub(crate) fn trim_policy() -> &'static TrimPolicy {
+    static POLICY: std::sync::OnceLock<TrimPolicy> = std::sync::OnceLock::new();
+    POLICY.get_or_init(|| {
+        let p = parse_trim_policy(|name| std::env::var(name).ok());
+        if p.smooth {
+            tracing::info!(
+                hysteresis_mb = p.hysteresis >> 20,
+                frame_count = p.frame_count,
+                frame_mb = p.frame_bytes >> 20,
+                min_age_frames = p.min_age,
+                "kept mip levels: trimmed from the target down to the target less the hysteresis, a few a frame, \
+                 none kept recently; empty heaps given back (BOGDY_TRIM_SMOOTH=0: V1.4)"
+            );
+        }
+        p
+    })
+}
+
+/// The heaps' free space [`Store::trim`] asks for with the card's use
+/// `used`, its `target` and `reserve` (`crate::cardmem::Figures`), and
+/// whether it is urgent (no per-frame cap, no least age); `trimming` is the
+/// hysteresis' state, carried from frame to frame ([`TrimPolicy`]).
+fn trim_goal(p: &TrimPolicy, trimming: &mut bool, used: u64, target: u64, reserve: u64) -> (u64, bool) {
+    if !p.smooth {
+        return ((used + reserve).saturating_sub(target), true);
+    }
+    let stop = target.saturating_sub(p.hysteresis);
+    if used > target {
+        *trimming = true;
+    } else if used <= stop {
+        *trimming = false;
+    }
+    if !*trimming {
+        return (0, false);
+    }
+    (used.saturating_sub(stop), used > target + reserve / 2)
+}
+
+#[cfg(test)]
+mod trim_policy_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn should_trim_as_v14_when_smooth_is_off() {
+        let p = TrimPolicy { smooth: false, ..TrimPolicy::DEFAULT };
+        let mut on = false;
+        assert_eq!(trim_goal(&p, &mut on, 12_000 * MB, 13_000 * MB, 900 * MB), (0, true));
+        assert_eq!(trim_goal(&p, &mut on, 12_500 * MB, 13_000 * MB, 900 * MB), (400 * MB, true));
+    }
+
+    #[test]
+    fn should_start_above_the_target_and_stop_at_the_lower_line() {
+        let p = TrimPolicy::DEFAULT;
+        let mut on = false;
+        // Under the target: nothing, where V1.4 asked 400 MB.
+        assert_eq!(trim_goal(&p, &mut on, 12_500 * MB, 13_000 * MB, 900 * MB), (0, false));
+        assert_eq!(trim_goal(&p, &mut on, 13_100 * MB, 13_000 * MB, 900 * MB), (356 * MB, false));
+        assert!(on);
+        // Inside the band: on still.
+        assert_eq!(trim_goal(&p, &mut on, 12_900 * MB, 13_000 * MB, 900 * MB), (156 * MB, false));
+        // Down to the stop line: off, and stays off inside the band.
+        assert_eq!(trim_goal(&p, &mut on, 12_744 * MB, 13_000 * MB, 900 * MB), (0, false));
+        assert_eq!(trim_goal(&p, &mut on, 12_900 * MB, 13_000 * MB, 900 * MB), (0, false));
+        // Past the target by half the reserve: urgent.
+        assert!(trim_goal(&p, &mut on, 13_451 * MB, 13_000 * MB, 900 * MB).1);
+    }
+
+    #[test]
+    fn should_read_the_switches_and_keep_defaults_for_unreadable_values() {
+        let none = parse_trim_policy(|_| None);
+        assert_eq!(none, TrimPolicy::DEFAULT);
+        let set = parse_trim_policy(|name| {
+            match name {
+                "BOGDY_TRIM_SMOOTH" => Some("0"),
+                "BOGDY_TRIM_HYST_MB" => Some("512"),
+                "BOGDY_TRIM_FRAME_COUNT" => Some("0"),
+                "BOGDY_TRIM_FRAME_MB" => Some("lots"),
+                "BOGDY_TRIM_MIN_AGE" => Some(" 60 "),
+                _ => None,
+            }
+            .map(str::to_owned)
+        });
+        assert_eq!(
+            set,
+            TrimPolicy { smooth: false, hysteresis: 512 * MB, frame_count: 1, frame_bytes: 64 * MB, min_age: 60 }
+        );
+    }
 }
 
 #[cfg(test)]

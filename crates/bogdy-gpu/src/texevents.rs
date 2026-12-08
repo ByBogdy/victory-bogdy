@@ -106,8 +106,11 @@ const BUFFER: u32 = 1;
 /// bytes are read and detiled at the drain instead.
 const BOUND: u64 = 256 << 20;
 /// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
-const ARENA: u64 = 32 << 20;
+/// [`OWN_UPLOAD`] gets a buffer of its own. 16 MiB (`BOGDY_UPLOAD_ARENA_MB`,
+/// `crate::heaps::upload_arena`; 32 before V1.5).
+fn arena() -> u64 {
+    crate::heaps::upload_arena()
+}
 const OWN_UPLOAD: u64 = 8 << 20;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
@@ -1139,7 +1142,7 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, arena())?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
             Made::Arena(Arena { buffer, data, used: 0 })
         }
@@ -1161,7 +1164,7 @@ impl Queue {
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > arena()) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
                 // `BOGDY_UPLOAD_AHEAD`: the one a thread of its own made meanwhile.
@@ -1176,10 +1179,10 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
-        if a.used * 4 > ARENA * 3 {
+        if a.used * 4 > arena() * 3 {
             make_next();
         }
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        // SAFETY: inside the arena's mapping (`arena()` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
@@ -1247,7 +1250,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         // otherwise it is let go, as before these switches.
         let keep = crate::perf_flags::upload_singleflight() || crate::perf_flags::upload_ahead();
         let spare = match made {
-            Made::Arena(a) if keep && q.arena.as_ref().is_none_or(|c| c.used + PLACEMENT > ARENA) => {
+            Made::Arena(a) if keep && q.arena.as_ref().is_none_or(|c| c.used + PLACEMENT > arena()) => {
                 q.arena.replace(a).map(Made::Arena)
             }
             other => Some(other),

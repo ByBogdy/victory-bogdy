@@ -2201,13 +2201,25 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
-    })
+    find(address).map_or(0, |s| (copy_offset(&s, address) & 15) as u32)
 }
 
+/// `BOGDY_SHADOW_OFFSET` (V1.5, default on; `0` = as before): a title
+/// address's offset in its host copy is taken as `Shadow::offset` (address
+/// minus the copy's start) instead of `gpu(address)` minus the buffer's
+/// `GetGPUVirtualAddress()`, a COM call per root view, view bias and copy.
+/// Equal: every `Shadow` keeps its buffer's own GPU address as `gpu`.
+/// [larpcity/larp PR #3043 (61de739d), GPL-3.0; its other parts are already
+/// here (borrowed `host_signature`, `BOGDY_LEAN` held buffer) or not taken]
+fn copy_offset(s: &crate::shadow::Shadow, address: u64) -> u64 {
+    static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DIRECT.get_or_init(|| crate::lean::on_off(bogdy_core::switches::var("BOGDY_SHADOW_OFFSET").as_deref(), true)) {
+        return s.offset(address);
+    }
+    // SAFETY: a live buffer.
+    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+    s.gpu(address) - base
+}
 /// Brings a root shader resource view at `address` in `shadow` up to date
 /// for a draw: with a `size` from the engine's setter (`crate::rootsize`)
 /// that many bytes, copied whole at submission with nothing asked of the
@@ -3902,9 +3914,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = copy_offset(s, *a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`bogdy_shader::emit::USER_VIEW_BIAS`).
@@ -3976,9 +3986,7 @@ impl State {
         } else {
             let Some(found) = self.memo.with(address, 1, Asker::RootSrv, |s| {
                 refresh_root_srv(list, s, address, size, s.left(address));
-                // SAFETY: a live buffer.
-                let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                (s.gpu(address), s.gpu(address) - base)
+                (s.gpu(address), copy_offset(s, address))
             }) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
@@ -4713,10 +4721,8 @@ impl State {
         // A host copy at a title address: its buffer and the address's
         // offset there.
         let copy_at = |s: &crate::shadow::Shadow, address: u64| -> (ID3D12Resource, u64, String, u64) {
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let what = format!("copy {} {}", s.id(), s.placement());
-            (s.buffer.clone(), s.gpu(address) - base, what, s.left(address))
+            (s.buffer.clone(), copy_offset(s, address), what, s.left(address))
         };
         // A buffer view's host bytes: the copy the slot's making finds.
         let buffer_view = |view: &View| -> Option<(u64, u64, Host)> {

@@ -178,11 +178,104 @@ std::arch::global_asm!(
     ".seh_endproc",
 );
 
+// The long-copy routine (BOGDY_COPY_AVX2): the same contract as
+// `bogdy_read_in_place`, for ranges over the small-copy bound, with 32-byte
+// AVX2 moves, 128 bytes a loop, the destination aligned to 32 after an
+// unaligned head. Into write-combined upload memory `rep movsb` runs well
+// under what vector stores reach on AMD (larpcity/larp PR #3568, f2d20c99,
+// GPL-3.0: routine ported, names ours). Only volatile registers; a fault
+// anywhere from `bogdy_read_avx2_begin` to `bogdy_read_avx2_end` goes to
+// `bogdy_read_avx2_fault`.
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(
+    ".section .text,\"xr\"",
+    ".p2align 4",
+    ".globl bogdy_read_avx2",
+    ".def bogdy_read_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc bogdy_read_avx2",
+    "bogdy_read_avx2:",
+    ".seh_endprologue",
+    ".globl bogdy_read_avx2_begin",
+    "bogdy_read_avx2_begin:",
+    "cmp r8, 128",
+    "jb 3f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "mov rax, rcx",
+    "and rax, 31",
+    "mov r9, 32",
+    "sub r9, rax",
+    "add rcx, r9",
+    "add rdx, r9",
+    "sub r8, r9",
+    "cmp r8, 128",
+    "jb 3f",
+    ".p2align 4",
+    "2:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx + 32], ymm1",
+    "vmovdqa ymmword ptr [rcx + 64], ymm2",
+    "vmovdqa ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 2b",
+    "3:",
+    "cmp r8, 32",
+    "jb 4f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "jmp 3b",
+    "4:",
+    "cmp r8, 8",
+    "jb 5f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "jmp 4b",
+    "5:",
+    "test r8, r8",
+    "jz 6f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jmp 5b",
+    ".globl bogdy_read_avx2_end",
+    "bogdy_read_avx2_end:",
+    "6:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl bogdy_read_avx2_fault",
+    "bogdy_read_avx2_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
+);
+
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn bogdy_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// [`bogdy_read_in_place`] with AVX2 moves (only where the CPU has AVX2).
+    fn bogdy_read_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    static bogdy_read_avx2_begin: u8;
+    static bogdy_read_avx2_end: u8;
+    static bogdy_read_avx2_fault: u8;
     /// The copy instruction, and where a fault in it goes on.
     static bogdy_read_in_place_at: u8;
     static bogdy_read_in_place_fault: u8;
@@ -220,19 +313,34 @@ pub(crate) fn small_copy_max() -> usize {
 #[cfg(target_arch = "x86_64")]
 unsafe fn copy_in_place(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // SAFETY: the caller's.
-    unsafe { copy_with(dst, src, len, small_copy_max()) }
+    unsafe { copy_with(dst, src, len, small_copy_max(), avx2_copy()) }
 }
 
-/// [`copy_in_place`] with the longest short range given.
+/// `BOGDY_COPY_AVX2` (V1.5, default on where the CPU has AVX2; `0` = `rep movsb`
+/// as before): ranges over the small-copy bound are copied by
+/// [`bogdy_read_avx2`]. [larpcity/larp PR #3568, GPL-3.0]
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn avx2_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::lean::on_off(bogdy_core::switches::var("BOGDY_COPY_AVX2").as_deref(), true)
+            && std::is_x86_feature_detected!("avx2")
+    })
+}
+
+/// [`copy_in_place`] with the longest short range given, and whether longer
+/// ones take the AVX2 routine (only where the CPU has AVX2).
 ///
 /// # Safety
 /// As [`copy_in_place`].
 #[cfg(target_arch = "x86_64")]
-unsafe fn copy_with(dst: *mut u8, src: *const u8, len: usize, small_max: usize) -> bool {
+unsafe fn copy_with(dst: *mut u8, src: *const u8, len: usize, small_max: usize, avx2: bool) -> bool {
     // SAFETY: the caller's.
     unsafe {
         if len <= small_max {
             bogdy_read_small(dst, src, len) == 0
+        } else if avx2 {
+            bogdy_read_avx2(dst, src, len) == 0
         } else {
             bogdy_read_in_place(dst, src, len) == 0
         }
@@ -266,6 +374,12 @@ fn install() {
             let small = bogdy_read_small as *const () as usize;
             if (small..std::ptr::addr_of!(bogdy_read_small_fault) as usize).contains(&rip) {
                 context.Rip = std::ptr::addr_of!(bogdy_read_small_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            // The same in the AVX2 routine's moves.
+            let avx2_begin = std::ptr::addr_of!(bogdy_read_avx2_begin) as usize;
+            if (avx2_begin..std::ptr::addr_of!(bogdy_read_avx2_end) as usize).contains(&rip) {
+                context.Rip = std::ptr::addr_of!(bogdy_read_avx2_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH
@@ -554,14 +668,21 @@ mod tests {
                 let src = &source[so..so + len];
                 let mut small = vec![0xA5u8; len + 128];
                 let mut movsb = vec![0xA5u8; len + 128];
+                let mut wide = vec![0xA5u8; len + 128];
                 // SAFETY: both buffers hold `len` bytes at the offset; the
                 // source is a separate allocation.
                 unsafe {
-                    assert!(copy_with(small.as_mut_ptr().add(dof), src.as_ptr(), len, usize::MAX));
-                    assert!(copy_with(movsb.as_mut_ptr().add(dof), src.as_ptr(), len, 0));
+                    assert!(copy_with(small.as_mut_ptr().add(dof), src.as_ptr(), len, usize::MAX, false));
+                    assert!(copy_with(movsb.as_mut_ptr().add(dof), src.as_ptr(), len, 0, false));
+                    if std::is_x86_feature_detected!("avx2") {
+                        assert!(copy_with(wide.as_mut_ptr().add(dof), src.as_ptr(), len, 0, true));
+                    }
                 }
                 assert_eq!(&small[dof..dof + len], src, "len {len} src+{so} dst+{dof}");
                 assert_eq!(small, movsb, "len {len} src+{so} dst+{dof}: canaries or bytes differ");
+                if std::is_x86_feature_detected!("avx2") {
+                    assert_eq!(wide, movsb, "AVX2: len {len} src+{so} dst+{dof}");
+                }
             }
         }
     }
@@ -573,7 +694,7 @@ mod tests {
         for (len, max) in [(100usize, 1024usize), (1024, 1024), (1025, 1024), (2048, 0), (0, 0)] {
             let mut dst = vec![0u8; len];
             // SAFETY: `dst` holds `len` bytes; the source is another buffer.
-            assert!(unsafe { copy_with(dst.as_mut_ptr(), src.as_ptr(), len, max) });
+            assert!(unsafe { copy_with(dst.as_mut_ptr(), src.as_ptr(), len, max, false) });
             assert!(dst.iter().all(|&b| b == 7), "len {len} max {max}");
         }
     }
@@ -603,11 +724,15 @@ mod tests {
                     let src = base.add(PAGE - (len - over));
                     let mut dst = vec![0u8; len];
                     for max in [0usize, usize::MAX] {
-                        assert!(!copy_with(dst.as_mut_ptr(), src, len, max), "len {len} over {over} max {max}");
+                        assert!(!copy_with(dst.as_mut_ptr(), src, len, max, false), "len {len} over {over} max {max}");
+                    }
+                    if std::is_x86_feature_detected!("avx2") {
+                        assert!(!copy_with(dst.as_mut_ptr(), src, len, 0, true), "AVX2: len {len} over {over}");
                     }
                     // A readable range of the same length still copies.
                     let ok = base.add(PAGE - len);
-                    assert!(copy_with(dst.as_mut_ptr(), ok, len, usize::MAX));
+                    assert!(copy_with(dst.as_mut_ptr(), ok, len, usize::MAX, false));
+                    assert!(!std::is_x86_feature_detected!("avx2") || copy_with(dst.as_mut_ptr(), ok, len, 0, true));
                 }
             }
             VirtualFree(base.cast(), 0, MEM_RELEASE);

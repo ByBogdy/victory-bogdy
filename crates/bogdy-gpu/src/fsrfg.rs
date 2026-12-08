@@ -26,7 +26,8 @@
 //! safety"): it is made, used and destroyed under [`crate::dlssfg`]'s lock
 //! of its presenting side.
 //!
-//! **AMD's swap chain** (`BOGDY_FSR_FG_PROXY=1`):
+//! **AMD's swap chain** ([`proxy_asked`]: by default on RX 9000, else
+//! `BOGDY_FSR_FG_PROXY=1`):
 //! the layer's swap chain is wrapped by AMD's frame generation swap chain
 //! ([`wrap`]) when it is made. The context is then configured onto it, with
 //! a generation callback and without `NO_SWAPCHAIN_CONTEXT_NOTIFY`; a frame
@@ -306,9 +307,15 @@ fn wait_for_presents() -> Result<(), u32> {
 
 /// Before our copies of the title's planes are written again for the next
 /// frame: AMD's swap chain's presents that still draw them have been made.
-/// From iceboerg00/larp-amd PR #622 (`finish_interface`), GPL-3.0.
-pub(crate) fn finish_interface() -> Result<(), u32> {
-    let in_use = INTERFACE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|ui| !ui.planes.is_empty());
+/// Panels drawn before are waited for only where `panels` are others (an
+/// unchanged panel's buffer is never written again). From iceboerg00/larp-amd
+/// PR #622 / a4d98c24 (`finish_interface`), GPL-3.0.
+pub(crate) fn finish_interface(panels: Option<&crate::overlay::PreparedPanels>) -> Result<(), u32> {
+    let in_use = INTERFACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|ui| !ui.planes.is_empty() || ui.panels.as_ref() != panels);
     if in_use {
         wait_for_presents()?;
         set_interface(None);
@@ -340,10 +347,55 @@ struct WaitForPresents {
 /// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0).
 const SWAP_CHAIN_VERSION: u32 = 4 << 22;
 
-/// AMD's swap chain was asked for (`BOGDY_FSR_FG_PROXY=1`).
+/// What `BOGDY_FSR_FG_PROXY` says: `1` on, `0` off, else (unset) the default.
+fn proxy_switch(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1" | "on") => Some(true),
+        Some("0" | "off") => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn should_read_the_proxy_switch_when_set_and_leave_the_default_when_not() {
+    assert_eq!(proxy_switch(Some("1")), Some(true));
+    assert_eq!(proxy_switch(Some(" off ")), Some(false));
+    assert_eq!(proxy_switch(Some("0")), Some(false));
+    assert_eq!(proxy_switch(Some("")), None);
+    assert_eq!(proxy_switch(None), None);
+}
+
+/// AMD's swap chain is wanted: `BOGDY_FSR_FG_PROXY=1`, or by default (since
+/// V1.5) on the cards with FSR 4's frame generation (RX 9000, [`fg4_offered`]),
+/// where AMD's own pacing replaces the layer's pacer for FSR (larpcity/larp
+/// #3624: on AMD by default; present-to-present change 23-32 ms -> 0.7 ms
+/// median on an RX 7800 XT). The flicker it had here (larp-amd 4.5 port:
+/// context made for the 1440p picture, swap chain buffer 4K, black frames)
+/// is fixed by the back buffer's geometry (f9a7a680, larp-amd PR #622) and
+/// the swap chain made at the window's size; `0` = the layer's pacer, as
+/// before V1.5. Not decided before the host device is made.
 pub(crate) fn proxy_asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("BOGDY_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1"))
+    if let Some(asked) = ASKED.get() {
+        return *asked;
+    }
+    let switch = proxy_switch(std::env::var("BOGDY_FSR_FG_PROXY").ok().as_deref());
+    let asked = match switch {
+        Some(asked) => asked,
+        // The runtime is loaded only once the host device is made
+        // (`ffx::prepare`, whose answer is kept): asked again later.
+        None if crate::host::host().is_none() => return false,
+        None => ffx::prepare().is_ok() && fg4_offered(),
+    };
+    if switch.is_none() {
+        tracing::info!(
+            on = asked,
+            "FSR frame generation: AMD's swap chain by default (on with FSR 4's frame generation, RX 9000; \
+             BOGDY_FSR_FG_PROXY=0/1 decides)"
+        );
+    }
+    *ASKED.get_or_init(|| asked)
 }
 
 /// The context of AMD's swap chain, once [`wrap`] made it (0: none). Kept
@@ -437,22 +489,27 @@ unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_vo
     unsafe { (api.dispatch)(&mut handle, params) }
 }
 
-/// The planes the layer draws over the title's picture (its interface),
-/// for AMD's swap chain's present callback to draw over every picture it
-/// shows: copies of the title's last ones, kept by `crate::dlssfg`.
-#[derive(Clone)]
-pub(crate) struct UiPlanes {
+/// What AMD's swap chain's present callback draws over every picture it
+/// shows, real and generated: the planes over the title's picture (its
+/// interface; copies of the title's last ones, kept by `crate::dlssfg`) with
+/// the scene's viewport of the frame they came with, and the layer's panels
+/// (`crate::overlay`), so neither goes through frame generation
+/// (iceboerg00/larp-amd a4d98c24, PR #622, GPL-3.0).
+pub(crate) struct PresentUi {
     pub planes: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    pub panels: Option<crate::overlay::PreparedPanels>,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
+    pub viewport: Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT>,
 }
 
-static INTERFACE: std::sync::Mutex<Option<UiPlanes>> = std::sync::Mutex::new(None);
+static INTERFACE: std::sync::Mutex<Option<std::sync::Arc<PresentUi>>> = std::sync::Mutex::new(None);
 
-/// The interface drawn over AMD's swap chain's pictures from now on (none:
-/// the pictures as they are).
-pub(crate) fn set_interface(interface: Option<UiPlanes>) {
-    *INTERFACE.lock().unwrap_or_else(|e| e.into_inner()) = interface;
+/// The interface drawn over AMD's swap chain's pictures from now on (none,
+/// or nothing in it: the pictures as they are).
+pub(crate) fn set_interface(interface: Option<PresentUi>) {
+    let interface = interface.filter(|ui| !ui.planes.is_empty() || ui.panels.is_some());
+    *INTERFACE.lock().unwrap_or_else(|e| e.into_inner()) = interface.map(std::sync::Arc::new);
 }
 
 /// `ffxCallbackDescFrameGenerationPresent`.
@@ -565,7 +622,7 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     let (current_state, output_state) = (d3d12_state(p.current.state), d3d12_state(p.output.state));
     let interface = INTERFACE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let out_size = [p.output.description.width, p.output.description.height];
-    let interface = interface.filter(|i| !i.planes.is_empty() && i.size == out_size);
+    let interface = interface.filter(|i| i.size == out_size);
     let to = |resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES| {
         if from != to {
             // SAFETY: an open list the runtime gave and its resources.
@@ -577,7 +634,10 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     // SAFETY: as above.
     unsafe { list.CopyResource(output, current) };
     let mut last = D3D12_RESOURCE_STATE_COPY_DEST;
-    if let (Some(interface), Some(views)) = (interface, views(host)) {
+    if let Some(interface) = interface.as_deref()
+        && !interface.planes.is_empty()
+        && let Some(views) = views(host)
+    {
         to(output, last, D3D12_RESOURCE_STATE_RENDER_TARGET);
         last = D3D12_RESOURCE_STATE_RENDER_TARGET;
         let slot = views.next.fetch_add(1, Relaxed) % VIEW_RING;
@@ -586,8 +646,24 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         unsafe { host.device.CreateRenderTargetView(output, None, target) };
         let _ = &views.heap;
         for (plane, viewed) in &interface.planes {
-            crate::planes::record_to(host, list, target, interface.size, interface.format, plane, *viewed, true);
+            crate::planes::record_to(
+                host,
+                list,
+                target,
+                interface.size,
+                interface.format,
+                plane,
+                *viewed,
+                true,
+                interface.viewport,
+            );
         }
+    }
+    // The layer's panels over every picture, real and generated alike.
+    if let Some(panels) = interface.as_deref().and_then(|ui| ui.panels.as_ref()) {
+        to(output, last, D3D12_RESOURCE_STATE_COPY_DEST);
+        last = D3D12_RESOURCE_STATE_COPY_DEST;
+        panels.record(list, output);
     }
     to(output, last, output_state);
     to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);

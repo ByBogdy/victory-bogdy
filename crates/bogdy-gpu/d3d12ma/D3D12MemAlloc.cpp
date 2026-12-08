@@ -26,6 +26,8 @@
 // the allocator's budget does not count (`bogdy_d3d12ma_bytes` adds them); `bogdy_d3d12ma_wake` is the event a pool
 // sets when it makes a block, which wakes the thread that makes heaps ahead.
 extern "C" { unsigned long bogdy_d3d12ma_ready_on = 0; volatile LONG64 bogdy_d3d12ma_ready_bytes = 0; void* bogdy_d3d12ma_wake = NULL; }
+// BOGDY_TLSF_QUICK_REFUSE (set from src/tlsf.rs, default on): see BlockMetadata_TLSF::CreateAllocationRequest.
+extern "C" { unsigned long bogdy_d3d12ma_quick_refuse = 1; }
 
 #include <combaseapi.h>
 #include <mutex>
@@ -4880,8 +4882,13 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // Bogdy (BOGDY_TLSF_QUICK_REFUSE, src/tlsf.rs; larpcity/larp PR #3700): m_ListsCount, not 0 as
+    // released: VulkanMemoryAllocator's fix 59734bb (its issue #343) for the same function. FindFreeBlock
+    // leaves the index alone when no list of a larger size class holds a block, and from 0 the full search
+    // at the end then walked every free block of the heap, each too small. Same results; a full heap says
+    // so at once.
+    UINT32 nextListIndex = bogdy_d3d12ma_quick_refuse ? m_ListsCount : 0;
+    UINT32 prevListIndex = bogdy_d3d12ma_quick_refuse ? m_ListsCount : 0;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 
@@ -5855,6 +5862,8 @@ public:
     // Lets go of the heap made ahead if it has been there for `idleMs` or more (0: whatever its age). 1: let go.
     // A heap let go for being idle is not made again until the pool makes a block.
     UINT32 DropReady(UINT64 idleMs);
+    // bogdy V1.5: gives back every empty block above the pool's least count (`Free` keeps one empty block); how many.
+    UINT32 FreeEmpty();
 
 private:
     ID3D12Heap* TakeReady(UINT64 size);
@@ -9191,6 +9200,45 @@ UINT32 BlockVector::DropReady(UINT64 idleMs)
     return 1;
 }
 
+UINT32 BlockVector::FreeEmpty()
+{
+    UINT32 freed = 0;
+    for (;;)
+    {
+        NormalBlock* pBlockToDelete = NULL;
+        {
+            MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+            if (m_Blocks.size() > m_MinBlockCount)
+            {
+                for (size_t i = m_Blocks.size(); i-- > 0;)
+                {
+                    if (m_Blocks[i]->m_pMetadata->IsEmpty())
+                    {
+                        pBlockToDelete = m_Blocks[i];
+                        m_Blocks.remove(i);
+                        break;
+                    }
+                }
+            }
+            // No empty block is left once this finds none; one found may have been the only one.
+            m_HasEmptyBlock = false;
+            for (size_t i = 0; i < m_Blocks.size(); ++i)
+            {
+                if (m_Blocks[i]->m_pMetadata->IsEmpty())
+                {
+                    m_HasEmptyBlock = true;
+                    break;
+                }
+            }
+        }
+        if (pBlockToDelete == NULL)
+            return freed;
+        // As `Free`: the block's heap goes outside the lock.
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+        ++freed;
+    }
+}
+
 HRESULT BlockVector::CreateBlock(
     UINT64 blockSize,
     size_t* pNewBlockIndex)
@@ -10267,6 +10315,11 @@ UINT32 Pool::LarpMakeReady()
 UINT32 Pool::LarpDropReady(UINT64 idleMs)
 {
     return m_Pimpl->GetBlockVector()->DropReady(idleMs);
+}
+
+UINT32 Pool::LarpFreeEmpty()
+{
+    return m_Pimpl->GetBlockVector()->FreeEmpty();
 }
 
 void Pool::GetStatistics(Statistics* pStats)
