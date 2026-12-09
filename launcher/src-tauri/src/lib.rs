@@ -185,6 +185,9 @@ pub struct Config {
     /// Ray tracing (experimental, off by default): the version's `rt-lite`
     /// set, over the test mode above.
     ray_tracing: bool,
+    /// Frame generation of the Play page: "" or "fsr" (AMD FSR 2X, the game's own menu decides), "xess" (Intel XeSS 2X, V1.7 on)
+    /// or "off".
+    frame_generator: String,
     /// Ray tracing starts prepared so far, by version (kept by the launcher,
     /// not by the settings page).
     rt_prepared: BTreeMap<String, u32>,
@@ -369,6 +372,21 @@ fn picture_args_only(picture: &str, script_text: &str) -> Vec<String> {
         "series-x" | "1080p-to-1440p" | "native-1440p" => v(&["-Console", "series-x"]),
         "series-s" => v(&["-Console", "series-s"]),
         _ => v(&["-Console", "series-s", "-FsrFrameGeneration", "-FrameGenerationStartOff"]),
+    }
+}
+
+/// The environment a start's frame generator choice adds (and the script arguments it takes away):
+/// FSR (or nothing chosen) leaves the game's own menu in charge; Intel XeSS makes its own swap chain
+/// (`BOGDY_XESS_FG`, the DLLs in the version's `xess` folder; the swap chain keeps FSR's generator from running), so the FSR generator's switches go; off
+/// turns the game's frame generation off (the environment wins over the F1 menu's row).
+fn frame_generator_env(choice: &str, args: &mut Vec<String>) -> Vec<(&'static str, &'static str)> {
+    match choice {
+        "xess" => {
+            args.retain(|a| a != "-FsrFrameGeneration" && a != "-FrameGenerationStartOff");
+            vec![("BOGDY_XESS_FG", "2")]
+        }
+        "off" => vec![("BOGDY_FRAME_GENERATION", "off")],
+        _ => Vec::new(),
     }
 }
 
@@ -655,6 +673,9 @@ fn save_config(config: Config) -> Result<State, String> {
     let mut c = config;
     if !c.selected.is_empty() && !valid_tag(&c.selected) {
         return Err("invalid version".into());
+    }
+    if !matches!(c.frame_generator.as_str(), "" | "fsr" | "xess" | "off") {
+        return Err("invalid frame generator".into());
     }
     if c.experiment.len() > 40 || !c.experiment.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-') {
         return Err("invalid test mode".into());
@@ -2003,7 +2024,9 @@ fn start_plan(tag: &str, prepared: Option<bool>) -> Result<StartPlan, String> {
     args.extend(picture_args(&picture, &script_text));
     let (mode, rt_prepare) = prepared_by_launcher(mode_args(&config, &tag, &script_text), prepared.unwrap_or(false));
     args.extend(mode);
+    let frame_env = frame_generator_env(&config.frame_generator, &mut args);
     let mut cmd = std::process::Command::new(shell);
+    cmd.envs(frame_env);
     cmd.args(&args).current_dir(&dir).env("NoDefaultCurrentDirectoryInExePath", "1");
     // From beta.23 the program carries its BCPack tables: the player's file is neither needed nor handed on.
     if let Some(t) = tables_for_start(own, tables_path(&config)) {
@@ -2639,6 +2662,16 @@ mod tests {
         assert_eq!(picture_args("series-s-fsr", fallback).last().map(String::as_str), Some("-FsrFallback"));
         assert!(!picture_args("series-x", fallback).iter().any(|a| a == "-FsrFallback"));
         assert_eq!(picture_args("series-s", script), ["-Console", "series-s"]);
+    }
+
+    #[test]
+    fn frame_generator_choice_sets_its_environment() {
+        let mut args = vec!["-Console".to_string(), "-FsrFrameGeneration".to_string(), "-FrameGenerationStartOff".to_string()];
+        assert!(frame_generator_env("", &mut args.clone()).is_empty());
+        assert!(frame_generator_env("fsr", &mut args.clone()).is_empty());
+        assert_eq!(frame_generator_env("off", &mut args.clone()), [("BOGDY_FRAME_GENERATION", "off")]);
+        assert_eq!(frame_generator_env("xess", &mut args), [("BOGDY_XESS_FG", "2")]);
+        assert_eq!(args, ["-Console"]);
     }
 
     #[test]

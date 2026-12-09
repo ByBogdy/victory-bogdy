@@ -11,7 +11,7 @@ const STRINGS = {
     'hero.sub': 'Port experimental para AMD', 'play.version': 'Versión', 'play.picture': 'Imagen', 'play.button': 'JUGAR',
     'pic.1440': '1440p (escena 1080p)', 'pic.native': '1440p nativo', 'pic.fsr': 'Series S + AMD FSR · recomendado',
     'pic.s': 'Series S sin FSR', 'pic.x': 'Series X (por defecto del juego)', 'pic.1080fsr': '1440p (escena 1080p) + AMD FSR (+FG)',
-    's.rt': 'Ray tracing (experimental)', 'settings.rtnote': 'Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.',
+    's.rt': 'Ray tracing', 'play.fg': 'Generación de fotogramas', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'Intel XeSS 2X (requiere V1.7)', 'fg.off': 'Apagada', 'settings.rtnote': 'Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.',
     'settings.rtwins': 'El ray tracing está activado: el modo de prueba no se usa.', 'settings.rtmissing': 'La versión elegida no tiene ningún interruptor de ray tracing que el launcher pueda activar.',
     rtPreparing: 'Ray tracing: primero se preparan sus shaders (puede tardar unos minutos), luego arranca el juego.',
     'versions.title': 'Versiones', 'versions.all': 'Todas', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
@@ -43,7 +43,7 @@ const STRINGS = {
     'hero.sub': 'Experimental AMD port', 'play.version': 'Version', 'play.picture': 'Picture', 'play.button': 'PLAY',
     'pic.1440': '1440p (1080p scene)', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR · recommended',
     'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)', 'pic.1080fsr': '1440p (1080p scene) + AMD FSR (+FG)',
-    's.rt': 'Ray tracing (experimental)', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
+    's.rt': 'Ray tracing', 'play.fg': 'Frame generation', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'Intel XeSS 2X (needs V1.7)', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
     'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing switch the launcher could turn on.',
     rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
     'versions.title': 'Versions', 'versions.all': 'All', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
@@ -345,6 +345,8 @@ function renderSettings() {
   $('#skip-intro').checked = !!state.config.skip_intro;
   $('#cpu-build').value = state.config.cpu_build || '';
   $('#ray-tracing').checked = state.config.ray_tracing;
+  $('#play-rt').checked = state.config.ray_tracing;
+  $('#play-fg').value = state.config.frame_generator || 'fsr';
   // From beta23 the engine takes its FPS cap from the game's own menu: the launcher's select would do nothing.
   $('#cap-field').hidden = !!state.self_contained;
   $('#cap-own').hidden = !state.self_contained;
@@ -378,6 +380,7 @@ function renderRtNotes() {
   const has = !!versionSets && versionSets.includes('rt-lite');
   const none = noRtSwitch();
   $('#rt-switch').hidden = none; $('#rt-note').hidden = none;
+  $('#play-rt-switch').hidden = none;
   $('#rt-missing').hidden = !none;
   $('#rt-wins').hidden = !(rt && has && state.config.experiment);
   renderProfiles();
@@ -547,6 +550,8 @@ function wire() {
   $('#skip-prep').onchange = (e) => saveConfig({ skip_preparation: e.target.checked });
   $('#skip-intro').onchange = (e) => saveConfig({ skip_intro: e.target.checked });
   $('#ray-tracing').onchange = (e) => saveConfig({ ray_tracing: e.target.checked });
+  $('#play-rt').onchange = (e) => saveConfig({ ray_tracing: e.target.checked });
+  $('#play-fg').onchange = (e) => saveConfig({ frame_generator: e.target.value });
   $('#texture-room').oninput = (e) => { $('#texture-room-v').textContent = `${e.target.value} %`; };
   $('#texture-room').onchange = (e) => saveConfig({ texture_room: Number(e.target.value) });
   $('#texture-reserve').oninput = (e) => { $('#texture-reserve-v').textContent = `${e.target.value} MiB`; };
