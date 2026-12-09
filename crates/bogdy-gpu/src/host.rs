@@ -2174,6 +2174,9 @@ pub(crate) struct HostList {
     /// (`crate::draw::depth_bounds`): asked of the list once, at the first
     /// call (`BOGDY_FF_DEDUPE`).
     list1: OnceLock<Option<ID3D12GraphicsCommandList1>>,
+    /// The same list as `ID3D12GraphicsCommandList6`, for its mesh
+    /// dispatches (`crate::draw`): asked of the list once, at the first.
+    list6: OnceLock<Option<ID3D12GraphicsCommandList6>>,
     /// The leases of the allocators the list, its prelude and its list
     /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
     /// [`LEASE_BEHIND`]), held until that recording is done with: the list
@@ -7026,6 +7029,7 @@ impl Host {
                 prelude,
                 behind: OnceLock::new(),
                 list1: OnceLock::new(),
+                list6: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
@@ -12726,6 +12730,11 @@ impl HostList {
     /// The list as `ID3D12GraphicsCommandList1`, found on the first ask.
     pub(crate) fn list1(&self) -> Option<&ID3D12GraphicsCommandList1> {
         self.list1.get_or_init(|| self.list.cast().ok()).as_ref()
+    }
+
+    /// The list as `ID3D12GraphicsCommandList6`, found on the first ask.
+    pub(crate) fn list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        self.list6.get_or_init(|| self.list.cast().ok()).as_ref()
     }
 
     /// The list's number since its last reset ([`HostList::id`]).

@@ -627,10 +627,15 @@ pub(crate) struct State {
     /// ([`Seen`]).
     seen: Seen,
     /// Root UAVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none, 0) → dynamic slot, and the host copy the slot
-    /// shows: later draws of the list bring that one up to date, whatever
-    /// copy the address would find by then (`shadow.rs` `tails`).
-    root_uav_slots: crate::host::FastMap<(usize, u64, u64), RootSlot>,
+    /// address; 0 for none, 0) → dynamic slot, the host copy the slot
+    /// shows and the view's bias in it: later draws of the list bring that
+    /// copy up to date while no change of copies is told
+    /// (`crate::descriptor::stage::seq`; `shadow.rs` `tails`). A told change
+    /// empties them ([`RootUavSlots`]): the next draw makes a slot of the
+    /// copy the address finds then. The shader's `USER_VIEW_BIAS` of a root
+    /// UAV is the stored bias ([`view_bias`]), so it and the view never
+    /// disagree.
+    root_uav_slots: RootUavSlots,
     /// Graphics, compute: by root parameter, the view table the title bound
     /// there last, what describes it, and the list of a transient one
     /// ([`SlotTable`]).
@@ -1941,8 +1946,84 @@ pub(crate) fn take_dropped() -> u64 {
 pub(crate) fn dropped_now() -> u64 {
     DROPPED.load()
 }
-/// A root SRV's dynamic slot in a list, and the host copy it shows.
-type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+/// A root UAV's dynamic slot in a list, the host copy it shows, and the
+/// bytes the view begins below the address in that copy (its
+/// `USER_VIEW_BIAS`; 0 for a null view).
+/// `offset` is the address's offset in `shadow` (0 without one), and `seq`
+/// the count of copy changes (`crate::descriptor::stage::seq`) the slot was
+/// made at or last found to still show the address's copy at.
+#[derive(Clone)]
+struct RootSlot {
+    index: u32,
+    shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    offset: u64,
+    bias: u32,
+    seq: u64,
+}
+
+impl RootSlot {
+    /// Whether the slot shows `shadow` at `offset`: the copy the address
+    /// finds now (none: a null view).
+    fn shows(&self, shadow: Option<&std::sync::Arc<crate::shadow::Shadow>>, offset: u64) -> bool {
+        match (&self.shadow, shadow) {
+            (None, None) => true,
+            (Some(kept), Some(now)) => std::sync::Arc::ptr_eq(kept, now) && self.offset == offset,
+            _ => false,
+        }
+    }
+}
+
+/// A list's root UAV slots ([`State::root_uav_slots`]), by (title heap,
+/// title address; 0 for none, 0). A slot made at an earlier count of copy
+/// changes (`crate::descriptor::stage::seq`) is looked at again before it
+/// is taken: kept (no new slot) if it still shows the copy the address finds
+/// at the same offset, else made anew, so a slot never shows a copy the
+/// address no longer finds (its draws' writes would go to the old copy, and
+/// a bias found again from the new one would be off). Not emptying the
+/// slots at every count keeps a long list that sees many unrelated copy
+/// changes from running out of dynamic slots. A slot let go stays held by
+/// the list (`State::dynamic`) for the draws that named it.
+#[derive(Default)]
+struct RootUavSlots {
+    slots: crate::host::FastMap<(usize, u64, u64), RootSlot>,
+}
+
+impl RootUavSlots {
+    fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    fn reuse(&mut self) {
+        crate::host::Reuse::reuse(&mut self.slots);
+    }
+
+    /// The slot for `key` that stands at the count `seq`. One made at
+    /// another count stands if `same` finds it still shows the address's
+    /// copy ([`RootSlot::shows`]); it is then taken as made at `seq`.
+    fn get(&mut self, key: (usize, u64, u64), seq: u64, same: impl FnOnce(&RootSlot) -> bool) -> Option<&RootSlot> {
+        let slot = self.slots.get_mut(&key)?;
+        if slot.seq != seq {
+            if !same(slot) {
+                return None;
+            }
+            slot.seq = seq;
+        }
+        Some(slot)
+    }
+
+    /// Keeps `slot` for `key`, over any slot it had.
+    fn insert(&mut self, key: (usize, u64, u64), slot: RootSlot) {
+        self.slots.insert(key, slot);
+    }
+
+    /// The bias of the slot made for `address` in `heap`, if one stands at
+    /// the count `seq`: what the view the shader writes through begins at.
+    /// One of another count answers nothing: the bias is found again, as
+    /// [`RootUavSlots::get`] then checks the slot against.
+    fn bias(&self, heap: usize, address: u64, seq: u64) -> Option<u32> {
+        self.slots.get(&(heap, address, 0)).filter(|s| s.seq == seq).map(|s| s.bias)
+    }
+}
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -2255,17 +2336,24 @@ fn root_view_of(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>,
 /// `roots`: the bytes it begins past 16 in the host copy `find` gives for
 /// its address (`State::root_uav`, `State::root_srv`), or in a block
 /// of `blocks` the list handed out (on 16 bytes in title memory and in the
-/// list's upload memory alike).
-/// shortcut: found again here, not taken from the list's slot.
+/// list's upload memory alike). A root UAV's is the bias its list's slot
+/// was made with (`kept`, [`RootUavSlots::bias`]) while the slot stands:
+/// the view and the bias are of one copy.
+/// shortcut: a root SRV's is found again here, not taken from the list's
+/// slot.
 fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
+    kept: impl FnOnce(u64) -> Option<u32>,
     find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
     };
+    if let Some(bias) = kept(address) {
+        return bias;
+    }
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
@@ -3327,7 +3415,14 @@ impl State {
         if kind == USER_VIEW_BIAS {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
-            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| crate::shadow::find(a, 1));
+            // (Not told whether the slot is a root UAV's: found again.)
+            return view_bias(
+                self.roots_ref(compute),
+                &self.upload_blocks,
+                slot,
+                |_| None,
+                |a| crate::shadow::find(a, 1),
+            );
         }
         if kind.wrapping_sub(bogdy_shader::emit::sites::USER_RTAS) < u32::from(bogdy_shader::emit::sites::RTAS_VIEWS) {
             // The host structure view a ray query traces (`bind` binds it); the shader
@@ -3764,12 +3859,26 @@ impl State {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
+                // A root UAV's bias is its slot's (`State::root_uav`, keyed
+                // by the bound view heap) while one stands; else found, as
+                // the slot made after this finds it at the same count.
+                let uav_heap = match self.heaps[0] {
+                    0 => 0,
+                    h => std::ptr::from_ref(crate::descriptor::heap(h as This)) as usize,
+                };
+                let seq = crate::descriptor::stage::seq();
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(bogdy_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
-                        values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
-                        });
+                        let uav = stage.root_uavs.iter().any(|&(s, _)| s == u.slot);
+                        let slots = &self.root_uav_slots;
+                        values[u.index as usize] = view_bias(
+                            roots,
+                            &self.upload_blocks,
+                            u.slot,
+                            |a| if uav { slots.bias(uav_heap, a, seq) } else { None },
+                            |a| self.memo.find(a, 1, Asker::ViewBias),
+                        );
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
@@ -3977,24 +4086,44 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+        // Before the find: a change it does not see moves the count after.
+        let seq = crate::descriptor::stage::seq();
+        // The copy found to check a slot of an earlier count, kept for the
+        // slot made when it no longer shows it.
+        let mut found = None;
+        let index = match self.root_uav_slots.get(key, seq, |slot| {
+            let now = address.and_then(|a| find(a).map(|s| (a, s)));
+            let offset = now.as_ref().map_or(0, |(a, s)| copy_offset(s, *a));
+            let same = slot.shows(now.as_ref().map(|(_, s)| s), offset);
+            found = Some(now);
+            same
+        }) {
+            Some(slot) => {
+                if let (Some(a), Some(s)) = (address, &slot.shadow) {
+                    ready(a, s);
+                }
+                slot.index
+            }
             None => {
-                let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
+                let shadow = found.unwrap_or_else(|| address.and_then(|a| find(a).map(|s| (a, s))));
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
+                let mut bias = 0;
+                let mut offset = 0;
                 if let Some((a, s)) = &shadow {
-                    let offset = copy_offset(s, *a);
+                    offset = copy_offset(s, *a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
-                    // (`bogdy_shader::emit::USER_VIEW_BIAS`).
-                    let bias = offset & 15;
+                    // (`bogdy_shader::emit::USER_VIEW_BIAS`, kept with the
+                    // slot for [`view_bias`]).
+                    let below = offset & 15;
+                    bias = below as u32;
                     let len = s.left(*a);
-                    host.raw_uav_at(index, &s.buffer, offset - bias, len + bias);
+                    host.raw_uav_at(index, &s.buffer, offset - below, len + below);
                 }
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
@@ -4005,14 +4134,22 @@ impl State {
                         crate::nullviews::made_null(if crate::shadow::find(a, 1).is_some() { w::NOT_WRITABLE } else { w::NO_COPY });
                     }
                 }
-                self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
+                if let Some((a, s)) = &shadow {
+                    ready(*a, s);
+                }
+                self.root_uav_slots.insert(
+                    key,
+                    RootSlot {
+                        index,
+                        shadow: shadow.map(|(_, s)| s),
+                        offset,
+                        bias,
+                        seq,
+                    },
+                );
+                index
             }
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
-        }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
@@ -5447,8 +5584,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
+            && match list.list6() {
+                Some(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     #[cfg(not(feature = "diagnostics"))]
@@ -5470,7 +5607,7 @@ impl State {
                     DRAWN.add(1);
                     true
                 }
-                Err(_) => false,
+                None => false,
             };
         self.queried(list, ran);
         if !ran {
@@ -8269,5 +8406,76 @@ mod slot_table_tests {
         s.used = true;
         s.reuse();
         assert!(s.built.words.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod root_uav_slot_tests {
+    use super::{Root, RootSlot, RootUavSlots, view_bias};
+
+    const KEY: (usize, u64, u64) = (1, 0x1004, 0);
+
+    fn slot(index: u32, offset: u64, bias: u32, seq: u64) -> RootSlot {
+        RootSlot { index, shadow: None, offset, bias, seq }
+    }
+
+    #[test]
+    fn the_same_count_takes_the_slot_unchecked() {
+        let mut slots = RootUavSlots::default();
+        slots.insert(KEY, slot(9, 0x24, 4, 5));
+        let got = slots.get(KEY, 5, |_| panic!("checked at the same count"));
+        assert_eq!(got.map(|s| s.index), Some(9));
+        assert_eq!(slots.bias(1, 0x1004, 5), Some(4));
+        assert_eq!(slots.bias(2, 0x1004, 5), None, "another heap's");
+        assert!(slots.get((1, 0x2000, 0), 5, |_| true).is_none(), "no slot for the address");
+    }
+
+    #[test]
+    fn a_slot_still_showing_its_copy_is_kept_at_a_new_count() {
+        let mut slots = RootUavSlots::default();
+        slots.insert(KEY, slot(9, 0x24, 4, 5));
+        // The count moved: the bias waits for the slot to be checked.
+        assert_eq!(slots.bias(1, 0x1004, 6), None);
+        // The address finds the same copy (none: a null view): the slot
+        // stands, no new one made, taken as made at the new count.
+        let got = slots.get(KEY, 6, |s| s.shows(None, 0));
+        assert_eq!(got.map(|s| (s.index, s.seq)), Some((9, 6)));
+        assert_eq!(slots.bias(1, 0x1004, 6), Some(4));
+        assert!(slots.get(KEY, 6, |_| panic!("checked again")).is_some());
+    }
+
+    #[test]
+    fn a_slot_showing_another_copy_is_made_anew() {
+        let mut slots = RootUavSlots::default();
+        slots.insert(KEY, slot(9, 0x24, 4, 5));
+        // Another copy or offset now: no slot, and the bias is found again
+        // until a new one is made.
+        assert!(slots.get(KEY, 6, |_| false).is_none());
+        assert_eq!(slots.bias(1, 0x1004, 6), None);
+        slots.insert(KEY, slot(10, 0x28, 8, 6));
+        assert_eq!(slots.get(KEY, 6, |_| panic!("checked")).map(|s| s.index), Some(10));
+        assert_eq!(slots.bias(1, 0x1004, 6), Some(8));
+        slots.clear();
+        assert_eq!(slots.bias(1, 0x1004, 6), None);
+    }
+
+    #[test]
+    fn a_null_slot_shows_no_copy() {
+        // A copy (`Arc::ptr_eq`, with its offset) needs a live buffer to
+        // make; a null view stands while the address still finds none.
+        assert!(slot(1, 0, 0, 0).shows(None, 0));
+    }
+
+    #[test]
+    fn view_bias_takes_a_kept_bias_over_a_find() {
+        let roots = [Root::None, Root::View(0x2008, 0)];
+        let mut slots = RootUavSlots::default();
+        slots.insert((7, 0x2008, 0), slot(1, 0x2c, 12, 3));
+        let found = |_| -> Option<std::sync::Arc<crate::shadow::Shadow>> { panic!("found again") };
+        assert_eq!(view_bias(&roots, &[], 1, |a| slots.bias(7, a, 3), found), 12);
+        // After a told change the bias is found again (none here: 0).
+        assert_eq!(view_bias(&roots, &[], 1, |a| slots.bias(7, a, 4), |_| None), 0);
+        // Not a view: nothing asked.
+        assert_eq!(view_bias(&roots, &[], 0, |_| panic!("asked"), |_| panic!("found")), 0);
     }
 }
