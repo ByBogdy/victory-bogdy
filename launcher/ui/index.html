@@ -75,6 +75,15 @@
                 <option value="series-x" data-i18n="pic.x">Series X (por defecto del juego)</option>
               </select>
             </div>
+            <div class="field">
+              <label for="play-fg" data-i18n="play.fg">Generación de fotogramas</label>
+              <select id="play-fg">
+                <option value="fsr" data-i18n="fg.fsr">AMD FSR 2X</option>
+                <option value="xess" data-i18n="fg.xess">Intel XeSS 2X (requiere V1.7)</option>
+                <option value="off" data-i18n="fg.off">Apagada</option>
+              </select>
+            </div>
+            <label class="switch" id="play-rt-switch"><input type="checkbox" id="play-rt"><span></span><b data-i18n="s.rt">Ray tracing</b></label>
             <button id="btn-play" class="play" data-i18n="play.button">JUGAR</button>
           </div>
           <div class="checks" id="checks"></div>
@@ -252,7 +261,7 @@
               <input type="range" id="texture-room" min="50" max="97" step="1"><span class="value" id="texture-room-v"></span></div>
             <div class="field"><label data-i18n="settings.reserve">Reserva de VRAM (MiB)</label>
               <input type="range" id="texture-reserve" min="0" max="8192" step="256"><span class="value" id="texture-reserve-v"></span></div>
-            <label class="switch" id="rt-switch" style="margin-top:14px"><input type="checkbox" id="ray-tracing"><span></span><b data-i18n="s.rt">Ray tracing (experimental)</b></label>
+            <label class="switch" id="rt-switch" style="margin-top:14px"><input type="checkbox" id="ray-tracing"><span></span><b data-i18n="s.rt">Ray tracing</b></label>
             <p class="muted small" id="rt-note" data-i18n="settings.rtnote">Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.</p>
             <p class="muted small" id="rt-wins" data-i18n="settings.rtwins" hidden>El ray tracing está activado: el modo de prueba no se usa.</p>
             <p class="muted small" id="rt-missing" data-i18n="settings.rtmissing" hidden>La versión elegida no tiene ningún interruptor de ray tracing que el launcher pueda activar.</p>
@@ -382,6 +391,12 @@
               <button class="ghost" id="mods-uninstall-bogdy" data-i18n="mods.uninstall"></button>
               <button class="ghost" data-link="bogdy-menu">GitHub</button>
             </div>
+          </div>
+          <div class="item"><b data-i18n="wm.title"></b> <span class="muted small" id="wm-updated"></span>
+            <p class="small" data-i18n="wm.intro"></p>
+            <p class="small warn" data-i18n="wm.warn"></p>
+            <div class="row-buttons"><button class="ghost" id="wm-refresh" data-i18n="wm.refresh"></button><button class="ghost" data-link="portwatch-mods" data-i18n="wm.site"></button></div>
+            <div id="wm-list" class="release-list"></div>
           </div>
           <div class="item"><b data-i18n="mods.credits"></b>
             <p class="small" data-i18n="mods.credits.p"></p>
