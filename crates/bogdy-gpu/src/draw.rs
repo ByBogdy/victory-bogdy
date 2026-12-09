@@ -990,12 +990,15 @@ struct Scratch {
     selected: Vec<u32>,
     viewed: Vec<(u32, ResourceType)>,
     kinds: Vec<Option<ResourceType>>,
+    /// [`State::stage_lists`]: a table's unsigned twins ([`half_twins`]),
+    /// emptied after each bind so no view is held past it.
+    twins: Vec<(u32, View, View)>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, kinds, twins } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -1006,6 +1009,7 @@ impl Scratch {
         selected.reuse();
         viewed.reuse();
         kinds.reuse();
+        twins.reuse();
     }
 }
 
@@ -2333,8 +2337,8 @@ fn root_view_of(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>,
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
-/// `roots`: the bytes it begins past 16 in the host copy `find` gives for
-/// its address (`State::root_uav`, `State::root_srv`), or in a block
+/// `roots`: the bytes it begins past 16 in the host copy `found` reads for
+/// its address ([`found_bias`]) (`State::root_uav`, `State::root_srv`), or in a block
 /// of `blocks` the list handed out (on 16 bytes in title memory and in the
 /// list's upload memory alike). A root UAV's is the bias its list's slot
 /// was made with (`kept`, [`RootUavSlots::bias`]) while the slot stands:
@@ -2346,7 +2350,7 @@ fn view_bias(
     blocks: &[UploadBlock],
     slot: u8,
     kept: impl FnOnce(u64) -> Option<u32>,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    found: impl FnOnce(u64) -> Option<u32>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -2357,7 +2361,13 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| (copy_offset(&s, address) & 15) as u32)
+    found(address).unwrap_or(0)
+}
+
+/// The bias [`view_bias`] finds for `address` in its host copy: its offset
+/// there below 16 bytes.
+fn found_bias(s: &crate::shadow::Shadow, address: u64) -> u32 {
+    (copy_offset(s, address) & 15) as u32
 }
 
 /// `BOGDY_SHADOW_OFFSET` (V1.5, default on; `0` = as before): a title
@@ -3421,7 +3431,7 @@ impl State {
                 &self.upload_blocks,
                 slot,
                 |_| None,
-                |a| crate::shadow::find(a, 1),
+                |a| crate::shadow::find(a, 1).map(|s| found_bias(&s, a)),
             );
         }
         if kind.wrapping_sub(bogdy_shader::emit::sites::USER_RTAS) < u32::from(bogdy_shader::emit::sites::RTAS_VIEWS) {
@@ -3877,7 +3887,7 @@ impl State {
                             &self.upload_blocks,
                             u.slot,
                             |a| if uav { slots.bias(uav_heap, a, seq) } else { None },
-                            |a| self.memo.find(a, 1, Asker::ViewBias),
+                            |a| self.memo.with(a, 1, Asker::ViewBias, |s| found_bias(s, a)),
                         );
                         continue;
                     }
@@ -4106,12 +4116,13 @@ impl State {
             }
             None => {
                 let shadow = found.unwrap_or_else(|| address.and_then(|a| find(a).map(|s| (a, s))));
-                let Some(index) = host.dynamic(1) else {
+                // One of the list's singles of this heap (`State::single`):
+                // held with its other dynamic slots, as a slot of its own was.
+                let Some(index) = self.single(key.0, host) else {
                     return false;
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
-                self.dynamic.push((key.0, index, 1));
                 let mut bias = 0;
                 let mut offset = 0;
                 if let Some((a, s)) = &shadow {
@@ -5806,6 +5817,8 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        // (Dropped, views and all, on an early return: as when made per table.)
+        let mut twins = std::mem::take(&mut self.scratch.twins);
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -5892,11 +5905,10 @@ impl State {
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
-            let twins = if table_plan.half_dwords.is_empty() {
-                Vec::new()
-            } else {
-                half_twins(heap, &self.live, table, &table_plan.half_dwords)
-            };
+            twins.clear();
+            if !table_plan.half_dwords.is_empty() {
+                half_twins(heap, &self.live, table, &table_plan.half_dwords, &mut twins);
+            }
             let built = self.built_ref(compute, at);
             let len = built.words.len();
             // The entries named by their bytes' place that the stage reads
@@ -5990,6 +6002,9 @@ impl State {
                 }
             }
         }
+        // Emptied here: no view outlives the bind it was found for.
+        twins.clear();
+        self.scratch.twins = twins;
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
         if lone {
@@ -7617,8 +7632,8 @@ fn half_twins(
     live: &crate::descriptor::stage::Live,
     table: u64,
     halves: &[u32],
-) -> Vec<(u32, View, View)> {
-    let mut twins = Vec::new();
+    twins: &mut Vec<(u32, View, View)>,
+) {
     for &dword in halves {
         let k = dword / 8;
         let handle = table + u64::from(k) * 32;
@@ -7639,7 +7654,6 @@ fn half_twins(
             twins.push((k, view, twin));
         }
     }
-    twins
 }
 
 /// The kind a list's entry is made readable as: its class in the table's
@@ -8471,7 +8485,7 @@ mod root_uav_slot_tests {
         let roots = [Root::None, Root::View(0x2008, 0)];
         let mut slots = RootUavSlots::default();
         slots.insert((7, 0x2008, 0), slot(1, 0x2c, 12, 3));
-        let found = |_| -> Option<std::sync::Arc<crate::shadow::Shadow>> { panic!("found again") };
+        let found = |_| -> Option<u32> { panic!("found again") };
         assert_eq!(view_bias(&roots, &[], 1, |a| slots.bias(7, a, 3), found), 12);
         // After a told change the bias is found again (none here: 0).
         assert_eq!(view_bias(&roots, &[], 1, |a| slots.bias(7, a, 4), |_| None), 0);
