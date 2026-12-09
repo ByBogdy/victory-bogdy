@@ -29,7 +29,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -117,6 +117,13 @@ impl Pending {
             compiling: AtomicBool::new(false),
             base: Some(base.clone()),
         }
+    }
+
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop_for`], larp #4434): the shared
+    /// container (never freed), and the low bit for a quad mask variant's pixel stage, a program of its own.
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let quad = self.base.is_some();
+        self.shaders.iter().map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -2109,6 +2116,23 @@ struct Queue {
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     idle: VecDeque<Arc<Pending>>,
+    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the first pipeline with one has the driver compile it.
+    started: BTreeSet<usize>,
+    /// Of those, the ones the first pipeline is still being made with, and by which worker: until that worker pops
+    /// again ([`Queue::done`]).
+    compiling: Vec<(usize, usize)>,
+}
+
+/// How far into the graphics lane [`Queue::pop_graphics`] looks for a pipeline whose new shaders no other worker is
+/// compiling (larp #4434: 4 starts left at 256 against 441 at 64 over a world load's 22,882 pipelines).
+const GRAPHICS_SCAN: usize = 256;
+
+/// Whether the graphics lane skips ahead of a pipeline whose new shader another worker is still compiling (the
+/// driver compiles a shader at the first pipeline it comes with and reuses it, so several workers on the same new
+/// shader compile it once each); on unless `BOGDY_COMPILE_DEDUP=0`.
+fn compile_dedup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_COMPILE_DEDUP").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether compute pipelines get their own lane ahead of the graphics ones
@@ -2125,7 +2149,14 @@ impl Queue {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             idle: VecDeque::new(),
+            started: BTreeSet::new(),
+            compiling: Vec::new(),
         }
+    }
+
+    /// Worker `worker` made what it popped last (or leaves).
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -2152,6 +2183,12 @@ impl Queue {
 
     /// The next pipeline to make, and whether it is counted in [`WAITING`].
     fn pop(&mut self) -> Option<(Arc<Pending>, bool)> {
+        self.pop_for(usize::MAX)
+    }
+
+    /// The next pipeline for worker `worker` ([`Queue::pop_graphics`] keeps two workers off the same new shader).
+    fn pop_for(&mut self, worker: usize) -> Option<(Arc<Pending>, bool)> {
+        self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
@@ -2161,10 +2198,7 @@ impl Queue {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| {
-                std::iter::from_fn(|| self.queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            });
+            .or_else(|| self.pop_graphics());
         let (p, is_counted) = match counted {
             Some(p) => (p, true),
             // (one asked for since sits among the requested too)
@@ -2174,8 +2208,35 @@ impl Queue {
             ),
             None => return None,
         };
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some((p, is_counted))
+    }
+
+    /// The first queued graphics pipeline none of whose shaders another worker is compiling for the first time, within
+    /// [`GRAPHICS_SCAN`] of the front; else the front one (larp #4434). Only the order changes, never what is made.
+    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+        // A queued entry can have been asked for since, and claimed.
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        let compiling = &self.compiling;
+        let at = if compiling.is_empty() || !compile_dedup() {
+            0
+        } else {
+            self.queued
+                .iter()
+                .take(GRAPHICS_SCAN)
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == QUEUED && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                })
+                .unwrap_or(0)
+        };
+        self.queued.remove(at)
     }
 }
 
@@ -2213,10 +2274,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> (Arc<Pending>, bool) {
+fn next(worker: usize) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
+        if let Some(p) = queue.pop_for(worker) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -2461,6 +2522,7 @@ fn workers() -> bool {
                         let holding = holding_input() || !HOLD_ENDED.load(Ordering::Relaxed);
                         if leaves(i, steady, holding) {
                             super::boost::WORKERS.remove(i);
+                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             tracing::debug!(worker = i, "host pipeline workers: a hold-only worker left");
                             return;
@@ -2470,7 +2532,7 @@ fn workers() -> bool {
                             continue;
                         }
                         let asked = Instant::now();
-                        let (p, counted) = next();
+                        let (p, counted) = next(i);
                         // Below the title's own threads (loading, recording),
                         // but at normal while it is held at its menu if asked
                         // ([`raise_in_hold`]).
@@ -2842,6 +2904,26 @@ mod tests {
 
     fn drained(queue: &mut Queue) -> Vec<String> {
         std::iter::from_fn(|| queue.pop()).map(|(p, _)| p.shaders[0].hash.clone()).collect()
+    }
+
+    /// Two workers do not start pipelines sharing a new shader at once (larp #4434): the second takes the next one without it.
+    #[test]
+    fn queue_keeps_workers_off_a_shader_being_compiled() {
+        let shader = |name: &str| Arc::new(Shader { stage: "pixel", hash: name.to_owned(), container: Default::default(), translated: OnceLock::new(), quad: OnceLock::new() });
+        let (a, b) = (shader("a"), shader("b"));
+        let [a1, a2, b1] = [Arc::new(Pending::new(vec![a.clone()], None)), Arc::new(Pending::new(vec![a], None)), Arc::new(Pending::new(vec![b], None))];
+        let mut queue = Queue::new();
+        for p in [&a1, &a2, &b1] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        let first = queue.pop_for(0).unwrap().0;
+        assert!(Arc::ptr_eq(&first, &a1));
+        // Worker 1 would start a2 on a shader worker 0 is compiling: it takes b1 instead.
+        let second = queue.pop_for(1).unwrap().0;
+        assert!(Arc::ptr_eq(&second, &b1));
+        // Worker 0 done: a2 is next.
+        let third = queue.pop_for(0).unwrap().0;
+        assert!(Arc::ptr_eq(&third, &a2));
     }
 
     #[test]

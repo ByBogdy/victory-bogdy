@@ -418,7 +418,14 @@ mod sampler {
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
             let each = crate::dlssfg::generated_each();
+            // Intel's XeSS frame generation (`crate::xefg`): its swap chain shows the generated pictures, the layer
+            // presents only the title's own, as under AMD's.
+            let xess = crate::xefg::status();
             let shown = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if xess.is_some() && t1 > t0 => {
+                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
+                    Some(rate * f64::from(xess.as_ref().map_or(1, |x| x.1)))
+                }
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
                     // Under AMD's swap chain the layer presents only the title's own
@@ -456,6 +463,12 @@ mod sampler {
             // A brand line in gold capitals (full size: the HUD is small), the key at the right.
             let brand = Row { band: Band::Plain, spans: vec![span(0, "VICTORY BOGDY", Tone::Rgb(theme::GOLD)), right("F9", Tone::Dim)] };
             let mut rows = vec![brand, Row { band: Band::Head, spans: head }];
+            if let Some((version, each)) = &xess {
+                rows.push(Row {
+                    band: Band::Plain,
+                    spans: vec![span(0, "FRAME GEN", Tone::Dim), right(format!("XeSS {version} {each}x"), Tone::Rgb(GENERATED))],
+                });
+            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.

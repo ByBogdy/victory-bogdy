@@ -405,7 +405,7 @@ pub fn tick_begin() {
 /// plain `Update` sequence alone, as in AMD's non-frame-generation case).
 pub(crate) fn frame_rendered() {
     let Some(api) = active() else { return };
-    if crate::dlssfg::generated_each() == 0 {
+    if crate::dlssfg::generated_each() == 0 && crate::xefg::status().is_none() {
         return;
     }
     if api.signal(SIGNAL_END_OF_FRAME) < 0 {

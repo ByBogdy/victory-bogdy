@@ -51,3 +51,7 @@ as the GPL requires.
   id, structures and calls are rewritten in Rust in the GPU crate's
   `antilag.rs`. No AMD library is shipped for it; the driver's own
   `amdxc64.dll` provides it.
+- Intel XeSS frame generation 1.3.1 (XeSS SDK 3.0.2): `libxess_fg.dll` and `libxell.dll`, Copyright (C) 2025 Intel
+  Corporation, shipped unmodified in the package's `xess` folder under the Intel Simplified Software License
+  (`xess\LICENSE.txt`; third-party notices in `xess	hird-party-programs.txt`),
+  <https://github.com/intel/xess>. Loaded only when Intel XeSS is chosen as the frame generator.
