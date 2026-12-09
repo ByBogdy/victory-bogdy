@@ -1466,7 +1466,39 @@ function renderMods(s) {
 }
 async function loadMods() {
   try { renderMods(await invoke('mods_state')); } catch (e) { toast(String(e), 'err'); }
+  loadWebMods();
 }
+// The community list of portwatch-vi.xyz (kept up to date by its owner), downloaded from each mod's GitHub release.
+Object.assign(STRINGS.es, { 'wm.title': 'Mods de la comunidad', 'wm.intro': 'Lista de portwatch-vi.xyz, que se actualiza sola. Cada mod se descarga de su propio GitHub, con la suma SHA-256 comprobada, a la carpeta del launcher (no se mete en el juego solo).', 'wm.warn': 'Son programas de terceros, no míos: mira su código antes de usarlos. No están probados en VIctory-AMD salvo que lo ponga.', 'wm.refresh': 'Actualizar lista', 'wm.site': 'Abrir la web', 'wm.download': 'Descargar', 'wm.update': 'Actualizar', 'wm.open': 'Abrir carpeta', 'wm.remove': 'Quitar', 'wm.source': 'Código', 'wm.installed': 'Descargado: {tag}', 'wm.works': 'Funciona en: {list}', 'wm.offline': 'sin conexión: copia guardada', 'wm.updated': 'actualizada {when}', 'wm.empty': 'No hay mods en la lista.', 'wm.done': '{name} descargado.' });
+Object.assign(STRINGS.en, { 'wm.title': 'Community mods', 'wm.intro': "List from portwatch-vi.xyz, which updates by itself. Each mod is downloaded from its own GitHub with its SHA-256 checked, into the launcher's folder (it is not put into the game for you).", 'wm.warn': 'These are third-party programs, not mine: read their code before using them. Not tested on VIctory-AMD unless it says so.', 'wm.refresh': 'Refresh list', 'wm.site': 'Open the site', 'wm.download': 'Download', 'wm.update': 'Update', 'wm.open': 'Open folder', 'wm.remove': 'Remove', 'wm.source': 'Source', 'wm.installed': 'Downloaded: {tag}', 'wm.works': 'Works on: {list}', 'wm.offline': 'offline: saved copy', 'wm.updated': 'updated {when}', 'wm.empty': 'No mods in the list.', 'wm.done': '{name} downloaded.' });
+async function loadWebMods() {
+  const box = $('#wm-list'); if (!box) return;
+  let list, have;
+  try { [list, have] = await Promise.all([invoke('webmods_list'), invoke('webmods_installed')]); }
+  catch (err) { box.textContent = String(err); return; }
+  const tags = Object.fromEntries(have.map((h) => [h.id, h.tag]));
+  $('#wm-updated').textContent = [list.offline ? t('wm.offline') : '', list.updated ? t('wm.updated').replace('{when}', new Date(list.updated).toLocaleString()) : ''].filter(Boolean).join(' · ');
+  box.replaceChildren();
+  if (!list.mods.length) { box.textContent = t('wm.empty'); return; }
+  for (const m of [...list.mods].sort((a, b) => b.likes - a.likes)) {
+    const row = document.createElement('div'); row.className = 'item';
+    const title = document.createElement('b'); title.textContent = m.name;
+    const meta = document.createElement('span'); meta.className = 'muted small'; meta.textContent = ` ${m.category} · ♥ ${m.likes} · ${m.repo}`;
+    const desc = document.createElement('p'); desc.className = 'small'; desc.textContent = m.description;
+    const works = document.createElement('p'); works.className = 'muted small'; works.textContent = (m.works.length ? t('wm.works').replace('{list}', m.works.join(', ')) : '') + (tags[m.id] ? ' · ' + t('wm.installed').replace('{tag}', tags[m.id]) : '');
+    const btns = document.createElement('div'); btns.className = 'row-buttons';
+    const mk = (label, fn, cls = 'ghost') => { const b = document.createElement('button'); b.className = cls; b.textContent = label; b.onclick = fn; btns.append(b); return b; };
+    mk(tags[m.id] ? t('wm.update') : t('wm.download'), async (ev) => {
+      const b = ev.currentTarget; b.disabled = true;
+      try { await invoke('webmods_install', { id: m.id }); toast(t('wm.done').replace('{name}', m.name), 'ok'); } catch (err) { toast(String(err), 'err'); }
+      loadWebMods();
+    });
+    if (tags[m.id]) { mk(t('wm.open'), () => invoke('webmods_open', { id: m.id }).catch((err) => toast(String(err), 'err'))); mk(t('wm.remove'), async () => { try { await invoke('webmods_remove', { id: m.id }); } catch (err) { toast(String(err), 'err'); } loadWebMods(); }); }
+    mk(t('wm.source'), () => invoke('open_link', { which: 'repo:' + m.repo }).catch(() => {}));
+    row.append(title, meta, desc, works, btns); box.append(row);
+  }
+}
+$('#wm-refresh') && ($('#wm-refresh').onclick = loadWebMods);
 for (const id of ['bogdy']) {
   $(`#mods-install-${id}`).onclick = async () => {
     const b = $(`#mods-install-${id}`); b.disabled = true; $(`#mods-${id}`).textContent = t('mods.working');

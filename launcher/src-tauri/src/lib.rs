@@ -26,6 +26,7 @@ mod cachesize;
 mod engineprep;
 mod preplay;
 mod menus;
+mod webmods;
 #[cfg(test)]
 mod uiacl;
 
@@ -2128,6 +2129,37 @@ async fn mods_install(id: String) -> Result<menus::State, String> {
     menus::install(&client()?, &id, &installed_version_dirs()).await
 }
 
+#[tauri::command]
+async fn webmods_list() -> Result<webmods::List, String> {
+    webmods::list(&client()?, &menus::store()?).await
+}
+
+#[tauri::command]
+fn webmods_installed() -> Result<Vec<webmods::Installed>, String> {
+    Ok(webmods::installed(&menus::store()?))
+}
+
+#[tauri::command]
+async fn webmods_install(id: String) -> Result<webmods::Installed, String> {
+    let client = client()?;
+    let store = menus::store()?;
+    let list = webmods::list(&client, &store).await?;
+    let entry = list.mods.iter().find(|m| m.id == id).ok_or("this mod is not in the list")?;
+    webmods::download(&client, &store, entry).await
+}
+
+#[tauri::command]
+fn webmods_remove(id: String) -> Result<(), String> {
+    webmods::remove(&menus::store()?, &id)
+}
+
+#[tauri::command]
+fn webmods_open(app: AppHandle, id: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = webmods::folder(&menus::store()?, &id)?;
+    app.opener().open_path(dir.display().to_string(), None::<&str>).map_err(|e| e.to_string())
+}
+
 /// Folders of the installed game versions (they may bring a Bogdy Menu zip in `mods`).
 fn installed_version_dirs() -> Vec<PathBuf> {
     versions_dir().map(|d| installed_tags().iter().map(|t| d.join(t)).collect()).unwrap_or_default()
@@ -2240,6 +2272,9 @@ fn open_link(app: AppHandle, which: String) -> Result<(), String> {
         "nativedb" => "https://github.com/modpapi/scripthook-vi".into(),
         "gtadb" => "https://map.gtadb.org".into(),
         "cc-by" => "https://creativecommons.org/licenses/by/4.0/".into(),
+        "portwatch-mods" => "https://portwatch-vi.xyz/mods/".into(),
+        // A mod of the community list: its own GitHub page (the name checked as owner/repo).
+        w if w.strip_prefix("repo:").is_some_and(webmods::safe_repo) => format!("https://github.com/{}", &w[5..]),
         _ => return Err("unknown link".into()),
     };
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
@@ -2499,6 +2534,11 @@ pub fn run() {
             mods_choose,
             mods_uninstall,
             mods_licences,
+            webmods_list,
+            webmods_installed,
+            webmods_install,
+            webmods_remove,
+            webmods_open,
             stop_background_prepare,
             open_link,
             open_folder,
