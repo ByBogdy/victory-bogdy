@@ -52,7 +52,8 @@ impl StaticSampler {
             (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
         };
         let lod = |v: u32| v as f32 / 256.0;
-        // Without a mip filter the base level is sampled.
+        // Without a mip filter the base level is sampled (GCN/RDNA ignores
+        // MIN_LOD when MIP_FILTER=NONE).
         let (min_lod, max_lod) = if mip == 0 {
             (0.0, 0.0)
         } else {
