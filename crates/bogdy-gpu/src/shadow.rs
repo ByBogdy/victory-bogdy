@@ -3516,12 +3516,22 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// `from` to `until` the buffers that start at or below the address are the
 /// same ones in the same order, and those passed over before the holder end
 /// at or below `from`, so they hold no ask that begins there.
-struct Kept {
+///
+/// (`C`, the copy: another type only in the tests, [`kept_answer`]'s.)
+struct Kept<C = std::rc::Rc<Arc<Shadow>>> {
     opened: u64,
     from: u64,
     until: u64,
     end: u64,
-    copy: std::rc::Rc<Arc<Shadow>>,
+    copy: C,
+}
+
+impl<C> Kept<C> {
+    /// Whether this answer gives the copy for `[address, end)` with the
+    /// table opened `opened` times.
+    fn answers(&self, opened: u64, address: u64, end: u64) -> bool {
+        self.opened == opened && self.from <= address && address < self.until && end <= self.end
+    }
 }
 
 /// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
@@ -3594,10 +3604,33 @@ pub(crate) fn kept_report(frames: f64) {
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
+        kept.iter().find(|k| k.answers(opened, address, end)).map(|k| f(&k.copy))
     })
+}
+
+/// One pass over a thread's kept answers `kept` for `[address, end)`, the
+/// table opened `opened` times: `f` of the copy of the first answer that
+/// gives it; with none, the answers the table's change has ended are let
+/// go, with their copies (the rest stay, in their order). On an answer
+/// given, the ended ones stay until an ask none answers, as before.
+fn kept_answer<C, R>(
+    kept: &mut Vec<Kept<C>>,
+    opened: u64,
+    address: u64,
+    end: u64,
+    f: impl FnOnce(&C) -> R,
+) -> Option<R> {
+    let mut ended = false;
+    for k in kept.iter() {
+        if k.answers(opened, address, end) {
+            return Some(f(&k.copy));
+        }
+        ended |= k.opened != opened;
+    }
+    if ended {
+        kept.retain(|k| k.opened == opened);
+    }
+    None
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
@@ -4143,20 +4176,19 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
     // The fed heap, asked about by the thread before, the table as it was
-    // then: the same copy, with no lock taken.
-    if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
+    // then: the same copy, with no lock taken. Not answered: in the same
+    // pass, the answers the table's change has ended go, with their copies,
+    // whatever this ask finds. (One read of the count: an answer the table
+    // ends after it gives nothing from then on, and goes at the next ask
+    // none answers or at `keep`.)
+    let opened = OPENED.load(Ordering::Acquire);
+    let answered = KEPT_ANSWERS
+        .with_borrow_mut(|(kept, _)| kept_answer(kept, opened, address, end, std::rc::Rc::clone));
+    if let Some(copy) = answered {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Some(Found::Kept(copy));
     }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
     lookup(address, len, end).map(Found::Shared)
 }
 
@@ -5266,5 +5298,82 @@ mod root_reach_tests {
         if std::env::var_os("BOGDY_ROOT_REACH_KB").is_none() {
             assert_eq!(root_reach(), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+    use std::rc::Rc;
+
+    fn answer(opened: u64, from: u64, until: u64, end: u64, copy: &Rc<u32>) -> Kept<Rc<u32>> {
+        Kept { opened, from, until, end, copy: Rc::clone(copy) }
+    }
+
+    fn ids(kept: &[Kept<Rc<u32>>]) -> Vec<u32> {
+        kept.iter().map(|k| *k.copy).collect()
+    }
+
+    #[test]
+    fn should_answer_inside_the_span_and_no_further() {
+        let a = Rc::new(1);
+        let mut kept = vec![answer(5, 0x1000, 0x2000, 0x3000, &a)];
+        let ask = |kept: &mut Vec<Kept<Rc<u32>>>, address, end| kept_answer(kept, 5, address, end, |c| **c);
+        // `from` inclusive, the end up to the buffer's end.
+        assert_eq!(ask(&mut kept, 0x1000, 0x1001), Some(1));
+        assert_eq!(ask(&mut kept, 0x1fff, 0x3000), Some(1));
+        // `until` exclusive, below `from`, past the buffer's end.
+        assert_eq!(ask(&mut kept, 0x2000, 0x2001), None);
+        assert_eq!(ask(&mut kept, 0x0fff, 0x1001), None);
+        assert_eq!(ask(&mut kept, 0x1800, 0x3001), None);
+        // Misses with nothing ended leave the answers as they were.
+        assert_eq!(ids(&kept), vec![1]);
+    }
+
+    #[test]
+    fn should_never_answer_from_an_ended_answer() {
+        let (old, new) = (Rc::new(1), Rc::new(2));
+        let mut kept = vec![answer(4, 0x1000, 0x2000, 0x3000, &old), answer(5, 0x1000, 0x2000, 0x3000, &new)];
+        assert_eq!(kept_answer(&mut kept, 5, 0x1800, 0x1900, |c| **c), Some(2));
+        // An answer given: the ended one stays until an ask none answers.
+        assert_eq!(ids(&kept), vec![1, 2]);
+        // With the table opened again, neither answers.
+        assert_eq!(kept_answer(&mut kept, 6, 0x1800, 0x1900, |c| **c), None);
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn should_let_go_only_the_ended_answers_on_a_miss_in_order() {
+        let (a, b, c, d) = (Rc::new(1), Rc::new(2), Rc::new(3), Rc::new(4));
+        let mut kept = vec![
+            answer(5, 0x1000, 0x2000, 0x2000, &a),
+            answer(4, 0x3000, 0x4000, 0x4000, &b),
+            answer(5, 0x5000, 0x6000, 0x6000, &c),
+            answer(3, 0x7000, 0x8000, 0x8000, &d),
+        ];
+        assert_eq!(kept_answer(&mut kept, 5, 0x9000, 0x9001, |c| **c), None);
+        assert_eq!(ids(&kept), vec![1, 3]);
+        // The ended answers' copies are let go at once.
+        assert_eq!(Rc::strong_count(&b), 1);
+        assert_eq!(Rc::strong_count(&d), 1);
+        assert_eq!(Rc::strong_count(&a), 2);
+        assert_eq!(Rc::strong_count(&c), 2);
+    }
+
+    #[test]
+    fn should_give_the_first_answer_that_holds_the_ask() {
+        let (a, b) = (Rc::new(1), Rc::new(2));
+        let mut kept = vec![answer(5, 0x1000, 0x2000, 0x3000, &a), answer(5, 0x1000, 0x2000, 0x3000, &b)];
+        assert_eq!(kept_answer(&mut kept, 5, 0x1000, 0x1010, |c| **c), Some(1));
+        // The copy given is the answer's own, not a new one.
+        let given = kept_answer(&mut kept, 5, 0x1000, 0x1010, Rc::clone).unwrap();
+        assert!(Rc::ptr_eq(&given, &a));
+    }
+
+    #[test]
+    fn should_answer_nothing_from_no_answers() {
+        let mut kept: Vec<Kept<Rc<u32>>> = Vec::new();
+        assert_eq!(kept_answer(&mut kept, 0, 0x1000, 0x1001, |c| **c), None);
+        assert!(kept.is_empty());
     }
 }
