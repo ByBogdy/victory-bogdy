@@ -1641,9 +1641,101 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// The store's texture, behind a trait so the store's moves can be unit
+/// tested without a device [larpcity/larp PR #3634 (e1737a80), GPL-3.0].
+trait StoreTexture: Clone {
+    fn same(&self, other: &Self) -> bool;
+    fn unmade(&self) -> bool;
+    fn bytes(&self) -> Option<u64>;
+}
+
+impl StoreTexture for Arc<Hosted> {
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self, other)
+    }
+
+    fn unmade(&self) -> bool {
+        Hosted::unmade(self)
+    }
+
+    fn bytes(&self) -> Option<u64> {
+        Hosted::bytes(self)
+    }
+}
+
+/// `BOGDY_MIPS_CONTENT_INDEX=1` (V1.6, opt-in, default off: nobody has
+/// measured it): the store knows which first levels it holds of each
+/// texture's content, so a kept set coarser than one entering or being kept
+/// leaves at once, and a set let go while a finer one of the same content is
+/// in the store is not kept. The card's memory goes to the finer sets.
+fn content_index_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("BOGDY_MIPS_CONTENT_INDEX").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("kept mip levels: a coarser kept set of a texture leaves for a finer one (BOGDY_MIPS_CONTENT_INDEX)");
+        }
+        on
+    })
+}
+
+/// The first levels the store holds of each content (`path`, `index`), as
+/// one bit a level: no allocation at a store move (larp PR #3634's
+/// `ContentIndex` kept a `Vec` a content and made two more at every move,
+/// which its review flagged). A first level of 32 or more is not indexed
+/// (such a set is never dropped for another, nor others for it).
+/// [Idea and tests: larpcity/larp PR #3634 (e1737a80, from Androtim/MiniXS),
+/// GPL-3.0; rewritten.]
+#[derive(Default)]
+struct ContentIndex(HashMap<(u32, u32), u32>);
+
+impl ContentIndex {
+    fn bit(first: u32) -> u32 {
+        if first < 32 { 1 << first } else { 0 }
+    }
+
+    fn insert(&mut self, name: Name) {
+        let bit = Self::bit(name.first);
+        if bit != 0 {
+            *self.0.entry((name.path, name.index)).or_insert(0) |= bit;
+        }
+    }
+
+    fn remove(&mut self, name: Name) {
+        let bit = Self::bit(name.first);
+        if let Some(levels) = self.0.get_mut(&(name.path, name.index)) {
+            *levels &= !bit;
+            if *levels == 0 {
+                self.0.remove(&(name.path, name.index));
+            }
+        }
+    }
+
+    /// The levels held of `name`'s content.
+    fn levels(&self, name: Name) -> u32 {
+        self.0.get(&(name.path, name.index)).copied().unwrap_or(0)
+    }
+
+    /// A set of `name`'s content starting at a finer level (a lower first) is held.
+    fn has_finer(&self, name: Name) -> bool {
+        if name.first >= 32 {
+            return false;
+        }
+        self.levels(name) & ((1u32 << name.first) - 1) != 0
+    }
+
+    /// The coarser first levels held of `name`'s content, one bit each.
+    fn coarser(&self, name: Name) -> u32 {
+        if name.first >= 31 {
+            return 0;
+        }
+        self.levels(name) & !((2u32 << name.first) - 1)
+    }
+}
+
 /// A texture of the store.
-struct Stored {
-    hosted: Arc<Hosted>,
+struct Stored<T = Arc<Hosted>> {
+    hosted: T,
     /// The description it is of: a name found with another is not taken.
     key: [u32; 14],
     /// The handles that show it and the open changes that took it; none:
@@ -1659,9 +1751,12 @@ struct Stored {
 
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
-#[derive(Default)]
-struct Store {
-    by_name: HashMap<Name, Stored>,
+struct Store<T = Arc<Hosted>> {
+    by_name: HashMap<Name, Stored<T>>,
+    /// With [`content_index_on`]: the first levels held of each content.
+    by_content: ContentIndex,
+    /// Tests: [`content_index_on`] without the environment.
+    content_on: Option<bool>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1671,6 +1766,9 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    /// The kept-side ceiling at that look; none without one
+    /// (`BOGDY_KEPT_MIPS_MB`, or `BOGDY_KEPT_MIPS_CEILING=1`: [`kept_limit`]).
+    limit: Option<u64>,
     /// The use went past the trim's start line and has not come down to
     /// its stop line since ([`TrimPolicy`]).
     trimming: bool,
@@ -1678,11 +1776,74 @@ struct Store {
     freed_heaps_at: u64,
 }
 
-impl Store {
+impl<T> Default for Store<T> {
+    fn default() -> Self {
+        Self {
+            by_name: HashMap::new(),
+            by_content: ContentIndex::default(),
+            content_on: None,
+            kept: BTreeMap::new(),
+            tick: 0,
+            kept_bytes: 0,
+            going: VecDeque::new(),
+            looked: 0,
+            limit: None,
+            trimming: false,
+            freed_heaps_at: 0,
+        }
+    }
+}
+
+impl<T: StoreTexture> Store<T> {
+    fn content_on(&self) -> bool {
+        self.content_on.unwrap_or_else(content_index_on)
+    }
+
+    /// `name` enters `by_name` (and the content index).
+    fn insert_entry(&mut self, name: Name, stored: Stored<T>) {
+        if self.by_name.insert(name, stored).is_none() && self.content_on() {
+            self.by_content.insert(name);
+        }
+    }
+
+    /// `name` leaves `by_name` (and the content index).
+    fn remove_entry(&mut self, name: Name) -> Option<Stored<T>> {
+        let removed = self.by_name.remove(&name)?;
+        if self.content_on() {
+            self.by_content.remove(name);
+        }
+        Some(removed)
+    }
+
+    /// With [`content_index_on`]: the kept sets of `name`'s content coarser
+    /// than it leave (counted as superseded). Only kept ones (no users): a set
+    /// a handle shows, or an open change took, stays. No allocation.
+    fn drop_coarser_kept(&mut self, name: Name, frame: u64) {
+        if !self.content_on() {
+            return;
+        }
+        let mut coarser = self.by_content.coarser(name);
+        while coarser != 0 {
+            let first = coarser.trailing_zeros();
+            coarser &= coarser - 1;
+            let candidate = Name { path: name.path, index: name.index, first };
+            if !self.by_name.get(&candidate).is_some_and(|s| s.users == 0) {
+                continue;
+            }
+            if let Some(s) = self.remove_entry(candidate) {
+                self.kept.remove(&s.since);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                self.going.push_back((crate::host::started(), frame, s.bytes));
+                add(SUPERSEDED, 1);
+                add(CONTENT_DROPPED, 1);
+            }
+        }
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
-    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(T, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
             return None;
@@ -1715,7 +1876,11 @@ impl Store {
     /// handle its user, unless a texture of the name has users already (it
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
-    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
+    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &T, hashes: Option<Arc<Hashes>>) -> bool {
+        self.enter_at(name, key, hosted, hashes, crate::frame::current())
+    }
+
+    fn enter_at(&mut self, name: Name, key: [u32; 14], hosted: &T, hashes: Option<Arc<Hashes>>, frame: u64) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
@@ -1725,29 +1890,52 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_at: 0, hashes });
+        self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_at: 0, hashes });
+        self.drop_coarser_kept(name, frame);
         true
     }
 
     /// One user of `name`'s texture `hosted` lets it go (a handle released,
     /// another texture shown in its place, a found change discarded). With
-    /// none left it is kept, if the host made it; else it leaves the store.
-    fn release(&mut self, name: Name, hosted: &Arc<Hosted>) {
-        let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
-        s.users = s.users.saturating_sub(1);
-        if s.users > 0 {
-            return;
+    /// none left it is kept, if the host made it (and, with
+    /// [`content_index_on`], no finer set of its content is in the store);
+    /// else it leaves the store.
+    fn release(&mut self, name: Name, hosted: &T) {
+        if self.release_at(name, hosted, crate::frame::current()) {
+            self.trim();
         }
-        let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
-            return;
+    }
+
+    /// [`Store::release`] but the trim; true if it kept the texture.
+    fn release_at(&mut self, name: Name, hosted: &T, frame: u64) -> bool {
+        let bytes = {
+            let Some(s) = self.by_name.get_mut(&name).filter(|s| s.hosted.same(hosted)) else { return false };
+            s.users = s.users.saturating_sub(1);
+            if s.users > 0 {
+                return false;
+            }
+            s.hosted.bytes()
         };
+        let Some(bytes) = bytes else {
+            self.remove_entry(name);
+            return false;
+        };
+        if self.content_on() && self.by_content.has_finer(name) {
+            self.remove_entry(name);
+            self.going.push_back((crate::host::started(), frame, bytes));
+            add(SUPERSEDED, 1);
+            add(CONTENT_DROPPED, 1);
+            return false;
+        }
         self.tick += 1;
-        (s.since, s.bytes, s.kept_at) = (self.tick, bytes, crate::frame::current());
+        if let Some(s) = self.by_name.get_mut(&name) {
+            (s.since, s.bytes, s.kept_at) = (self.tick, bytes, frame);
+        }
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
-        self.trim();
+        self.drop_coarser_kept(name, frame);
+        true
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -1762,6 +1950,9 @@ impl Store {
         }
         let frame = crate::frame::current();
         if self.looked == frame {
+            // Port of larp e1594294 (#1256): a ceiling holds at every keep,
+            // since one frame can let tens of textures go.
+            self.trim_to_limit(frame);
             return;
         }
         self.looked = frame;
@@ -1775,13 +1966,10 @@ impl Store {
         // Port of gamingwithhomie/larp 65f63e3b (#889, GPL-3.0). `BOGDY_KEPT_MIPS_MB`:
         // no more than that kept, whatever the heaps' free space says (it counts
         // every pool's holes, which a texture of another size does not fit).
-        if let Some(cap) = kept_cap() {
-            while self.kept_bytes > cap {
-                if self.drop_oldest(frame).is_none() {
-                    break;
-                }
-            }
-        }
+        // `BOGDY_KEPT_MIPS_CEILING=1` (opt-in, larp e1594294): unset, a ceiling
+        // of the card's target / 24 (128..512 MiB).
+        self.limit = kept_limit(f.target(), kept_cap(), kept_ceiling_on());
+        self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let policy = trim_policy();
         let (asked, urgent) = trim_goal(policy, &mut self.trimming, f.used, f.target(), f.reserve());
@@ -1816,6 +2004,17 @@ impl Store {
         }
     }
 
+    /// Drops the least recently kept until the kept side is within the
+    /// ceiling of the last look (none: nothing dropped here).
+    fn trim_to_limit(&mut self, frame: u64) {
+        let Some(limit) = self.limit else { return };
+        while self.kept_bytes > limit {
+            if self.drop_oldest(frame).is_none() {
+                break;
+            }
+        }
+    }
+
     /// The frame the least recently kept texture was kept in; none with
     /// nothing kept.
     fn oldest_kept_at(&self) -> Option<u64> {
@@ -1827,7 +2026,7 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
-        let s = self.by_name.remove(&name)?;
+        let s = self.remove_entry(name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
@@ -1851,6 +2050,22 @@ pub(crate) fn kept_cap() -> Option<u64> {
         }
         cap
     })
+}
+
+/// The kept side's ceiling: `cap` (`BOGDY_KEPT_MIPS_MB`) where set; else,
+/// with `ceiling` on, a twenty-fourth of the card's `target` bounded to
+/// 128..512 MiB (larp e1594294 #1256); else none (V1.5: only the budget).
+fn kept_limit(target: u64, cap: Option<u64>, ceiling: bool) -> Option<u64> {
+    cap.or_else(|| ceiling.then(|| (target / 24).clamp(128 << 20, 512 << 20)))
+}
+
+/// `BOGDY_KEPT_MIPS_CEILING=1`: the kept store gets [`kept_limit`]'s ceiling
+/// by default. Off by default: fewer kept textures means more read again
+/// when an area is revisited (pop-in), and V1.5's trim already follows the
+/// card's budget.
+fn kept_ceiling_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_KEPT_MIPS_CEILING").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")))
 }
 
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
@@ -2003,7 +2218,17 @@ mod trim_policy_tests {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::parse_kept_cap;
+    use super::{kept_limit, parse_kept_cap};
+
+    #[test]
+    fn should_scale_the_ceiling_with_the_target_only_when_asked_and_honour_the_cap() {
+        assert_eq!(kept_limit(7680 << 20, None, false), None);
+        assert_eq!(kept_limit(0, None, true), Some(128 << 20));
+        assert_eq!(kept_limit(7680 << 20, None, true), Some(320 << 20));
+        assert_eq!(kept_limit(u64::MAX, None, true), Some(512 << 20));
+        assert_eq!(kept_limit(7680 << 20, Some(0), true), Some(0));
+        assert_eq!(kept_limit(7680 << 20, Some(1024 << 20), false), Some(1024 << 20));
+    }
 
     #[test]
     fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
@@ -2014,6 +2239,156 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+}
+
+/// V1.6 `BOGDY_MIPS_CONTENT_INDEX` (cases after larpcity/larp PR #3634's tests).
+#[cfg(test)]
+mod content_index_tests {
+    use super::{ContentIndex, Name, Store, StoreTexture};
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct Fake(Arc<Option<u64>>);
+
+    impl Fake {
+        fn made(bytes: u64) -> Self {
+            Self(Arc::new(Some(bytes)))
+        }
+    }
+
+    impl StoreTexture for Fake {
+        fn same(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+        fn unmade(&self) -> bool {
+            self.0.is_none()
+        }
+        fn bytes(&self) -> Option<u64> {
+            *self.0
+        }
+    }
+
+    fn store(on: bool) -> Store<Fake> {
+        Store { content_on: Some(on), ..Store::default() }
+    }
+
+    const fn name(path: u32, index: u32, first: u32) -> Name {
+        Name { path, index, first }
+    }
+
+    #[test]
+    fn should_track_finer_and_coarser_levels_as_bits_and_clean_up() {
+        let mut idx = ContentIndex::default();
+        let (mip0, mip2, mip4, other) = (name(10, 20, 0), name(10, 20, 2), name(10, 20, 4), name(10, 21, 0));
+        idx.insert(mip2);
+        idx.insert(mip2);
+        idx.insert(mip4);
+        idx.insert(other);
+        assert!(!idx.has_finer(mip2));
+        assert!(idx.has_finer(mip4));
+        assert!(!idx.has_finer(other));
+        idx.insert(mip0);
+        assert_eq!(idx.coarser(mip0), (1 << 2) | (1 << 4));
+        assert_eq!(idx.coarser(mip4), 0);
+        idx.remove(mip0);
+        assert!(!idx.has_finer(mip2));
+        idx.remove(mip2);
+        idx.remove(mip4);
+        assert!(!idx.0.contains_key(&(10, 20)));
+        assert!(idx.0.contains_key(&(10, 21)));
+        // Levels past the mask are not indexed and never asked about.
+        idx.insert(name(1, 1, 40));
+        assert!(!idx.0.contains_key(&(1, 1)));
+        assert!(!idx.has_finer(name(1, 1, 40)));
+        assert_eq!(idx.coarser(name(1, 1, 31)), 0);
+    }
+
+    #[test]
+    fn should_evict_the_coarser_kept_set_when_a_finer_one_enters_and_keep_live_ones() {
+        let mut s = store(true);
+        let key = [1u32; 14];
+        let (coarse_kept, coarse_live, fine) = (name(7, 11, 4), name(7, 11, 6), name(7, 11, 0));
+        let (t_kept, t_live, t_fine) = (Fake::made(1 << 20), Fake::made(512 << 10), Fake::made(4 << 20));
+        assert!(s.enter_at(coarse_kept, key, &t_kept, None, 1));
+        assert!(s.enter_at(coarse_live, key, &t_live, None, 1));
+        assert!(s.release_at(coarse_kept, &t_kept, 2));
+        assert_eq!((s.kept.len(), s.kept_bytes), (1, 1 << 20));
+
+        assert!(s.enter_at(fine, key, &t_fine, None, 3));
+
+        assert!(s.kept.is_empty(), "the coarser kept set goes");
+        assert_eq!(s.kept_bytes, 0);
+        assert_eq!(s.going.back().map(|g| g.2), Some(1 << 20));
+        assert!(!s.by_name.contains_key(&coarse_kept));
+        assert!(s.by_name.contains_key(&coarse_live), "a set a handle shows stays");
+        assert_eq!(s.by_content.levels(fine), 1 | (1 << 6));
+        assert!(s.find(coarse_kept, &key, 0).is_none());
+        assert!(s.find(coarse_live, &key, 0).is_some());
+    }
+
+    #[test]
+    fn should_never_evict_a_set_with_users_when_a_finer_one_is_kept() {
+        let mut s = store(true);
+        let key = [5u32; 14];
+        let (fine, coarse) = (name(3, 3, 1), name(3, 3, 5));
+        let (t_fine, t_coarse) = (Fake::made(8 << 20), Fake::made(1 << 20));
+        assert!(s.enter_at(coarse, key, &t_coarse, None, 1));
+        assert!(s.enter_at(fine, key, &t_fine, None, 1));
+        assert!(s.release_at(fine, &t_fine, 2), "the finer set is kept");
+        assert!(s.by_name.get(&coarse).is_some_and(|c| c.users == 1), "the shown coarser set is untouched");
+        assert_eq!(s.kept.len(), 1);
+        assert!(s.going.is_empty());
+    }
+
+    #[test]
+    fn should_not_keep_a_coarser_set_let_go_while_a_finer_one_is_live() {
+        let mut s = store(true);
+        let key = [2u32; 14];
+        let (fine, coarse) = (name(9, 3, 0), name(9, 3, 3));
+        let (t_fine, t_coarse) = (Fake::made(8 << 20), Fake::made(2 << 20));
+        assert!(s.enter_at(fine, key, &t_fine, None, 1));
+        assert!(s.enter_at(coarse, key, &t_coarse, None, 1));
+        assert!(!s.release_at(coarse, &t_coarse, 2));
+        assert!(s.kept.is_empty());
+        assert_eq!(s.kept_bytes, 0);
+        assert!(!s.by_name.contains_key(&coarse));
+        assert_eq!(s.by_content.levels(fine), 1);
+        assert_eq!(s.going.back().map(|g| g.2), Some(2 << 20));
+        assert!(s.find(fine, &key, 0).is_some());
+    }
+
+    #[test]
+    fn should_keep_both_sets_with_the_switch_off() {
+        let mut s = store(false);
+        let key = [4u32; 14];
+        let (fine, coarse) = (name(1, 2, 0), name(1, 2, 3));
+        let (t_fine, t_coarse) = (Fake::made(4 << 20), Fake::made(1 << 20));
+        assert!(s.enter_at(coarse, key, &t_coarse, None, 1));
+        assert!(s.release_at(coarse, &t_coarse, 2));
+        assert!(s.enter_at(fine, key, &t_fine, None, 3));
+        assert!(s.release_at(fine, &t_fine, 4));
+        assert_eq!((s.kept.len(), s.kept_bytes), (2, 5 << 20));
+        assert!(s.by_content.0.is_empty(), "nothing indexed with the switch off");
+    }
+
+    #[test]
+    fn should_clean_the_index_when_the_oldest_kept_set_is_dropped() {
+        let mut s = store(true);
+        let key = [3u32; 14];
+        let (oldest, newer, later_coarse) = (name(20, 1, 2), name(20, 2, 0), name(20, 1, 4));
+        let (t_oldest, t_newer, t_later) = (Fake::made(3 << 20), Fake::made(5 << 20), Fake::made(1 << 20));
+        assert!(s.enter_at(oldest, key, &t_oldest, None, 1));
+        assert!(s.enter_at(newer, key, &t_newer, None, 1));
+        assert!(s.release_at(oldest, &t_oldest, 2));
+        assert!(s.release_at(newer, &t_newer, 3));
+        assert_eq!(s.drop_oldest(4), Some(3 << 20));
+        assert!(!s.by_content.0.contains_key(&(20, 1)));
+        assert_eq!(s.by_content.levels(newer), 1);
+        // With the finer set gone, a coarser one of that content is kept again.
+        assert!(s.enter_at(later_coarse, key, &t_later, None, 5));
+        assert!(s.release_at(later_coarse, &t_later, 6));
+        assert_eq!((s.kept.len(), s.kept_bytes), (2, 6 << 20));
     }
 }
 
@@ -2972,7 +3347,9 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+/// Kept sets dropped for a finer one of their content (`BOGDY_MIPS_CONTENT_INDEX`).
+const CONTENT_DROPPED: usize = 44;
+const COUNTS: usize = 45;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3068,7 +3445,7 @@ pub(crate) fn line(frames: f64) {
                 "kept mip textures per frame: changes answered from a shown texture {:.2}, from a kept one {:.2}, not \
                  found {:.2}; reads not made {:.2}, {:.2} MB; textures kept {:.2}, dropped for the limit {:.2} ({:.2} \
                  MB), kept ones replaced by a new texture of their name {:.2}, new textures of a name shown elsewhere \
-                 (not indexed) {:.2}; the check: pieces compared {:.1}, different {:.2} (expected 0), with nothing to \
+                 (not indexed) {:.2}, coarser kept ones dropped for a finer one {:.2}; the check: pieces compared {:.1}, different {:.2} (expected 0), with nothing to \
                  compare {:.1}; now {kept} kept textures, {:.1} MB, {} shown; the card: {card}",
                 c[FROM_SHOWN],
                 c[FROM_KEPT],
@@ -3080,6 +3457,7 @@ pub(crate) fn line(frames: f64) {
                 mb(DROPPED_BYTES),
                 c[SUPERSEDED],
                 c[NOT_INDEXED],
+                c[CONTENT_DROPPED],
                 c[CHECK_COMPARED],
                 c[CHECK_DIFFERENT],
                 c[CHECK_UNCOMPARED],

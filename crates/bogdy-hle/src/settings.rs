@@ -90,7 +90,7 @@ impl Seed {
 /// `textureQuality` +0x84, `treeQuality` +0x178, `imposterQuality` +0x180,
 /// each from the block's system part at +0x450).
 const DEFAULT_SEEDS: &str = "vehicle_lod_bias=0.5,shadow_grass_shadows=0,texture_quality>=2,\
-                             directional_shadow_quality=1,local_shadow_quality=1,reflection_quality=1,shadow_long_shadows=0,\n                             lod_scale=0.75";
+                             directional_shadow_quality=1,local_shadow_quality=1,reflection_quality=1,shadow_long_shadows=0,\n                             lod_scale=1.5";
 
 /// `BOGDY_TAA_BYPASS=1` (v1.2 experiment, default off): the title's own
 /// temporal anti-aliasing is seeded to 0 where the file and the menu leave it
@@ -1181,8 +1181,9 @@ pub unsafe fn applying(block: *mut u8) {
     let mut ours = Vec::new();
     for o in &mut s.opts {
         if o.def.key == "lod_scale" {
-            // V1.4: the file's choice, else the default seed (0.75: about 2000
-            // fewer draws a frame in traffic, +1.2 to +4.2 fps against V1.3).
+            // V1.4: the file's choice, else the default seed (V1.6-test6: 1.5,
+            // objects and trees stay detailed farther; V1.4/V1.5 had 0.75, about
+            // 2000 fewer draws a frame in traffic).
             lod_want(o.written().or_else(|| o.seed.map(|seed| seed.resolve(None))));
         }
         // SAFETY: the caller's block.
@@ -1380,8 +1381,8 @@ mod seed_tests {
         assert_eq!(get("tree_quality"), None);
         assert_eq!(get("imposter_quality"), None);
         assert_eq!(get("reflection_quality"), Some(Seed { value: 1.0, floor: false }));
-        // V1.4: a shorter object detail distance by default.
-        assert_eq!(get("lod_scale"), Some(Seed { value: 0.75, floor: false }));
+        // V1.6-test6: a longer object detail distance by default.
+        assert_eq!(get("lod_scale"), Some(Seed { value: 1.5, floor: false }));
         assert_eq!(s.len(), 8);
     }
 

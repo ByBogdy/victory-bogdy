@@ -47,6 +47,8 @@ pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
 /// wrapping a swap chain, its version, and waiting for its presents.
 pub const CREATE_FGSWAPCHAIN_WRAP_DX12: u64 = 0x0003_0001;
 pub const DISPATCH_FGSWAPCHAIN_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
+/// `FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12`.
+pub const CONFIGURE_FGSWAPCHAIN_KEYVALUE_DX12: u64 = 0x0003_0008;
 pub const CREATE_FGSWAPCHAIN_VERSION_DX12: u64 = 0x0003_000B;
 
 /// `FfxApiResourceState`: the state a resource named in a description is

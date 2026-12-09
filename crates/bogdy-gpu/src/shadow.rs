@@ -711,9 +711,82 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// Maximum total capacity (64 MiB) and single-buffer ceiling retained in
+/// [`POOL`] (larp ed3d31d0 #1434).
+const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
+
+/// `BOGDY_SNAPSHOT_POOL_CAP=0`: the snapshot pool keeps up to 512 MiB and
+/// always its largest buffer, as V1.5 ([`give_back_v15`]). Default on.
+fn snapshot_pool_capped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("BOGDY_SNAPSHOT_POOL_CAP").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
+/// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
+/// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8
+/// buffers totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops the
+/// evicted ones outside [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
+    if !snapshot_pool_capped() {
+        give_back_v15(v);
+        return;
+    }
+    give_back_capped(v, snapshot_pool_keep_largest());
+}
+
+/// The most a buffer kept over the cap may hold ([`snapshot_pool_keep_largest`]).
+const SNAPSHOT_POOL_LARGEST_MOST: usize = 512 << 20;
+
+/// `BOGDY_SNAPSHOT_POOL_KEEP_LARGEST=0`: a snapshot buffer over 64 MiB is
+/// freed when given back, as V1.6-test2. Default on: the pool keeps one such
+/// buffer (its largest, up to 512 MiB) beside the 64 MiB of the others, as
+/// V1.5 always kept its largest. The big heap's snapshot (some 174 MB) was
+/// otherwise freed and allocated anew, its pages faulted in again, at every
+/// submission that snapshots it.
+fn snapshot_pool_keep_largest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("BOGDY_SNAPSHOT_POOL_KEEP_LARGEST").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
+/// [`give_back`] with the cap: `keep_largest`, one buffer over the cap (the
+/// largest) is kept outside the total.
+fn give_back_capped(v: Vec<u8>, keep_largest: bool) {
+    let most = if keep_largest { SNAPSHOT_POOL_LARGEST_MOST } else { SNAPSHOT_POOL_KEPT };
+    if v.capacity() == 0 || v.capacity() > most {
+        return;
+    }
+    let dropped = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push(v);
+        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+        let mut dropped = if pool.len() > 8 { pool.drain(8..).collect::<Vec<_>>() } else { Vec::new() };
+        let mut total = 0usize;
+        let mut i = 0;
+        while i < pool.len() {
+            if i == 0 && keep_largest && pool[0].capacity() > SNAPSHOT_POOL_KEPT {
+                i += 1;
+                continue;
+            }
+            let next = total.saturating_add(pool[i].capacity());
+            if next <= SNAPSHOT_POOL_KEPT {
+                total = next;
+                i += 1;
+            } else {
+                dropped.push(pool.remove(i));
+            }
+        }
+        dropped
+    };
+    drop(dropped);
+}
+
+/// V1.5: at most 8 kept, the largest, and of those the largest one and the
+/// next ones up to `KEPT` bytes in all.
+fn give_back_v15(v: Vec<u8>) {
     const KEPT: usize = 512 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
@@ -3825,6 +3898,22 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+
+/// Spare upload arenas of [`OWNED_SENDS`] idle a while go back (port of larp
+/// e1594294 #1256; `BOGDY_UPLOAD_TRIM=0`: kept, as V1.5). Skipped when the
+/// lock is busy; the buffers are released with it let go.
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    if !crate::staging::upload_trim_on() {
+        return;
+    }
+    let released = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.trim(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+    }
+}
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4964,6 +5053,48 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod snapshot_pool_tests {
+    use super::*;
+
+    #[test]
+    fn should_cap_the_snapshot_pool_and_refuse_oversized_buffers() {
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+        give_back_capped(Vec::with_capacity(SNAPSHOT_POOL_KEPT + 4096), false);
+        assert!(POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        for _ in 0..3 {
+            give_back_capped(Vec::with_capacity(30 << 20), false);
+        }
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let total: usize = pool.iter().map(Vec::capacity).sum();
+            assert!(total <= SNAPSHOT_POOL_KEPT, "total {total} exceeded {SNAPSHOT_POOL_KEPT}");
+            assert_eq!(pool.len(), 2);
+        }
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+
+        // Keeping the largest: one buffer over the cap stays beside 64 MiB
+        // of the others; a second one over the cap does not, nor one over
+        // 512 MiB.
+        give_back_capped(Vec::with_capacity(SNAPSHOT_POOL_LARGEST_MOST + 4096), true);
+        assert!(POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        give_back_capped(Vec::with_capacity(100 << 20), true);
+        give_back_capped(Vec::with_capacity(80 << 20), true);
+        for _ in 0..3 {
+            give_back_capped(Vec::with_capacity(30 << 20), true);
+        }
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let caps: Vec<usize> = pool.iter().map(Vec::capacity).collect();
+            assert_eq!(caps[0], 100 << 20, "{caps:?}");
+            let rest: usize = caps[1..].iter().sum();
+            assert!(rest <= SNAPSHOT_POOL_KEPT && caps[1..].iter().all(|&c| c == 30 << 20), "{caps:?}");
+            assert_eq!(pool.len(), 3);
+        }
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 #[cfg(test)]

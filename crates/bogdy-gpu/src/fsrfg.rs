@@ -344,6 +344,90 @@ struct WaitForPresents {
     header: Header,
 }
 
+/// `ffxConfigureDescFrameGenerationSwapChainKeyValueDX12`.
+#[repr(C)]
+struct SwapChainKeyValue {
+    header: Header,
+    key: u64,
+    u64: u64,
+    ptr: *mut c_void,
+}
+
+/// `FfxApiSwapchainFramePacingTuning` (`ffx_framegeneration_api_types.h`).
+#[repr(C)]
+struct PacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    allow_wait_for_single_object_on_fence: bool,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<PacingTuning>() == 20);
+    assert!(std::mem::offset_of!(PacingTuning, hybrid_spin_time) == 12);
+    assert!(std::mem::offset_of!(PacingTuning, allow_wait_for_single_object_on_fence) == 16);
+    assert!(std::mem::size_of::<SwapChainKeyValue>() == 40);
+};
+
+/// `FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING`.
+const SWAP_CHAIN_KEY_FRAME_PACING_TUNING: u64 = 2;
+
+/// `BOGDY_FSR_FG_PACING_TUNING=1` (opt-in; default off = AMD's defaults, as
+/// V1.5): AMD's swap chain paces with a hybrid spin (it sleeps until 2 timer
+/// ticks before a present is due, 1 ms ticks with our `timeBeginPeriod(1)`,
+/// then spins) and waits for its fence with `WaitForSingleObject` instead of
+/// spinning on it. The V1.6-test1 profile had ~0.37 core of
+/// QueryPerformanceCounter spin in AMD's frame generation DLL. Safety margin
+/// and variance factor keep AMD's defaults (0.1 ms, 0.1). Possible small
+/// pacing change; pictures and generated frames unchanged. Ported from the
+/// beta-era `VICTORY_FSR_PACING` (VIctory-NVIDIA PR #2371).
+fn pacing_tuning_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "1" | "on"))
+}
+
+#[cfg(test)]
+#[test]
+fn should_tune_the_pacing_only_when_asked() {
+    assert!(!pacing_tuning_asked(None));
+    assert!(!pacing_tuning_asked(Some("0")));
+    assert!(!pacing_tuning_asked(Some("")));
+    assert!(pacing_tuning_asked(Some(" 1 ")));
+    assert!(pacing_tuning_asked(Some("on")));
+}
+
+/// Tunes the pacing of AMD's swap chain `swap` when
+/// `BOGDY_FSR_FG_PACING_TUNING=1` ([`pacing_tuning_asked`]).
+fn tune_pacing(api: &ffx::Api, swap: &mut ffx::Context) {
+    if !pacing_tuning_asked(std::env::var("BOGDY_FSR_FG_PACING_TUNING").ok().as_deref()) {
+        return;
+    }
+    let mut tuning = PacingTuning {
+        safety_margin_ms: 0.1,
+        variance_factor: 0.1,
+        allow_hybrid_spin: true,
+        hybrid_spin_time: 2,
+        allow_wait_for_single_object_on_fence: true,
+    };
+    let desc = SwapChainKeyValue {
+        header: Header::new(ffx::CONFIGURE_FGSWAPCHAIN_KEYVALUE_DX12),
+        key: SWAP_CHAIN_KEY_FRAME_PACING_TUNING,
+        u64: 0,
+        ptr: (&raw mut tuning).cast(),
+    };
+    // SAFETY: the swap chain's context just made; the description and the
+    // tuning it points at live through the call, which copies them.
+    let result = unsafe { (api.configure)(swap, &desc.header) };
+    if result == OK {
+        tracing::info!(
+            "FSR frame generation: AMD's swap chain paces with a hybrid spin and waits for its fence \
+             (BOGDY_FSR_FG_PACING_TUNING=1)"
+        );
+    } else {
+        tracing::warn!(result, "FSR frame generation: the pacing tuning was refused; AMD's defaults stay");
+    }
+}
+
 /// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0).
 const SWAP_CHAIN_VERSION: u32 = 4 << 22;
 
@@ -473,6 +557,7 @@ pub(crate) fn wrap(
     // SAFETY: the one reference of ours, to the swap chain the call left there.
     let back = unsafe { IDXGISwapChain4::from_raw(raw) };
     SWAP_CONTEXT.store(handle as usize, Relaxed);
+    tune_pacing(api, &mut handle);
     let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
     tracing::info!(provider, "FSR frame generation: AMD's swap chain presents and paces the frames");
     back.cast::<IDXGISwapChain3>().map_err(|_| None)

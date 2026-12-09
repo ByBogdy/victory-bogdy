@@ -153,6 +153,7 @@ impl Pending {
             let _ = s.translated();
         }
         let translating = began.elapsed();
+        super::blobs::pipeline_key(&self.key);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -2246,7 +2247,8 @@ fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let physical = physical_cores();
     let ram_gib = crate::host::total_physical_ram().map(|b| b >> 30);
-    let env_val = std::env::var("BOGDY_PRELOAD_THREADS")
+    let env_val = std::env::var("BOGDY_PIPELINE_WORKERS")
+        .or_else(|_| std::env::var("BOGDY_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("BOGDY_PRELOAD_CPU"))
         .ok();
     let chosen = env_val.as_deref().map(|s| s.trim().to_ascii_lowercase());

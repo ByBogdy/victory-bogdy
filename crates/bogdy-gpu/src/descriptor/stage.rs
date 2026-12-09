@@ -124,7 +124,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
@@ -2116,6 +2116,129 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
+/// `BOGDY_STAGE_SWEEP_INCREMENTAL=0`: every sweep looks at every page of the
+/// view tables, as V1.5. Default on (larp e33e3692 #3986): a sweep looks at
+/// a quarter of the made pages, from where the last one stopped, so an idle
+/// view goes back up to four sweeps later and no sweep walks all the pages.
+fn sweep_incremental() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_sweep_incremental(std::env::var("BOGDY_STAGE_SWEEP_INCREMENTAL").ok().as_deref()))
+}
+
+fn parse_sweep_incremental(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+}
+
+/// How many made pages one sweep looks at: a quarter (rounded up) when
+/// `incremental`, else all.
+fn sweep_budget(made: usize, incremental: bool) -> usize {
+    if incremental { made.div_ceil(4) } else { made }
+}
+
+/// Looks at [`sweep_budget`] made pages of `table` from `*cursor` (going
+/// round), letting go of their idle entries into `retired`; the cursor is
+/// left after the last page looked at. Returns the pages looked at.
+fn sweep_table(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    let_go: N,
+    cursor: &AtomicUsize,
+    incremental: bool,
+    now: u64,
+    retired: &mut Vec<Ended>,
+) -> usize {
+    let made = table.0.iter().filter(|p| p.get().is_some()).count();
+    let budget = sweep_budget(made, incremental);
+    if budget == 0 {
+        return 0;
+    }
+    let start = if incremental { cursor.load(Relaxed) % PAGES } else { 0 };
+    let (mut swept, mut next) = (0usize, start);
+    for offset in 0..PAGES {
+        let p = (start + offset) % PAGES;
+        next = (p + 1) % PAGES;
+        let Some(page) = table.0[p].get() else { continue };
+        for (n, e) in page.iter().enumerate() {
+            let used = e.used.load(Relaxed);
+            if used == 0 {
+                continue;
+            }
+            let key = e.key.load(Acquire);
+            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+                continue;
+            }
+            if key != 0 {
+                moved_now();
+            }
+            // (Busy: a making; looked at again next time.)
+            let Ok(mut held) = e.kept.try_lock() else { continue };
+            if e.key.load(Acquire) != 0 {
+                continue;
+            }
+            e.used.store(0, Relaxed);
+            // Its key cleared, then its place: it answers no more, and
+            // ends.
+            e.view.store(std::ptr::null_mut(), Release);
+            if let Some(kept) = held.take() {
+                count(let_go);
+                retired.push(Ended::Kept(kept));
+            }
+            // Under the entry's lock: a making of it inserts its range so.
+            if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                ranged.remove((p * PAGE + n) as u32);
+            }
+        }
+        swept += 1;
+        if swept >= budget {
+            break;
+        }
+    }
+    if incremental {
+        cursor.store(next, Relaxed);
+    }
+    swept
+}
+
+#[cfg(test)]
+mod sweep_budget_tests {
+    use super::*;
+
+    #[test]
+    fn should_look_at_a_quarter_of_the_pages_only_when_incremental() {
+        assert_eq!(sweep_budget(0, true), 0);
+        assert_eq!(sweep_budget(1, true), 1);
+        assert_eq!(sweep_budget(5, true), 2);
+        assert_eq!(sweep_budget(8, true), 2);
+        assert_eq!(sweep_budget(8, false), 8);
+        assert!(parse_sweep_incremental(None));
+        assert!(!parse_sweep_incremental(Some(" 0 ")));
+        assert!(!parse_sweep_incremental(Some("off")));
+    }
+
+    #[test]
+    fn should_go_round_the_made_pages_from_the_cursor() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let cursor = AtomicUsize::new(0);
+        let mut retired = Vec::new();
+        assert_eq!(sweep_table(&table, &ranged, N::LetGo, &cursor, true, 100, &mut retired), 0);
+        for p in [3, 7, 11, 500, 1000] {
+            let _ = table.0[p].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
+        }
+        // Five made: two a sweep, the cursor after the last looked at.
+        assert_eq!(sweep_table(&table, &ranged, N::LetGo, &cursor, true, 100, &mut retired), 2);
+        assert_eq!(cursor.load(Relaxed), 8);
+        assert_eq!(sweep_table(&table, &ranged, N::LetGo, &cursor, true, 100, &mut retired), 2);
+        assert_eq!(cursor.load(Relaxed), 501);
+        assert_eq!(sweep_table(&table, &ranged, N::LetGo, &cursor, true, 100, &mut retired), 2);
+        assert_eq!(cursor.load(Relaxed), 4);
+        // Not incremental: every made page, the cursor left alone.
+        assert_eq!(sweep_table(&table, &ranged, N::LetGo, &cursor, false, 100, &mut retired), 5);
+        assert_eq!(cursor.load(Relaxed), 4);
+        assert!(retired.is_empty());
+    }
+}
+
 /// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
@@ -2128,40 +2251,16 @@ pub(crate) fn sweep() {
         return;
     }
     let now = frame + 1;
-    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate() {
-            let Some(page) = page.get() else { continue };
-            for (n, e) in page.iter().enumerate() {
-                let used = e.used.load(Relaxed);
-                if used == 0 {
-                    continue;
-                }
-                let key = e.key.load(Acquire);
-                if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
-                    continue;
-                }
-                if key != 0 {
-                    moved_now();
-                }
-                // (Busy: a making; looked at again next time.)
-                let Ok(mut held) = e.kept.try_lock() else { continue };
-                if e.key.load(Acquire) != 0 {
-                    continue;
-                }
-                e.used.store(0, Relaxed);
-                // Its key cleared, then its place: it answers no more, and
-                // ends.
-                e.view.store(std::ptr::null_mut(), Release);
-                if let Some(kept) = held.take() {
-                    count(let_go);
-                    retire(Ended::Kept(kept));
-                }
-                // Under the entry's lock: a making of it inserts its range so.
-                if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    ranged.remove((p * PAGE + n) as u32);
-                }
-            }
-        }
+    static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
+    static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
+    let incremental = sweep_incremental();
+    // (Retired together after the tables, at one stamp: larp e33e3692.)
+    let mut retired: Vec<Ended> = Vec::new();
+    for (table, ranged, let_go, cursor) in [
+        (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
+        (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
+    ] {
+        sweep_table(table, ranged, let_go, cursor, incremental, now, &mut retired);
     }
     for shared in &SHARED {
         // (Retired and let go after the locks.)
@@ -2181,9 +2280,13 @@ pub(crate) fn sweep() {
             }
             count_n(N::LetGoPlaced, gone.len() as u64);
         }
-        // Out of their map and its index, they end.
-        retire_all(gone.into_iter().map(Ended::Kept));
+        // Out of their map and its index, they end (with the tables'; the
+        // last reference of `unindexed` lives on in `retired`).
+        retired.extend(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
+    }
+    if !retired.is_empty() {
+        retire_all(retired);
     }
     // Threads that make views of per-frame memory no more: their sets end.
     let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
