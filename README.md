@@ -13,7 +13,8 @@ Independent community project under GPL-3.0-or-later. Not affiliated with or end
 | Download | When to use it |
 | --- | --- |
 | [**Launcher 1.1.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.1.0/VIctory-Bogdy-Launcher.exe) | Recommended for a first install. It verifies downloads, remembers your settings and installs the game version for you. |
-| [**Recommended · V1.5** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.5.0/victory-bogdy-v1.5.0-windows-x64-x86-64-v3.zip) | For manual setup, on any Ryzen or an Intel processor since Haswell. SHA-256 `675235eb80b43f566a4072e13b6934c6ff6ebeba942eadfd58d586f901defcc3`. |
+| [**Recommended · V1.6** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.6.0/victory-bogdy-v1.6.0-windows-x64-x86-64-v3.zip) | For manual setup, on any Ryzen or an Intel processor since Haswell. SHA-256 `067210d97556753b9a0b51f123ecf93c08a132dd7b9cec41cdca8cf6db0dbd60`. |
+| [**Also recommended · V1.5** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.5.0/victory-bogdy-v1.5.0-windows-x64-x86-64-v3.zip) | For manual setup, on any Ryzen or an Intel processor since Haswell. SHA-256 `675235eb80b43f566a4072e13b6934c6ff6ebeba942eadfd58d586f901defcc3`. |
 
 Older versions and betas are not recommended; they stay on the releases page: [all releases](https://github.com/ByBogdy/victory-bogdy/releases).
 
@@ -26,9 +27,9 @@ Older versions and betas are not recommended; they stay on the releases page: [a
 ### First run with the launcher
 
 1. Open `VIctory-Bogdy-Launcher.exe`. Under **Settings**, select the folder containing `game_scarlett_master.exe` and your BCPack tables file.
-2. Under **Versions**, install V1.5. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
+2. Under **Versions**, install V1.6. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
 3. Open **My PC** to review the suggested picture mode, FSR quality and texture settings. Select **Apply** to use them.
-4. Open **Play**, select V1.5 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
+4. Open **Play**, select V1.6 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
 5. Press **F1** in game to adjust the picture or frame generation. Save your game before choosing **Save and restart**. After exiting, open **Performance** to compare sessions.
 
 ### Manual setup with the ZIP
@@ -43,20 +44,27 @@ pwsh -NoProfile -File .\scripts\PLAY_AMD.ps1
 To verify the archive, run this in your download folder and compare the result with `675235eb80b43f566a4072e13b6934c6ff6ebeba942eadfd58d586f901defcc3`.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v1.5.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v1.6.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
 ```
 
 ## Performance on the test PC
 
 Components, Windows and AMD Adrenalin settings: **[test PC](docs/TEST_PC.md)**. Sustained 30 base FPS, long-session stability and save/reload reliability remain open goals.
 
-## What is new in V1.5
+## What is new in V1.6
+
+- **Far fewer stutters.** The title's threads have a priority cap (on by default): in a 4-minute test only 2% of frames went over 50 ms, against 13-28% in the other variants tried.
+- **Longer detail distance.** The object detail distance goes from 0.75 to 1.5, so trees, objects and characters appear farther away. It costs some FPS in empty streets; change it in the F1 menu ("Object detail distance").
+- **More FPS in dense traffic.** About 20 FPS at 6,000-8,000 objects a frame against 15 in V1.5. Measured in a 10-minute session (RX 9060 XT + Ryzen 5 3600X, max quality, ray tracing, FSR 4 quality and frame generation): 26.4 / 23.2 / 20.5 / 19.0 FPS at 2,500-4,500 / 4,500-6,000 / 6,000-8,000 / over 8,000 objects (V1.5: 25.1 / 22.3 / 15.0 from other sessions, so the comparison is approximate).
+- Less CPU (cheaper waits, much faster audio reverb), larp fixes (#687, #1256, #3986, #1434, water shader) and larp-amd fixes (compiler guard, memory reservation, tile order, phone photo copies). In the launcher V1.6 and V1.5 are both under Releases. [Notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.6.0)
+
+## What was new in V1.5
 
 - **Smoother frame generation.** RX 9000 cards use AMD's own FSR 4 frame generation swap chain by default: frames shown late drop from 5-6 a second to 0.
 - **Fewer stutters.** Frames over 100 ms go from 0.9% to about 0.2%.
 - **Less graphics card memory.** About 16,500 unused pipeline variants are no longer kept (1.2 to 1.5 GB less), and textures are released gradually instead of all at once.
 - **Measured** at max quality with ray tracing, FSR 4 quality and FSR frame generation at 1440p (RX 9060 XT + Ryzen 5 3600X): 24-25 FPS in light scenes (V1.4: 22.2) and 22-23 in medium ones (V1.4: 18.8); very dense traffic is similar to V1.4.
-- Memory and ray tracing fixes ported from larp (#3700, #3571, #3568, #3569, #3629, #2282, #3033, #3043) and Bogdy Menu 0.3.0 (F2) with the new logo. In the launcher only V1.5 is under Releases; everything else is under Betas. [Notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.5.0)
+- Memory and ray tracing fixes ported from larp (#3700, #3571, #3568, #3569, #3629, #2282, #3033, #3043) and Bogdy Menu 0.3.0 (F2) with the new logo. [Notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.5.0)
 
 ## What was new in V1.4
 
