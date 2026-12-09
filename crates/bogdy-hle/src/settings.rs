@@ -200,7 +200,7 @@ impl Opt {
                 let default_word = bogdy_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
                     Target::Upscaler | Target::FrameGenerator => {
-                        bogdy_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
+                        "FSR".to_owned()
                     }
                     _ => display_choice(self.def.target, ours),
                 };
@@ -431,7 +431,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => bogdy_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => bogdy_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => bogdy_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
-        Target::FrameGenerator => bogdy_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::FrameGenerator => {
+            // XeSS makes its own swap chain at the start: asked for at the next start; FSR's generator meanwhile.
+            bogdy_gpu::xefg::ask_setting(value == Some(4.0));
+            bogdy_gpu::dlssfg::ask_generator(value.map(|v| v as u32).filter(|v| *v != 4));
+        }
         Target::TextureDetail => bogdy_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => bogdy_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         // The switch its reader reads (the environment's wins), then read
