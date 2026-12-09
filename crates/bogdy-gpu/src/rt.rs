@@ -142,6 +142,23 @@ fn skip_refit(dest: u64, frame: u64) -> bool {
     skip_refit_with(refit_every(), dest, frame)
 }
 
+/// Whether the build description whose inputs are at `inputs` is an update of the standing
+/// bottom level at `dest` that waits for a later frame ([`skip_refit`]). Decided at the call
+/// ([`built`]), before its inputs are read, sized, placed or brought up to date and before
+/// its decode passes, so a skipped update costs nothing. Only an update of a bottom level
+/// mapped there that takes updates: one with no such structure is a full build, which runs.
+/// With [`refit_every`] 1 (the default) nothing is read.
+fn refit_waits(dest: u64, inputs: u64) -> bool {
+    if refit_every() <= 1 {
+        return false;
+    }
+    let Ok(h) = header(inputs) else { return false };
+    if h.top || h.flags & 0x20 == 0 || !skip_refit(dest, crate::queue::presented()) {
+        return false;
+    }
+    map_read().as_ref().and_then(|m| m.get(&dest)).is_some_and(|s| !s.top && s.updatable)
+}
+
 fn skip_refit_with(every: u64, dest: u64, frame: u64) -> bool {
     every > 1 && (frame + (dest >> 8)) % every != 0
 }
@@ -2309,7 +2326,12 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+        // (Its compacted-size asks counted as before; a skipped update answers none.)
         let posts = post_asks(d);
+        if refit_waits(dest, d + 8) {
+            REFITS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
@@ -3471,11 +3493,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updating = flags & 0x20 != 0;
-            // The lite preset: a bottom level's update waits for its frame ([`skip_refit`]).
-            if updating && !job.top && skip_refit(job.dest, crate::queue::presented()) {
-                REFITS_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
