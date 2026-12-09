@@ -11,7 +11,7 @@ const STRINGS = {
     'hero.sub': 'Port experimental para AMD', 'play.version': 'Versión', 'play.picture': 'Imagen', 'play.button': 'JUGAR',
     'pic.1440': '1440p (escena 1080p)', 'pic.native': '1440p nativo', 'pic.fsr': 'Series S + AMD FSR · recomendado',
     'pic.s': 'Series S sin FSR', 'pic.x': 'Series X (por defecto del juego)', 'pic.1080fsr': '1440p (escena 1080p) + AMD FSR (+FG)',
-    's.rt': 'Ray tracing (experimental)', 'settings.rtnote': 'Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.',
+    's.rt': 'Ray tracing', 'play.fg': 'Generación de fotogramas', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'Intel XeSS 2X (requiere V1.7)', 'fg.off': 'Apagada', 'settings.rtnote': 'Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.',
     'settings.rtwins': 'El ray tracing está activado: el modo de prueba no se usa.', 'settings.rtmissing': 'La versión elegida no tiene ningún interruptor de ray tracing que el launcher pueda activar.',
     rtPreparing: 'Ray tracing: primero se preparan sus shaders (puede tardar unos minutos), luego arranca el juego.',
     'versions.title': 'Versiones', 'versions.all': 'Todas', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
@@ -43,7 +43,7 @@ const STRINGS = {
     'hero.sub': 'Experimental AMD port', 'play.version': 'Version', 'play.picture': 'Picture', 'play.button': 'PLAY',
     'pic.1440': '1440p (1080p scene)', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR · recommended',
     'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)', 'pic.1080fsr': '1440p (1080p scene) + AMD FSR (+FG)',
-    's.rt': 'Ray tracing (experimental)', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
+    's.rt': 'Ray tracing', 'play.fg': 'Frame generation', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'Intel XeSS 2X (needs V1.7)', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
     'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing switch the launcher could turn on.',
     rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
     'versions.title': 'Versions', 'versions.all': 'All', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
@@ -345,6 +345,8 @@ function renderSettings() {
   $('#skip-intro').checked = !!state.config.skip_intro;
   $('#cpu-build').value = state.config.cpu_build || '';
   $('#ray-tracing').checked = state.config.ray_tracing;
+  $('#play-rt').checked = state.config.ray_tracing;
+  $('#play-fg').value = state.config.frame_generator || 'fsr';
   // From beta23 the engine takes its FPS cap from the game's own menu: the launcher's select would do nothing.
   $('#cap-field').hidden = !!state.self_contained;
   $('#cap-own').hidden = !state.self_contained;
@@ -378,6 +380,7 @@ function renderRtNotes() {
   const has = !!versionSets && versionSets.includes('rt-lite');
   const none = noRtSwitch();
   $('#rt-switch').hidden = none; $('#rt-note').hidden = none;
+  $('#play-rt-switch').hidden = none;
   $('#rt-missing').hidden = !none;
   $('#rt-wins').hidden = !(rt && has && state.config.experiment);
   renderProfiles();
@@ -547,6 +550,8 @@ function wire() {
   $('#skip-prep').onchange = (e) => saveConfig({ skip_preparation: e.target.checked });
   $('#skip-intro').onchange = (e) => saveConfig({ skip_intro: e.target.checked });
   $('#ray-tracing').onchange = (e) => saveConfig({ ray_tracing: e.target.checked });
+  $('#play-rt').onchange = (e) => saveConfig({ ray_tracing: e.target.checked });
+  $('#play-fg').onchange = (e) => saveConfig({ frame_generator: e.target.value });
   $('#texture-room').oninput = (e) => { $('#texture-room-v').textContent = `${e.target.value} %`; };
   $('#texture-room').onchange = (e) => saveConfig({ texture_room: Number(e.target.value) });
   $('#texture-reserve').oninput = (e) => { $('#texture-reserve-v').textContent = `${e.target.value} MiB`; };
@@ -1461,7 +1466,39 @@ function renderMods(s) {
 }
 async function loadMods() {
   try { renderMods(await invoke('mods_state')); } catch (e) { toast(String(e), 'err'); }
+  loadWebMods();
 }
+// The community list of portwatch-vi.xyz (kept up to date by its owner), downloaded from each mod's GitHub release.
+Object.assign(STRINGS.es, { 'wm.title': 'Mods de la comunidad', 'wm.intro': 'Lista de portwatch-vi.xyz, que se actualiza sola. Cada mod se descarga de su propio GitHub, con la suma SHA-256 comprobada, a la carpeta del launcher (no se mete en el juego solo).', 'wm.warn': 'Son programas de terceros, no míos: mira su código antes de usarlos. No están probados en VIctory-AMD salvo que lo ponga.', 'wm.refresh': 'Actualizar lista', 'wm.site': 'Abrir la web', 'wm.download': 'Descargar', 'wm.update': 'Actualizar', 'wm.open': 'Abrir carpeta', 'wm.remove': 'Quitar', 'wm.source': 'Código', 'wm.installed': 'Descargado: {tag}', 'wm.works': 'Funciona en: {list}', 'wm.offline': 'sin conexión: copia guardada', 'wm.updated': 'actualizada {when}', 'wm.empty': 'No hay mods en la lista.', 'wm.done': '{name} descargado.' });
+Object.assign(STRINGS.en, { 'wm.title': 'Community mods', 'wm.intro': "List from portwatch-vi.xyz, which updates by itself. Each mod is downloaded from its own GitHub with its SHA-256 checked, into the launcher's folder (it is not put into the game for you).", 'wm.warn': 'These are third-party programs, not mine: read their code before using them. Not tested on VIctory-AMD unless it says so.', 'wm.refresh': 'Refresh list', 'wm.site': 'Open the site', 'wm.download': 'Download', 'wm.update': 'Update', 'wm.open': 'Open folder', 'wm.remove': 'Remove', 'wm.source': 'Source', 'wm.installed': 'Downloaded: {tag}', 'wm.works': 'Works on: {list}', 'wm.offline': 'offline: saved copy', 'wm.updated': 'updated {when}', 'wm.empty': 'No mods in the list.', 'wm.done': '{name} downloaded.' });
+async function loadWebMods() {
+  const box = $('#wm-list'); if (!box) return;
+  let list, have;
+  try { [list, have] = await Promise.all([invoke('webmods_list'), invoke('webmods_installed')]); }
+  catch (err) { box.textContent = String(err); return; }
+  const tags = Object.fromEntries(have.map((h) => [h.id, h.tag]));
+  $('#wm-updated').textContent = [list.offline ? t('wm.offline') : '', list.updated ? t('wm.updated').replace('{when}', new Date(list.updated).toLocaleString()) : ''].filter(Boolean).join(' · ');
+  box.replaceChildren();
+  if (!list.mods.length) { box.textContent = t('wm.empty'); return; }
+  for (const m of [...list.mods].sort((a, b) => b.likes - a.likes)) {
+    const row = document.createElement('div'); row.className = 'item';
+    const title = document.createElement('b'); title.textContent = m.name;
+    const meta = document.createElement('span'); meta.className = 'muted small'; meta.textContent = ` ${m.category} · ♥ ${m.likes} · ${m.repo}`;
+    const desc = document.createElement('p'); desc.className = 'small'; desc.textContent = m.description;
+    const works = document.createElement('p'); works.className = 'muted small'; works.textContent = (m.works.length ? t('wm.works').replace('{list}', m.works.join(', ')) : '') + (tags[m.id] ? ' · ' + t('wm.installed').replace('{tag}', tags[m.id]) : '');
+    const btns = document.createElement('div'); btns.className = 'row-buttons';
+    const mk = (label, fn, cls = 'ghost') => { const b = document.createElement('button'); b.className = cls; b.textContent = label; b.onclick = fn; btns.append(b); return b; };
+    mk(tags[m.id] ? t('wm.update') : t('wm.download'), async (ev) => {
+      const b = ev.currentTarget; b.disabled = true;
+      try { await invoke('webmods_install', { id: m.id }); toast(t('wm.done').replace('{name}', m.name), 'ok'); } catch (err) { toast(String(err), 'err'); }
+      loadWebMods();
+    });
+    if (tags[m.id]) { mk(t('wm.open'), () => invoke('webmods_open', { id: m.id }).catch((err) => toast(String(err), 'err'))); mk(t('wm.remove'), async () => { try { await invoke('webmods_remove', { id: m.id }); } catch (err) { toast(String(err), 'err'); } loadWebMods(); }); }
+    mk(t('wm.source'), () => invoke('open_link', { which: 'repo:' + m.repo }).catch(() => {}));
+    row.append(title, meta, desc, works, btns); box.append(row);
+  }
+}
+$('#wm-refresh') && ($('#wm-refresh').onclick = loadWebMods);
 for (const id of ['bogdy']) {
   $(`#mods-install-${id}`).onclick = async () => {
     const b = $(`#mods-install-${id}`); b.disabled = true; $(`#mods-${id}`).textContent = t('mods.working');
