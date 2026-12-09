@@ -76,9 +76,9 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// Which dynamic slots are free (taken: by lists not yet reset), and
+    /// the word the search for free ones starts at.
+    next: Mutex<FreeSlots>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -86,8 +86,7 @@ pub(crate) struct HostHeap {
     /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
     /// something is given back the free runs only shrink, so a run of that
     /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs. (A free run that lies
-    /// across the place the search starts from is seen by neither.)
+    /// whole ring under the lock every taker needs.
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
@@ -522,7 +521,11 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            next: Mutex::new({
+                let mut slots = FreeSlots::new(dynamic as usize);
+                slots.take(0, (fixed as usize).min(dynamic as usize));
+                slots
+            }),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() {
@@ -995,28 +998,11 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
+        let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { slots.alloc(n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1033,11 +1019,9 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
-        *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.dynamic_base + first as u32)
     }
 
@@ -4131,7 +4115,7 @@ mod sampler_guard_tests {
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
 fn give_back<T>(
-    next: &Mutex<(u32, Vec<bool>)>,
+    next: &Mutex<FreeSlots>,
     kept: &[Mutex<Option<T>>],
     base: u32,
     dynamic: u32,
@@ -4140,27 +4124,345 @@ fn give_back<T>(
     given: impl FnOnce(u32),
 ) -> Vec<T> {
     let mut old = Vec::new();
-    let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
-    let end = at.saturating_add(n).min(dynamic) as usize;
-    if let Some(slots) = guard.1.get_mut(at as usize..end) {
+    let mut slots = next.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, end) = (at as usize, at.saturating_add(n).min(dynamic) as usize);
+    if at <= end && end <= slots.len() {
         let mut count = 0;
-        for (i, taken) in slots.iter_mut().enumerate() {
-            if !*taken {
+        for i in at..end {
+            if slots.is_free(i) {
                 continue;
             }
             count += 1;
-            let index = (base as usize).saturating_add(at as usize + i);
+            let index = (base as usize).saturating_add(i);
             if let Some(slot) = kept.get(index)
                 && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
                 old.push(resource);
             }
-            *taken = false;
         }
+        slots.release(at, end - at);
         given(count);
     }
-    drop(guard);
+    drop(slots);
     old
+}
+
+/// Which of `len` slots are free, one bit each (1: free), and the word the
+/// search for free ones starts at. The bits past `len` in the last word
+/// read taken, so a search never hands out a slot past the end.
+pub(crate) struct FreeSlots {
+    words: Vec<u64>,
+    len: usize,
+    /// The word index the search starts at (taking moves it past what
+    /// was taken; giving back moves it back to what was given).
+    next: usize,
+}
+
+impl FreeSlots {
+    /// `len` slots, all free.
+    pub(crate) fn new(len: usize) -> Self {
+        let mut words = vec![u64::MAX; len.div_ceil(64)];
+        if let Some(last) = words.last_mut()
+            && !len.is_multiple_of(64)
+        {
+            *last = (1u64 << (len % 64)) - 1;
+        }
+        FreeSlots { words, len, next: 0 }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn is_free(&self, at: usize) -> bool {
+        at < self.len && (self.words[at / 64] >> (at % 64)) & 1 != 0
+    }
+
+    /// The mask of bits `from..from + n` of one word (`from + n <= 64`).
+    fn mask(from: usize, n: usize) -> u64 {
+        if n >= 64 { u64::MAX } else { ((1u64 << n) - 1) << from }
+    }
+
+    /// Sets bits `at..at + n` (cut at `len`) to `free`.
+    fn set(&mut self, at: usize, n: usize, free: bool) {
+        let end = at.saturating_add(n).min(self.len);
+        let mut i = at;
+        while i < end {
+            let (word, bit) = (i / 64, i % 64);
+            let k = (64 - bit).min(end - i);
+            let mask = Self::mask(bit, k);
+            if free {
+                self.words[word] |= mask;
+            } else {
+                self.words[word] &= !mask;
+            }
+            i += k;
+        }
+    }
+
+    /// Marks slots `at..at + n` taken, whatever they were.
+    pub(crate) fn take(&mut self, at: usize, n: usize) {
+        self.set(at, n, false);
+    }
+
+    /// Marks slots `at..at + n` free and starts the next search at them.
+    pub(crate) fn release(&mut self, at: usize, n: usize) {
+        if at >= self.len {
+            return;
+        }
+        self.set(at, n, true);
+        self.next = self.next.min(at / 64);
+    }
+
+    /// The first free slot in `from..end`.
+    fn first_free(&self, from: usize, end: usize) -> Option<usize> {
+        let mut i = from;
+        while i < end {
+            let (word, bit) = (i / 64, i % 64);
+            let free = self.words[word] >> bit;
+            if free != 0 {
+                let at = i + free.trailing_zeros() as usize;
+                return (at < end).then_some(at);
+            }
+            i += 64 - bit;
+        }
+        None
+    }
+
+    /// How many slots from `at` on are free, counting no more than `most`.
+    fn free_run(&self, at: usize, most: usize) -> usize {
+        let mut run = 0;
+        while run < most && at + run < self.len {
+            let i = at + run;
+            let (word, bit) = (i / 64, i % 64);
+            // Bits past `len` read taken, so a run never goes past `len`.
+            let ones = ((self.words[word] >> bit).trailing_ones() as usize).min(64 - bit);
+            run += ones;
+            if ones < 64 - bit {
+                break;
+            }
+        }
+        run.min(most)
+    }
+
+    /// The first start in `from..end` of `n` free slots in a row (a run
+    /// may go past `end`, not past `len`).
+    fn find_run(&self, from: usize, end: usize, n: usize) -> Option<usize> {
+        let mut i = from;
+        while let Some(at) = self.first_free(i, end) {
+            if at + n > self.len {
+                return None;
+            }
+            let run = self.free_run(at, n);
+            if run == n {
+                return Some(at);
+            }
+            // Slot `at + run` is taken: no run starts at or before it.
+            i = at + run + 1;
+        }
+        None
+    }
+
+    /// Takes `n` free slots in a row: the first's index. The search starts
+    /// at the `next` word and wraps to the start; it sees every run.
+    pub(crate) fn alloc(&mut self, n: usize) -> Option<usize> {
+        if n == 0 || n > self.len {
+            return None;
+        }
+        let words = self.words.len();
+        if n == 1 {
+            let word = (self.next..words).chain(0..self.next).find(|&w| self.words[w] != 0)?;
+            let bit = self.words[word].trailing_zeros() as usize;
+            self.words[word] &= !(1u64 << bit);
+            self.next = word;
+            return Some(word * 64 + bit);
+        }
+        let start = self.next * 64;
+        let at = self.find_run(start, self.len, n).or_else(|| self.find_run(0, start.min(self.len), n))?;
+        self.take(at, n);
+        self.next = (at + n) / 64;
+        if self.next >= words {
+            self.next = 0;
+        }
+        Some(at)
+    }
+}
+
+#[cfg(test)]
+mod dynamic_slot_tests {
+    use super::*;
+
+    fn taken_all(slots: &FreeSlots) -> bool {
+        (0..slots.len()).all(|i| !slots.is_free(i))
+    }
+
+    /// Single slots come out in order across word boundaries, given back
+    /// ones are found again first, and the last slot is reachable.
+    #[test]
+    fn single_slots_across_word_boundaries() {
+        let mut slots = FreeSlots::new(200);
+        let got: Vec<_> = (0..200).map(|_| slots.alloc(1).unwrap()).collect();
+        assert_eq!(got, (0..200).collect::<Vec<_>>());
+        assert!(taken_all(&slots));
+        assert_eq!(slots.alloc(1), None);
+        for at in [0, 63, 64, 65, 199] {
+            slots.release(at, 1);
+            assert!(slots.is_free(at));
+            assert_eq!(slots.alloc(1), Some(at), "slot {at} found again");
+            assert_eq!(slots.alloc(1), None);
+        }
+        slots.release(65, 1);
+        slots.release(63, 1);
+        assert_eq!(slots.alloc(1), Some(63));
+        assert_eq!(slots.alloc(1), Some(65));
+    }
+
+    /// The bits past a `len` that is not a multiple of 64 are never handed out.
+    #[test]
+    fn never_past_len() {
+        let mut slots = FreeSlots::new(70);
+        let got: Vec<_> = std::iter::from_fn(|| slots.alloc(1)).collect();
+        assert_eq!(got, (0..70).collect::<Vec<_>>());
+        assert!(!slots.is_free(70));
+        slots.release(70, 5);
+        assert_eq!(slots.alloc(1), None);
+        slots.release(60, 100);
+        assert_eq!(slots.alloc(10), Some(60));
+        assert_eq!(slots.alloc(1), None);
+
+        let mut slots = FreeSlots::new(70);
+        assert_eq!(slots.alloc(71), None);
+        slots.take(0, 65);
+        assert_eq!(slots.alloc(6), None, "only 5 slots left before the end");
+        assert_eq!(slots.alloc(5), Some(65));
+    }
+
+    /// A run lies across a word boundary, and one that does not fit in the
+    /// first gap is found in a later one.
+    #[test]
+    fn runs_across_word_boundaries() {
+        let mut slots = FreeSlots::new(256);
+        slots.take(0, 256);
+        slots.release(60, 16);
+        assert_eq!(slots.alloc(16), Some(60));
+        assert!(taken_all(&slots));
+
+        slots.release(10, 8);
+        slots.release(100, 40);
+        assert_eq!(slots.alloc(20), Some(100));
+        assert_eq!(slots.alloc(20), Some(120));
+        assert_eq!(slots.alloc(9), None);
+        assert_eq!(slots.alloc(8), Some(10));
+
+        // A run that starts before the search's word and ends past it.
+        let mut slots = FreeSlots::new(256);
+        slots.take(0, 256);
+        slots.release(120, 20);
+        slots.next = 2;
+        assert_eq!(slots.alloc(20), Some(120));
+
+        // A run of a whole word and more.
+        let mut slots = FreeSlots::new(256);
+        slots.take(0, 1);
+        assert_eq!(slots.alloc(200), Some(1));
+        assert_eq!(slots.alloc(56), None);
+        assert_eq!(slots.alloc(55), Some(201));
+    }
+
+    /// Taking every slot leaves nothing; giving back makes them free again.
+    #[test]
+    fn exhaustion_and_release() {
+        let mut slots = FreeSlots::new(130);
+        assert_eq!(slots.alloc(64), Some(0));
+        assert_eq!(slots.alloc(64), Some(64));
+        assert_eq!(slots.alloc(3), None);
+        assert_eq!(slots.alloc(2), Some(128));
+        assert_eq!(slots.alloc(1), None);
+        assert!(taken_all(&slots));
+        slots.release(0, 130);
+        assert_eq!(slots.alloc(130), Some(0));
+        slots.release(30, 50);
+        assert_eq!(slots.alloc(1), Some(30));
+        assert_eq!(slots.alloc(49), Some(31));
+        assert_eq!(slots.alloc(1), None);
+
+        let mut empty = FreeSlots::new(0);
+        assert_eq!(empty.alloc(1), None);
+        empty.release(0, 1);
+        assert_eq!(empty.alloc(1), None);
+    }
+
+    /// A slot given back and taken again at once keeps what its new taker
+    /// put there: the release takes the old resource before the slot reads
+    /// free, never the new one after (one slot, two threads, many rounds).
+    #[test]
+    fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
+        use std::sync::{Arc, Barrier};
+        const ROUNDS: usize = 20_000;
+        let next = Arc::new(Mutex::new(FreeSlots::new(1)));
+        let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
+        let barrier = Arc::new(Barrier::new(2));
+        let releaser = {
+            let (next, kept, barrier) = (Arc::clone(&next), Arc::clone(&kept), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let mut retired = Vec::new();
+                for round in 0..ROUNDS {
+                    // The slot is taken and keeps this round's old resource.
+                    *kept[0].lock().unwrap() = Some(2 * round);
+                    next.lock().unwrap().take(0, 1);
+                    barrier.wait();
+                    let mut count = 0;
+                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    assert_eq!(count, 1);
+                    barrier.wait();
+                    // The taker looks at the slot before the next round.
+                    barrier.wait();
+                }
+                retired
+            })
+        };
+        let mut lost = 0;
+        for round in 0..ROUNDS {
+            barrier.wait();
+            // Take the slot as soon as it reads free, and keep a new resource.
+            while next.lock().unwrap().alloc(1).is_none() {
+                std::hint::spin_loop();
+            }
+            let old = kept[0].lock().unwrap().replace(2 * round + 1);
+            assert_ne!(old, Some(2 * round + 1));
+            barrier.wait();
+            if *kept[0].lock().unwrap() != Some(2 * round + 1) {
+                lost += 1;
+            }
+            barrier.wait();
+        }
+        let retired = releaser.join().unwrap();
+        assert_eq!(lost, 0, "the new taker's resource was taken from it");
+        assert!(retired.iter().all(|r| r % 2 == 0), "a new taker's resource was retired");
+        // Every old resource went exactly once: by the release, or (when the
+        // new taker came first, which the slot's lock orders) never kept.
+        assert!(retired.len() <= ROUNDS);
+    }
+
+    /// Only slots that were taken are emptied and counted, and a range past
+    /// the dynamic slots or one that overflows is cut where they end.
+    #[test]
+    fn give_back_counts_and_empties_only_taken_slots() {
+        let next = Mutex::new(FreeSlots::new(4));
+        next.lock().unwrap().take(0, 1);
+        next.lock().unwrap().take(2, 2);
+        let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
+        let mut count = 0;
+        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+        assert_eq!((count, old), (2, vec![2, 4]));
+        assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
+        let free: Vec<_> = (0..4).map(|i| next.lock().unwrap().is_free(i)).collect();
+        assert_eq!(free, [true, true, true, false]);
+        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+        assert_eq!((count, old), (1, vec![5]));
+        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+        assert!(old.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -4221,80 +4523,6 @@ mod null_uav_tests {
         assert!(!is_raw(null_uav_buffer_desc(&uav(2, 0, 0))), "typed R32G32B32A32_FLOAT");
     }
 }
-    /// A slot given back and taken again at once keeps what its new taker
-    /// put there: the release takes the old resource before the slot reads
-    /// free, never the new one after (one slot, two threads, many rounds).
-    #[test]
-    fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
-        use std::sync::{Arc, Barrier};
-        const ROUNDS: usize = 20_000;
-        let next = Arc::new(Mutex::new((0u32, vec![true])));
-        let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
-        let barrier = Arc::new(Barrier::new(2));
-        let releaser = {
-            let (next, kept, barrier) = (Arc::clone(&next), Arc::clone(&kept), Arc::clone(&barrier));
-            std::thread::spawn(move || {
-                let mut retired = Vec::new();
-                for round in 0..ROUNDS {
-                    // The slot is taken and keeps this round's old resource.
-                    *kept[0].lock().unwrap() = Some(2 * round);
-                    next.lock().unwrap().1[0] = true;
-                    barrier.wait();
-                    let mut count = 0;
-                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
-                    assert_eq!(count, 1);
-                    barrier.wait();
-                    // The taker looks at the slot before the next round.
-                    barrier.wait();
-                }
-                retired
-            })
-        };
-        let mut lost = 0;
-        for round in 0..ROUNDS {
-            barrier.wait();
-            // Take the slot as soon as it reads free, and keep a new resource.
-            loop {
-                let mut guard = next.lock().unwrap();
-                if !guard.1[0] {
-                    guard.1[0] = true;
-                    break;
-                }
-                drop(guard);
-                std::hint::spin_loop();
-            }
-            let old = kept[0].lock().unwrap().replace(2 * round + 1);
-            assert_ne!(old, Some(2 * round + 1));
-            barrier.wait();
-            if *kept[0].lock().unwrap() != Some(2 * round + 1) {
-                lost += 1;
-            }
-            barrier.wait();
-        }
-        let retired = releaser.join().unwrap();
-        assert_eq!(lost, 0, "the new taker's resource was taken from it");
-        assert!(retired.iter().all(|r| r % 2 == 0), "a new taker's resource was retired");
-        // Every old resource went exactly once: by the release, or (when the
-        // new taker came first, which the slot's lock orders) never kept.
-        assert!(retired.len() <= ROUNDS);
-    }
-
-    /// Only slots that were taken are emptied and counted, and a range past
-    /// the dynamic slots or one that overflows is cut where they end.
-    #[test]
-    fn give_back_counts_and_empties_only_taken_slots() {
-        let next = Mutex::new((0u32, vec![true, false, true, true]));
-        let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
-        let mut count = 0;
-        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
-        assert_eq!((count, old), (2, vec![2, 4]));
-        assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
-        assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
-        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
-        assert_eq!((count, old), (1, vec![5]));
-        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
-        assert!(old.is_empty());
-    }
 
 #[cfg(test)]
 mod byte_view_tests {
