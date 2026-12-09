@@ -1205,11 +1205,42 @@ pub(crate) fn uav_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// The fed heap's card buffer (`crate::heapfeed`), once made: the one copy
+/// with element grids (`Shadow::has_grids`), whose bytes other buffers
+/// placed over the same host heap alias (`Shadow::on_element`). Made once
+/// and never let go, so its pointer is kept (the feed's lock taken once).
+fn grid_aliased() -> Option<*mut std::ffi::c_void> {
+    static RAW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if let Some(&raw) = RAW.get() {
+        return Some(raw as *mut _);
+    }
+    if !crate::heapfeed::made() {
+        return None;
+    }
+    let (buffer, ..) = crate::heapfeed::card_buffer()?;
+    Some(*RAW.get_or_init(|| buffer.as_raw() as usize) as *mut _)
+}
+
+/// Whether any of `raws` is `aliased`: a barrier naming it would not order
+/// accesses through the buffers aliasing it, so the global one is wanted.
+fn names_aliased(
+    raws: impl IntoIterator<Item = *mut std::ffi::c_void>,
+    aliased: Option<*mut std::ffi::c_void>,
+) -> bool {
+    aliased.is_some_and(|a| raws.into_iter().any(|r| r == a))
+}
+
+/// The UAV barrier on all resources.
+fn uav_all() -> Vec<D3D12_RESOURCE_BARRIER> {
+    vec![D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]
+}
+
 /// The UAV barriers before copies of `resources`: one on all resources (as
-/// before), or with [`targeted`] one on each distinct resource.
+/// before), or with [`targeted`] one on each distinct resource; one on all
+/// still if any is the fed heap's ([`grid_aliased`]).
 pub(crate) fn uavs<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
     if !targeted() {
-        return vec![D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
+        return uav_all();
     }
     let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
     let mut out = Vec::new();
@@ -1220,13 +1251,21 @@ pub(crate) fn uavs<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) 
             out.push(uav_for(r));
         }
     }
+    if names_aliased(seen, grid_aliased()) {
+        return uav_all();
+    }
     out
 }
 
 /// [`wait`] scoped to `buffers` (with [`targeted`]; else [`wait`] itself): a
 /// buffer barrier with the wait's sync and access on each distinct buffer.
+/// [`wait`] too if any is the fed heap's ([`grid_aliased`]).
 pub(crate) fn wait_buffers(list: &HostList, wait: Wait, buffers: &[&ID3D12Resource]) {
-    if !targeted() || buffers.is_empty() || buffers.len() > 4 {
+    if !targeted()
+        || buffers.is_empty()
+        || buffers.len() > 4
+        || names_aliased(buffers.iter().map(|b| b.as_raw()), grid_aliased())
+    {
         self::wait(list, wait);
         return;
     }
@@ -2037,5 +2076,14 @@ mod targeted_tests {
         let b = uavs(std::iter::empty());
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+    }
+
+    #[test]
+    fn a_grid_aliased_buffer_wants_the_global_barrier() {
+        let [a, b] = [0x1000usize as *mut std::ffi::c_void, 0x2000usize as *mut _];
+        assert!(!names_aliased([a, b], None));
+        assert!(!names_aliased([a], Some(b)));
+        assert!(names_aliased([a, b], Some(b)));
+        assert!(!names_aliased(std::iter::empty(), Some(a)));
     }
 }
