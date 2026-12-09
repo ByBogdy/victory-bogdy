@@ -8,9 +8,19 @@
 - 1.0.0 offers the update itself.
 - Download: https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v1.1.0
 
+## V1.6 (1.6.0) - 2026-12-09
+
+- Recommended release, with V1.5: both are under Releases in the launcher (V1.4, V1.3 and older stay under Betas).
+- Title thread priority cap on by default (`BOGDY_TITLE_PRIO_CLAMP=0` = V1.5): frames over 50 ms 2% in a 4 minute test against 13-28% in the other variants.
+- Object detail distance seed 1.5 (was 0.75): trees, objects and NPCs appear farther; costs FPS in empty streets (F1 "Object detail distance").
+- Less CPU: cheaper title wait spin, global table recheck, DSP real FFT and silence skip (52.8 to 8.8 us a block), cheaper bind.
+- larp ports #687, #1256, #3986, #1434 and the water shader; larp-amd compiler guard, atomic placement budget, tile mapping order, readback barriers (phone photos); MiniXS opt-in switches. larp bufobj rewrite tried and reverted. Credits in docs/PROVENANCE.md.
+- RX 9060 XT + Ryzen 5 3600X, 1440p, max quality, RT on, FSR 4 quality + FSR FG, 10 minutes: 26.4 / 23.2 / 20.5 / 19.0 FPS at 2.5-4.5k / 4.5-6k / 6-8k / over 8k objects (V1.5: 25.1 / 22.3 / 15.0 from other sessions).
+- Download: https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.6.0
+
 ## V1.5 (1.5.0) - 2026-12-08
 
-- Recommended release, the only one under Releases in the launcher (V1.4, V1.3 and older are under Betas).
+- Recommended release (since V1.6 it shares Releases with V1.6; V1.4, V1.3 and older are under Betas).
 - AMD FSR 4 frame generation swap chain on by default on RX 9000 (larp-amd #622 flicker fix ported): frames shown late 5-6/s -> 0.
 - Quad-mask pipeline variants kept only when drawn (about 16,500 fewer PSOs, -1.2 to -1.5 GB VRAM), smooth kept-texture trim, empty texture heaps released: no mass texture drops.
 - larp ports #3700, #3571, #3568 (part; wide coalescing off), #3569 (opt-in), #3629 (opt-in), #2282, #3033, #3043 (part). Credits in docs/PROVENANCE.md.
