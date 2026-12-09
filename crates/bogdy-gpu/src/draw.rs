@@ -421,6 +421,15 @@ pub(crate) fn indirect_lean() -> bool {
     *ON.get_or_init(|| std::env::var("BOGDY_INDIRECT_LEAN").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Whether a [`Memo`] drops at a change of the count only the answers whose
+/// bytes a told change met (`crate::descriptor::stage::changes_in`), as the
+/// staged views do: `BOGDY_MEMO_RANGED=0` empties it at every change, as
+/// before.
+fn memo_ranged() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_MEMO_RANGED").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Whether a bind that returns to a pipeline the list already holds skips
 /// holding it again (`State::bind`): `BOGDY_BIND_LEAN=0` holds it at every
 /// change of pipeline, as before.
@@ -752,8 +761,11 @@ const MEMO_SLOTS: usize = 64;
 /// length), one per slot by a hash of the two (a later answer takes the
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
 /// (`crate::descriptor::stage::seq`: every change of what `find` answers
-/// for an address is told, `crate::shadow`), in the frame it was given in.
-/// Emptied when the count moves or the frame changes (at the next ask), and
+/// for an address is told, `crate::shadow`) that meets its bytes, in the
+/// frame it was given in. When the count moves, the answers a told change
+/// met are dropped ([`Memo::forget`]; all of them when the log no longer has
+/// every change since, or there are many). Emptied when the frame changes
+/// (at the next ask), and
 /// when the list's tables are done or its state cleared: it holds copies no
 /// longer than the list's own refreshes do, and never keeps a window of
 /// memory outside buffers from being let go once its list has run
@@ -774,6 +786,30 @@ impl Memo {
         if self.filled > 0 {
             self.slots.iter_mut().for_each(|s| *s = None);
             self.filled = 0;
+        }
+    }
+
+    /// The count of changes moved from `self.seq` to `seq` in the same
+    /// frame: drops the answers whose bytes `[address, address + len)`
+    /// (`len` at least 1, as `crate::descriptor::stage`'s ranges) a change
+    /// told in `(self.seq, seq]` met; all of them if the log no longer has
+    /// those changes or they are many. Every answer kept was found after the
+    /// count stood at `self.seq` (read before each find), so it shows every
+    /// change up to it; the changes since are exactly those of the window.
+    fn forget(&mut self, seq: u64) {
+        /// More changes than this since the answers: all are dropped, without
+        /// asking the log (its lock is shared by every recording thread).
+        const MOST: u64 = 16;
+        if self.filled == 0 {
+            return;
+        }
+        if !memo_ranged() || seq.wrapping_sub(self.seq) > MOST {
+            self.clear();
+            return;
+        }
+        match crate::descriptor::stage::changes_in(self.seq, seq) {
+            Some(changes) => self.filled -= memo_drop_meeting(&mut self.slots, &changes),
+            None => self.clear(),
         }
     }
 
@@ -844,10 +880,13 @@ impl Memo {
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
         let frame = crate::frame::current();
-        if seq != self.seq || frame != self.frame {
+        if frame != self.frame {
             self.clear();
             self.seq = seq;
             self.frame = frame;
+        } else if seq != self.seq {
+            self.forget(seq);
+            self.seq = seq;
         }
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
@@ -862,13 +901,15 @@ impl Memo {
             {
                 drawstat::add(drawstat::RESOLVED_MEMO, 1);
                 let fresh = crate::shadow::find(address, len);
+                // Kept past changes that met none of its bytes: only one
+                // since `self.seq` that meets them could account for another.
                 resolved_check::compare(
                     asker.words(),
                     "the draw state's memo",
                     address,
                     len,
                     self.seq,
-                    None,
+                    Some((address, address.saturating_add(len.max(1)))),
                     Some((shadow, address, len)),
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
@@ -893,6 +934,27 @@ impl Memo {
         }
         found.map(|shadow| f(&shadow))
     }
+}
+
+/// Whether one of `changes` (start, end) meets the bytes of a [`Memo`]
+/// answer for (`address`, `len`): `[address, address + len)`, at least one
+/// byte, as `crate::descriptor::stage::met_since` meets a staged view's.
+fn memo_met(changes: &[(u64, u64)], address: u64, len: u64) -> bool {
+    let end = address.saturating_add(len.max(1));
+    changes.iter().any(|&(start, stop)| start < end && address < stop)
+}
+
+/// Empties the [`Memo`] slots (address, len, answer) whose bytes one of
+/// `changes` meets ([`memo_met`]): how many it emptied.
+fn memo_drop_meeting<T>(slots: &mut [Option<(u64, u64, T)>], changes: &[(u64, u64)]) -> usize {
+    let mut dropped = 0;
+    for slot in slots {
+        if slot.as_ref().is_some_and(|(a, l, _)| memo_met(changes, *a, *l)) {
+            *slot = None;
+            dropped += 1;
+        }
+    }
+    dropped
 }
 
 /// Diagnostics builds: every kept answer
@@ -8338,6 +8400,43 @@ mod tests {
         // Known and the same: skipped; known and different: made.
         assert!(ff_skip(Some(true), || true));
         assert!(!ff_skip(Some(true), || false));
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use super::{memo_drop_meeting, memo_met};
+
+    #[test]
+    fn memo_met_is_half_open_and_at_least_one_byte() {
+        let changes = [(0x1000, 0x2000)];
+        assert!(memo_met(&changes, 0x1000, 4));
+        assert!(memo_met(&changes, 0x1ffc, 4));
+        assert!(memo_met(&changes, 0x0ffc, 8), "straddles the start");
+        assert!(!memo_met(&changes, 0x0ffc, 4), "ends where the change begins");
+        assert!(!memo_met(&changes, 0x2000, 4), "begins where the change ends");
+        assert!(memo_met(&changes, 0x1800, 0), "a zero length is one byte");
+        assert!(!memo_met(&changes, 0x2000, 0));
+        assert!(memo_met(&changes, 0x800, 0x10000), "covers the change");
+        assert!(memo_met(&[(u64::MAX - 1, u64::MAX)], u64::MAX - 1, u64::MAX), "end saturates");
+        assert!(!memo_met(&[], 0x1000, 4), "no change meets nothing");
+    }
+
+    #[test]
+    fn memo_drop_meeting_empties_only_the_slots_met() {
+        let mut slots = [
+            Some((0x1000, 0x100, 'a')),
+            None,
+            Some((0x3000, 0x100, 'b')),
+            Some((0x5000, 4, 'c')),
+            Some((0x10ff, 1, 'd')),
+        ];
+        let dropped = memo_drop_meeting(&mut slots, &[(0x10f0, 0x1100), (0x5002, 0x5003)]);
+        assert_eq!(dropped, 3);
+        assert_eq!(slots, [None, None, Some((0x3000, 0x100, 'b')), None, None]);
+        assert_eq!(memo_drop_meeting(&mut slots, &[]), 0);
+        assert_eq!(memo_drop_meeting(&mut slots, &[(0, u64::MAX)]), 1);
+        assert!(slots.iter().all(Option::is_none));
     }
 }
 
