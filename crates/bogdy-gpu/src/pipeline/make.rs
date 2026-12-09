@@ -2790,8 +2790,9 @@ fn say_drained() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `BOGDY_AMD_GLASS_PREPASS=1`.
+/// shader compiler on RDNA 4 cards (RX 9060 XT / 9070 XT, [`RDNA4`]). Skipped
+/// automatically on those cards; `BOGDY_AMD_GLASS_PREPASS=1` keeps it, `=0`
+/// skips it on any card.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// Shader hashes whose pipelines are skipped via `BOGDY_LEAVE_OUT=<hash>[,...]`.
@@ -2808,13 +2809,22 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("BOGDY_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
-        return false;
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    let skip = *SKIP.get_or_init(|| {
+        amd_glass_skip(
+            std::env::var("BOGDY_AMD_GLASS_PREPASS").ok().as_deref(),
+            crate::host::host().and_then(|h| h.adapter_ids()),
+        )
+    });
+    skip && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+}
+
+fn amd_glass_skip(asked: Option<&str>, adapter: Option<(u32, u32)>) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => false,
+        Some("0") => true,
+        _ => adapter.is_some_and(|(vendor, device)| vendor == 0x1002 && RDNA4.contains(&device)),
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 /// Two meshlet-cull compute programs an RDNA 4 card loses the device in.
@@ -2873,7 +2883,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("named in BOGDY_LEAVE_OUT");
     }
     if amd_glass_left_out(shaders) {
-        return Some("AMD amdxc64 breakable-glass prepass crash workaround (BOGDY_AMD_GLASS_PREPASS=1 keeps it)");
+        return Some("RDNA 4 amdxc64 breakable-glass prepass crash workaround (BOGDY_AMD_GLASS_PREPASS=1 keeps it)");
     }
     None
 }
@@ -2935,6 +2945,18 @@ mod tests {
         assert!(!rdna4_cull_skip(Some("0"), Some((0x1002, 0x7590))));
         assert!(rdna4_cull_skip(Some(" 1 "), Some((0x10de, 0x2684))));
         assert!(!rdna4_cull_skip(Some("x"), None));
+    }
+
+    #[test]
+    fn should_skip_amd_glass_prepass_only_on_rdna4_unless_asked() {
+        for device in RDNA4 {
+            assert!(amd_glass_skip(None, Some((0x1002, device))));
+            assert!(!amd_glass_skip(Some("1"), Some((0x1002, device))));
+        }
+        assert!(!amd_glass_skip(None, Some((0x1002, 0x744c))));
+        assert!(amd_glass_skip(Some("0"), Some((0x1002, 0x744c))));
+        assert!(!amd_glass_skip(None, Some((0x10de, 0x2684))));
+        assert!(!amd_glass_skip(None, None));
     }
 
     #[test]
