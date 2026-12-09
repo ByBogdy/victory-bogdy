@@ -8,6 +8,15 @@
 - 1.0.0 offers the update itself.
 - Download: https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v1.1.0
 
+## V1.7 (1.7.0) - 2026-12-09
+
+- Recommended release, with V1.6 and V1.5: all three are under Releases in the launcher.
+- Intel XeSS frame generation as an optional generator (F1 "Frame generator" = `xess`, next start; F9 shows a FRAME GEN row). AMD FSR stays the default. 2x, the most AMD cards offer. Intel's `libxess_fg.dll` and `libxell.dll` ship unmodified in the package's `xess` folder with Intel's licence.
+- F1 without NVIDIA-only rows (Reflex, NVAPI CVV, DLSS choices); FSR is the default upscaler and frame generator.
+- Manual port of larp #4434: compile workers no longer start two pipelines with the same new shader at once (`BOGDY_COMPILE_DEDUP=0` off).
+- RX 9060 XT + Ryzen 5 3600X, 1440p, max quality, FSR 4, 3-4 minute sessions: 48.4 / 27.8 / 24.7 / 22.6 / 18.9 FPS at <2.5k / 2.5-4.5k / 4.5-6k / 6-8k / >8k objects with FSR FG; 54.3 / 27.7 / 25.6 / 23.3 / 18.7 with XeSS FG. V1.6 (10 minutes, other route): 46.8 / 26.4 / 23.2 / 20.5 / 19.0.
+- Download: https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.7.0
+
 ## V1.6 (1.6.0) - 2026-12-09
 
 - Recommended release, with V1.5: both are under Releases in the launcher (V1.4, V1.3 and older stay under Betas).

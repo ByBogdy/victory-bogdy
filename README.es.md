@@ -13,7 +13,7 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 | Descarga | Cuándo elegirla |
 | --- | --- |
 | [**Lanzador 1.1.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.1.0/VIctory-Bogdy-Launcher.exe) | Recomendado para la primera instalación. Verifica las descargas, recuerda tus ajustes e instala la versión del juego por ti. |
-| [**Recomendada · V1.6** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.6.0/victory-bogdy-v1.6.0-windows-x64-x86-64-v3.zip) | Para instalar a mano, en cualquier Ryzen o en Intel desde Haswell. SHA-256 `067210d97556753b9a0b51f123ecf93c08a132dd7b9cec41cdca8cf6db0dbd60`. |
+| [**Recomendada · V1.7** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.7.0/victory-bogdy-v1.7.0-windows-x64-x86-64-v3.zip) | Para instalar a mano, en cualquier Ryzen o en Intel desde Haswell. SHA-256 `067210d97556753b9a0b51f123ecf93c08a132dd7b9cec41cdca8cf6db0dbd60`. |
 | [**También recomendada · V1.5** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.5.0/victory-bogdy-v1.5.0-windows-x64-x86-64-v3.zip) | Para instalar a mano, en cualquier Ryzen o en Intel desde Haswell. SHA-256 `675235eb80b43f566a4072e13b6934c6ff6ebeba942eadfd58d586f901defcc3`. |
 
 Las versiones antiguas y las betas no se recomiendan; siguen en la página de versiones: [todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases).
@@ -27,9 +27,9 @@ Las versiones antiguas y las betas no se recomiendan; siguen en la página de ve
 ### Primer inicio con el lanzador
 
 1. Abre `VIctory-Bogdy-Launcher.exe`. En **Ajustes**, selecciona la carpeta que contiene `game_scarlett_master.exe` y el archivo de tablas BCPack.
-2. En **Versiones**, instala la V1.6. El lanzador comprueba el ZIP con el SHA-256 publicado por GitHub y el ejecutable extraído con `build-info.json`.
+2. En **Versiones**, instala la V1.7. El lanzador comprueba el ZIP con el SHA-256 publicado por GitHub y el ejecutable extraído con `build-info.json`.
 3. Abre **Mi PC** para revisar el modo de imagen, la calidad de FSR y los ajustes de texturas que recomienda para tu equipo. Pulsa **Aplicar** si quieres usarlos.
-4. Abre **Jugar**, elige la V1.6 y deja que termine la primera preparación de shaders y pipelines. El lanzador recuerda la preparación de cada versión y modo.
+4. Abre **Jugar**, elige la V1.7 y deja que termine la primera preparación de shaders y pipelines. El lanzador recuerda la preparación de cada versión y modo.
 5. Pulsa **F1** en el juego para ajustar la imagen o la generación de fotogramas. Guarda la partida antes de elegir **Guardar y reiniciar**. Al salir, abre **Rendimiento** para comparar partidas.
 
 ### Instalación manual con el ZIP
@@ -44,12 +44,18 @@ pwsh -NoProfile -File .\scripts\PLAY_AMD.ps1
 Para verificar el archivo, ejecuta esto en la carpeta de descargas y compara el resultado con `675235eb80b43f566a4072e13b6934c6ff6ebeba942eadfd58d586f901defcc3`.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v1.6.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v1.7.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
 ```
 
 ## Rendimiento en el equipo de pruebas
 
 Componentes, Windows y ajustes de AMD Adrenalin: **[equipo de pruebas](docs/TEST_PC.md)**. Siguen pendientes unos 30 FPS base estables, las sesiones largas y la fiabilidad al guardar y cargar.
+
+## Novedades de la V1.7
+
+- Generación de fotogramas con Intel XeSS, opcional (la de AMD FSR sigue por defecto); se elige en el F1 o en el launcher y se aplica al reiniciar.
+- Menú F1 solo para AMD: sin opciones de NVIDIA.
+- Menos CPU al preparar shaders (port de larp #4434).
 
 ## Novedades de la V1.6
 
