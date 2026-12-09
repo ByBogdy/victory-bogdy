@@ -1523,8 +1523,28 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
+    };
+    let texture = &copy.texture;
+    // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
+    // on the console and may not transition the texture into a copy-source
+    // layout first. For title-managed textures (`rest().is_none()`), bracket
+    // with a layout transition to `COPY_SOURCE` (and back) when the
+    // subresource's current layout does not allow copy reads, or emit a
+    // copy-before barrier otherwise (and a copy-after one behind the copy)
+    // so prior GPU writes (and DCC on AMD) are visible to
+    // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
+    // transitioned by `uses` via `own_use`. (larp-amd 8116a80f + 3db03480,
+    // pull request 393: black in-game phone photos; `BOGDY_READBACK_BRACKET=0`
+    // copies with no barriers of its own, as V1.6-test3.)
+    let title_managed = copy.rest().is_none() && readback_bracket();
+    let bracket = if title_managed {
+        list.layout_of_now(&copy, subresource)
+            .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
+            .map(|l| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+    } else {
+        None
     };
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
@@ -1533,6 +1553,11 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    if let Some([to_barrier, _]) = &bracket {
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(to_barrier));
+    } else if title_managed {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     list.must_run();
@@ -1549,8 +1574,21 @@ pub(crate) fn copy_into_block(
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
+    if let Some([_, from_barrier]) = &bracket {
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(from_barrier));
+    } else if title_managed {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    }
     list.keep(buffer);
     true
+}
+
+/// `BOGDY_READBACK_BRACKET=0`: a copy of a title texture into a readback
+/// block records no barriers of its own, as V1.6-test3. Default on
+/// ([`copy_into_block`]).
+fn readback_bracket() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_READBACK_BRACKET").map_or(true, |v| v.trim() != "0"))
 }
 
 #[allow(clippy::too_many_arguments)] // the method's own arguments

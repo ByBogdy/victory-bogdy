@@ -5,6 +5,8 @@
 //!
 //! The optional `BOGDY_WAIT_SPIN_US` setting lets all title-imported non-alertable single-object waits poll briefly
 //! before blocking; it has no caller-RVA filter. It is off by default; see the FAQ before enabling it.
+//! `BOGDY_WAIT_SPIN_CHEAP` (default on; `=0` the V1.5 spin) makes that spin
+//! poll every ~16 us and read the clock once per run of spin hints.
 #![allow(non_snake_case)]
 
 use std::hint::spin_loop;
@@ -45,6 +47,27 @@ const MAX_WAIT_SPIN_US: u32 = 200;
 
 /// Poll cadence while the title's wait is in its short spin window.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
+
+/// Poll cadence of the cheap spin (`BOGDY_WAIT_SPIN_CHEAP`, default on):
+/// each `wait(0)` is a real syscall, so the cheap spin makes one every
+/// ~16 us instead of every 1 us.
+const CHEAP_POLL_INTERVAL: Duration = Duration::from_micros(16);
+
+/// The cheap spin reads the clock (QueryPerformanceCounter) once per this
+/// many `spin_loop` hints instead of on every one.
+const CHEAP_SPINS_PER_CLOCK_READ: u32 = 32;
+
+/// `BOGDY_WAIT_SPIN_CHEAP`: `0` keeps the V1.5 spin (a poll every 1 us and a
+/// clock read every iteration); anything else, or unset, the cheap one.
+fn parse_wait_spin_cheap(raw: Option<&str>) -> bool {
+    raw.is_none_or(|value| value.trim() != "0")
+}
+
+/// The spin's form is fixed at first use, like its window.
+fn wait_spin_cheap() -> bool {
+    static CHEAP: OnceLock<bool> = OnceLock::new();
+    *CHEAP.get_or_init(|| parse_wait_spin_cheap(std::env::var("BOGDY_WAIT_SPIN_CHEAP").ok().as_deref()))
+}
 
 /// Parse the opt-in spin window, keeping malformed values and unset values off.
 fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
@@ -95,9 +118,21 @@ fn wait_spin_us() -> u32 {
 /// A finite timeout can be extended by the spin window plus one in-flight poll;
 /// INFINITE remains infinite because internal WAIT_TIMEOUT results are never returned.
 #[inline]
-fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
+fn wait_with_spin(timeout_ms: u32, spin_us: u32, wait: impl FnMut(u32) -> u32) -> u32 {
+    spin_then_wait(timeout_ms, spin_us, wait_spin_cheap(), wait)
+}
+
+/// [`wait_with_spin`] with the spin's form explicit (`cheap`: see
+/// `BOGDY_WAIT_SPIN_CHEAP`). Both forms keep the same contract: the first
+/// poll always happens, only WAIT_TIMEOUT is retried, and the last wait
+/// carries the caller's timeout.
+#[inline]
+fn spin_then_wait(timeout_ms: u32, spin_us: u32, cheap: bool, mut wait: impl FnMut(u32) -> u32) -> u32 {
     if timeout_ms == 0 || spin_us == 0 {
         return wait(timeout_ms);
+    }
+    if cheap {
+        return cheap_spin_then_wait(timeout_ms, spin_us, wait);
     }
 
     let deadline = Instant::now() + Duration::from_micros(u64::from(spin_us));
@@ -124,6 +159,41 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
             now < next_poll && now < deadline
         } {
             spin_loop();
+        }
+    }
+
+    wait(timeout_ms)
+}
+
+/// The cheap spin: a `wait(0)` every [`CHEAP_POLL_INTERVAL`] and, between
+/// polls, runs of [`CHEAP_SPINS_PER_CLOCK_READ`] `spin_loop` hints with one
+/// clock read after each run. The window and final wait are as in the V1.5
+/// form; the window can overshoot by one run of hints (well under 1 us).
+#[inline]
+fn cheap_spin_then_wait(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
+    let deadline = Instant::now() + Duration::from_micros(u64::from(spin_us));
+    loop {
+        let result = wait(0);
+        if result != WAIT_TIMEOUT {
+            return result;
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let next_poll = (now + CHEAP_POLL_INTERVAL).min(deadline);
+        let spun_to = loop {
+            for _ in 0..CHEAP_SPINS_PER_CLOCK_READ {
+                spin_loop();
+            }
+            let now = Instant::now();
+            if now >= next_poll {
+                break now;
+            }
+        };
+        if spun_to >= deadline {
+            break;
         }
     }
 
@@ -195,6 +265,53 @@ mod tests {
         assert_eq!(parse_wait_spin_us(Some("200")), 200);
         assert_eq!(parse_wait_spin_us(Some("201")), MAX_WAIT_SPIN_US);
         assert_eq!(parse_wait_spin_us(Some("not-a-number")), 0);
+    }
+
+    #[test]
+    fn cheap_spin_is_on_unless_set_to_zero() {
+        assert!(parse_wait_spin_cheap(None));
+        assert!(parse_wait_spin_cheap(Some("1")));
+        assert!(!parse_wait_spin_cheap(Some("0")));
+        assert!(!parse_wait_spin_cheap(Some(" 0 ")));
+    }
+
+    #[test]
+    fn both_spin_forms_keep_the_contract() {
+        for cheap in [false, true] {
+            for original_timeout in [17, u32::MAX] {
+                let mut calls = Vec::new();
+                let result = spin_then_wait(original_timeout, 30, cheap, |timeout| {
+                    calls.push(timeout);
+                    if timeout == 0 { WAIT_TIMEOUT } else { WAIT_OBJECT_0 }
+                });
+                assert_eq!(result, WAIT_OBJECT_0);
+                assert_eq!(calls.first(), Some(&0));
+                assert_eq!(calls.last(), Some(&original_timeout));
+            }
+            let mut calls = Vec::new();
+            assert_eq!(spin_then_wait(0, 50, cheap, |t| { calls.push(t); WAIT_TIMEOUT }), WAIT_TIMEOUT);
+            assert_eq!(calls, [0]);
+            let mut calls = Vec::new();
+            assert_eq!(spin_then_wait(100, 50, cheap, |t| { calls.push(t); WAIT_OBJECT_0 }), WAIT_OBJECT_0);
+            assert_eq!(calls, [0]);
+        }
+    }
+
+    #[test]
+    fn cheap_spin_polls_at_most_every_16_us() {
+        // Polls start at least 16 us apart, so a 50 us window holds at most
+        // four zero-timeout polls (0, 16, 32, 48 us) before the final wait.
+        let mut polls = 0;
+        let result = spin_then_wait(17, 50, true, |timeout| {
+            if timeout == 0 {
+                polls += 1;
+                WAIT_TIMEOUT
+            } else {
+                WAIT_OBJECT_0
+            }
+        });
+        assert_eq!(result, WAIT_OBJECT_0);
+        assert!((1..=4).contains(&polls), "{polls} polls");
     }
 
     #[test]

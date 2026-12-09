@@ -14,4 +14,9 @@ fn main() {
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("bogdy_d3d12ma");
+    // SEH guard around host Create*PipelineState (larp-amd fdfe2bd8).
+    cc::Build::new()
+        .file("d3d12ma/seh_guard.c")
+        .warnings(false)
+        .compile("bogdy_seh_guard");
 }

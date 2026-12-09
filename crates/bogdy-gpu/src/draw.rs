@@ -323,6 +323,42 @@ impl crate::host::Reuse for Views {
 
 #[cfg(test)]
 #[test]
+#[ignore = "requires D3D12; a real fence, no title"]
+fn a_kept_object_is_held_by_one_reference_and_names_are_noted_once() {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    use windows::core::{IUnknown, Interface};
+    let host = crate::host::host().unwrap();
+    let list = host.new_list().unwrap();
+    // SAFETY: a plain fence of the device.
+    let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let unknown: IUnknown = fence.cast().unwrap();
+    let refs = || {
+        // SAFETY: an AddRef and its Release on a live object.
+        unsafe {
+            let n = (unknown.vtable().AddRef)(unknown.as_raw());
+            (unknown.vtable().Release)(unknown.as_raw());
+            n - 1
+        }
+    };
+    let before = refs();
+    list.keep(&fence);
+    assert_eq!(refs(), before + 1);
+    list.keep(&fence);
+    assert_eq!(refs(), before + 1, "kept once a list");
+    let name: std::sync::Arc<str> = "[vs 1, ps 2]".into();
+    list.used_host_pipeline(&name);
+    list.used_host_pipeline(&name);
+    list.used_host_pipeline(&"[vs 1, ps 2]".into());
+    list.used_pipeline("[layer: test]");
+    let names: Vec<String> = list.pipeline_names().into_iter().collect();
+    assert_eq!(names, ["[layer: test]", "[vs 1, ps 2]"]);
+    list.close();
+    list.release();
+    assert_eq!(refs(), before, "let go with the list");
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires D3D12; two real shader-visible heaps, no title"]
 fn every_rebound_stride_table_lives_until_the_list_is_released() {
     let list = crate::host::host().unwrap().new_list().unwrap();
@@ -391,6 +427,18 @@ pub(crate) fn indirect_lean() -> bool {
 fn bind_lean() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BOGDY_BIND_LEAN").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `BOGDY_BIND_CHEAP=0`: as V1.6-test2, a list holds each object it keeps
+/// through a QueryInterface for `IUnknown` and notes each pipeline's name
+/// as a copy of its text, compared with the others'. Default on: one AddRef
+/// of the same pointer (`HostList::keep`), and the pipeline's shared name
+/// noted by pointer (`HostList::used_host_pipeline`). The list's pipelines
+/// seen once per list is a pointer set with the layer's fast hasher either
+/// way.
+pub(crate) fn bind_cheap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_BIND_CHEAP").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether a table with one selecting constant takes its entries from the
@@ -552,7 +600,7 @@ pub(crate) struct State {
     /// to it by [`HostList::used_pipeline`] (its set of names, kept while
     /// the id stands): a pipeline set again tells it nothing, and takes no
     /// lock of the list's (larp PR #923 f0f3279).
-    named_pipelines: (u64, std::collections::HashSet<usize>),
+    named_pipelines: (u64, crate::host::FastSet<usize>),
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -1146,6 +1194,26 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
+    /// Scratch of a walk again ([`State::stand`]): `bytes` as a bit per
+    /// slot, so each entry asks one bit instead of scanning the list.
+    bytes_bits: Vec<u64>,
+}
+
+/// `slots` as a bit per slot into `bits` (cleared first; as long as the
+/// highest slot needs).
+fn slot_bits(slots: &[TableSlot], bits: &mut Vec<u64>) {
+    bits.clear();
+    if let Some(&most) = slots.iter().max() {
+        bits.resize(usize::from(most) / 64 + 1, 0);
+        for &s in slots {
+            bits[usize::from(s) / 64] |= 1u64 << (s % 64);
+        }
+    }
+}
+
+/// Whether [`slot_bits`] set `slot`: the answer `slots.contains(&slot)` gives.
+fn has_slot(bits: &[u64], slot: TableSlot) -> bool {
+    bits.get(usize::from(slot) / 64).is_some_and(|&w| w & 1u64 << (slot % 64) != 0)
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -3596,12 +3664,12 @@ impl State {
                     named.1.clear();
                 }
                 if named.1.insert(self.host_pipeline) {
-                    list.used_pipeline(&p.name);
+                    list.used_host_pipeline(&p.name);
                 } else {
                     first = !bind_lean();
                 }
             } else {
-                list.used_pipeline(&p.name);
+                list.used_host_pipeline(&p.name);
             }
             // The title may release the pipeline before it submits the list.
             if first {
@@ -6031,10 +6099,13 @@ impl State {
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
+            // `bytes` as bits (the same answers as `bytes.contains`, one
+            // bit read an entry instead of a scan of the list).
+            slot_bits(&built.bytes, &mut built.bytes_bits);
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&(k as TableSlot)) {
+                if has_slot(&built.bytes_bits, k as TableSlot) {
                     continue;
                 }
                 let word = &mut built.words[k as usize];
@@ -8109,6 +8180,40 @@ mod tests {
         // Known and the same: skipped; known and different: made.
         assert!(ff_skip(Some(true), || true));
         assert!(!ff_skip(Some(true), || false));
+    }
+}
+
+#[cfg(test)]
+mod slot_bits_tests {
+    use super::{TableSlot, has_slot, slot_bits};
+
+    #[test]
+    fn slot_bits_answers_as_contains() {
+        let mut bits = vec![u64::MAX; 3];
+        slot_bits(&[], &mut bits);
+        assert!(bits.is_empty());
+        assert!(!has_slot(&bits, 0));
+        // A small LCG for repeatable sets, with duplicates and the ends.
+        let mut x = 0x9E37_79B9_u32;
+        for round in 0..64 {
+            let len = round % 40;
+            let mut slots: Vec<TableSlot> = (0..len)
+                .map(|_| {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (x >> 16) as TableSlot % if round % 2 == 0 { 300 } else { TableSlot::MAX }
+                })
+                .collect();
+            if round == 63 {
+                slots.extend([0, TableSlot::MAX, 63, 64]);
+            }
+            slot_bits(&slots, &mut bits);
+            for probe in (0..=TableSlot::MAX).step_by(7).chain([0, 63, 64, TableSlot::MAX]) {
+                assert_eq!(has_slot(&bits, probe), slots.contains(&probe), "round {round} slot {probe}");
+            }
+            for &s in &slots {
+                assert!(has_slot(&bits, s));
+            }
+        }
     }
 }
 

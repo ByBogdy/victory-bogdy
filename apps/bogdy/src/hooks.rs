@@ -1064,6 +1064,9 @@ static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Re-read the block's byte once the lock is held (`BOGDY_GLOBAL_TABLE_RECHECK`,
+/// default on; `=0` keeps every waiter's bind inside the lock, as in V1.5).
+static GLOBAL_TABLE_RECHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
@@ -1091,10 +1094,12 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let written = || {
+        index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+            // SAFETY: the title's array of a byte per block, in its image.
+            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+    };
+    if written() || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
@@ -1112,6 +1117,16 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
             GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
+    // `BOGDY_GLOBAL_TABLE_RECHECK` (default on): a thread that got the lock
+    // after another one wrote this block's table finds the byte set, as
+    // the lock-free path above would, and binds without holding the lock,
+    // so late arrivals pass one by one instead of each running the bind
+    // inside it. The byte is set after the last entry is written, and the
+    // lock's acquire orders this read after the writer's release.
+    if GLOBAL_TABLE_RECHECK.load(Ordering::Relaxed) && written() {
+        drop(held);
+        return original(context, block);
+    }
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     GLOBAL_TABLE_INSIDE.set(true);
     let result = original(context, block);
@@ -1138,6 +1153,9 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (global tables): {WITHOUT}");
         return;
     };
+    let recheck = !std::env::var("BOGDY_GLOBAL_TABLE_RECHECK").is_ok_and(|v| v.trim() == "0");
+    GLOBAL_TABLE_RECHECK.store(recheck, Ordering::Relaxed);
+    tracing::debug!("global tables: re-check after the lock {}", if recheck { "on" } else { "off (BOGDY_GLOBAL_TABLE_RECHECK=0)" });
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
     let binds = [

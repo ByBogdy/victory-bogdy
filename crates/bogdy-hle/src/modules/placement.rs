@@ -620,6 +620,33 @@ fn title_priority_by(mode: TitlePriorities, asked: i32) -> i32 {
     }
 }
 
+/// `BOGDY_TITLE_PRIO_CLAMP` (V1.6-test6: default on; `0`/`off` as V1.5): the priority the
+/// title's threads get (after [`TitlePriorities`]) is held at above normal at
+/// most; time critical (15) passes as asked. On a 6-core/12-thread CPU threads
+/// at highest crowd out the ones the title waits for (priority inversion).
+/// [Androtim/MiniXS b33d725 (#501, v2.1.0-rc.4, `LARP_TITLE_PRIORITY_MAX`
+/// default 1, larp-hle kernel.rs), GPL-3.0-or-later; adapted as an opt-in
+/// switch at our placement HLE.]
+fn title_prio_clamp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = title_prio_clamp_from(std::env::var("BOGDY_TITLE_PRIO_CLAMP").ok().as_deref());
+        bogdy_gpu::v12::note("TITLE_PRIO_CLAMP", if on { "on (above normal at most)" } else { "off" });
+        on
+    })
+}
+
+fn title_prio_clamp_from(asked: Option<&str>) -> bool {
+    !matches!(asked.map(str::trim), Some("0" | "off" | "false"))
+}
+
+/// `priority` held at above normal (1) at most, time critical (15) kept.
+fn clamped_title_priority(priority: i32) -> i32 {
+    const ABOVE_NORMAL: i32 = 1;
+    const TIME_CRITICAL: i32 = 15;
+    if priority == TIME_CRITICAL { priority } else { priority.min(ABOVE_NORMAL) }
+}
+
 /// [`title_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static MODE: std::sync::OnceLock<TitlePriorities> = std::sync::OnceLock::new();
@@ -629,6 +656,9 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         mode
     });
     let mut priority = title_priority_by(mode, priority);
+    if title_prio_clamp() {
+        priority = clamped_title_priority(priority);
+    }
     // A raised recording thread keeps its level (`BOGDY_RECORD_PRIORITY`).
     if let Some(level) = held_level(thread) {
         priority = at_least(priority, level);
@@ -804,6 +834,21 @@ mod priority_tests {
         // v1.2 batch 2: highest lifts idle and lowest to 2; cap holds 2 and 15 at normal.
         assert_eq!(by(TitlePriorities::Highest), [2, 2, -1, 0, 1, 2, 15]);
         assert_eq!(by(TitlePriorities::Cap), [-1, -1, -1, 0, 1, 0, 0]);
+    }
+
+    /// V1.6 `BOGDY_TITLE_PRIO_CLAMP`: on unless `0`; highest goes to above
+    /// normal, time critical and anything lower pass as they are.
+    #[test]
+    fn should_clamp_title_priority_at_above_normal_when_asked() {
+        assert!(title_prio_clamp_from(None));
+        assert!(!title_prio_clamp_from(Some("0")));
+        assert!(!title_prio_clamp_from(Some("off")));
+        assert!(title_prio_clamp_from(Some(" 1 ")));
+        let all = [-15, -2, -1, 0, 1, 2, 15];
+        assert_eq!(all.map(clamped_title_priority), [-15, -2, -1, 0, 1, 1, 15]);
+        // With the V1.2 `highest` mode the lifted idle threads land at above normal.
+        let lifted = all.map(|p| clamped_title_priority(title_priority_by(TitlePriorities::Highest, p)));
+        assert_eq!(lifted, [1, 1, -1, 0, 1, 1, 15]);
     }
 
     #[test]
