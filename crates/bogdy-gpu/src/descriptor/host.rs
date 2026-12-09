@@ -2495,6 +2495,100 @@ fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     }
 }
 
+/// The bytes a typed buffer view in `format` needs its start on when made
+/// by byte offset, for the formats whose elements are not a power of two
+/// (12 bytes: their 4-byte channel, Microsoft's `D3D12RevisedCreateViews.md`);
+/// none for the others, which start on their element.
+fn typed_channel_bytes(format: DXGI_FORMAT) -> Option<u64> {
+    match format {
+        DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32B32_UINT | DXGI_FORMAT_R32G32B32_SINT => Some(4),
+        _ => None,
+    }
+}
+
+/// How many of `count` elements of `element` bytes from byte `byte_start`
+/// on lie in `width` bytes; 0 if none does (unlike [`elements_inside`], a
+/// view by byte offset with no element inside is not made).
+fn elements_inside_bytes(byte_start: u64, count: u32, element: u64, width: u64) -> u32 {
+    if element == 0 || byte_start >= width {
+        return 0;
+    }
+    let room = (width - byte_start) / element;
+    u32::try_from(room).map_or(count, |room| count.min(room))
+}
+
+/// What [`typed_by_bytes`] did.
+enum ByBytes {
+    /// The view was made by byte offset.
+    Made,
+    /// The title's view has no elements: to be left null.
+    Empty,
+    /// Not made (not such a format or start, no byte offset views, or
+    /// refused): the caller goes on as without byte offset views.
+    Not,
+}
+
+/// A typed buffer view (`format`, its `buffer` fields) `offset` bytes into
+/// `shadow` that is not on an element of it, made by byte offset into `at`
+/// where its start lies on its channels ([`typed_channel_bytes`]) and the
+/// device has byte offset views.
+fn typed_by_bytes(
+    shadow: &crate::shadow::Shadow,
+    format: DXGI_FORMAT,
+    buffer: D3D12_BUFFER_SRV,
+    offset: u64,
+    element: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> ByBytes {
+    let Some(channel) = typed_channel_bytes(format) else {
+        return ByBytes::Not;
+    };
+    let Some(byte_start) = buffer
+        .FirstElement
+        .checked_mul(element)
+        .and_then(|first| offset.checked_add(first))
+    else {
+        return ByBytes::Not;
+    };
+    if element == 0 || !byte_start.is_multiple_of(channel) {
+        return ByBytes::Not;
+    }
+    let Some(host) = host().filter(|h| crate::byteviews::available(&h.device)) else {
+        return ByBytes::Not;
+    };
+    if buffer.NumElements == 0 {
+        return ByBytes::Empty;
+    }
+    let width = shadow.host_shape().0;
+    let count = elements_inside_bytes(byte_start, buffer.NumElements, element, width);
+    let Some(size) = u64::from(count).checked_mul(element) else {
+        return ByBytes::Not;
+    };
+    let inside = byte_start.checked_add(size).is_some_and(|end| end <= width);
+    if count == 0 || !inside || !buffer_view_ok(format, 0, count, 0, false, size) {
+        return ByBytes::Not;
+    }
+    // The console has no component mapping: the default's.
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: count,
+                StructureByteStride: 0,
+                Flags: buffer.Flags,
+            },
+        },
+    };
+    if crate::byteviews::srv_at(&host.device, &shadow.buffer, &desc, byte_start, size, at) {
+        ByBytes::Made
+    } else {
+        ByBytes::Not
+    }
+}
+
 /// Diagnostics: a buffer view left null, and why (one of [`buffer_null`],
 /// named as `crate::nullviews` names it). Told at each doubling of the
 /// distinct views of a kind.
@@ -2769,6 +2863,30 @@ fn buffer_srv_on(
     if window.is_none() {
         let mut start = offset;
         if element == 0 || offset % element != 0 {
+            // A typed view of 12-byte elements need only start on its 4-byte
+            // channels when made by byte offset (`crate::byteviews::srv_at`);
+            // else (no byte offset views) on the element's grid as before.
+            if typed {
+                match typed_by_bytes(shadow, desc.Format, *buffer, offset, element, at) {
+                    ByBytes::Made => {
+                        #[cfg(feature = "diagnostics")]
+                        made_how(
+                            false,
+                            title_format,
+                            (structured.FirstElement, structured.NumElements, structured.StructureByteStride, title_raw),
+                            None,
+                            offset,
+                        );
+                        return Some((None, shift));
+                    }
+                    ByBytes::Empty => {
+                        left_null(w::NO_ELEMENTS, false, address, len, element, buffer.FirstElement);
+                        null_buffer(w::NO_ELEMENTS);
+                        return None;
+                    }
+                    ByBytes::Not => {}
+                }
+            }
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
                 once!(
@@ -2801,6 +2919,13 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    // A view of no elements is the title's own empty view, not one the host
+    // would refuse: null, not counted or said as a refusal.
+    if count == 0 {
+        left_null(w::NO_ELEMENTS, false, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        return None;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::pipeline::view_refused();
@@ -2914,6 +3039,12 @@ fn buffer_uav(
         // (Left out at first: every structured unordered access view was then
         // refused by `buffer_view_ok` and left null.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    }
+    // A view of no elements: null, not a refusal (as `buffer_srv_on`).
+    if count == 0 {
+        left_null(w::NO_ELEMENTS, true, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        return None;
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4088,3 +4219,40 @@ mod null_uav_tests {
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
     }
+
+#[cfg(test)]
+mod byte_view_tests {
+    use super::*;
+
+    /// Only the 12-byte typed formats start on their 4-byte channels by byte
+    /// offset; power-of-two formats keep to their element.
+    #[test]
+    fn should_give_channel_bytes_for_12_byte_typed_formats_only() {
+        for format in [DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32_SINT] {
+            assert_eq!(typed_channel_bytes(format), Some(4), "{format:?}");
+        }
+        for format in [DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32_TYPELESS] {
+            assert_eq!(typed_channel_bytes(format), None, "{format:?}");
+        }
+    }
+
+    /// The logged off-element starts (8 bytes past an element of 12, on a
+    /// 4-byte channel) keep their count inside the buffer, are cut at its
+    /// end, and read nothing from its end on.
+    #[test]
+    fn should_count_elements_inside_by_byte_start() {
+        for start in [124_544u64, 18_320, 98_528] {
+            assert_eq!(start % 12, 8, "off an element of 12");
+            assert!(start.is_multiple_of(4), "on a channel");
+            assert_eq!(elements_inside_bytes(start, 100, 12, 1 << 20), 100);
+            assert_eq!(elements_inside_bytes(start, 100, 12, start + 12 * 10 + 5), 10, "cut at the end");
+            assert_eq!(elements_inside_bytes(start, 3, 12, start + 12 * 3), 3, "fits exactly");
+            assert_eq!(elements_inside_bytes(start, 3, 12, start + 11), 0, "no whole element inside");
+            assert_eq!(elements_inside_bytes(start, 3, 12, start), 0, "at the end");
+            assert_eq!(elements_inside_bytes(start, 3, 12, start - 4), 0, "past the end");
+        }
+        assert_eq!(elements_inside_bytes(0, 5, 0, 64), 0, "no element size");
+        assert_eq!(elements_inside_bytes(0, 0, 12, 64), 0, "no elements");
+        assert_eq!(elements_inside_bytes(0, u32::MAX, 1, u64::MAX), u32::MAX, "room past u32");
+    }
+}
