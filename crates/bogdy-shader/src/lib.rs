@@ -112,4 +112,5 @@ pub const SWITCHES: &[&str] = &[
     "BOGDY_UNIFORM_LOADS",
     "BOGDY_V14_SHADER_RULES",
     "BOGDY_AMD_NO_WIDEN",
+    "BOGDY_SPLIT_WAVE64",
 ];

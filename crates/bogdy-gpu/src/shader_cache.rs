@@ -83,6 +83,9 @@ fn build() -> &'static [u8; 32] {
         // translations cached with it on must never be served again.
         hash.update(b"heap-first-lane:pixel-only:v2");
         hash.update(&[u8::from(bogdy_shader::emit::hair_wave64_on())]);
+        // BOGDY_SPLIT_WAVE64 is in SWITCHES below, but whether it applies also
+        // follows from the card's widest wave (not an env var).
+        hash.update(&[u8::from(bogdy_shader::emit::split_wave64_on())]);
         // And the programs whose heap indices are marked non-uniform: their default
         // list depends on the host (RDNA 2), not only on BOGDY_HEAP_NONUNIFORM.
         for program in bogdy_shader::emit::heap_nonuniform_programs() {
@@ -108,7 +111,11 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| bogdy_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let shader = bogdy_shader::emit::translate(c);
+        note_promoted_wave64();
+        shader.map_err(|e| e.to_string())
+    };
     translation(container, "shader.dxil", translate)
 }
 
@@ -116,8 +123,23 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// (`bogdy_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| bogdy_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let shader = bogdy_shader::emit::translate_quad_masked(c);
+        note_promoted_wave64();
+        shader.map_err(|e| e.to_string())
+    };
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// Logs a translation just made on this thread that `BOGDY_SPLIT_WAVE64` kept in the
+/// card's native waves of 64 (`bogdy_shader::emit::take_promoted_wave64`).
+fn note_promoted_wave64() {
+    if let Some(hash) = bogdy_shader::emit::take_promoted_wave64() {
+        tracing::debug!(
+            hash = format_args!("{hash:016x}"),
+            "BOGDY_SPLIT_WAVE64: split-wave compute program translated for native waves of 64"
+        );
+    }
 }
 
 fn translation(

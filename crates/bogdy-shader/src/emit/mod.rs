@@ -121,7 +121,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, host_amd_now, heap_first_lane, heap_nonuniform_programs, host_uses_wave32, hair_wave64_on, native_wave64_program, set_card_max_wave, quad_live_on, set_host_amd, set_host_max_wave, set_host_rdna2,
+    bvh_fences_enabled, host_amd_now, heap_first_lane, heap_nonuniform_programs, host_uses_wave32, hair_wave64_on, native_wave64_program, set_card_max_wave, split_wave64_on, quad_live_on, set_host_amd, set_host_max_wave, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -352,7 +352,21 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    PROMOTED_WAVE64.set(None);
+    // (what a translation this one is part of saw so far, restored after it)
+    let outer = lower::take_hit_split_wave(false);
+    let wave32 = host_uses_wave32();
     let first = translate_for_host(container);
+    let split = lower::take_hit_split_wave(outer);
+    // `BOGDY_SPLIT_WAVE64=1`: a compute program whose 32-lane form splits each console wave
+    // into two host waves that meet through group memory (its LDS, or the lane exchange) is
+    // translated once more for the card's own waves of 64, and kept so when it translates.
+    if split && wave32 && lower::split_wave64_on() {
+        if let Ok(shader) = lower::with_native_wave64(|| translate_for_host(container)) {
+            PROMOTED_WAVE64.set(Some(Container::parse(container).map_or(0, |c| by_hash::hash(&c))));
+            return Ok(shader);
+        }
+    }
     // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
     // that does not translate for 64 lanes is translated once more with the forms for 32
     // lanes, the ones tested on NVIDIA. Every program that translates stays as it was.
@@ -512,6 +526,16 @@ thread_local! {
     /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
+    /// The program hash of the last [`translate`] on this thread that `BOGDY_SPLIT_WAVE64`
+    /// kept in the card's waves of 64 ([`take_promoted_wave64`]).
+    static PROMOTED_WAVE64: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The program hash of the last translation on this thread that was kept in the card's
+/// native waves of 64 because its 32-lane form split each console wave in two host waves
+/// meeting through group memory (`BOGDY_SPLIT_WAVE64=1`, [`split_wave64_on`]); taken once.
+pub fn take_promoted_wave64() -> Option<u64> {
+    PROMOTED_WAVE64.take()
 }
 
 /// Whether the last translation on this thread fell back to killed lanes leaving at the kill,

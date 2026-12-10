@@ -2133,8 +2133,8 @@ pub fn bvh_fences_enabled() -> bool {
 /// program that writes UAVs fences them for the thread group (`dx.op.barrier` mode
 /// `1 | 4 | 8`, UAV_FENCE_THREAD_GROUP) instead of the whole device (`1 | 2 | 8`,
 /// UAV_FENCE_GLOBAL). The BVH builder's device fences ([`bvh_fences_enabled`]) are not
-/// affected. It changes the translation, but it is not yet in `crate::SWITCHES` (add it
-/// there so the shader cache keys on it; until then clear the cache between A/B runs).
+/// affected. It changes the translation and is in `crate::SWITCHES`, so the shader cache
+/// keys on it.
 fn barrier_group_uav() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| matches!(std::env::var("BOGDY_BARRIER_GROUP_UAV").ok().as_deref().map(str::trim), Some("1")))
@@ -2526,6 +2526,11 @@ pub fn host_uses_wave32() -> bool {
     if native_wave64_program(super::by_hash::current_hash()) {
         return false;
     }
+    // (a split-wave compute program retried for the card's native waves of 64,
+    // [`with_native_wave64`])
+    if NATIVE_WAVE64.get() && CARD_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) >= 64 {
+        return false;
+    }
     FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
@@ -2556,6 +2561,18 @@ pub fn hair_wave64_on() -> bool {
         && *SWITCH.get_or_init(|| std::env::var("BOGDY_HAIR_WAVE64").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `BOGDY_SPLIT_WAVE64=1` (A/B, off by default; in `crate::SWITCHES`): on a card that has
+/// waves of 64 though the run uses waves of 32, a console wave64 compute program whose
+/// 32-lane form splits it into two host waves that meet through group memory (its LDS or
+/// its cross-half lane exchange, as [`native_wave64_program`] does for the hair shadow
+/// masks by hash) is translated once more for waves of 64 ([`with_native_wave64`]) and
+/// kept in that form when it translates.
+pub fn split_wave64_on() -> bool {
+    static SWITCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    CARD_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) >= 64
+        && *SWITCH.get_or_init(|| matches!(std::env::var("BOGDY_SPLIT_WAVE64").ok().as_deref().map(str::trim), Some("1")))
+}
+
 /// Whether a wave32 pixel/vertex program's lane-mask reads (`s_bcnt1`,
 /// `s_ff1`, `s_cmp_eq/lg_u32`) take both dwords of the host's ballot, so a
 /// driver that runs it in waves of 64 asks the upper 32 lanes too (xmem #344:
@@ -2569,6 +2586,29 @@ pub(super) fn wide_ballots_on() -> bool {
 thread_local! {
     /// See [`with_forced_wave32`].
     static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_native_wave64`].
+    static NATIVE_WAVE64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a lowering on this thread split a console wave64 compute program into two
+    /// host waves of 32 that meet through group memory (its LDS or the lane exchange);
+    /// see [`take_hit_split_wave`].
+    static HIT_SPLIT_WAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (one program's translation) with the forms for the card's native waves of 64
+/// although the run uses waves of 32 ([`split_wave64_on`]): [`host_uses_wave32`] is false
+/// inside it when the card has waves of 64.
+pub(super) fn with_native_wave64<R>(f: impl FnOnce() -> R) -> R {
+    let was = NATIVE_WAVE64.replace(true);
+    let r = f();
+    NATIVE_WAVE64.set(was);
+    r
+}
+
+/// Sets whether a lowering split a program into two meeting host waves since the last
+/// call, returning what it was: `take_hit_split_wave(false)` clears it before a
+/// translation, and what it returns after is what that translation did.
+pub(super) fn take_hit_split_wave(to: bool) -> bool {
+    HIT_SPLIT_WAVE.replace(to)
 }
 
 /// Whether `v_interp_p2_f16` honours omod, clamp and the high half (see below).
@@ -3054,6 +3094,10 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+            }
+            // (for `BOGDY_SPLIT_WAVE64`: the two host waves meet through group memory)
+            if split_lds || exchange.is_some() {
+                HIT_SPLIT_WAVE.set(true);
             }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
