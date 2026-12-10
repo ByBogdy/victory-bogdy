@@ -1,5 +1,19 @@
 # Changelog
 
+## Launcher 1.4.0 — not released yet (test build, for engine V2.0)
+
+- **AMD / NVIDIA beside PLAY:** a two-way choice, pre-selected from the PC's own adapters (DXGI; the AMD or NVIDIA card with the most dedicated memory, so the discrete one on a hybrid laptop; Microsoft Basic Render is ignored) and kept in the launcher's settings. A choice that matches no card found shows a warning but is allowed. A start sends `GPU_VENDOR=AMD|NVIDIA` in `VICTORY_LAUNCHER_SWITCHES` only when the version's `PLAY_AMD.ps1` names `GPU_VENDOR`; with V1.8 and earlier the page and the start are exactly launcher 1.3.0's.
+- **AMD:** unchanged.
+- **NVIDIA panel:** the AMD-only frame generator choice (AMD FSR / Intel XeSS) is replaced by NVIDIA's: the F1 menu's (default), Off, DLSS Frame Generation 2X (RTX 40 on), DLSS multi-frame 4X (RTX 50), or AMD FSR Frame Generation 2X on RTX 20/30 and older; sent as `FRAME_GENERATION` (and `FRAME_GENERATOR=fsr` only where the script takes that key). "Upscaler: DLSS / FSR" with the DLSS files' status; picture and quality labels say DLSS/FSR; Reflex is pointed to F1. HDR, ray tracing and Calidad/Rendimiento stay.
+- **Download DLSS (NVIDIA):** after showing NVIDIA's licence, NVIDIA Streamline v2.14.16 is fetched from NVIDIA's own GitHub release (only the needed entries, by HTTP ranges, about 36 MB; the whole archive if ranges are refused): `nvngx_dlss.dll`, `nvngx_dlssg.dll`, the six `sl.*.dll` and both licence texts, each checked against a pinned size and SHA-256 before a staging folder replaces `<version>\dlss` by renames. Nothing of NVIDIA's is shipped by the project. After Androtim/MiniXS `get-dlss`.
+- **Optimise NVIDIA driver (recommended) / Remove:** runs the version's own `nv-profile --mb 2048` / `nv-profile --remove` as administrator (Windows asks); shown only when the program names that command.
+- **RTX 30 FG unlock (experimental):** on RTX 20/30, only where the script takes `MFG_UNLOCKER` and the player has placed the third-party `mfg\winmm.dll` himself (never downloaded or linked by the launcher); sends `MFG_UNLOCKER=1`.
+
+### En español
+
+- **AMD / NVIDIA junto a JUGAR:** elección de dos opciones, preseleccionada según las gráficas del PC (la dedicada en portátiles híbridos) y guardada. Si no coincide con ninguna gráfica encontrada se avisa, pero se permite. `GPU_VENDOR` solo se envía si el `PLAY_AMD.ps1` de la versión lo admite; con V1.8 todo queda como en el launcher 1.3.0.
+- **AMD:** sin cambios. **NVIDIA:** panel propio con generación de fotogramas DLSS (RTX 40), multi-frame 4X (RTX 50) o FSR (RTX 20/30), estado de DLSS, Reflex en F1, «Descargar DLSS (NVIDIA)» desde el GitHub oficial de NVIDIA con SHA-256 fijado y licencia antes de descargar, «Optimizar driver NVIDIA (recomendado)» / «Quitar» (nv-profile como administrador) y «Desbloqueo FG RTX 30 (experimental)» con un archivo que pone el propio jugador.
+
 ## Launcher 0.5.0 — not released yet (to be tested in game first)
 
 - **Mod menu choice:** the Mods page offers one of **Off** (default), **Kerosene** (the original by ACDevkit, MIT) or **Bogdy Menu** (our fork, based on Kerosene by ACDevkit, MIT; github.com/ByBogdy/bogdy-menu). Each is installed from its own repo's latest release only, checked against the SHA-256 GitHub publishes for the asset (only that repo's release URLs, 64 MiB at most), and only its `mods\` and `licenses\` folders are unpacked. Each start puts the chosen menu in the version's `mods` folder and takes the other one out (its settings are kept in the launcher's copy); the player's own mods are never touched. A Kerosene install from launcher 0.4.x is moved over and stays chosen. For a local test, `VICTORY_BOGDY_MENU_ZIP` may name a Bogdy Menu zip with its `.sha256` beside it.
