@@ -72,7 +72,7 @@ const TIMELINE = [
   { d: '2026-12-10', es: ['Launcher 1.3.0', 'Interruptor de HDR y selector de calidad de imagen (Rendimiento con FSR o Calidad nativa) en Jugar, que desde la V1.8 sí llegan al juego. Arreglos de una auditoría completa: solo se muestran las opciones que la versión usa y no se puede instalar ni quitar una versión con el juego abierto.'], en: ['Launcher 1.3.0', 'An HDR switch and an image quality choice (Performance with FSR or native Quality) on Play, which reach the game from V1.8. Fixes from a full audit: only the options a version takes are shown, and versions cannot be installed or removed while the game runs.'] },
 ];
 const FEATURES = [
-  [['Pensado para AMD', 'Traducción de shaders y compilación znver2 para Ryzen (Zen 2 o posterior) y Radeon; hay otra compilación genérica.'], ['Made for AMD', 'Shader translation and a znver2 build for Ryzen (Zen 2 or newer) and Radeon; there is a generic build too.']],
+  [['AMD y NVIDIA', 'Ruta AMD Radeon probada en partida y ruta NVIDIA GeForce experimental en V2.0. El Launcher 1.4 detecta la GPU y permite elegirla.'], ['AMD and NVIDIA', 'Gameplay-tested AMD Radeon and experimental NVIDIA GeForce paths in V2.0. Launcher 1.4 detects the GPU and allows manual selection.']],
   [['AMD FSR 4 y FSR 3', 'Escalado con el SDK oficial de AMD y generación de fotogramas 2X opcional.'], ['AMD FSR 4 and FSR 3', 'Upscaling with AMD’s official SDK and optional 2X frame generation.']],
   [['Modos de imagen', 'Series X por defecto; Series S con FSR a elegir.'], ['Picture modes', 'Series X by default; Series S with FSR selectable.']],
   [['Menú F1 en el juego', 'Imagen, FSR, filtrado de texturas, FPS y pantalla completa, con guardar y reiniciar.'], ['In-game F1 menu', 'Picture, FSR, texture filtering, FPS and full screen, with save and restart.']],
@@ -85,18 +85,18 @@ const FEATURES = [
 const STEPS = [
   ['Descarga VIctory-Bogdy-Launcher.exe de nuestras versiones y ábrelo.', 'Download VIctory-Bogdy-Launcher.exe from our releases and open it.'],
   ['En Ajustes, elige la carpeta del juego y tu archivo de tablas BCPack.', 'In Settings, choose the game folder and your BCPack tables file.'],
-  ['En Versiones, instala la V1.8, la versión recomendada. El launcher comprueba la descarga.', 'In Versions, install V1.8, the recommended version. The launcher checks the download.'],
+  ['En Versiones, instala V2.0 o V1.8. El Launcher comprueba la descarga.', 'Under Versions, install V2.0 or V1.8. The launcher checks the download.'],
   ['En Mi PC, revisa los ajustes recomendados y aplícalos.', 'In My PC, review the recommended settings and apply them.'],
   ['Pulsa Jugar y deja terminar la primera preparación de shaders.', 'Press Play and let the first shader preparation finish.'],
 ];
 const NEEDS = [
   ['Windows 10 u 11 de 64 bits y PowerShell 7.', 'Windows 10 or 11 (64-bit) and PowerShell 7.'],
-  ['Una AMD Radeon RX 6000 (RDNA 2) o posterior; las RX 5000 (RDNA 1) no funcionan.', 'An AMD Radeon RX 6000 (RDNA 2) or newer; RX 5000 (RDNA 1) cards do not work.'],
+  ['Una Radeon RX 6000 (RDNA 2) o posterior, o una GeForce compatible con mesh shaders para la ruta NVIDIA experimental.', 'A Radeon RX 6000 (RDNA 2) or newer, or a mesh-shader-capable GeForce for the experimental NVIDIA path.'],
   ['Tu propia copia autorizada del juego, completa y en su carpeta.', 'Your own authorized copy of the game, complete and in its folder.'],
   ['Tus tablas BCPack autorizadas.', 'Your authorized BCPack tables.'],
 ];
 const STATES = [
-  ['ok', 'Publicada', 'Released', 'V1.8 y V1.7: versiones recomendadas; la V1.6 y anteriores quedan en Betas. Sobre la base larp con nuestra capa AMD. Launcher 1.3.0 y Bogdy Menu 0.3.0.', 'V1.8 and V1.7: recommended versions; V1.6 and earlier are listed under Betas. On the larp base with our AMD layer. Launcher 1.3.0 and Bogdy Menu 0.3.0.'],
+  ['ok', 'Versiones', 'Releases', 'V2.0 y V1.8, con Launcher 1.4. AMD probado en partida y NVIDIA experimental.', 'V2.0 and V1.8 with Launcher 1.4. AMD gameplay tested and NVIDIA experimental.'],
   ['ok', 'Hecho', 'Done', 'Arranque, menús, escenas y mundo jugables en AMD; Series X por defecto y Series S a elegir.', 'Start, menus, cutscenes and in-world play on AMD; Series X by default, Series S selectable.'],
   ['ok', 'Funciona', 'Working', 'Escalado AMD FSR 4, generación de fotogramas FSR, menú F1 y launcher con descargas verificadas.', 'AMD FSR 4 upscaling, FSR frame generation, the F1 menu and a launcher with verified downloads.'],
   ['wip', 'En pruebas', 'In testing', 'La V1.5 mantiene los arreglos del cuelgue de GPU 0x887A0006 en RDNA 4 y RDNA 2: sesiones cortas sin cuelgue, aún sin demostrar en partidas largas.', 'V1.5 keeps the fixes for the 0x887A0006 GPU hang on RDNA 4 and RDNA 2: short sessions without a hang, not yet proven in long ones.'],
@@ -124,7 +124,7 @@ const PC_SETUP = [
   [['En el port', 'In the port'], ['Series S + AMD FSR Calidad, generación 2X, texturas al 80 %', 'Series S + AMD FSR Quality, 2X frame generation, texture room 80 %']],
 ];
 // The recommended version on the downloads list: the one that runs best, until a newer one runs better.
-const RECOMMENDED = 'v1.8.0';
+const RECOMMENDED = 'v2.0.0';
 const FAQ = [
   [['¿Incluye el juego?', 'No. El proyecto no incluye ni enlaza archivos del juego, tablas BCPack ni SDK de consola. Tienes que aportar tu copia autorizada.'], ['Does it include the game?', 'No. The project neither includes nor links game files, BCPack tables or console SDKs. You supply your authorized copy.']],
   [['¿Qué ZIP elijo: znver2 o generic?', 'znver2 es para AMD Zen 2 o posterior. generic es para Intel y AMD anteriores, incluidos el Ryzen 3 3200G y el Ryzen 5 3400G, que son Zen+. El genérico aún no se ha probado jugando.'], ['Which ZIP: znver2 or generic?', 'znver2 is for AMD Zen 2 or newer. generic is for Intel and older AMD, including the Ryzen 3 3200G and Ryzen 5 3400G, which are Zen+. The generic one has not been played yet.']],

@@ -1,5 +1,12 @@
 # Changelog
 
+## V2.0 and Launcher 1.4
+
+- AMD Radeon gameplay-tested path and an experimental NVIDIA GeForce path with GPU detection and manual selection.
+- Live keyboard and controller prompts, configurable vehicle camera centering, and an optional AMD Nitidez profile.
+- A Radeon route measured 23.05 V2.0 vs 20.88 V1.8 real FPS at 6,000–7,999 draws per frame. Both measured 19.56 at 8,000 or more. Distant tree detail remains open.
+- A bilingual performance report form accepts sanitized text, logs and images.
+
 ## Launcher 1.3.0 - 2026-12-10
 
 - Play page: HDR switch (automatic when Windows shows the display in HDR) and an Image quality choice (Performance with AMD FSR, Quality at native resolution), next to Frame generation and Ray tracing.

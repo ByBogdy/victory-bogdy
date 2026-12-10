@@ -11,6 +11,7 @@ const TEXT = {
     'hero.h': 'VIctory Bogdy para AMD y NVIDIA',
     'hero.p': 'Runtime de código abierto para Windows. V2.0 incorpora una ruta para AMD Radeon, probada en partida, y una ruta experimental para NVIDIA GeForce.',
     'report.h': 'Informes de rendimiento', 'report.p': 'Indica tu GPU, versión, ajustes y recorrido. Puedes pegar un fragmento depurado o adjuntar un log o una captura. Los informes y adjuntos son públicos.', 'report.cta': 'Enviar informe de rendimiento',
+    'file.v20': 'V2.0 para AMD y NVIDIA experimental. V1.8 sigue disponible como referencia AMD.', 'file.v18': 'V1.8 · ZIP para Ryzen e Intel desde Haswell',
     'hero.launcher': 'Descargar el launcher', 'hero.need': 'Necesitas tu propia copia autorizada del juego y tus tablas BCPack: el proyecto no incluye archivos del juego.',
     'tile.latest': 'Versión recomendada', 'tile.launcher': 'Launcher', 'tile.count': 'Versiones publicadas', 'tile.downloads': 'Descargas en GitHub', 'tile.stars': 'Estrellas',
     'live.h': 'En vivo desde GitHub', 'live.feed': 'Últimos cambios', 'live.news': 'Último aviso del proyecto', 'live.all': 'Todos los cambios', 'live.at': 'Actualizado a las ', 'live.load': 'Cargando…', 'live.fail': 'GitHub no responde ahora; se reintentará en unos minutos.',
@@ -33,6 +34,7 @@ const TEXT = {
     'hero.h': 'VIctory Bogdy for AMD and NVIDIA',
     'hero.p': 'An open-source Windows runtime. V2.0 adds a gameplay-tested AMD Radeon path and an experimental NVIDIA GeForce path.',
     'report.h': 'Performance reports', 'report.p': 'Include your GPU, runtime version, settings and route. Paste a sanitized excerpt or attach a log or screenshot. Reports and attachments are public.', 'report.cta': 'Send a performance report',
+    'file.v20': 'V2.0 for AMD and experimental NVIDIA. V1.8 remains available as the AMD reference.', 'file.v18': 'V1.8 · ZIP for Ryzen and Intel since Haswell',
     'hero.launcher': 'Download the launcher', 'hero.need': 'You need your own authorized copy of the game and your BCPack tables: the project includes no game files.',
     'tile.latest': 'Recommended version', 'tile.launcher': 'Launcher', 'tile.count': 'Versions released', 'tile.downloads': 'GitHub downloads', 'tile.stars': 'Stars',
     'live.h': 'Live from GitHub', 'live.feed': 'Latest changes', 'live.news': 'Latest project notice', 'live.all': 'All changes', 'live.at': 'Updated at ', 'live.load': 'Loading…', 'live.fail': 'GitHub is not answering now; it will be tried again in a few minutes.',
@@ -138,14 +140,17 @@ function drawReleases() {
     if (exe) files.push(fileRow(launchers[0], exe, 'file.exe'));
   }
   // The recommended version (data.js RECOMMENDED): the one that runs best, shown before the newest beta.
-  const rec = sorted.find((r) => r.tag === RECOMMENDED);
+  const previous = sorted.find((r) => r.tag === 'v1.8.0');
+  const rec = sorted.find((r) => r.tag === RECOMMENDED) || previous;
   if (rec && rec !== betas[0]) {
-    files.push(el('p', 'sub', t('file.rec')));
+    if (rec.tag === RECOMMENDED) files.push(el('p', 'sub', t('file.v20')));
     for (const kind of ['x86-64-v3', 'znver2', 'generic']) {
       const zip = rec.assets.find((a) => a.name.endsWith(`-${kind}.zip`));
       if (zip) files.push(fileRow(rec, zip, `file.rec.${kind}`));
     }
-    if (betas[0]) files.push(el('p', 'sub', t(/-beta\./.test(rec.tag) ? 'file.beta' : 'file.prev')));
+    const previousZip = previous !== rec && previous?.assets.find((a) => a.name.endsWith('-x86-64-v3.zip'));
+    if (previousZip) files.push(fileRow(previous, previousZip, 'file.v18'));
+    if (betas[0]) files.push(el('p', 'sub', t('file.beta')));
   }
   if (betas[0]) {
     $('#t-latest').textContent = rec && !/-beta\./.test(rec.tag) ? rec.tag.slice(1) : betas[0].tag.replace(/^v[\d.]+-/, '');
