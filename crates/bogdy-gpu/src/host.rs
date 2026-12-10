@@ -4122,11 +4122,13 @@ impl Drop for Deferred {
 /// 3. the next submission refreshes a range of a host copy that a flight's
 ///    shaders may write, the title wrote a page of it since it was last
 ///    copied, and the bytes the title changed cannot be put in beside the
-///    flights' writes ([`stale_under_flights`], below);
+///    flights' writes ([`stale_under_flights`], below): only until the
+///    flights that write that copy there have landed;
 /// 4. a queue stands at a wait for a memory value that no flight's
 ///    bottom-of-pipe write is known to satisfy, at an address a flight may
 ///    write ([`late_met`]);
-/// 5. the title blocks on a fence without an event;
+/// 5. the title blocks on a fence without an event: only until the fence
+///    reaches the value ([`settle_for_fence_value`]);
 /// 6. the flights hold [`LATE_MOST`] host lists: it waits until there are
 ///    fewer, not until there are none.
 ///
@@ -6044,7 +6046,12 @@ fn blocked_by(
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
-fn stale_under_flights(runs: &[&HostList]) -> bool {
+///
+/// Where the title's bytes could not be put in beside the flights' writes
+/// (`Shadow::merge_under_writes`): the spans (copy, as in `Line::by_copy`;
+/// address, end) whose flights must land first. Every span is merged, not
+/// only those up to the first that could not be.
+fn stale_under_flights(runs: &[&HostList]) -> Vec<(usize, usize, usize)> {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
@@ -6074,7 +6081,11 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     // runs go up to copies in the card's memory, each a copy of its own
     // there.
     let mut runs_left = 512;
-    spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+    spans
+        .iter()
+        .filter(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+        .map(|(shadow, from, to)| (Arc::as_ptr(shadow) as usize, *from, *to))
+        .collect()
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
@@ -6176,8 +6187,34 @@ pub(crate) fn settle_now(why: usize) {
 }
 
 /// [`settle_now`] for a fence the title blocks on.
+#[cfg(test)]
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// [`settle_for_fence`] for a title blocked on `fence` reaching `value`
+/// (`SetEventOnCompletion` without an event): only until the fence has
+/// reached it, not until every flight has landed, or until the line is
+/// empty with nothing being landed (the signal was not behind the
+/// flights). The relay sets the fence (`Late::Signal`) before it takes the
+/// line's lock to finish the landing and notifies [`LINE_LANDED`] after,
+/// so a waiter that saw the old value under the lock is woken. The
+/// submission lock is held as in [`settle_now`]: no flight joins
+/// meanwhile, so the line drains if the signal is not in it.
+pub(crate) fn settle_for_fence_value(fence: crate::object::This, value: u64) {
+    if !late() {
+        return;
+    }
+    let Some(host) = host() else {
+        return;
+    };
+    let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
+    let submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    drop(locking);
+    let _zone = bogdy_tracy::zone!("settle: until a fence is reached");
+    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+    relay_wait(WHY_FENCE, |line| crate::fence::value(fence) >= value || (line.line.is_empty() && !line.settling));
+    drop(submitted);
 }
 
 /// Since the last frame-rate line, with [`late`]: the most host lists
@@ -7705,7 +7742,7 @@ impl Host {
                 record_us = tr0.elapsed().as_micros() as u64;
                 let te0 = std::time::Instant::now();
                 list.Close()?;
-                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                self.queues[crate::queues::GRAPHICS].execute_counted(&[Some(list.cast()?)]);
                 exec_us = te0.elapsed().as_micros() as u64;
                 Ok(())
             })
@@ -7815,7 +7852,7 @@ impl Host {
                             emit_run(&list, run);
                         }
                         list.Close()?;
-                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        self.copy_queue.execute_counted(&[Some(list.cast()?)]);
                         Ok(())
                     })
                 };
@@ -10264,6 +10301,12 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
         };
+        // The flight and its writes are on the line (in `by_copy` for every
+        // range its shaders hold open): the next submission may begin, and
+        // does not stand behind this one's wait for fewer lists in the air.
+        // (Each submitting thread may so put one more submission past
+        // [`LATE_MOST`], which is a bound on what is held, not exact.)
+        drop(submitted);
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
@@ -10276,7 +10319,6 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -10355,8 +10397,9 @@ impl Host {
 
     /// Waits until the thread that lands flights ([`relay_worker`]) has
     /// landed everything in the air ([`late`]) and nothing is being landed.
-    /// Every point that settled the flights comes here, so each still sees
-    /// title memory, fences and bottom-of-pipe values as after a settle.
+    /// Every point that needs everything landed comes here, so each still
+    /// sees title memory, fences and bottom-of-pipe values as after a
+    /// settle (the others wait with [`relay_wait`] for what they need).
     /// `submitted` is the submission lock's value (held by the caller; the
     /// landing thread never takes it); `why` one of the `WHY_` places.
     /// Nothing happens if nothing flies.
@@ -10551,14 +10594,26 @@ impl Host {
             }
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
-            // are settled, and the asking made again: the copy-back wrote
+            // that write it are waited for (until no range in the air of
+            // that copy meets the span: the relay keeps a flight's ranges in
+            // `by_copy` until it has copied it back and released them), not
+            // the others; and the asking made again: the copy-back wrote
             // title memory, which other copies of it must see.
-            if behind && stale_under_flights(runs) {
+            let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
+            if !stale.is_empty() {
                 if let Some(ref mut prelude) = prelude_sends {
                     self.flush_prelude_sends(prelude);
                 }
                 let settling = std::time::Instant::now();
-                self.settle(&mut submitted, WHY_STALE);
+                {
+                    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                    relay_wait(WHY_STALE, |line| {
+                        !line
+                            .by_copy
+                            .iter()
+                            .any(|&(owner, a, b)| stale.iter().any(|&(copy, from, to)| owner == copy && a < to && b > from))
+                    });
+                }
                 settled += settling.elapsed();
                 crate::watch::ask_once(&ranges);
             }
@@ -10679,7 +10734,16 @@ impl Host {
                 self.flush_prelude_sends(prelude);
             }
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            {
+                // Until the area starts again (every flight with a plan
+                // has landed, `Host::card_done`), not until every flight
+                // has. `CARD_WORK` is taken under the line's lock here and
+                // never the other way round; the relay frees it before it
+                // takes the line's lock to notify [`LINE_LANDED`].
+                let _zone = bogdy_tracy::zone!("settle: until the compare's results area is free");
+                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                relay_wait(WHY_MOST, |line| !self.card_results_low() || (line.line.is_empty() && !line.settling));
+            }
             settled += settling.elapsed();
         }
         // `BOGDY_EARLY_UPLOADS=1` (opt-in): copy-queue uploads first, textures
