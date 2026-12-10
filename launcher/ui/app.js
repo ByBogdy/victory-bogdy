@@ -12,6 +12,9 @@ const STRINGS = {
     'pic.1440': '1440p (escena 1080p)', 'pic.native': '1440p nativo', 'pic.fsr': 'Series S + AMD FSR · recomendado',
     'pic.s': 'Series S sin FSR', 'pic.x': 'Series X (por defecto del juego)', 'pic.1080fsr': '1440p (escena 1080p) + AMD FSR (+FG)',
     's.hdr': 'HDR (automático si Windows está en HDR)', 'play.quality': 'Calidad de imagen', 'q.perf': 'Rendimiento (AMD FSR)', 'q.native': 'Calidad (nativa, menos FPS)',
+    'play.amdProfile': 'Perfil AMD', 'play.amdDefault': 'Estándar', 'play.amdNitidez': 'Nitidez',
+    'play.amdProfileNote': 'Texturas más nítidas, con reverberación de convolución desactivada.',
+    'play.vehicleCamera': 'Centrado de cámara del vehículo', 'play.cameraGame': 'Usar el ajuste de F1', 'play.cameraAuto': 'Automático', 'play.cameraOn': 'Activado', 'play.cameraOff': 'Desactivado',
     's.rt': 'Ray tracing', 'play.fg': 'Generación de fotogramas', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'Intel XeSS 2X (requiere V1.8)', 'fg.off': 'Apagada', 'settings.rtnote': 'Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.',
     'settings.rtwins': 'El ray tracing está activado: el modo de prueba no se usa.', 'settings.rtmissing': 'La versión elegida no tiene ningún interruptor de ray tracing que el launcher pueda activar.',
     rtPreparing: 'Ray tracing: primero se preparan sus shaders (puede tardar unos minutos), luego arranca el juego.',
@@ -45,6 +48,9 @@ const STRINGS = {
     'pic.1440': '1440p (1080p scene)', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR · recommended',
     'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)', 'pic.1080fsr': '1440p (1080p scene) + AMD FSR (+FG)',
     's.hdr': 'HDR (automatic when Windows is in HDR)', 'play.quality': 'Image quality', 'q.perf': 'Performance (AMD FSR)', 'q.native': 'Quality (native, fewer FPS)',
+    'play.amdProfile': 'AMD profile', 'play.amdDefault': 'Standard', 'play.amdNitidez': 'Nitidez',
+    'play.amdProfileNote': 'Sharper textures with convolution reverb disabled.',
+    'play.vehicleCamera': 'Vehicle camera auto-center', 'play.cameraGame': 'Use the F1 setting', 'play.cameraAuto': 'Automatic', 'play.cameraOn': 'On', 'play.cameraOff': 'Off',
     's.rt': 'Ray tracing', 'play.fg': 'Frame generation', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'Intel XeSS 2X (needs V1.8)', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
     'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing switch the launcher could turn on.',
     rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
@@ -234,6 +240,15 @@ const ERRORS_ES = [
   ["this version takes these settings only in the game's F1 menu", 'esta versión solo toma estos ajustes en el menú del propio juego (F1)'],
   ['the game is already running', 'el juego ya está abierto: ciérralo antes de arrancarlo otra vez'],
   ['no newer launcher', 'no hay un launcher más nuevo'],
+  // Launcher 1.4.0: NVIDIA's DLSS files and driver profile.
+  ["is not NVIDIA's expected file (size or SHA-256): nothing was installed", 'no es el archivo esperado de NVIDIA (tamaño o SHA-256): no se instaló nada'],
+  ["NVIDIA's archive has no ", 'el paquete de NVIDIA no trae '],
+  ["NVIDIA's download answered ", 'la descarga de NVIDIA respondió '],
+  ['unexpected download address', 'dirección de descarga inesperada: no se descargó nada'],
+  ['the dlss folder is in use: ', 'la carpeta dlss está en uso (cierra el juego): '],
+  ['this version has no nv-profile', 'esta versión no trae nv-profile'],
+  ['nv-profile ended with code ', 'nv-profile terminó con el código '],
+  ['invalid graphics card', 'gráfica no válida'],
   ["the download does not match GitHub's SHA-256: nothing was changed", 'la descarga no coincide con el SHA-256 de GitHub: no se cambió nada'],
   ['unexpected download', 'la descarga no es la esperada: no se cambió nada'],
 ];
@@ -249,7 +264,7 @@ function applyLang() {
   $$('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
   $$('[data-i18n-ph]').forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
   $$('.lang button').forEach((b) => { b.classList.toggle('active', b.dataset.lang === lang); b.setAttribute('aria-pressed', String(b.dataset.lang === lang)); });
-  renderChecks(); renderReleases(); renderProfiles(); renderAnalysis(); renderPerf(); renderSaves(); renderCache(); renderPreplay(); renderSizes(); renderStorage();
+  renderChecks(); renderReleases(); renderProfiles(); renderAnalysis(); renderPerf(); renderSaves(); renderCache(); renderPreplay(); renderSizes(); renderStorage(); renderGpu();
 }
 
 function toast(msg, kind = '') {
@@ -354,10 +369,15 @@ function renderSettings() {
   $('#play-fg').value = state.config.frame_generator || 'fsr';
   $('#play-hdr').checked = !state.config.hdr_off;
   $('#play-quality').value = state.config.quality || 'performance';
+  $('#play-amd-profile').value = state.config.amd_profile || '';
+  $('#play-vehicle-camera').value = state.config.vehicle_auto_center || '';
+  $('#play-vehicle-camera-field').hidden = !state.vehicle_auto_center_supported;
   // Only a start that takes them (V1.8 on) hands the frame generator, HDR and picture quality to the
   // engine; an earlier one clears them, so the controls would do nothing.
   const switches = !!state.launcher_switches;
   $('#play-fg-field').hidden = !switches; $('#play-quality-field').hidden = !switches; $('#play-hdr-switch').hidden = !switches;
+  // Launcher 1.4.0: the AMD / NVIDIA choice and NVIDIA's panel (engine V2.0 on; else as 1.3.0).
+  renderGpu();
   // From beta23 the engine takes its FPS cap from the game's own menu: the launcher's select would do nothing.
   $('#cap-field').hidden = !!state.self_contained;
   $('#cap-own').hidden = !state.self_contained;
@@ -582,6 +602,8 @@ function wire() {
   $('#play-fg').onchange = (e) => saveConfig({ frame_generator: e.target.value });
   $('#play-hdr').onchange = (e) => saveConfig({ hdr_off: !e.target.checked });
   $('#play-quality').onchange = (e) => saveConfig({ quality: e.target.value });
+  $('#play-amd-profile').onchange = (e) => saveConfig({ amd_profile: e.target.value });
+  $('#play-vehicle-camera').onchange = (e) => saveConfig({ vehicle_auto_center: e.target.value });
   $('#texture-room').oninput = (e) => { $('#texture-room-v').textContent = `${e.target.value} %`; };
   $('#texture-room').onchange = (e) => saveConfig({ texture_room: Number(e.target.value) });
   $('#texture-reserve').oninput = (e) => { $('#texture-reserve-v').textContent = `${e.target.value} MiB`; };
@@ -1719,3 +1741,154 @@ $('#st-backup-pick').onclick = async () => {
   renderStorage();
 };
 $('#st-backup-default').onclick = () => { try { localStorage.removeItem('backupDir'); } catch {} renderStorage(); };
+
+// Launcher 1.4.0: AMD / NVIDIA beside PLAY and NVIDIA's panel. Only for a version whose start takes
+// GPU_VENDOR (engine V2.0 on): with an earlier one nothing here shows and the page is 1.3.0's.
+Object.assign(STRINGS.es, {
+  'gpu.label': 'Gráfica', 'gpu.none': 'ninguna AMD ni NVIDIA',
+  'gpu.warn': 'En este PC no se ha encontrado una gráfica {vendor} (hay: {found}). Puedes jugar así, pero el juego podría no arrancar o usar otra gráfica.',
+  'pic.fsr.nv': 'Series S + DLSS/FSR · recomendado', 'pic.1080fsr.nv': '1440p (escena 1080p) + DLSS/FSR (+FG)', 'q.perf.nv': 'Rendimiento (DLSS/FSR)',
+  'nv.upscaler': 'Escalado: DLSS / FSR',
+  'nv.upscaler.note': 'Con los archivos de DLSS el juego escala con DLSS («Calidad» = DLAA nativo); sin ellos, con FSR. El modo (DLAA, Calidad… Ultra rendimiento) y la nitidez NIS se eligen en el menú F1.',
+  'nv.upscaler.nodlss': 'Tu tarjeta no tiene DLSS (hace falta una RTX): el juego escala con FSR.',
+  'nv.dlss.ok': 'DLSS {v} instalado y comprobado.', 'nv.dlss.partial': 'DLSS está incompleto (falta la generación de fotogramas o Streamline): descárgalo para completarlo.',
+  'nv.dlss.missing': 'DLSS no está instalado: el juego usará FSR.', 'nv.dlss.get': 'Descargar DLSS (NVIDIA)', 'nv.dlss.again': 'Descargar DLSS otra vez', 'nv.license': 'Licencia de NVIDIA',
+  'nv.dlss.ask': 'Se descargarán los archivos oficiales de NVIDIA (DLSS, DLSS Frame Generation y Streamline {v}, unos 36 MB) desde el GitHub de NVIDIA a la carpeta «dlss» de esta versión. Este proyecto no los reparte: son de NVIDIA y se usan bajo su licencia NVIDIA RTX SDKs (se guarda una copia junto a ellos; «Licencia de NVIDIA» la abre). Cada archivo se comprueba con su SHA-256 antes de colocarlo.\n\n¿Aceptas la licencia de NVIDIA y quieres descargarlos?',
+  'nv.dlss.down': 'Descargando de NVIDIA… {pct} %', 'nv.dlss.install': 'Comprobado; colocando los archivos…', 'nv.dlss.done': 'DLSS instalado y comprobado.', 'nv.dlss.fail': 'No se pudo instalar DLSS: ',
+  'nv.fg.': 'La del menú F1 (recomendado)', 'nv.fg.off': 'Apagada', 'nv.fg.dlss': 'DLSS Frame Generation 2X', 'nv.fg.mfg': 'DLSS multi-frame 4X (RTX 50)', 'nv.fg.fsr': 'AMD FSR Frame Generation 2X',
+  'nv.fg.note.': 'El juego usa lo elegido en su menú F1.',
+  'nv.fg.note.off': 'Sin generación de fotogramas: menos latencia.',
+  'nv.fg.note.dlss': 'Necesita el escalado DLSS (descárgalo arriba) y unos 40 FPS reales para verse bien.',
+  'nv.fg.note.mfg': 'Hasta 3 imágenes generadas por cada real (serie RTX 50). Necesita DLSS; con menos de 50 FPS reales puede verse con fallos.',
+  'nv.fg.note.fsr': 'Tu tarjeta no tiene DLSS Frame Generation (es de RTX 40 en adelante): se usa la de AMD FSR, que funciona en RTX 20/30.',
+  'nv.fg.note.nogen': ' Esta versión no deja elegir el generador desde aquí: si en F1 hay otro, se usa ese.',
+  'nv.unlock': 'Desbloqueo FG RTX 30 (experimental)',
+  'nv.unlock.note': 'Experimental y sin soporte. Usa un archivo de terceros (winmm.dll) que tienes que conseguir y colocar tú en la carpeta «mfg» de esta versión («Abrir versiones» en Ajustes). El launcher no lo descarga ni lo enlaza: úsalo bajo tu responsabilidad.',
+  'nv.unlock.missing': 'No se encuentra mfg\\winmm.dll en la carpeta de esta versión: el interruptor sigue desactivado.', 'nv.unlock.ready': 'Archivo mfg\\winmm.dll encontrado.',
+  'nv.reflex': 'Reflex', 'nv.reflex.note': 'NVIDIA Reflex (Activado / Activado + Boost) se elige en el menú F1 del juego: baja la latencia del ratón y del mando.',
+  'nv.heap': 'Driver NVIDIA', 'nv.heap.note': 'Sube el shader heap del driver a 2048 MiB solo para este juego (evita cierres por «device lost»). Windows pedirá permiso de administrador.',
+  'nv.heap.on': 'Optimizar driver NVIDIA (recomendado)', 'nv.heap.off': 'Quitar', 'nv.heap.done': 'Driver NVIDIA optimizado: shader heap a 2048 MiB para este juego.',
+  'nv.heap.removed': 'Perfil del driver NVIDIA quitado.', 'nv.heap.cancelled': 'Cancelado: Windows no dio permiso de administrador.', 'nv.heap.fail': 'No se pudo cambiar el driver: ',
+});
+Object.assign(STRINGS.en, {
+  'gpu.label': 'Graphics', 'gpu.none': 'no AMD or NVIDIA card',
+  'gpu.warn': 'No {vendor} graphics card was found in this PC (found: {found}). You can play like this, but the game may not start or may use another card.',
+  'pic.fsr.nv': 'Series S + DLSS/FSR · recommended', 'pic.1080fsr.nv': '1440p (1080p scene) + DLSS/FSR (+FG)', 'q.perf.nv': 'Performance (DLSS/FSR)',
+  'nv.upscaler': 'Upscaler: DLSS / FSR',
+  'nv.upscaler.note': 'With the DLSS files the game upscales with DLSS ("Quality" = native DLAA); without them, with FSR. The mode (DLAA, Quality… Ultra performance) and NIS sharpening are chosen in the F1 menu.',
+  'nv.upscaler.nodlss': 'Your card has no DLSS (it needs an RTX): the game upscales with FSR.',
+  'nv.dlss.ok': 'DLSS {v} installed and checked.', 'nv.dlss.partial': 'DLSS is incomplete (frame generation or Streamline missing): download it to complete it.',
+  'nv.dlss.missing': 'DLSS is not installed: the game will use FSR.', 'nv.dlss.get': 'Download DLSS (NVIDIA)', 'nv.dlss.again': 'Download DLSS again', 'nv.license': 'NVIDIA licence',
+  'nv.dlss.ask': "NVIDIA's official files (DLSS, DLSS Frame Generation and Streamline {v}, about 36 MB) will be downloaded from NVIDIA's GitHub into this version's \"dlss\" folder. This project does not redistribute them: they are NVIDIA's and are used under the NVIDIA RTX SDKs licence (a copy is kept beside them; \"NVIDIA licence\" opens it). Each file is checked against its SHA-256 before it is put in place.\n\nDo you accept NVIDIA's licence and want to download them?",
+  'nv.dlss.down': 'Downloading from NVIDIA… {pct} %', 'nv.dlss.install': 'Checked; putting the files in place…', 'nv.dlss.done': 'DLSS installed and checked.', 'nv.dlss.fail': 'DLSS could not be installed: ',
+  'nv.fg.': 'The F1 menu’s (recommended)', 'nv.fg.off': 'Off', 'nv.fg.dlss': 'DLSS Frame Generation 2X', 'nv.fg.mfg': 'DLSS multi-frame 4X (RTX 50)', 'nv.fg.fsr': 'AMD FSR Frame Generation 2X',
+  'nv.fg.note.': 'The game uses what its F1 menu says.',
+  'nv.fg.note.off': 'No frame generation: lower latency.',
+  'nv.fg.note.dlss': 'Needs DLSS upscaling (download it above) and about 40 real FPS to look right.',
+  'nv.fg.note.mfg': 'Up to 3 generated pictures per real one (RTX 50 series). Needs DLSS; below 50 real FPS it can show artefacts.',
+  'nv.fg.note.fsr': "Your card has no DLSS Frame Generation (RTX 40 and newer): AMD FSR's is used, which works on RTX 20/30.",
+  'nv.fg.note.nogen': ' This version does not let the launcher pick the generator: if F1 has another one, that one is used.',
+  'nv.unlock': 'RTX 30 FG unlock (experimental)',
+  'nv.unlock.note': 'Experimental and unsupported. It uses a third-party file (winmm.dll) that you must get and place yourself in this version\'s "mfg" folder ("Open versions" in Settings). The launcher neither downloads nor links it: use it at your own risk.',
+  'nv.unlock.missing': 'mfg\\winmm.dll is not in this version\'s folder: the switch stays disabled.', 'nv.unlock.ready': 'mfg\\winmm.dll found.',
+  'nv.reflex': 'Reflex', 'nv.reflex.note': 'NVIDIA Reflex (On / On + Boost) is chosen in the game\'s F1 menu: it lowers mouse and pad latency.',
+  'nv.heap': 'NVIDIA driver', 'nv.heap.note': "Raises the driver's shader heap to 2048 MiB for this game only (avoids \"device lost\" crashes). Windows asks for administrator permission.",
+  'nv.heap.on': 'Optimise NVIDIA driver (recommended)', 'nv.heap.off': 'Remove', 'nv.heap.done': 'NVIDIA driver optimised: 2048 MiB shader heap for this game.',
+  'nv.heap.removed': 'NVIDIA driver profile removed.', 'nv.heap.cancelled': 'Cancelled: Windows did not get administrator permission.', 'nv.heap.fail': 'The driver could not be changed: ',
+});
+
+let dlssBusy = false;
+// A version the page shows whose start takes GPU_VENDOR, started on NVIDIA.
+const onNvidia = () => !!(state?.gpu?.supported && state.gpu.vendor === 'NVIDIA');
+
+function renderGpu() {
+  if (!state || !state.gpu) return;
+  const g = state.gpu; const nv = onNvidia();
+  $('#play-amd-profile-field').hidden = !state.amd_nitidez_supported || g.vendor !== 'AMD';
+  $('#gpu-field').hidden = !g.supported;
+  $$('.gpu-pick button').forEach((b) => {
+    const on = b.dataset.gpu === g.vendor;
+    b.setAttribute('aria-checked', String(on)); b.tabIndex = on ? 0 : -1;
+  });
+  // The choice differs from every card found: said, but allowed.
+  const warn = $('#gpu-warn');
+  warn.hidden = !g.supported || g.present.includes(g.vendor);
+  if (!warn.hidden) warn.textContent = fill(t('gpu.warn'), { vendor: g.vendor, found: g.present.length ? g.present.join(', ') : t('gpu.none') });
+  // AMD keeps the page as it was; NVIDIA has its own frame generation (in its panel) and its
+  // upscaler named where AMD FSR was.
+  if (state.launcher_switches) $('#play-fg-field').hidden = nv;
+  for (const [sel, key] of [['#play-picture option[value="series-s-fsr"]', 'pic.fsr'], ['#play-picture option[value="1080p-fsr"]', 'pic.1080fsr'], ['#play-quality option[value="performance"]', 'q.perf']]) {
+    const o = $(sel); if (o) o.textContent = t(nv ? `${key}.nv` : key);
+  }
+  $('#nv-panel').hidden = !nv;
+  if (!nv) return;
+  const rtx = g.nv_generation !== 'other';
+  $('#nv-card').textContent = g.nvidia_name || '';
+  $('#nv-upscaler-note').textContent = t(rtx ? 'nv.upscaler.note' : 'nv.upscaler.nodlss');
+  if (!dlssBusy) {
+    const st = $('#nv-dlss-status');
+    st.textContent = fill(t(`nv.dlss.${g.dlss}`), { v: g.dlss_version }); st.className = `nv-status ${g.dlss === 'ok' ? 'ok' : 'bad'}`;
+    $('#nv-dlss-get').textContent = t(g.dlss === 'ok' ? 'nv.dlss.again' : 'nv.dlss.get');
+  }
+  $('#nv-dlss-get').disabled = dlssBusy;
+  // Frame generation: what this card offers.
+  const fg = $('#nv-fg'); const choices = g.nv_fg_choices || [''];
+  fg.replaceChildren(...choices.map((c) => new Option(t(`nv.fg.${c}`), c)));
+  const chosen = choices.includes(state.config.nv_frame_generation) ? state.config.nv_frame_generation : '';
+  fg.value = chosen;
+  $('#nv-fg-note').textContent = t(`nv.fg.note.${chosen}`) + (chosen === 'fsr' && !g.frame_generator_key ? t('nv.fg.note.nogen') : '');
+  // The RTX 20/30 unlock: only where the start takes it; usable only with the player's own file.
+  const unlock = g.mfg_unlocker_supported && ['rtx20', 'rtx30'].includes(g.nv_generation);
+  $('#nv-unlock').hidden = !unlock;
+  if (unlock) {
+    const box = $('#nv-unlock-on');
+    box.disabled = !g.mfg_unlocker_file; box.checked = !!state.config.mfg_unlocker && g.mfg_unlocker_file;
+    $('#nv-unlock-note').textContent = `${t('nv.unlock.note')} ${t(g.mfg_unlocker_file ? 'nv.unlock.ready' : 'nv.unlock.missing')}`;
+  }
+  $('#nv-heap').hidden = !g.nv_profile;
+}
+
+async function pickGpu(vendor) {
+  if (!state?.gpu || state.gpu.vendor === vendor) return;
+  await saveConfig({ gpu_vendor: vendor });
+}
+$$('.gpu-pick button').forEach((b) => {
+  b.onclick = () => pickGpu(b.dataset.gpu);
+  // A radio group: the arrows move the choice.
+  b.onkeydown = (e) => {
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+    e.preventDefault();
+    const other = $$('.gpu-pick button').find((x) => x !== b);
+    pickGpu(other.dataset.gpu).then(() => other.focus());
+  };
+});
+$('#nv-fg').onchange = (e) => saveConfig({ nv_frame_generation: e.target.value });
+$('#nv-unlock-on').onchange = (e) => saveConfig({ mfg_unlocker: e.target.checked });
+
+$('#nv-dlss-get').onclick = async () => {
+  const tag = $('#play-version').value; if (!tag || dlssBusy) return;
+  // NVIDIA's licence first: nothing is fetched without a yes.
+  if (!await ask(fill(t('nv.dlss.ask'), { v: state.gpu.dlss_version }))) return;
+  dlssBusy = true; renderGpu();
+  const bar = $('#nv-dlss-bar'); bar.hidden = false; bar.firstChild.style.width = '0%';
+  $('#nv-dlss-status').textContent = fill(t('nv.dlss.down'), { pct: 0 });
+  try { state = await invoke('install_dlss', { tag }); toast(t('nv.dlss.done'), 'ok'); }
+  catch (e) { toast(t('nv.dlss.fail') + errText(e), 'err'); }
+  finally { dlssBusy = false; bar.hidden = true; renderSettings(); renderChecks(); }
+};
+T.event.listen('dlss-progress', ({ payload: p }) => {
+  if (!dlssBusy) return;
+  const pct = p.total ? Math.min(100, (p.done / p.total) * 100) : 0;
+  $('#nv-dlss-bar').firstChild.style.width = `${p.stage === 'download' ? pct : 100}%`;
+  $('#nv-dlss-status').textContent = p.stage === 'download' ? fill(t('nv.dlss.down'), { pct: pct.toFixed(0) }) : t('nv.dlss.install');
+});
+
+async function nvProfile(action, btn) {
+  const tag = $('#play-version').value; if (!tag) return;
+  btn.disabled = true;
+  try { await invoke('nv_profile', { tag, action }); toast(t(action === 'install' ? 'nv.heap.done' : 'nv.heap.removed'), 'ok'); }
+  catch (e) { toast(String(e) === 'cancelled' ? t('nv.heap.cancelled') : t('nv.heap.fail') + errText(e), 'err'); }
+  finally { btn.disabled = false; }
+}
+$('#nv-heap-on').onclick = (e) => nvProfile('install', e.currentTarget);
+$('#nv-heap-off').onclick = (e) => nvProfile('remove', e.currentTarget);

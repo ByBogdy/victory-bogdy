@@ -26,6 +26,7 @@ mod cachesize;
 mod engineprep;
 mod preplay;
 mod menus;
+mod nvidia;
 mod webmods;
 #[cfg(test)]
 mod uiacl;
@@ -99,6 +100,15 @@ struct ScriptFacts {
     /// sake) and never used: their sliders would do nothing.
     texture_room_unused: bool,
     texture_reserve_unused: bool,
+    /// It takes `GPU_VENDOR=AMD|NVIDIA` (engine V2.0 on): the Play page offers the AMD / NVIDIA
+    /// choice and NVIDIA's options; with an earlier one the page stays as launcher 1.3.0's.
+    gpu_vendor: bool,
+    /// Its switch list takes `FRAME_GENERATOR` (FSR's generator asked for by name on NVIDIA).
+    frame_generator_key: bool,
+    /// Its switch list takes `MFG_UNLOCKER` (the RTX 20/30 frame generation unlock).
+    mfg_unlocker: bool,
+    vehicle_auto_center: bool,
+    amd_nitidez: bool,
 }
 
 /// Whether a script uses `$var` beyond declaring it (the `param` block names it once).
@@ -106,14 +116,73 @@ fn script_uses(script: &str, var: &str) -> bool {
     script.matches(var).count() > 1
 }
 
+/// The keys a start script lets through from `VICTORY_LAUNCHER_SWITCHES`: its
+/// `$k -in @('XESS_FG', 'HDR', ...)` list; empty without one.
+fn switch_keys(script: &str) -> Vec<String> {
+    let Some(at) = script.find("$k -in @(") else { return Vec::new() };
+    let list = &script[at + "$k -in @(".len()..];
+    let Some(end) = list.find(')') else { return Vec::new() };
+    list[..end]
+        .split(',')
+        .map(|s| s.trim().trim_matches('\'').trim_matches('"').to_string())
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .collect()
+}
+
 fn script_facts(own: bool, script: &str) -> ScriptFacts {
+    let keys = switch_keys(script);
+    let launcher_switches = script.contains("VICTORY_LAUNCHER_SWITCHES");
     ScriptFacts {
         own,
-        launcher_switches: script.contains("VICTORY_LAUNCHER_SWITCHES"),
+        launcher_switches,
         settings_in_game: own && !script.contains("$menuAllowed"),
         texture_room_unused: own && !script_uses(script, "$TextureRoomPercent"),
         texture_reserve_unused: own && !script_uses(script, "$TextureTargetReserveMB"),
+        gpu_vendor: launcher_switches && (keys.iter().any(|k| k == "GPU_VENDOR") || script.contains("$k -eq 'GPU_VENDOR'")),
+        frame_generator_key: keys.iter().any(|k| k == "FRAME_GENERATOR"),
+        mfg_unlocker: launcher_switches && (keys.iter().any(|k| k == "MFG_UNLOCKER") || script.contains("$k -eq 'MFG_UNLOCKER'")),
+        vehicle_auto_center: launcher_switches
+            && (keys.iter().any(|k| k == "VEHICLE_AUTO_CENTER") || script.contains("$k -eq 'VEHICLE_AUTO_CENTER'")),
+        amd_nitidez: launcher_switches && script.contains("$k -eq 'REVERB_BYPASS'") && script_uses(script, "$TextureProfile"),
     }
+}
+
+/// This PC's graphics adapters, read once.
+fn gpu_adapters() -> &'static [nvidia::Adapter] {
+    static ADAPTERS: std::sync::OnceLock<Vec<nvidia::Adapter>> = std::sync::OnceLock::new();
+    ADAPTERS.get_or_init(pcinfo::adapters)
+}
+
+/// The vendor a start asks the engine for: the player's choice, else the card found
+/// ([`nvidia::detected_vendor`]), else AMD (the engine's own default).
+fn effective_vendor(choice: &str, detected: &str) -> &'static str {
+    match (choice, detected) {
+        ("NVIDIA", _) | ("", "NVIDIA") => "NVIDIA",
+        _ => "AMD",
+    }
+}
+
+/// The NVIDIA generation of this PC's NVIDIA card ("other" without one).
+fn nv_generation_here(adapters: &[nvidia::Adapter]) -> &'static str {
+    nvidia::nvidia_adapter(adapters).map_or("other", |a| nvidia::nv_generation(&a.name))
+}
+
+/// What a start adds to `VICTORY_LAUNCHER_SWITCHES` for the graphics card, after
+/// [`launcher_switches`]: nothing for a script without `GPU_VENDOR` (launcher 1.3.0's start);
+/// `GPU_VENDOR`, and on NVIDIA its frame generation and (where the script takes it and the
+/// player placed its file) the RTX 20/30 unlock.
+fn vendor_switches(facts: &ScriptFacts, vendor: &str, nv_fg: &str, generation: &str, unlocker: bool, unlocker_file: bool) -> Vec<String> {
+    if !facts.gpu_vendor {
+        return Vec::new();
+    }
+    let mut out = vec![format!("GPU_VENDOR={vendor}")];
+    if vendor == "NVIDIA" {
+        out.extend(nvidia::nv_fg_switches(nv_fg, generation, facts.frame_generator_key));
+        if unlocker && unlocker_file && facts.mfg_unlocker && matches!(generation, "rtx20" | "rtx30") {
+            out.push("MFG_UNLOCKER=1".into());
+        }
+    }
+    out
 }
 
 impl ScriptFacts {
@@ -258,6 +327,16 @@ pub struct Config {
     /// The picture the player chose for the versions from beta.23 (kept by the launcher);
     /// empty: not chosen, so [`OWN_DEFAULT_PICTURE`].
     own_picture: String,
+    /// The graphics card vendor of the Play page (launcher 1.4.0, engine V2.0 on): "AMD" or
+    /// "NVIDIA" as the player chose; empty: the card found ([`effective_vendor`]).
+    gpu_vendor: String,
+    /// NVIDIA's frame generation of the Play page: "" (the game's F1 menu decides), "off",
+    /// "dlss" (DLSS Frame Generation 2x, RTX 40 on), "mfg" (multi-frame, RTX 50), "fsr" (FSR's 2x).
+    nv_frame_generation: String,
+    /// The RTX 20/30 frame generation unlock (experimental; its file placed by the player).
+    mfg_unlocker: bool,
+    vehicle_auto_center: String,
+    amd_profile: String,
 }
 
 /// The switches of the versions from beta.23 a start hands on from the launcher's own
@@ -491,6 +570,17 @@ fn launcher_switches(frame_env: &[(&'static str, &'static str)], hdr_off: bool, 
     parts.join(";")
 }
 
+fn v20_play_options(config: &Config, facts: &ScriptFacts, vendor: &str, args: &mut Vec<String>, switches: &mut String) {
+    if facts.vehicle_auto_center && matches!(config.vehicle_auto_center.as_str(), "on" | "off" | "auto") {
+        switches.push_str(";VEHICLE_AUTO_CENTER=");
+        switches.push_str(&config.vehicle_auto_center);
+    }
+    if facts.amd_nitidez && vendor == "AMD" && config.amd_profile == "nitidez" {
+        args.extend(["-TextureProfile".into(), "detail".into()]);
+        switches.push_str(";REVERB_BYPASS=1");
+    }
+}
+
 /// What a start adds after its picture: preparation and comparison set.
 /// Returns the arguments and whether it is a ray tracing start that prepares.
 fn mode_args(config: &Config, tag: &str, script_text: &str) -> (Vec<String>, bool) {
@@ -590,6 +680,8 @@ pub struct State {
     /// Its start takes the Play page's frame generator, HDR and picture quality (V1.8 on);
     /// those controls are hidden for the others ([`ScriptFacts::launcher_switches`]).
     launcher_switches: bool,
+    vehicle_auto_center_supported: bool,
+    amd_nitidez_supported: bool,
     /// Its settings are only in the game's F1 menu: the settings page points there.
     settings_in_game: bool,
     /// Its start ignores the texture room / VRAM reserve: their sliders are hidden.
@@ -598,6 +690,8 @@ pub struct State {
     /// A profile would change something for it ([`ScriptFacts::profiles_useful`]); else the
     /// Play page hides the profile choice.
     profiles_useful: bool,
+    /// The graphics card side of the Play page (launcher 1.4.0): see [`GpuState`].
+    gpu: GpuState,
     pwsh_ok: bool,
     discord: &'static str,
     github: &'static str,
@@ -760,6 +854,100 @@ fn pwsh() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The graphics card side of the Play page (launcher 1.4.0).
+#[derive(Serialize, Default)]
+pub struct GpuState {
+    /// The version the page shows takes `GPU_VENDOR` (engine V2.0 on): the AMD / NVIDIA choice
+    /// and NVIDIA's panel are shown; else the page is launcher 1.3.0's.
+    supported: bool,
+    /// "AMD" or "NVIDIA": what a start asks for.
+    vendor: &'static str,
+    /// The vendor of the card found ("" when neither).
+    detected: &'static str,
+    /// The vendors present ("AMD", "NVIDIA").
+    present: Vec<&'static str>,
+    /// The NVIDIA card's name and generation ([`nvidia::nv_generation`]).
+    nvidia_name: String,
+    nv_generation: &'static str,
+    /// The frame generation choices that card offers ([`nvidia::nv_fg_choices`]).
+    nv_fg_choices: &'static [&'static str],
+    /// The start takes `FRAME_GENERATOR` / `MFG_UNLOCKER`.
+    frame_generator_key: bool,
+    mfg_unlocker_supported: bool,
+    /// `<engine>\mfg\winmm.dll` is there (placed by the player).
+    mfg_unlocker_file: bool,
+    /// NVIDIA's DLSS files in the version's `dlss` folder: "ok", "partial" or "missing".
+    dlss: &'static str,
+    /// The version's program has `nv-profile` (driver shader heap).
+    nv_profile: bool,
+    /// The NVIDIA Streamline release the DLSS files come from.
+    dlss_version: &'static str,
+}
+
+fn gpu_state(config: &Config, facts: &ScriptFacts) -> GpuState {
+    let adapters = gpu_adapters();
+    let detected = nvidia::detected_vendor(adapters);
+    let generation = nv_generation_here(adapters);
+    let dir = shown_tag(config).and_then(|t| versions_dir().ok().map(|d| d.join(t)));
+    let vendor = effective_vendor(&config.gpu_vendor, detected);
+    let nv = facts.gpu_vendor && vendor == "NVIDIA";
+    GpuState {
+        supported: facts.gpu_vendor,
+        vendor,
+        detected,
+        present: nvidia::vendors_present(adapters),
+        nvidia_name: nvidia::nvidia_adapter(adapters).map(|a| a.name.clone()).unwrap_or_default(),
+        nv_generation: generation,
+        nv_fg_choices: nvidia::nv_fg_choices(generation),
+        frame_generator_key: facts.frame_generator_key,
+        mfg_unlocker_supported: facts.mfg_unlocker,
+        mfg_unlocker_file: dir.as_deref().is_some_and(|d| nvidia::mfg_unlocker_file(d).is_file()),
+        dlss: dir.as_deref().map_or("missing", nvidia::dlss_status),
+        // The program is read only for a start on NVIDIA.
+        dlss_version: nvidia::STREAMLINE_TAG,
+        nv_profile: nv && dir.as_deref().is_some_and(|d| nvidia::nv_profile_supported(&d.join("victory-amd.exe"))),
+    }
+}
+
+/// Fetches NVIDIA's DLSS files into the version's `dlss` folder ([`nvidia::install_dlss`]),
+/// reporting `dlss-progress`.
+#[tauri::command]
+async fn install_dlss(app: AppHandle, tag: String) -> Result<State, String> {
+    if !valid_tag(&tag) {
+        return Err("invalid version".into());
+    }
+    let dir = versions_dir()?.join(&tag);
+    if !dir.join("victory-amd.exe").is_file() {
+        return Err("this version is not installed".into());
+    }
+    refuse_while_game_runs().await?;
+    #[derive(Serialize, Clone)]
+    struct DlssProgress {
+        stage: &'static str,
+        done: u64,
+        total: u64,
+    }
+    let report = move |stage: &'static str, done: u64, total: u64| {
+        let _ = app.emit("dlss-progress", DlssProgress { stage, done, total });
+    };
+    nvidia::install_dlss(client()?, dir, &report, &game_blocks_versions).await?;
+    Ok(get_state())
+}
+
+/// The engine's `nv-profile` as administrator: "install" (2048 MiB shader heap) or "remove".
+#[tauri::command]
+async fn nv_profile(tag: String, action: String) -> Result<(), String> {
+    if !valid_tag(&tag) {
+        return Err("invalid version".into());
+    }
+    let args = nvidia::nv_profile_args(&action).ok_or("unknown action")?;
+    let exe = versions_dir()?.join(&tag).join("victory-amd.exe");
+    if !nvidia::nv_profile_supported(&exe) {
+        return Err("this version has no nv-profile".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || nvidia::run_elevated(&exe, args)).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn get_state() -> State {
     let config = read_config();
@@ -767,12 +955,15 @@ fn get_state() -> State {
     let own = facts.map(|f| f.own);
     let facts = facts.unwrap_or_default();
     State {
+        gpu: gpu_state(&config, &facts),
         launcher_version: LAUNCHER_VERSION,
         game_ok: game_ok(&config.game_dir),
         tables_ok: tables_path(&config).is_some_and(|p| tables_file_valid(&p)),
         tables_needed: own == Some(false),
         self_contained: own == Some(true),
         launcher_switches: facts.launcher_switches,
+        vehicle_auto_center_supported: facts.vehicle_auto_center,
+        amd_nitidez_supported: facts.amd_nitidez,
         settings_in_game: facts.settings_in_game,
         texture_room_unused: facts.texture_room_unused,
         texture_reserve_unused: facts.texture_reserve_unused,
@@ -798,6 +989,18 @@ fn save_config(config: Config) -> Result<State, String> {
     }
     if !matches!(c.quality.as_str(), "" | "performance" | "quality") {
         return Err("invalid quality".into());
+    }
+    if !matches!(c.gpu_vendor.as_str(), "" | "AMD" | "NVIDIA") {
+        return Err("invalid graphics card".into());
+    }
+    if !matches!(c.nv_frame_generation.as_str(), "" | "off" | "dlss" | "mfg" | "fsr") {
+        return Err("invalid frame generator".into());
+    }
+    if !matches!(c.vehicle_auto_center.as_str(), "" | "on" | "off" | "auto") {
+        return Err("invalid vehicle camera setting".into());
+    }
+    if !matches!(c.amd_profile.as_str(), "" | "nitidez") {
+        return Err("invalid AMD profile".into());
     }
     if c.experiment.len() > 40 || !c.experiment.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-') {
         return Err("invalid test mode".into());
@@ -2218,9 +2421,28 @@ fn start_plan(tag: &str, prepared: Option<bool>) -> Result<StartPlan, String> {
     args.extend(picture_args(&picture, &script_text));
     let (mode, rt_prepare) = prepared_by_launcher(mode_args(&config, &tag, &script_text), prepared.unwrap_or(false));
     args.extend(mode);
-    let frame_env = frame_generator_env(&config.frame_generator, script_facts(own, &script_text).launcher_switches, &mut args);
+    let facts = script_facts(own, &script_text);
+    // Engine V2.0 on: the card's vendor; on NVIDIA its own frame generation replaces the AMD
+    // page's (FSR / XeSS), which is then neither sent nor taken off the arguments.
+    let adapters = gpu_adapters();
+    let vendor = effective_vendor(&config.gpu_vendor, nvidia::detected_vendor(adapters));
+    let on_nvidia = facts.gpu_vendor && vendor == "NVIDIA";
+    let frame_env = if on_nvidia { Vec::new() } else { frame_generator_env(&config.frame_generator, facts.launcher_switches, &mut args) };
+    let mut switches = launcher_switches(&frame_env, config.hdr_off, &config.quality);
+    v20_play_options(&config, &facts, vendor, &mut args, &mut switches);
+    for extra in vendor_switches(
+        &facts,
+        vendor,
+        &config.nv_frame_generation,
+        nv_generation_here(adapters),
+        config.mfg_unlocker,
+        nvidia::mfg_unlocker_file(&dir).is_file(),
+    ) {
+        switches.push(';');
+        switches.push_str(&extra);
+    }
     let mut cmd = std::process::Command::new(shell);
-    cmd.env("VICTORY_LAUNCHER_SWITCHES", launcher_switches(&frame_env, config.hdr_off, &config.quality));
+    cmd.env("VICTORY_LAUNCHER_SWITCHES", switches);
     cmd.envs(frame_env);
     cmd.args(&args).current_dir(&dir).env("NoDefaultCurrentDirectoryInExePath", "1");
     // From beta.23 the program carries its BCPack tables: the player's file is neither needed nor handed on.
@@ -2467,6 +2689,9 @@ fn open_link(app: AppHandle, which: String) -> Result<(), String> {
         "gtadb" => "https://map.gtadb.org".into(),
         "cc-by" => "https://creativecommons.org/licenses/by/4.0/".into(),
         "portwatch-mods" => "https://portwatch-vi.xyz/mods/".into(),
+        // NVIDIA's licences, shown before its DLSS files are fetched.
+        "nvidia-license" => nvidia::LICENSE_URL.into(),
+        "nvidia-dlss-license" => nvidia::DLSS_LICENSE_URL.into(),
         // A mod of the community list: its own GitHub page (the name checked as owner/repo).
         w if w.strip_prefix("repo:").is_some_and(webmods::safe_repo) => format!("https://github.com/{}", &w[5..]),
         _ => return Err("unknown link".into()),
@@ -2769,7 +2994,9 @@ pub fn run() {
             storage_state,
             storage_delete_cache,
             storage_backup,
-            storage_restore
+            storage_restore,
+            install_dlss,
+            nv_profile
         ])
         .run(tauri::generate_context!())
         .expect("error while running the launcher");
@@ -2907,6 +3134,31 @@ mod tests {
     }
 
     #[test]
+    fn v20_options_follow_version_and_vendor_without_replacing_experiments() {
+        let script = "param($TextureProfile)\nif ($env:VICTORY_LAUNCHER_SWITCHES) {\n\
+            if ($k -in @('HDR', 'FRAME_GENERATOR')) {}\n\
+            elseif ($k -eq 'GPU_VENDOR') {}\n\
+            elseif ($k -eq 'MFG_UNLOCKER') {}\n\
+            elseif ($k -eq 'VEHICLE_AUTO_CENTER') {}\n\
+            elseif ($k -eq 'REVERB_BYPASS') {} }\nif ($TextureProfile -eq 'detail') {}";
+        let facts = script_facts(true, script);
+        assert!(facts.gpu_vendor && facts.mfg_unlocker && facts.vehicle_auto_center && facts.amd_nitidez);
+        let config = Config { amd_profile: "nitidez".into(), vehicle_auto_center: "off".into(), ..Config::default() };
+        let mut args = vec!["-Experiment".into(), "feed-unlocked".into()];
+        let mut switches = "HDR=1".to_string();
+        v20_play_options(&config, &facts, "AMD", &mut args, &mut switches);
+        assert_eq!(args, ["-Experiment", "feed-unlocked", "-TextureProfile", "detail"]);
+        assert_eq!(switches, "HDR=1;VEHICLE_AUTO_CENTER=off;REVERB_BYPASS=1");
+        for (start, vendor, expected) in [(facts, "NVIDIA", "HDR=1;VEHICLE_AUTO_CENTER=off"), (script_facts(true, V18_START), "AMD", "HDR=1")] {
+            let mut args = Vec::new();
+            let mut switches = "HDR=1".to_string();
+            v20_play_options(&config, &start, vendor, &mut args, &mut switches);
+            assert!(args.is_empty());
+            assert_eq!(switches, expected);
+        }
+    }
+
+    #[test]
     fn frame_generator_choice_sets_its_environment() {
         let mut args = vec!["-Console".to_string(), "-FsrFrameGeneration".to_string(), "-FrameGenerationStartOff".to_string()];
         assert!(frame_generator_env("", true, &mut args.clone()).is_empty());
@@ -2940,6 +3192,42 @@ mod tests {
         // Self-contained with its own table: the settings page still offers that table.
         assert!(!script_facts(true, "$menuAllowed = [ordered]@{\n}\n").settings_in_game);
         assert!(!script_facts(true, "param($TextureRoomPercent)\n$x = $TextureRoomPercent\n").texture_room_unused);
+    }
+
+    /// V2.0's start: its switch list with GPU_VENDOR (and, as a later script may, the unlock).
+    const V20_START: &str = "if ($env:VICTORY_LAUNCHER_SWITCHES) {\n    foreach ($kv in $env:VICTORY_LAUNCHER_SWITCHES.Split(';')) {\n        $k, $v = $kv.Split('=', 2)\n        if ($k -in @('XESS_FG', 'FRAME_GENERATION', 'HDR', 'UPSCALER_SCALE', 'GPU_VENDOR', 'MFG_UNLOCKER') -and $v -match '^[A-Za-z0-9.]{1,8}$') { }\n    }\n}\n";
+
+    #[test]
+    fn should_read_the_keys_a_start_script_lets_through() {
+        assert_eq!(switch_keys(V20_START), ["XESS_FG", "FRAME_GENERATION", "HDR", "UPSCALER_SCALE", "GPU_VENDOR", "MFG_UNLOCKER"]);
+        assert!(switch_keys(V17_START).is_empty());
+        let v20 = script_facts(true, V20_START);
+        assert!(v20.gpu_vendor && v20.mfg_unlocker && !v20.frame_generator_key);
+        let v18 = script_facts(true, V18_START);
+        assert!(!v18.gpu_vendor && !v18.mfg_unlocker);
+        // The real V1.8 start (this repository's script is the pre-beta.23 one): no GPU_VENDOR.
+        assert!(!script_facts(false, include_str!("../../../scripts/PLAY_AMD.ps1")).gpu_vendor);
+    }
+
+    #[test]
+    fn should_send_the_vendor_only_to_an_engine_that_takes_it() {
+        let v18 = script_facts(true, V18_START);
+        let v20 = script_facts(true, V20_START);
+        // V1.8: exactly launcher 1.3.0's switches, whatever was chosen.
+        assert!(vendor_switches(&v18, "NVIDIA", "dlss", "rtx40", true, true).is_empty());
+        assert_eq!(vendor_switches(&v20, "AMD", "dlss", "rtx40", true, true), ["GPU_VENDOR=AMD"]);
+        assert_eq!(vendor_switches(&v20, "NVIDIA", "", "rtx40", false, false), ["GPU_VENDOR=NVIDIA"]);
+        assert_eq!(vendor_switches(&v20, "NVIDIA", "mfg", "rtx50", false, false), ["GPU_VENDOR=NVIDIA", "FRAME_GENERATION=4x"]);
+        assert_eq!(vendor_switches(&v20, "NVIDIA", "fsr", "rtx30", true, true), ["GPU_VENDOR=NVIDIA", "FRAME_GENERATION=2x", "MFG_UNLOCKER=1"]);
+        // The unlock needs the player's file, the script's key and an RTX 20/30.
+        assert_eq!(vendor_switches(&v20, "NVIDIA", "", "rtx30", true, false), ["GPU_VENDOR=NVIDIA"]);
+        assert_eq!(vendor_switches(&v20, "NVIDIA", "", "rtx40", true, true), ["GPU_VENDOR=NVIDIA"]);
+        let no_key = ScriptFacts { mfg_unlocker: false, ..v20 };
+        assert_eq!(vendor_switches(&no_key, "NVIDIA", "", "rtx30", true, true), ["GPU_VENDOR=NVIDIA"]);
+        assert_eq!(effective_vendor("", "NVIDIA"), "NVIDIA");
+        assert_eq!(effective_vendor("AMD", "NVIDIA"), "AMD");
+        assert_eq!(effective_vendor("NVIDIA", "AMD"), "NVIDIA");
+        assert_eq!(effective_vendor("", ""), "AMD");
     }
 
     #[test]

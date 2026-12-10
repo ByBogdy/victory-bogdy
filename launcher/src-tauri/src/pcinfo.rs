@@ -146,6 +146,36 @@ pub fn gpu_support() -> Option<GpuSupport> {
     }
 }
 
+/// Every hardware adapter (Windows' software one and Microsoft's Basic Render Driver left out),
+/// for the Play page's AMD / NVIDIA choice.
+pub fn adapters() -> Vec<crate::nvidia::Adapter> {
+    let mut out = Vec::new();
+    // SAFETY: plain COM calls on interfaces we own; descriptions are copied out.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return out };
+        let mut i = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || desc.VendorId == crate::nvidia::VENDOR_MICROSOFT {
+                continue;
+            }
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let a = crate::nvidia::Adapter {
+                name: String::from_utf16_lossy(&desc.Description[..end]).trim().to_string(),
+                vendor_id: desc.VendorId,
+                device_id: desc.DeviceId,
+                vram_mb: (desc.DedicatedVideoMemory as u64) >> 20,
+            };
+            // One card can be listed once per output: keep it once.
+            if !out.iter().any(|o: &crate::nvidia::Adapter| o.vendor_id == a.vendor_id && o.device_id == a.device_id && o.name == a.name) {
+                out.push(a);
+            }
+        }
+    }
+    out
+}
+
 /// The first hardware adapter: name, vendor, dedicated VRAM (MiB), driver version, Resizable BAR.
 fn graphics(info: &mut PcInfo) {
     // SAFETY: plain COM calls on interfaces we own; descriptions are copied out.
