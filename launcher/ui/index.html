@@ -92,11 +92,58 @@
             </div>
             <label class="switch" id="play-hdr-switch"><input type="checkbox" id="play-hdr"><span></span><b data-i18n="s.hdr">HDR</b></label>
             <label class="switch" id="play-rt-switch"><input type="checkbox" id="play-rt"><span></span><b data-i18n="s.rt">Ray tracing</b></label>
+            <div class="field gpu-field" id="gpu-field" hidden>
+              <span class="label" id="gpu-label" data-i18n="gpu.label">Gráfica</span>
+              <div class="gpu-pick" role="radiogroup" aria-labelledby="gpu-label">
+                <button type="button" role="radio" data-gpu="AMD" aria-checked="false">AMD</button>
+                <button type="button" role="radio" data-gpu="NVIDIA" aria-checked="false">NVIDIA</button>
+              </div>
+            </div>
             <button id="btn-play" class="play" data-i18n="play.button">JUGAR</button>
           </div>
+          <p class="gpu-warn" id="gpu-warn" role="status" hidden></p>
           <div class="checks" id="checks"></div>
         </div>
         <p class="muted small own-note" id="own-note" hidden></p>
+
+        <div class="panel nv-panel" id="nv-panel" hidden>
+          <h3>NVIDIA <span class="nv-card" id="nv-card"></span></h3>
+          <div class="nv-grid">
+            <div class="nv-item">
+              <b data-i18n="nv.upscaler">Escalado: DLSS / FSR</b>
+              <p class="muted small" id="nv-upscaler-note"></p>
+              <p class="nv-status" id="nv-dlss-status" role="status"></p>
+              <div class="row-buttons">
+                <button class="ghost" id="nv-dlss-get" data-i18n="nv.dlss.get">Descargar DLSS (NVIDIA)</button>
+                <button class="ghost" data-link="nvidia-dlss-license" data-i18n="nv.license">Licencia de NVIDIA</button>
+              </div>
+              <div class="bar" id="nv-dlss-bar" hidden><div></div></div>
+            </div>
+            <div class="nv-item">
+              <div class="field">
+                <label for="nv-fg" data-i18n="play.fg">Generación de fotogramas</label>
+                <select id="nv-fg"></select>
+              </div>
+              <p class="muted small" id="nv-fg-note"></p>
+              <div id="nv-unlock" hidden>
+                <label class="switch"><input type="checkbox" id="nv-unlock-on"><span></span><b data-i18n="nv.unlock">Desbloqueo FG RTX 30 (experimental)</b></label>
+                <p class="muted small" id="nv-unlock-note"></p>
+              </div>
+            </div>
+            <div class="nv-item">
+              <b data-i18n="nv.reflex">Reflex</b>
+              <p class="muted small" data-i18n="nv.reflex.note">NVIDIA Reflex (Activado / Activado + Boost) se elige en el menú F1 del juego: baja la latencia del ratón y del mando.</p>
+              <div id="nv-heap" hidden>
+                <b data-i18n="nv.heap">Driver NVIDIA</b>
+                <p class="muted small" data-i18n="nv.heap.note">Sube el shader heap del driver a 2048 MiB solo para este juego (evita cierres por «device lost»). Windows pedirá permiso de administrador.</p>
+                <div class="row-buttons">
+                  <button class="ghost" id="nv-heap-on" data-i18n="nv.heap.on">Optimizar driver NVIDIA (recomendado)</button>
+                  <button class="ghost" id="nv-heap-off" data-i18n="nv.heap.off">Quitar</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
 
         <div class="panel prep" id="prep" hidden>
           <div class="prep-text" id="prep-text" role="status"></div>
