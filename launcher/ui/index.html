@@ -75,14 +75,22 @@
                 <option value="series-x" data-i18n="pic.x">Series X (por defecto del juego)</option>
               </select>
             </div>
-            <div class="field">
+            <div class="field" id="play-fg-field">
               <label for="play-fg" data-i18n="play.fg">Generación de fotogramas</label>
               <select id="play-fg">
                 <option value="fsr" data-i18n="fg.fsr">AMD FSR 2X</option>
-                <option value="xess" data-i18n="fg.xess">Intel XeSS 2X (requiere V1.7)</option>
+                <option value="xess" data-i18n="fg.xess">Intel XeSS 2X (requiere V1.8)</option>
                 <option value="off" data-i18n="fg.off">Apagada</option>
               </select>
             </div>
+            <div class="field" id="play-quality-field">
+              <label for="play-quality" data-i18n="play.quality">Calidad de imagen</label>
+              <select id="play-quality">
+                <option value="performance" data-i18n="q.perf">Rendimiento (AMD FSR)</option>
+                <option value="quality" data-i18n="q.native">Calidad (nativa, menos FPS)</option>
+              </select>
+            </div>
+            <label class="switch" id="play-hdr-switch"><input type="checkbox" id="play-hdr"><span></span><b data-i18n="s.hdr">HDR</b></label>
             <label class="switch" id="play-rt-switch"><input type="checkbox" id="play-rt"><span></span><b data-i18n="s.rt">Ray tracing</b></label>
             <button id="btn-play" class="play" data-i18n="play.button">JUGAR</button>
           </div>
@@ -101,7 +109,8 @@
         </div>
 
         <div class="profile-panel">
-          <div class="field">
+          <p class="muted small" id="profile-own" data-i18n="profile.own" hidden></p>
+          <div class="field" id="profile-field">
             <label for="profile" data-i18n="profile.label">Perfil</label>
             <select id="profile"></select>
           </div>
@@ -246,6 +255,7 @@
 
           <div class="panel">
             <h3 data-i18n="g.picture">Imagen</h3>
+            <p class="muted small" id="f1-own" data-i18n="f1.own" hidden></p>
             <div class="field"><label data-i18n="settings.fsrq">Calidad AMD FSR</label>
               <select data-key="VICTORY_MENU_FSR_QUALITY"><option value="quality" data-i18n="q.quality">Calidad</option><option value="balanced" data-i18n="q.balanced">Equilibrado</option><option value="performance" data-i18n="q.performance">Rendimiento</option></select></div>
             <div class="field"><label data-i18n="s.fsrver">Versión de AMD FSR (3.1 es más rápida en RX 6000/7000 y algo menos nítida)</label>
@@ -257,9 +267,9 @@
             <div class="field"><label data-i18n="s.interior">Luz en interiores sin luz (la mínima de una habitación sin lámpara ni sol; fuera no cambia nada)</label>
               <select data-key="VICTORY_AMBIENT_FLOOR" data-default="0"><option value="0" data-i18n="interior.game">La del juego</option><option value="low" data-i18n="interior.low">Baja</option><option value="medium" data-i18n="interior.medium">Media</option><option value="high" data-i18n="interior.high">Alta</option></select></div>
             <label class="switch"><input type="checkbox" data-key="VICTORY_FULLSCREEN" data-on="1" data-off=""><span></span><b data-i18n="s.full">Pantalla completa</b></label>
-            <div class="field"><label data-i18n="settings.room">Espacio para texturas (% de la VRAM)</label>
+            <div class="field" id="texture-room-field"><label data-i18n="settings.room">Espacio para texturas (% de la VRAM)</label>
               <input type="range" id="texture-room" min="50" max="97" step="1"><span class="value" id="texture-room-v"></span></div>
-            <div class="field"><label data-i18n="settings.reserve">Reserva de VRAM (MiB)</label>
+            <div class="field" id="texture-reserve-field"><label data-i18n="settings.reserve">Reserva de VRAM (MiB)</label>
               <input type="range" id="texture-reserve" min="0" max="8192" step="256"><span class="value" id="texture-reserve-v"></span></div>
             <label class="switch" id="rt-switch" style="margin-top:14px"><input type="checkbox" id="ray-tracing"><span></span><b data-i18n="s.rt">Ray tracing</b></label>
             <p class="muted small" id="rt-note" data-i18n="settings.rtnote">Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.</p>
@@ -282,7 +292,7 @@
             <p class="muted small" data-i18n="s.skipnote"></p>
           </div>
 
-          <div class="panel">
+          <div class="panel" id="input-panel">
             <h3 data-i18n="g.input">Ratón, teclado y mando</h3>
             <label class="switch"><input type="checkbox" data-key="VICTORY_MOUSE_CAPTURE" data-on="1" data-off="0|" data-default="on:0"><span></span><b data-i18n="s.mouse">Capturar ratón</b></label>
             <div class="field"><label data-i18n="s.sens">Velocidad de la cámara con el ratón</label>
@@ -316,7 +326,7 @@
             <div class="row-buttons">
               <button class="ghost" id="btn-reset" data-i18n="reset">Recomendado</button>
             </div>
-            <p class="muted small" data-i18n="settings.note">Son los mismos ajustes que el menú F1 dentro del juego.</p>
+            <p class="muted small" id="settings-note" data-i18n="settings.note">Son los mismos ajustes que el menú F1 dentro del juego.</p>
             <p class="muted small" id="settings-version" hidden></p>
           </div>
 
