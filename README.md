@@ -12,9 +12,9 @@ Independent community project under GPL-3.0-or-later. Not affiliated with or end
 
 | Download | When to use it |
 | --- | --- |
-| [**Launcher 1.1.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.1.0/VIctory-Bogdy-Launcher.exe) | Recommended for a first install. It verifies downloads, remembers your settings and installs the game version for you. |
-| [**Recommended · V1.7** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.7.0/victory-bogdy-v1.7.0-windows-x64-x86-64-v3.zip) | For manual setup, on any Ryzen or an Intel processor since Haswell. SHA-256 `067210d97556753b9a0b51f123ecf93c08a132dd7b9cec41cdca8cf6db0dbd60`. |
-| [**Also recommended · V1.5** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.5.0/victory-bogdy-v1.5.0-windows-x64-x86-64-v3.zip) | For manual setup, on any Ryzen or an Intel processor since Haswell. SHA-256 `675235eb80b43f566a4072e13b6934c6ff6ebeba942eadfd58d586f901defcc3`. |
+| [**Launcher 1.2.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.2.0/VIctory-Bogdy-Launcher.exe) | Recommended for a first install. It verifies downloads, remembers your settings and installs the game version for you. |
+| [**Recommended · V1.8** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.8.0/victory-bogdy-v1.8.0-windows-x64-x86-64-v3.zip) | For manual setup, on any Ryzen or an Intel processor since Haswell. SHA-256 `dfe8c86997089c29970cb3d2aca2d944eda4f57784aa2d4b79b6126d548613c8`. |
+| [**Also recommended · V1.7** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.7.0/victory-bogdy-v1.7.0-windows-x64-x86-64-v3.zip) | For manual setup, on any Ryzen or an Intel processor since Haswell. SHA-256 `4107c303d106aefc0aa55c8e7f6b4a5f4eab43cf4883574823675c68034d5747`. |
 
 Older versions and betas are not recommended; they stay on the releases page: [all releases](https://github.com/ByBogdy/victory-bogdy/releases).
 
@@ -27,9 +27,9 @@ Older versions and betas are not recommended; they stay on the releases page: [a
 ### First run with the launcher
 
 1. Open `VIctory-Bogdy-Launcher.exe`. Under **Settings**, select the folder containing `game_scarlett_master.exe` and your BCPack tables file.
-2. Under **Versions**, install V1.7. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
+2. Under **Versions**, install V1.8. The launcher checks the ZIP against GitHub’s SHA-256 digest and checks the extracted executable against `build-info.json`.
 3. Open **My PC** to review the suggested picture mode, FSR quality and texture settings. Select **Apply** to use them.
-4. Open **Play**, select V1.7 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
+4. Open **Play**, select V1.8 and let the first shader and pipeline preparation finish. The launcher tracks preparation per version and mode.
 5. Press **F1** in game to adjust the picture or frame generation. Save your game before choosing **Save and restart**. After exiting, open **Performance** to compare sessions.
 
 ### Manual setup with the ZIP
@@ -41,15 +41,23 @@ pwsh -NoProfile -File .\scripts\PREPARE_AMD.ps1
 pwsh -NoProfile -File .\scripts\PLAY_AMD.ps1
 ```
 
-To verify the archive, run this in your download folder and compare the result with `675235eb80b43f566a4072e13b6934c6ff6ebeba942eadfd58d586f901defcc3`.
+To verify the archive, run this in your download folder and compare the result with `dfe8c86997089c29970cb3d2aca2d944eda4f57784aa2d4b79b6126d548613c8`.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v1.7.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v1.8.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
 ```
 
 ## Performance on the test PC
 
 Components, Windows and AMD Adrenalin settings: **[test PC](docs/TEST_PC.md)**. Sustained 30 base FPS, long-session stability and save/reload reliability remain open goals.
+
+## What is new in V1.8
+
+- **Automatic HDR**: HDR10 when Windows shows the display in HDR, otherwise SDR; turn it off in F1 or in the launcher. Black screen fixed.
+- **Quality picture mode** (native, F1 `native` choice): much sharper, costs about 6 FPS in mid zones. Default stays Performance (AMD FSR).
+- **Automatic VRAM saving on 8 GB cards or less** (peak about 3 GB lower).
+- **FPS mode** in F1 (off by default), more stability (larp ports), and the launcher's Play choices now reach the game.
+- FPS are the same as V1.7: in a very dense city the title's main thread on the CPU is the limit.
 
 ## What is new in V1.7
 

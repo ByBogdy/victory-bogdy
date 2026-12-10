@@ -8,6 +8,17 @@
 - 1.0.0 offers the update itself.
 - Download: https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v1.1.0
 
+## V1.8 (1.8.0) - 2026-12-10
+
+- Recommended release with V1.7: the launcher lists only V1.8 and V1.7 under Releases; V1.6, V1.5 and older are Betas.
+- Automatic HDR10 (when Windows shows the display in HDR; F1 "HDR" = off). Black screen fixed: the HDR scene plane is the base and FSR frame generation is told PQ.
+- F1 "Upscaler mode" gets `native` (Quality picture mode). Default stays FSR.
+- VRAM saving by default on 8 GB cards or less (kept mips 1024 MB, 88% target, texture heap best fit; `VICTORY_VRAM_SAVING=0/1`).
+- FPS mode in F1 (off/on/max, off by default). Stability ports: larp #4630, #5006, #5007, scalar code panic, negative ray TMin.
+- The launcher's Play choices reach the engine (`VICTORY_LAUNCHER_SWITCHES`); before, the start script cleared them.
+- FPS same as V1.7 (RX 9060 XT + Ryzen 5 3600X): 19.4 at >8k objects (V1.7 18.9), ~29 in mid zones with FSR, 21-22.5 native.
+- Download: https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.8.0
+
 ## V1.7 (1.7.0) - 2026-12-09
 
 - Recommended release, with V1.6 and V1.5: all three are under Releases in the launcher.
