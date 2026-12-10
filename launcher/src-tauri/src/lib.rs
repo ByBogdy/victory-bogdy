@@ -75,9 +75,51 @@ fn version_table() -> Option<settings::Table> {
     Some(settings::table_of_script(&script)).filter(|t| !t.is_empty())
 }
 
-/// What the settings page offers: the chosen version's table, else the launcher's own.
+/// What the settings page offers: the chosen version's table, else the launcher's own; nothing
+/// for a version that keeps all of them in its F1 menu (its start never reads the settings file).
 fn shown_table() -> settings::Table {
+    if shown_facts(&read_config()).is_some_and(|f| f.settings_in_game) {
+        return settings::Table::new();
+    }
     version_table().unwrap_or_else(|| settings::table_of(MENU_ALLOWED))
+}
+
+/// What the start script of the version the Play page shows does with the launcher's choices.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct ScriptFacts {
+    /// Self-contained (beta.23 on): see [`self_contained_by`].
+    own: bool,
+    /// It hands the Play page's frame generator, HDR and picture quality to the engine
+    /// (`VICTORY_LAUNCHER_SWITCHES`, V1.8 on); earlier scripts clear them.
+    launcher_switches: bool,
+    /// Its settings (picture, FSR, mouse, keys...) live only in the game's F1 menu: a
+    /// self-contained script without a `$menuAllowed` table never reads `amd-settings.txt`.
+    settings_in_game: bool,
+    /// The texture room / VRAM reserve arguments are only declared (accepted for the launcher's
+    /// sake) and never used: their sliders would do nothing.
+    texture_room_unused: bool,
+    texture_reserve_unused: bool,
+}
+
+/// Whether a script uses `$var` beyond declaring it (the `param` block names it once).
+fn script_uses(script: &str, var: &str) -> bool {
+    script.matches(var).count() > 1
+}
+
+fn script_facts(own: bool, script: &str) -> ScriptFacts {
+    ScriptFacts {
+        own,
+        launcher_switches: script.contains("VICTORY_LAUNCHER_SWITCHES"),
+        settings_in_game: own && !script.contains("$menuAllowed"),
+        texture_room_unused: own && !script_uses(script, "$TextureRoomPercent"),
+        texture_reserve_unused: own && !script_uses(script, "$TextureTargetReserveMB"),
+    }
+}
+
+/// [`script_facts`] of the version the Play page shows; `None` when none is installed.
+fn shown_facts(config: &Config) -> Option<ScriptFacts> {
+    let tag = shown_tag(config)?;
+    start_script(&tag).ok().map(|(dir, script)| script_facts(self_contained(&tag, &dir, &script), &script))
 }
 
 /// What a save may hold: a value the launcher's table or the chosen version's takes.
@@ -153,8 +195,7 @@ fn shown_tag(config: &Config) -> Option<String> {
 /// Of the version the Play page shows: `Some(true)` when it is self-contained, `None` when
 /// none is installed.
 fn shown_self_contained(config: &Config) -> Option<bool> {
-    let tag = shown_tag(config)?;
-    start_script(&tag).ok().map(|(dir, script)| self_contained(&tag, &dir, &script))
+    shown_facts(config).map(|f| f.own)
 }
 
 /// A release tag such as `v0.2.0-beta.9`: digits, dots, one dash part of letters, digits and dots.
@@ -186,7 +227,7 @@ pub struct Config {
     /// Ray tracing (experimental, off by default): the version's `rt-lite`
     /// set, over the test mode above.
     ray_tracing: bool,
-    /// Frame generation of the Play page: "" or "fsr" (AMD FSR 2X, the game's own menu decides), "xess" (Intel XeSS 2X, V1.7 on)
+    /// Frame generation of the Play page: "" or "fsr" (AMD FSR 2X, the game's own menu decides), "xess" (Intel XeSS 2X, V1.8 on)
     /// or "off".
     frame_generator: String,
     /// HDR of the Play page (launcher 1.3.0): off only when the player turns it off; on, the engine
@@ -310,22 +351,30 @@ fn give_default_picture() -> Result<bool, String> {
     Ok(changed.is_some() && !current.is_empty())
 }
 
-/// A saved set of choices: the picture keys of the F1 menu, texture room and ray tracing.
+/// A saved set of choices: the picture keys of the F1 menu, texture room and ray tracing, and
+/// (launcher 1.3.0) the Play page's picture quality, frame generator and HDR. Profiles saved by
+/// earlier launchers have none of the last three: empty / `None` leaves the current choice.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Profile {
     settings: BTreeMap<String, String>,
     texture_room: u32,
     ray_tracing: bool,
+    quality: String,
+    frame_generator: String,
+    hdr_off: Option<bool>,
 }
 
 /// The F1 menu keys a profile holds (the picture and texture choices, not the game switches).
 const PROFILE_KEYS: &[&str] = &["VICTORY_MENU_PICTURE", "VICTORY_MENU_FSR_QUALITY", "VICTORY_MENU_FRAMEGEN", "VICTORY_ANISOTROPY"];
 const PROFILES_MAX: usize = 20;
 
-/// The launcher's own profiles: "Calidad", "Rendimiento" and "RT bonito".
+/// The launcher's own profiles: "Calidad", "Rendimiento" and "RT bonito". On a version whose start
+/// takes the Play page's choices (V1.8 on) the F1 keys do nothing, so each also sets the picture
+/// quality: "Calidad" the native render size, the others AMD FSR's; AMD FSR's frame generator and
+/// HDR as the game decides, in all three.
 fn builtin_profiles() -> Vec<(&'static str, Profile)> {
-    let p = |picture: &str, fsr: &str, aniso: &str, room: u32, rt: bool| Profile {
+    let p = |picture: &str, fsr: &str, aniso: &str, room: u32, rt: bool, quality: &str| Profile {
         settings: BTreeMap::from([
             ("VICTORY_MENU_PICTURE".to_string(), picture.to_string()),
             ("VICTORY_MENU_FSR_QUALITY".to_string(), fsr.to_string()),
@@ -334,12 +383,33 @@ fn builtin_profiles() -> Vec<(&'static str, Profile)> {
         ]),
         texture_room: room,
         ray_tracing: rt,
+        quality: quality.to_string(),
+        frame_generator: "fsr".to_string(),
+        hdr_off: Some(false),
     };
     vec![
-        ("quality", p("1080p-fsr", "quality", "16", 85, false)),
-        ("performance", p("series-s-fsr", "balanced", "", 80, false)),
-        ("rt-pretty", p("series-s-fsr", "quality", "16", 80, true)),
+        ("quality", p("1080p-fsr", "quality", "16", 85, false, "quality")),
+        ("performance", p("series-s-fsr", "balanced", "", 80, false, "performance")),
+        ("rt-pretty", p("series-s-fsr", "quality", "16", 80, true, "performance")),
     ]
+}
+
+/// Puts a profile's Play page choices over the config, only where the version's start takes them
+/// (`switches`) and only those the profile holds (an older profile keeps the current ones).
+fn apply_play_choices(c: &mut Config, profile: &Profile, switches: bool) {
+    if !switches {
+        return;
+    }
+    // config.json can be edited by hand: only the values save_config itself takes.
+    if matches!(profile.quality.as_str(), "performance" | "quality") {
+        c.quality = profile.quality.clone();
+    }
+    if matches!(profile.frame_generator.as_str(), "fsr" | "xess" | "off") {
+        c.frame_generator = profile.frame_generator.clone();
+    }
+    if let Some(off) = profile.hdr_off {
+        c.hdr_off = off;
+    }
 }
 
 fn valid_profile_name(name: &str) -> bool {
@@ -386,9 +456,11 @@ fn picture_args_only(picture: &str, script_text: &str) -> Vec<String> {
 /// FSR (or nothing chosen) leaves the game's own menu in charge; Intel XeSS makes its own swap chain
 /// (`BOGDY_XESS_FG`, the DLLs in the version's `xess` folder; the swap chain keeps FSR's generator from running), so the FSR generator's switches go; off
 /// turns the game's frame generation off (the environment wins over the F1 menu's row).
-fn frame_generator_env(choice: &str, args: &mut Vec<String>) -> Vec<(&'static str, &'static str)> {
+/// `switches`: the version's start takes the Play page's choices (V1.8 on); an earlier one has no
+/// XeSS, so taking FSR's switches away there would only turn frame generation off.
+fn frame_generator_env(choice: &str, switches: bool, args: &mut Vec<String>) -> Vec<(&'static str, &'static str)> {
     match choice {
-        "xess" => {
+        "xess" if switches => {
             args.retain(|a| a != "-FsrFrameGeneration" && a != "-FrameGenerationStartOff");
             vec![("BOGDY_XESS_FG", "2")]
         }
@@ -399,12 +471,12 @@ fn frame_generator_env(choice: &str, args: &mut Vec<String>) -> Vec<(&'static st
 
 /// The Play page's choices as the start script's `VICTORY_LAUNCHER_SWITCHES` (`KEY=value;...`,
 /// V1.8 on): the start script clears inherited `BOGDY_*`, so only this list reaches the engine.
+/// HDR is always sent: on is the engine's auto (`HDR=1`, HDR10 while Windows shows the display in
+/// HDR), so the switch the launcher shows wins over an `hdr=off` saved in the F1 menu.
 fn launcher_switches(frame_env: &[(&'static str, &'static str)], hdr_off: bool, quality: &str) -> String {
     let mut parts: Vec<String> =
         frame_env.iter().filter_map(|(k, v)| k.strip_prefix("BOGDY_").map(|k| format!("{k}={v}"))).collect();
-    if hdr_off {
-        parts.push("HDR=0".into());
-    }
+    parts.push(if hdr_off { "HDR=0" } else { "HDR=1" }.into());
     if quality == "quality" {
         parts.push("UPSCALER_SCALE=1".into());
     }
@@ -507,6 +579,14 @@ pub struct State {
     /// That version keeps its picture options in the game's own menu and makes its pipelines
     /// in the game (beta.23 on).
     self_contained: bool,
+    /// Its start takes the Play page's frame generator, HDR and picture quality (V1.8 on);
+    /// those controls are hidden for the others ([`ScriptFacts::launcher_switches`]).
+    launcher_switches: bool,
+    /// Its settings are only in the game's F1 menu: the settings page points there.
+    settings_in_game: bool,
+    /// Its start ignores the texture room / VRAM reserve: their sliders are hidden.
+    texture_room_unused: bool,
+    texture_reserve_unused: bool,
     pwsh_ok: bool,
     discord: &'static str,
     github: &'static str,
@@ -672,13 +752,19 @@ fn pwsh() -> Option<PathBuf> {
 #[tauri::command]
 fn get_state() -> State {
     let config = read_config();
-    let own = shown_self_contained(&config);
+    let facts = shown_facts(&config);
+    let own = facts.map(|f| f.own);
+    let facts = facts.unwrap_or_default();
     State {
         launcher_version: LAUNCHER_VERSION,
         game_ok: game_ok(&config.game_dir),
         tables_ok: tables_path(&config).is_some_and(|p| tables_file_valid(&p)),
         tables_needed: own == Some(false),
         self_contained: own == Some(true),
+        launcher_switches: facts.launcher_switches,
+        settings_in_game: facts.settings_in_game,
+        texture_room_unused: facts.texture_room_unused,
+        texture_reserve_unused: facts.texture_reserve_unused,
         pwsh_ok: pwsh().is_some(),
         settings: read_settings(),
         allowed: shown_table().into_iter().collect(),
@@ -709,14 +795,27 @@ fn save_config(config: Config) -> Result<State, String> {
     }
     c.texture_room = c.texture_room.clamp(50, 97);
     c.texture_reserve_mb = c.texture_reserve_mb.min(8192);
-    // The launcher's own count, never the page's copy.
     let saved = read_config();
+    // The game folder: empty or an existing folder. Only a new value is checked, so a folder that
+    // went away (an unplugged drive) does not stop every other choice from being saved.
+    if !game_dir_acceptable(&c.game_dir, &saved.game_dir) {
+        return Err("the game folder does not exist".into());
+    }
+    // The table file is handed to the program (VICTORY_BCPACK_TABLES): only a real one is kept.
+    if !c.tables_path.is_empty() && !tables_file_valid(Path::new(&c.tables_path)) {
+        c.tables_path.clear();
+    }
+    // The launcher's own count, never the page's copy.
     c.rt_prepared = saved.rt_prepared;
     c.profiles = saved.profiles;
     c.defaults_round = saved.defaults_round;
     c.own_picture = saved.own_picture;
     write_config(&c)?;
     Ok(get_state())
+}
+
+fn game_dir_acceptable(dir: &str, saved: &str) -> bool {
+    dir.is_empty() || dir == saved || Path::new(dir).is_dir()
 }
 
 fn write_config(c: &Config) -> Result<(), String> {
@@ -764,6 +863,8 @@ fn apply_profile(id: String) -> Result<State, String> {
     write_settings(&merged_with(&read_settings(), &profile))?;
     c.texture_room = profile.texture_room.clamp(50, 97);
     c.ray_tracing = profile.ray_tracing;
+    let switches = shown_facts(&c).is_some_and(|f| f.launcher_switches);
+    apply_play_choices(&mut c, &profile, switches);
     write_config(&c)?;
     Ok(get_state())
 }
@@ -779,7 +880,15 @@ fn save_profile(name: String) -> Result<State, String> {
     }
     let current = read_settings();
     let settings = PROFILE_KEYS.iter().filter_map(|k| current.get(*k).map(|v| ((*k).to_string(), v.clone()))).collect();
-    c.profiles.insert(name, Profile { settings, texture_room: c.texture_room, ray_tracing: c.ray_tracing });
+    let profile = Profile {
+        settings,
+        texture_room: c.texture_room,
+        ray_tracing: c.ray_tracing,
+        quality: c.quality.clone(),
+        frame_generator: c.frame_generator.clone(),
+        hdr_off: Some(c.hdr_off),
+    };
+    c.profiles.insert(name, profile);
     write_config(&c)?;
     Ok(get_state())
 }
@@ -1104,6 +1213,7 @@ async fn install_release(app: AppHandle, tag: String) -> Result<State, String> {
     if !valid_tag(&tag) {
         return Err("invalid version".into());
     }
+    refuse_while_game_runs().await?;
     let releases = fetch_releases().await?;
     let release = releases.iter().find(|r| r.tag_name == tag).ok_or("release not found")?;
     let asset = zip_asset(release).ok_or("this release has no verifiable ZIP")?;
@@ -1114,6 +1224,10 @@ async fn install_release(app: AppHandle, tag: String) -> Result<State, String> {
     let root = versions_dir()?;
     tokio::fs::create_dir_all(&root).await.map_err(|e| e.to_string())?;
     let zip_path = root.join(format!("{tag}.zip.part"));
+    let staging = root.join(format!("{tag}.staging"));
+    // Whatever way this returns, no half download or half extraction is left behind (on success
+    // the download is gone and the staging folder has become the version's).
+    let _leftovers = PartialInstall { zip: zip_path.clone(), staging: staging.clone() };
     let resp = client()?.get(&asset.browser_download_url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("download answered {}", resp.status()));
@@ -1137,7 +1251,6 @@ async fn install_release(app: AppHandle, tag: String) -> Result<State, String> {
         return Err("the download does not match GitHub's SHA-256: nothing was installed".into());
     }
     let _ = app.emit("install-progress", Progress { tag: tag.clone(), stage: "extract", done: 0, total: 1 });
-    let staging = root.join(format!("{tag}.staging"));
     let final_dir = root.join(&tag);
     let zp = zip_path.clone();
     let st = staging.clone();
@@ -1156,6 +1269,8 @@ async fn install_release(app: AppHandle, tag: String) -> Result<State, String> {
         let _ = std::fs::remove_dir_all(&staging);
         return Err("the executable does not match its build manifest: nothing was installed".into());
     }
+    // Asked again: the game may have been started during the download.
+    refuse_while_game_runs().await?;
     if final_dir.exists() {
         std::fs::remove_dir_all(&final_dir).map_err(|e| e.to_string())?;
     }
@@ -1163,6 +1278,33 @@ async fn install_release(app: AppHandle, tag: String) -> Result<State, String> {
     let _ = app.emit("install-progress", Progress { tag: tag.clone(), stage: "done", done: 1, total: 1 });
     start_background_prepare(app.clone(), tag.clone());
     Ok(get_state())
+}
+
+/// The leftovers of an install that did not finish, removed when the install returns.
+struct PartialInstall {
+    zip: PathBuf,
+    staging: PathBuf,
+}
+
+impl Drop for PartialInstall {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.zip);
+        let _ = std::fs::remove_dir_all(&self.staging);
+    }
+}
+
+/// Installing or removing a version deletes its folder: with `victory-amd.exe` running (the game or
+/// a preparation) Windows locks it and the delete stops halfway, leaving a broken version. The same
+/// check as [`cleanup_delete`]'s.
+fn game_blocks_versions() -> Result<(), String> {
+    if prepare::running() || prepare::game_running() {
+        return Err("close the game (or wait for the preparation) before installing or removing a version".into());
+    }
+    Ok(())
+}
+
+async fn refuse_while_game_runs() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(game_blocks_versions).await.map_err(|e| e.to_string())?
 }
 
 /// A preparation the launcher started on its own after a download (see [`start_background_prepare`]).
@@ -1258,6 +1400,7 @@ fn uninstall_release(tag: String) -> Result<State, String> {
     if !valid_tag(&tag) {
         return Err("invalid version".into());
     }
+    game_blocks_versions()?;
     let dir = versions_dir()?.join(&tag);
     if dir.is_dir() {
         std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
@@ -2048,7 +2191,7 @@ fn start_plan(tag: &str, prepared: Option<bool>) -> Result<StartPlan, String> {
     args.extend(picture_args(&picture, &script_text));
     let (mode, rt_prepare) = prepared_by_launcher(mode_args(&config, &tag, &script_text), prepared.unwrap_or(false));
     args.extend(mode);
-    let frame_env = frame_generator_env(&config.frame_generator, &mut args);
+    let frame_env = frame_generator_env(&config.frame_generator, script_facts(own, &script_text).launcher_switches, &mut args);
     let mut cmd = std::process::Command::new(shell);
     cmd.env("VICTORY_LAUNCHER_SWITCHES", launcher_switches(&frame_env, config.hdr_off, &config.quality));
     cmd.envs(frame_env);
@@ -2730,19 +2873,112 @@ mod tests {
 
     #[test]
     fn play_choices_reach_the_start_script() {
-        assert_eq!(launcher_switches(&[], false, ""), "");
+        // HDR on is sent too (the engine's auto), so it wins over an F1 menu `hdr=off`.
+        assert_eq!(launcher_switches(&[], false, ""), "HDR=1");
         assert_eq!(launcher_switches(&[("BOGDY_XESS_FG", "2")], true, "quality"), "XESS_FG=2;HDR=0;UPSCALER_SCALE=1");
-        assert_eq!(launcher_switches(&[("BOGDY_FRAME_GENERATION", "off")], false, "performance"), "FRAME_GENERATION=off");
+        assert_eq!(launcher_switches(&[("BOGDY_FRAME_GENERATION", "off")], false, "performance"), "FRAME_GENERATION=off;HDR=1");
     }
 
     #[test]
     fn frame_generator_choice_sets_its_environment() {
         let mut args = vec!["-Console".to_string(), "-FsrFrameGeneration".to_string(), "-FrameGenerationStartOff".to_string()];
-        assert!(frame_generator_env("", &mut args.clone()).is_empty());
-        assert!(frame_generator_env("fsr", &mut args.clone()).is_empty());
-        assert_eq!(frame_generator_env("off", &mut args.clone()), [("BOGDY_FRAME_GENERATION", "off")]);
-        assert_eq!(frame_generator_env("xess", &mut args), [("BOGDY_XESS_FG", "2")]);
+        assert!(frame_generator_env("", true, &mut args.clone()).is_empty());
+        assert!(frame_generator_env("fsr", true, &mut args.clone()).is_empty());
+        assert_eq!(frame_generator_env("off", true, &mut args.clone()), [("BOGDY_FRAME_GENERATION", "off")]);
+        // A version without the Play page's switches has no XeSS: FSR's frame generation stays.
+        let mut kept = args.clone();
+        assert!(frame_generator_env("xess", false, &mut kept).is_empty());
+        assert_eq!(kept, args);
+        assert_eq!(frame_generator_env("xess", true, &mut args), [("BOGDY_XESS_FG", "2")]);
         assert_eq!(args, ["-Console"]);
+    }
+
+    /// The start scripts of V1.7 (no Play page switches, F1 menu only) and V1.8, in short.
+    const V17_START: &str = "param([switch]$SkipPreparation,\n    [ValidateRange(50,97)][Nullable[int]]$TextureRoomPercent,\n    [ValidateRange(0,8192)][Nullable[int]]$TextureTargetReserveMB)\n$env:BOGDY_DATA_DIR = $data\n";
+    const V18_START: &str = "param([switch]$SkipPreparation,\n    [ValidateRange(50,97)][Nullable[int]]$TextureRoomPercent,\n    [ValidateRange(0,8192)][Nullable[int]]$TextureTargetReserveMB)\nif ($env:VICTORY_LAUNCHER_SWITCHES) { }\n$env:BOGDY_DATA_DIR = $data\n";
+
+    #[test]
+    fn should_tell_what_a_start_script_takes_when_it_is_v17_v18_or_older() {
+        let v17 = script_facts(true, V17_START);
+        assert!(!v17.launcher_switches && v17.settings_in_game && v17.texture_room_unused && v17.texture_reserve_unused);
+        let v18 = script_facts(true, V18_START);
+        assert!(v18.launcher_switches && v18.settings_in_game && v18.texture_room_unused && v18.texture_reserve_unused);
+        // A version that reads the settings file (its own table) and uses the texture arguments.
+        let older = include_str!("../../../scripts/PLAY_AMD.ps1");
+        let f = script_facts(false, older);
+        assert!(!f.settings_in_game && !f.texture_room_unused && !f.texture_reserve_unused && !f.launcher_switches);
+        // Self-contained with its own table: the settings page still offers that table.
+        assert!(!script_facts(true, "$menuAllowed = [ordered]@{\n}\n").settings_in_game);
+        assert!(!script_facts(true, "param($TextureRoomPercent)\n$x = $TextureRoomPercent\n").texture_room_unused);
+    }
+
+    #[test]
+    fn should_set_the_play_choices_of_a_profile_when_the_version_takes_them() {
+        let builtin = |id: &str| builtin_profiles().into_iter().find(|(b, _)| *b == id).unwrap().1;
+        assert_eq!(builtin("quality").quality, "quality");
+        assert_eq!(builtin("performance").quality, "performance");
+        assert_eq!(builtin("rt-pretty").quality, "performance");
+        let start = Config { quality: "quality".into(), frame_generator: "xess".into(), hdr_off: true, ..Default::default() };
+        // V1.7 and earlier: the Play page's choices are left as they are.
+        let mut c = start.clone();
+        apply_play_choices(&mut c, &builtin("performance"), false);
+        assert_eq!((c.quality.as_str(), c.frame_generator.as_str(), c.hdr_off), ("quality", "xess", true));
+        // V1.8: the profile's.
+        apply_play_choices(&mut c, &builtin("performance"), true);
+        assert_eq!((c.quality.as_str(), c.frame_generator.as_str(), c.hdr_off), ("performance", "fsr", false));
+        // A profile saved by launcher 1.2 has none of them: the current choices stay.
+        let old: Profile = serde_json::from_str(r#"{"settings":{},"texture_room":80,"ray_tracing":false}"#).unwrap();
+        assert_eq!((old.quality.as_str(), old.frame_generator.as_str(), old.hdr_off), ("", "", None));
+        let mut c = start.clone();
+        apply_play_choices(&mut c, &old, true);
+        assert_eq!((c.quality.as_str(), c.frame_generator.as_str(), c.hdr_off), ("quality", "xess", true));
+        // A hand-edited value is not taken.
+        let odd = Profile { quality: "ultra".into(), frame_generator: "dlss".into(), ..Default::default() };
+        let mut c = start;
+        apply_play_choices(&mut c, &odd, true);
+        assert_eq!((c.quality.as_str(), c.frame_generator.as_str()), ("quality", "xess"));
+    }
+
+    #[test]
+    fn should_take_a_game_folder_only_when_empty_unchanged_or_existing() {
+        let here = std::env::temp_dir();
+        assert!(game_dir_acceptable("", "C:\\old"));
+        assert!(game_dir_acceptable("C:\\gone-away-folder-xyz", "C:\\gone-away-folder-xyz"));
+        assert!(game_dir_acceptable(&here.display().to_string(), ""));
+        assert!(!game_dir_acceptable("C:\\no-such-folder-victory-xyz", ""));
+    }
+
+    #[test]
+    fn should_remove_a_partial_install_when_it_returns() {
+        let root = std::env::temp_dir().join(format!("victory-partial-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("v9.9.9.staging").join("scripts")).unwrap();
+        std::fs::write(root.join("v9.9.9.zip.part"), b"x").unwrap();
+        drop(PartialInstall { zip: root.join("v9.9.9.zip.part"), staging: root.join("v9.9.9.staging") });
+        assert!(!root.join("v9.9.9.zip.part").exists() && !root.join("v9.9.9.staging").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Each `STRINGS` table literal holds a key once: a second one silently wins over the first.
+    #[test]
+    fn should_have_each_i18n_key_once_per_table() {
+        let script = include_str!("../../ui/app.js");
+        let mut blocks: Vec<&str> = Vec::new();
+        let head = script.split("const STRINGS = {").nth(1).expect("STRINGS");
+        blocks.push(head.split("  en: {").next().unwrap());
+        blocks.push(head.split("  en: {").nth(1).unwrap().split("\n};").next().unwrap());
+        for part in script.split("Object.assign(STRINGS.").skip(1) {
+            blocks.push(part.split("});").next().unwrap());
+        }
+        for block in blocks {
+            let mut seen = std::collections::BTreeSet::new();
+            for key in block.split('\'').collect::<Vec<_>>().windows(2).filter(|w| w[1].trim_start().starts_with(':')).map(|w| w[0]) {
+                // A key is a whole quoted token directly before `:` that is not text itself.
+                if key.contains(' ') || key.is_empty() {
+                    continue;
+                }
+                assert!(seen.insert(key), "i18n key {key} twice in one table");
+            }
+        }
     }
 
     #[test]

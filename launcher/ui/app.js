@@ -11,8 +11,8 @@ const STRINGS = {
     'hero.sub': 'Port experimental para AMD', 'play.version': 'Versión', 'play.picture': 'Imagen', 'play.button': 'JUGAR',
     'pic.1440': '1440p (escena 1080p)', 'pic.native': '1440p nativo', 'pic.fsr': 'Series S + AMD FSR · recomendado',
     'pic.s': 'Series S sin FSR', 'pic.x': 'Series X (por defecto del juego)', 'pic.1080fsr': '1440p (escena 1080p) + AMD FSR (+FG)',
-    's.hdr': 'HDR (automático si Windows está en HDR)', 'play.quality': 'Imagen', 'q.perf': 'Rendimiento (AMD FSR)', 'q.quality': 'Calidad (nativa, menos FPS)',
-    's.rt': 'Ray tracing', 'play.fg': 'Generación de fotogramas', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'Intel XeSS 2X', 'fg.off': 'Apagada', 'settings.rtnote': 'Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.',
+    's.hdr': 'HDR (automático si Windows está en HDR)', 'play.quality': 'Calidad de imagen', 'q.perf': 'Rendimiento (AMD FSR)', 'q.native': 'Calidad (nativa, menos FPS)',
+    's.rt': 'Ray tracing', 'play.fg': 'Generación de fotogramas', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'Intel XeSS 2X (requiere V1.8)', 'fg.off': 'Apagada', 'settings.rtnote': 'Más calidad de luz, sombras y reflejos; cuesta unos 5 FPS. La primera vez prepara sus shaders.',
     'settings.rtwins': 'El ray tracing está activado: el modo de prueba no se usa.', 'settings.rtmissing': 'La versión elegida no tiene ningún interruptor de ray tracing que el launcher pueda activar.',
     rtPreparing: 'Ray tracing: primero se preparan sus shaders (puede tardar unos minutos), luego arranca el juego.',
     'versions.title': 'Versiones', 'versions.all': 'Todas', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
@@ -44,8 +44,8 @@ const STRINGS = {
     'hero.sub': 'Experimental AMD port', 'play.version': 'Version', 'play.picture': 'Picture', 'play.button': 'PLAY',
     'pic.1440': '1440p (1080p scene)', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR · recommended',
     'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)', 'pic.1080fsr': '1440p (1080p scene) + AMD FSR (+FG)',
-    's.hdr': 'HDR (automatic when Windows is in HDR)', 'play.quality': 'Picture', 'q.perf': 'Performance (AMD FSR)', 'q.quality': 'Quality (native, fewer FPS)',
-    's.rt': 'Ray tracing', 'play.fg': 'Frame generation', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'Intel XeSS 2X', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
+    's.hdr': 'HDR (automatic when Windows is in HDR)', 'play.quality': 'Image quality', 'q.perf': 'Performance (AMD FSR)', 'q.native': 'Quality (native, fewer FPS)',
+    's.rt': 'Ray tracing', 'play.fg': 'Frame generation', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'Intel XeSS 2X (needs V1.8)', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
     'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing switch the launcher could turn on.',
     rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
     'versions.title': 'Versions', 'versions.all': 'All', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
@@ -229,6 +229,8 @@ const ERRORS_ES = [
   ['the name of the copy is not valid', 'el nombre de la copia no es válido'],
   ['the copy failed, nothing was changed', 'la copia falló, no se cambió nada'],
   ['close the game first', 'cierra antes el juego y la preparación'],
+  ['close the game (or wait for the preparation) before installing or removing a version', 'cierra el juego primero (o espera a que acabe la preparación) antes de instalar o quitar una versión'],
+  ['the game folder does not exist', 'esa carpeta del juego no existe'],
   ['the game is already running', 'el juego ya está abierto: ciérralo antes de arrancarlo otra vez'],
   ['no newer launcher', 'no hay un launcher más nuevo'],
   ["the download does not match GitHub's SHA-256: nothing was changed", 'la descarga no coincide con el SHA-256 de GitHub: no se cambió nada'],
@@ -351,9 +353,18 @@ function renderSettings() {
   $('#play-fg').value = state.config.frame_generator || 'fsr';
   $('#play-hdr').checked = !state.config.hdr_off;
   $('#play-quality').value = state.config.quality || 'performance';
+  // Only a start that takes them (V1.8 on) hands the frame generator, HDR and picture quality to the
+  // engine; an earlier one clears them, so the controls would do nothing.
+  const switches = !!state.launcher_switches;
+  $('#play-fg-field').hidden = !switches; $('#play-quality-field').hidden = !switches; $('#play-hdr-switch').hidden = !switches;
   // From beta23 the engine takes its FPS cap from the game's own menu: the launcher's select would do nothing.
   $('#cap-field').hidden = !!state.self_contained;
   $('#cap-own').hidden = !state.self_contained;
+  // A version whose start never reads the settings file (V1.7, V1.8): every setting is in its F1 menu.
+  const inGame = !!state.settings_in_game;
+  $('#f1-own').hidden = !inGame; $('#input-panel').hidden = inGame; $('#settings-note').hidden = inGame;
+  $('#texture-room-field').hidden = !!state.texture_room_unused;
+  $('#texture-reserve-field').hidden = !!state.texture_reserve_unused;
   renderRtNotes();
   $('#texture-room').value = state.config.texture_room; $('#texture-room-v').textContent = `${state.config.texture_room} %`;
   $('#texture-reserve').value = state.config.texture_reserve_mb; $('#texture-reserve-v').textContent = `${state.config.texture_reserve_mb} MiB`;
@@ -393,8 +404,9 @@ function renderRtNotes() {
 
 function showNewVersion() {
   const box = $('#new-version'); if (!box || !state || !releases.length) return;
-  const newest = releases.find((r) => r.installable);
-  if (!newest || state.installed.includes(newest.tag)) { box.hidden = true; return; }
+  // The newest release, never a beta (betas are offered on their own tab).
+  const newest = latestRelease();
+  if (!newest || !newest.installable || state.installed.includes(newest.tag)) { box.hidden = true; return; }
   box.hidden = false; box.replaceChildren(document.createTextNode(`${t('newVersion')}${newest.name} `));
   const b = document.createElement('button'); b.className = 'ghost'; b.textContent = t('installNew');
   b.onclick = () => { show('versions'); install(newest.tag); }; box.append(b);
@@ -435,8 +447,12 @@ async function saveConfig(patch) {
   catch (e) { toast(String(e), 'err'); }
 }
 
+// The list comes newest first, betas included: the "latest" one is the first that is not a beta.
+const latestRelease = () => releases.find((r) => !r.prerelease);
+
 function renderReleases() {
   const list = $('#release-list'); if (!list) return; list.replaceChildren();
+  const latest = latestRelease();
   const shown = releases.filter((r) => filter === 'all' || (filter === 'beta' && r.prerelease)
     || (filter === 'release' && !r.prerelease) || (filter === 'installed' && state?.installed.includes(r.tag)));
   if (!shown.length) { const d = document.createElement('div'); d.className = 'muted'; d.textContent = releases.length ? t('none') : t('loading'); list.append(d); return; }
@@ -449,13 +465,13 @@ function renderReleases() {
     const inst = state.installed.includes(r.tag);
     const facts = [r.tag, r.published ? new Date(r.published).toLocaleDateString(lang) : '', r.zip_size ? `${(r.zip_size / 1048576).toFixed(1)} MB` : ''];
     meta.append(b, document.createTextNode(` ${facts.filter(Boolean).join(' · ')} `));
-    if (releases[0] && r.tag === releases[0].tag) { const n = document.createElement('span'); n.className = 'badge rel'; n.textContent = t('latest'); meta.append(n); }
+    if (latest && r.tag === latest.tag) { const n = document.createElement('span'); n.className = 'badge rel'; n.textContent = t('latest'); meta.append(n); }
     if (inst) { const i = document.createElement('span'); i.className = 'badge inst'; i.textContent = t('installed'); meta.append(i); }
     left.append(h, meta);
     const actions = document.createElement('div'); actions.className = 'actions';
     if (inst) {
       const rm = document.createElement('button'); rm.className = 'ghost'; rm.textContent = t('remove');
-      rm.onclick = async () => { if (!await ask(t('removeAsk'))) return; try { state = await invoke('uninstall_release', { tag: r.tag }); renderChecks(); renderReleases(); } catch (e) { toast(String(e), 'err'); } };
+      rm.onclick = async () => { if (!await ask(t('removeAsk'))) return; try { state = await invoke('uninstall_release', { tag: r.tag }); renderChecks(); renderReleases(); } catch (e) { toast(errText(e), 'err'); } };
       const pl = document.createElement('button'); pl.className = 'ghost'; pl.textContent = t('play.button');
       pl.onclick = () => { $('#play-version').value = r.tag; saveConfig({ selected: r.tag }); show('play'); };
       actions.append(rm, pl);
@@ -481,7 +497,7 @@ async function loadReleases() {
 async function install(tag) {
   busy.add(tag); renderReleases();
   try { state = await invoke('install_release', { tag }); await saveConfig({ selected: tag }); toast(`${tag} ✓`, 'ok'); }
-  catch (e) { toast(String(e), 'err'); }
+  catch (e) { toast(errText(e), 'err'); }
   finally { busy.delete(tag); renderReleases(); renderChecks(); showNewVersion(); loadExperiments(); }
 }
 
@@ -568,7 +584,8 @@ function wire() {
   };
   $('#pick-tables').onclick = async () => {
     const f = await T.dialog.open({ title: t('settings.tables'), filters: [{ name: 'BCPack', extensions: ['bin'] }] });
-    if (f) { await saveConfig({ tables_path: f }); await findTables(true); }
+    // The launcher keeps only a real table file: anything else comes back empty.
+    if (f) { await saveConfig({ tables_path: f }); if (state.config.tables_path !== f) toast(t('tables.invalid'), 'err'); else await findTables(true); }
   };
   $('#find-tables').onclick = () => findTables(true);
   $$('[data-folder]').forEach((b) => { b.onclick = () => invoke('open_folder', { which: b.dataset.folder }).catch((e) => toast(String(e), 'err')); });
@@ -578,7 +595,7 @@ function wire() {
     try {
       const all = Object.fromEntries(Object.entries(RECOMMENDED).filter(([k, v]) => allowedOf(k).includes(v)));
       state = await invoke('save_settings', { settings: all });
-      await saveConfig({ texture_room: 80, texture_reserve_mb: 3072, skip_preparation: false, ray_tracing: false });
+      await saveConfig({ texture_room: 80, texture_reserve_mb: 3072, skip_preparation: false, ray_tracing: false, frame_generator: '', hdr_off: false, quality: '' });
       renderSettings(); toast(t('saved'), 'ok');
     } catch (e) { toast(String(e), 'err'); }
   };
@@ -1375,6 +1392,8 @@ Object.assign(STRINGS.es, {
   'fail.help': 'Si no sabes qué hacer, copia estas líneas y pásalas en Discord.',
   'cap.own': 'Límite de FPS: en esta versión se elige en el menú del propio juego (F1).',
   's.intro': 'Saltar intro', 's.intronote': 'Desde la beta23: el juego empieza sin la intro. Apagado por defecto.',
+  // Launcher 1.3.0: versions (V1.7, V1.8) whose start never reads the settings file.
+  'f1.own': 'En esta versión la imagen, AMD FSR, la generación de fotogramas, el filtrado, el ratón, el teclado, el mando y Discord se eligen en el menú del propio juego (F1) y se guardan junto a tus partidas.',
 });
 Object.assign(STRINGS.en, {
   'own.note': "This version carries the texture tables inside it and makes its pipelines in the game. The picture options (FSR, DLSS, frame generation, FPS cap) are in the game's own menu and are kept beside your saved games; here the console (Series S or X) of the chosen picture is what counts.",
@@ -1399,6 +1418,7 @@ Object.assign(STRINGS.en, {
   'fail.help': 'If you do not know what to do, copy these lines and share them on Discord.',
   'cap.own': "FPS cap: in this version it is set in the game's own menu (F1).",
   's.intro': 'Skip intro', 's.intronote': 'From beta23: the game starts without the intro. Off by default.',
+  'f1.own': "In this version the picture, AMD FSR, frame generation, texture filtering, mouse, keyboard, gamepad and Discord are chosen in the game's own menu (F1) and kept beside your saved games.",
 });
 
 Object.assign(STRINGS.es, {
