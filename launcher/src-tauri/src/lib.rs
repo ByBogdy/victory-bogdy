@@ -1356,12 +1356,25 @@ fn preflight(tag: String) -> Result<Vec<&'static str>, String> {
     Ok(out)
 }
 
+/// Fetches the runtime a published version's ZIP left out (V2.0: AMD's FSR, Microsoft's
+/// D3D12Core), before PLAY: true when something was fetched. See [`providers::install_v20_runtime`].
+#[tauri::command]
+async fn repair_runtime(tag: String) -> Result<bool, String> {
+    let (dir, _) = start_script(&tag)?;
+    if !providers::runtime_repair_needed(&tag, &dir) {
+        return Ok(false);
+    }
+    providers::install_v20_runtime(&client()?, &dir).await?;
+    Ok(true)
+}
+
 /// Fetches what a start lacks, when the player says so: "fsr" (AMD's SDK, by the version's own
 /// script) or "d3d12" (Microsoft's runtime, beside the version's program). See [`providers`].
 #[tauri::command]
 async fn install_provider(tag: String, which: String) -> Result<(), String> {
     let (dir, script) = start_script(&tag)?;
     match which.as_str() {
+        "fsr" if providers::runtime_repair_for(&tag) => providers::install_v20_runtime(&client()?, &dir).await,
         "fsr" if self_contained(&tag, &dir, &script) => {
             Err("AMD's FSR files are missing from this version's folder: uninstall it and install it again".into())
         }
@@ -1500,6 +1513,12 @@ async fn install_release(app: AppHandle, tag: String) -> Result<State, String> {
         std::fs::remove_dir_all(&final_dir).map_err(|e| e.to_string())?;
     }
     std::fs::rename(&staging, &final_dir).map_err(|e| e.to_string())?;
+    // V2.0's ZIP lacks AMD's FSR and Microsoft's D3D12Core: fetched now from their makers. A failure
+    // here is not the install's: PLAY tries again and only then says what is missing.
+    if providers::runtime_repair_needed(&tag, &final_dir) {
+        let _ = app.emit("install-progress", Progress { tag: tag.clone(), stage: "extract", done: 0, total: 1 });
+        let _ = providers::install_v20_runtime(&client()?, &final_dir).await;
+    }
     let _ = app.emit("install-progress", Progress { tag: tag.clone(), stage: "done", done: 1, total: 1 });
     start_background_prepare(app.clone(), tag.clone());
     Ok(get_state())
@@ -2619,6 +2638,11 @@ fn play_headless(given: Option<&str>) -> i32 {
         }
         stop_background();
         let tag = headless_tag(given, &read_config().selected).ok_or("no version chosen in the launcher")?;
+        let (dir, _) = start_script(&tag)?;
+        if providers::runtime_repair_needed(&tag, &dir) {
+            let client = client()?;
+            tauri::async_runtime::block_on(providers::install_v20_runtime(&client, &dir))?;
+        }
         let mut plan = start_plan(&tag, None)?;
         sync_mods(&plan.tag)?;
         let started = std::time::SystemTime::now();
@@ -2980,6 +3004,7 @@ pub fn run() {
             cancel_prepare,
             preflight,
             install_provider,
+            repair_runtime,
             give_default_picture,
             set_own_picture,
             list_saves,
