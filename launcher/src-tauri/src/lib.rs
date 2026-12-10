@@ -116,6 +116,14 @@ fn script_facts(own: bool, script: &str) -> ScriptFacts {
     }
 }
 
+impl ScriptFacts {
+    /// A profile changes something only where the start reads the settings file or takes the
+    /// Play page's switches: on V1.5-V1.7 its keys, texture room and ray tracing are all unused.
+    fn profiles_useful(self) -> bool {
+        !self.settings_in_game || self.launcher_switches
+    }
+}
+
 /// [`script_facts`] of the version the Play page shows; `None` when none is installed.
 fn shown_facts(config: &Config) -> Option<ScriptFacts> {
     let tag = shown_tag(config)?;
@@ -587,6 +595,9 @@ pub struct State {
     /// Its start ignores the texture room / VRAM reserve: their sliders are hidden.
     texture_room_unused: bool,
     texture_reserve_unused: bool,
+    /// A profile would change something for it ([`ScriptFacts::profiles_useful`]); else the
+    /// Play page hides the profile choice.
+    profiles_useful: bool,
     pwsh_ok: bool,
     discord: &'static str,
     github: &'static str,
@@ -765,6 +776,7 @@ fn get_state() -> State {
         settings_in_game: facts.settings_in_game,
         texture_room_unused: facts.texture_room_unused,
         texture_reserve_unused: facts.texture_reserve_unused,
+        profiles_useful: facts.profiles_useful(),
         pwsh_ok: pwsh().is_some(),
         settings: read_settings(),
         allowed: shown_table().into_iter().collect(),
@@ -801,9 +813,12 @@ fn save_config(config: Config) -> Result<State, String> {
     if !game_dir_acceptable(&c.game_dir, &saved.game_dir) {
         return Err("the game folder does not exist".into());
     }
-    // The table file is handed to the program (VICTORY_BCPACK_TABLES): only a real one is kept.
-    if !c.tables_path.is_empty() && !tables_file_valid(Path::new(&c.tables_path)) {
-        c.tables_path.clear();
+    // The table file is handed to the program (VICTORY_BCPACK_TABLES): only a real one is taken.
+    // As the game folder, only a new value is checked: the page sends the whole config on every
+    // save, and a saved file on an unplugged drive must not be lost to an unrelated toggle. A new
+    // file that is not valid keeps the one saved before.
+    if c.tables_path != saved.tables_path && !c.tables_path.is_empty() && !tables_file_valid(Path::new(&c.tables_path)) {
+        c.tables_path = saved.tables_path.clone();
     }
     // The launcher's own count, never the page's copy.
     c.rt_prepared = saved.rt_prepared;
@@ -813,6 +828,9 @@ fn save_config(config: Config) -> Result<State, String> {
     write_config(&c)?;
     Ok(get_state())
 }
+
+/// The error for a change the chosen version only takes in its own F1 menu (translated by the page).
+const IN_F1_ONLY: &str = "this version takes these settings only in the game's F1 menu";
 
 fn game_dir_acceptable(dir: &str, saved: &str) -> bool {
     dir.is_empty() || dir == saved || Path::new(dir).is_dir()
@@ -860,11 +878,15 @@ fn apply_profile(id: String) -> Result<State, String> {
         .map(|(_, p)| p)
         .or_else(|| c.profiles.get(&id).cloned())
         .ok_or("unknown profile")?;
+    let facts = shown_facts(&c).unwrap_or_default();
+    // The page hides profiles then; a call anyway must not report as applied what changed nothing.
+    if !facts.profiles_useful() {
+        return Err(IN_F1_ONLY.into());
+    }
     write_settings(&merged_with(&read_settings(), &profile))?;
     c.texture_room = profile.texture_room.clamp(50, 97);
     c.ray_tracing = profile.ray_tracing;
-    let switches = shown_facts(&c).is_some_and(|f| f.launcher_switches);
-    apply_play_choices(&mut c, &profile, switches);
+    apply_play_choices(&mut c, &profile, facts.launcher_switches);
     write_config(&c)?;
     Ok(get_state())
 }
@@ -1717,6 +1739,11 @@ async fn analyse_pc() -> Result<Analysis, String> {
 /// version takes ([`advice::preset_for`]), and the texture room. Ray tracing stays as it is.
 #[tauri::command]
 async fn apply_recommendation() -> Result<State, String> {
+    // V1.7/V1.8 read neither the F1 keys from the settings file nor the texture room: the preset
+    // would change nothing, so say so instead of reporting it as applied.
+    if shown_facts(&read_config()).is_some_and(|f| f.settings_in_game) {
+        return Err(IN_F1_ONLY.into());
+    }
     let pc = tauri::async_runtime::spawn_blocking(pcinfo::read).await.map_err(|e| e.to_string())?;
     let rec = advice::recommend(&pc);
     write_settings(&advice::preset_for(&rec, &shown_table()))?;
@@ -2903,10 +2930,13 @@ mod tests {
         assert!(!v17.launcher_switches && v17.settings_in_game && v17.texture_room_unused && v17.texture_reserve_unused);
         let v18 = script_facts(true, V18_START);
         assert!(v18.launcher_switches && v18.settings_in_game && v18.texture_room_unused && v18.texture_reserve_unused);
+        // Profiles: nothing they hold reaches V1.7; V1.8 takes the Play page's switches.
+        assert!(!v17.profiles_useful() && v18.profiles_useful());
         // A version that reads the settings file (its own table) and uses the texture arguments.
         let older = include_str!("../../../scripts/PLAY_AMD.ps1");
         let f = script_facts(false, older);
         assert!(!f.settings_in_game && !f.texture_room_unused && !f.texture_reserve_unused && !f.launcher_switches);
+        assert!(f.profiles_useful() && ScriptFacts::default().profiles_useful());
         // Self-contained with its own table: the settings page still offers that table.
         assert!(!script_facts(true, "$menuAllowed = [ordered]@{\n}\n").settings_in_game);
         assert!(!script_facts(true, "param($TextureRoomPercent)\n$x = $TextureRoomPercent\n").texture_room_unused);
