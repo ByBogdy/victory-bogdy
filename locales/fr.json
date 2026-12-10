@@ -51,6 +51,8 @@
     "setting.skip_intro.label": "Passer les vidéos d'introduction",
     "setting.skip_intro.about": "Les vidéos d'ouverture au démarrage se terminent aussitôt et le jeu continue directement. Seulement les vidéos nommées dans VICTORY_SKIP_INTRO_LIST ; les vidéos du jeu (TV, téléphone, cinématiques) sont toujours lues.",
     "setting.start_reason.skip_intro": "les vidéos d'introduction sont lues au démarrage, avant que le menu puisse s'ouvrir",
+    "setting.start_reason.hdr": "le jeu demande le HDR une seule fois, au démarrage",
+    "setting.start_reason.fps_mode": "le mode FPS est appliqué au démarrage",
     "setting.start_reason.display_mode": "the window's mode is set once, when its swap chain is made",
     "setting.start_reason.anisotropy": "samplers take it once, when the first one is made",
     "menu.choice.windowed": "windowed",

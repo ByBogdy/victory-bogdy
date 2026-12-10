@@ -51,6 +51,8 @@
     "setting.skip_intro.label": "跳過開場影片",
     "setting.skip_intro.about": "啟動時的開場影片會立即結束，遊戲直接繼續。僅限 VICTORY_SKIP_INTRO_LIST 中列出的影片；遊戲內影片（電視、手機、過場動畫）一律播放。",
     "setting.start_reason.skip_intro": "開場影片在啟動時播放，此時還無法開啟選單",
+    "setting.start_reason.hdr": "遊戲僅在啟動時要求一次 HDR",
+    "setting.start_reason.fps_mode": "FPS 模式在啟動時套用",
     "setting.start_reason.display_mode": "the window's mode is set once, when its swap chain is made",
     "setting.start_reason.anisotropy": "samplers take it once, when the first one is made",
     "menu.choice.windowed": "windowed",

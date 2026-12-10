@@ -60,6 +60,7 @@ const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
 const TRANSFER_SCRGB: u32 = 2;
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -243,7 +244,25 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
 /// half-float picture is linear scRGB: the one picture format of ours that
 /// is high dynamic range.
 fn hdr(picture: DXGI_FORMAT) -> bool {
-    picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+    picture == DXGI_FORMAT_R16G16B16A16_FLOAT || hdr10(picture)
+}
+
+/// An HDR10 (PQ) picture: ten bits a channel while HDR10 is presented.
+fn hdr10(picture: DXGI_FORMAT) -> bool {
+    picture == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active()
+}
+
+/// The picture's transfer function and luminance range (from skuza-oss/vodka
+/// 81effbd). scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values as
+/// they are in the runtime's linear colour.
+fn transfer_and_luminance(picture: DXGI_FORMAT) -> (u32, [f32; 2]) {
+    if hdr10(picture) {
+        (TRANSFER_PQ, [0.0, 10000.0])
+    } else if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        (TRANSFER_SCRGB, [0.0, 80.0])
+    } else {
+        (TRANSFER_SRGB, [0.0, 0.0])
+    }
 }
 
 /// The size FSR's context is made for and the scene's rectangle in it
@@ -986,7 +1005,7 @@ impl Context {
         let output = f.output.ok_or("no output texture")?;
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(output, ffx::STATE_UNORDERED_ACCESS);
-        let hdr = hdr(f.format);
+        let (transfer, luminance) = transfer_and_luminance(f.format);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -994,10 +1013,8 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+            transfer,
+            luminance,
             rect,
             frame,
         };

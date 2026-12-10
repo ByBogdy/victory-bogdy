@@ -289,6 +289,28 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// `text` as a number from the least to the most of `choices`.
+fn number_within(text: &str, choices: impl Iterator<Item = f64> + Clone) -> Option<f64> {
+    let low = choices.clone().fold(f64::INFINITY, f64::min);
+    let high = choices.fold(f64::NEG_INFINITY, f64::max);
+    text.trim().parse::<f64>().ok().filter(|v| (low..=high).contains(v))
+}
+
+#[cfg(test)]
+mod number_tests {
+    use super::number_within;
+
+    #[test]
+    fn fractions_and_negatives_within_the_choices_are_taken() {
+        let choices = [-2.0, -1.0, 0.0, 1.0];
+        let get = |t| number_within(t, choices.into_iter());
+        assert_eq!(get("-0.5"), Some(-0.5));
+        assert_eq!(get(" 0.25 "), Some(0.25));
+        assert_eq!(get("-3"), None);
+        assert_eq!(get("x"), None);
+    }
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -299,6 +321,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
+        // A fractional option: any number between its least and most choice.
+        Target::Field { kind: Kind::F32, .. } => number_within(&text, s.choices.iter().map(|c| c.value)),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -348,6 +372,17 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::NvapiCvv | Target::SkipIntro | Target::AntiLag2 => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        Target::FpsMode => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" => Some(0.0),
+            "1" | "on" => Some(1.0),
+            "2" | "max" => Some(2.0),
+            _ => None,
+        },
+        Target::Hdr => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" | "auto" => Some(1.0),
             _ => None,
         },
         // A version the runtime's names begin with: 3 or 3.x is 3.1, 4 or
@@ -474,6 +509,12 @@ fn ours(target: Target, value: Option<f64>) {
             "BOGDY_ANISOTROPY",
             value.map(|v| if v >= 2.0 { "16" } else { "title" }),
         ),
+        Target::FpsMode => {
+            let preset = fps_preset(value);
+            crate::population::set_crowd(preset.map(|p| p.people));
+            crate::population::set_traffic(preset.map(|p| p.cars));
+        }
+        Target::Hdr => bogdy_core::switches::set("BOGDY_HDR", value.map(|v| if v >= 0.5 { "1" } else { "0" })),
         Target::SkipIntro => bogdy_core::switches::set(
             crate::modules::bink::SWITCH,
             value.map(|v| if v >= 0.5 { "1" } else { "0" }),
@@ -543,6 +584,12 @@ fn sets_picks(opts: &[Opt], sets: &[(&str, &str)]) -> Vec<(usize, Pick)> {
             Some((o, parse(opts[o].def, value)?))
         })
         .collect()
+}
+
+/// The strength `fps_mode`'s value names; none for off.
+fn fps_preset(value: Option<f64>) -> Option<&'static bogdy_game::settings::FpsPreset> {
+    let i = value.filter(|v| *v >= 0.5)? as usize;
+    bogdy_game::settings::FPS_MODES.get(i.saturating_sub(1))
 }
 
 /// The console's name in the menu.
@@ -665,6 +712,8 @@ fn ours_status(target: Target) -> String {
         | Target::MouseInvertY
         | Target::Anisotropy
         | Target::SkipIntro
+        | Target::Hdr
+        | Target::FpsMode
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -827,6 +876,25 @@ pub fn load(path: PathBuf) {
         };
         if o.def.target != Target::Language || value.is_some() {
             ours(o.def.target, value);
+        }
+    }
+    if let Some(fm) = opts.iter().position(|o| o.def.target == Target::FpsMode) {
+        let value = opts[fm].env.as_ref().map(|(_, v)| *v).or_else(|| opts[fm].written());
+        if let Some(preset) = fps_preset(value) {
+            let picks = sets_picks(&opts, preset.sets);
+            for &(o, pick) in &picks {
+                opts[o].running = pick;
+            }
+            println!(
+                "settings       FPS mode: people {}%, cars {}%, {}",
+                (preset.people * 100.0).round(),
+                (preset.cars * 100.0).round(),
+                picks
+                    .iter()
+                    .map(|&(o, pick)| format!("{}={}", opts[o].def.key, opts[o].text(pick)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
     }
     let set: Vec<String> = opts
@@ -1112,6 +1180,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DiscordPresence
             | Target::Anisotropy
             | Target::SkipIntro
+            | Target::Hdr
+            | Target::FpsMode
             | Target::PadButton(_)
             | Target::PadReset
             | Target::PictureMode
@@ -1162,6 +1232,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DiscordPresence
             | Target::Anisotropy
             | Target::SkipIntro
+            | Target::Hdr
+            | Target::FpsMode
             | Target::PadButton(_)
             | Target::PadReset
             | Target::PictureMode
@@ -1557,5 +1629,20 @@ mod taa_bypass_tests {
         let named = with_taa_bypass(seeds(Some("taa=1")), true);
         assert_eq!(named.iter().filter(|(k, _)| *k == "taa").count(), 1);
         assert_eq!(named[0].1.value, 1.0);
+    }
+}
+#[cfg(test)]
+mod fps_mode_tests {
+    use bogdy_game::settings::{FPS_MODES, SETTINGS};
+
+    #[test]
+    fn every_option_of_fps_mode_is_one_the_file_takes() {
+        for preset in FPS_MODES {
+            for (key, value) in preset.sets {
+                let s = SETTINGS.iter().find(|s| s.key == *key).unwrap_or_else(|| panic!("no option {key}"));
+                assert!(super::parse(s, value).flatten().is_some() || super::parse(s, value).is_some(), "{key}={value}");
+            }
+            assert!(preset.people > 0.0 && preset.people <= 1.0 && preset.cars > 0.0 && preset.cars <= 1.0);
+        }
     }
 }

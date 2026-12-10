@@ -31,6 +31,7 @@ macro_rules! assert_layout {
 pub mod discord;
 pub mod firstperson;
 mod host;
+pub mod population;
 pub mod mousehook;
 pub mod modules;
 mod registry;
@@ -57,6 +58,7 @@ pub use bogdy_gpu::unsupported;
 pub use bogdy_gpu::copyback;
 pub use bogdy_gpu::descriptor::translate_as_host;
 pub use bogdy_gpu::reflex;
+pub use bogdy_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use bogdy_gpu::antilag;
 pub use modules::xmem::alias_pool_pages;
 pub use bogdy_gpu::title_wc_heap;

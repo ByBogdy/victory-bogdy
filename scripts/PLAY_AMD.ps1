@@ -49,6 +49,14 @@ if ((Test-Path -LiteralPath $defaultSettings -PathType Leaf) -and -not (Test-Pat
 
 # Only this start's own switches reach the engine.
 Get-ChildItem env:BOGDY_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
+# The launcher's Play page choices (V1.8, launcher 1.3.0): VICTORY_LAUNCHER_SWITCHES="KEY=value;...", only
+# these keys (frame generator, HDR, render size). Before V1.8 the launcher's BOGDY_* were cleared above.
+if ($env:VICTORY_LAUNCHER_SWITCHES) {
+    foreach ($kv in $env:VICTORY_LAUNCHER_SWITCHES.Split(';')) {
+        $k, $v = $kv.Split('=', 2)
+        if ($k -in @('XESS_FG', 'FRAME_GENERATION', 'HDR', 'UPSCALER_SCALE') -and $v -match '^[A-Za-z0-9.]{1,8}$') { Set-Item "env:BOGDY_$k" $v }
+    }
+}
 # The cache of the engine's earlier name: kept by renaming it (its pipelines are not made again).
 $oldCache = Join-Path (Split-Path -Parent $cache) ('la' + 'rp-cache')
 if ((Test-Path -LiteralPath $oldCache) -and -not (Test-Path -LiteralPath $cache)) { Rename-Item -LiteralPath $oldCache -NewName (Split-Path -Leaf $cache) }
@@ -122,6 +130,15 @@ if ($env:VICTORY_STREAM_BUDGET_MB -match '^\s*\d+\s*$') {
     if ($cardMB -gt 0 -and $cardMB -le 6656) { $streamBudget = 2000 }
     elseif ($cardMB -gt 6656 -and $cardMB -le 8704) { $streamBudget = 2500 }
     if ($cardMB -gt 0) { Write-Host "Card memory: $cardMB MB; stream budget: $(if ($streamBudget) { "$streamBudget MB" } else { "the title's own" })" }
+}
+# V1.8 VRAM saving on 8 GB cards or less (measured: peak ~3 GB lower): kept mip levels capped at
+# 1024 MB, card memory target 88%, texture heaps best fit (larp #5006). VICTORY_VRAM_SAVING=0 turns it
+# off, =1 turns it on on any card.
+if (-not (Get-Variable cardMB -ErrorAction SilentlyContinue)) { $cardMB = Get-CardMemoryMB }
+$vramSaving = switch -Regex ("$env:VICTORY_VRAM_SAVING") { '^\s*0\s*$' { $false } '^\s*1\s*$' { $true } default { $cardMB -gt 0 -and $cardMB -le 8704 } }
+if ($vramSaving) {
+    $env:BOGDY_KEPT_MIPS_MB = '1024'; $env:BOGDY_VRAM_TARGET_PCT = '88'; $env:BOGDY_TEXHEAP_FIT = '1'
+    Write-Host 'VRAM saving: on (kept mips 1024 MB, target 88%, texture heap best fit)'
 }
 $arguments = @('run', "`"$title`"", '--execute', '--console', $Console)
 if ($streamBudget) { $arguments += @('--stream-budget', "$streamBudget") }

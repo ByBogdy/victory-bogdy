@@ -118,6 +118,13 @@ pub(crate) fn submit_coalesce() -> bool {
     })
 }
 
+/// `BOGDY_OPT_FENCE_WAIT=1` (`LARP_OPT_FENCE_WAIT`, larp #4477): the title's busy-wait fence wait
+/// (+0x4FB0AD0) spins 64 times, then sleeps in `WaitOnAddress` (1 ms) until `fence::set` wakes it.
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "BOGDY_OPT_FENCE_WAIT", "title fence wait")
+}
+
 #[inline]
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

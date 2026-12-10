@@ -51,6 +51,8 @@
     "setting.skip_intro.label": "Intro-Videos überspringen",
     "setting.skip_intro.about": "Die Eröffnungsvideos beim Start enden sofort und das Spiel geht direkt weiter. Nur die in VICTORY_SKIP_INTRO_LIST genannten Videos; Videos im Spiel (TV, Telefon, Zwischensequenzen) laufen immer.",
     "setting.start_reason.skip_intro": "die Intro-Videos laufen beim Start, bevor sich das Menü öffnen lässt",
+    "setting.start_reason.hdr": "das Spiel fragt HDR nur einmal beim Start an",
+    "setting.start_reason.fps_mode": "der FPS-Modus wird beim Start angewendet",
     "setting.start_reason.display_mode": "the window's mode is set once, when its swap chain is made",
     "setting.start_reason.anisotropy": "samplers take it once, when the first one is made",
     "menu.choice.windowed": "windowed",

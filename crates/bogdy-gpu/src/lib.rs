@@ -48,6 +48,7 @@ pub mod heapfeed;
 #[cfg(feature = "diagnostics")]
 mod passes;
 mod perf_flags;
+pub use perf_flags::opt_fence_wait;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).

@@ -87,6 +87,13 @@ pub enum Target {
     /// The intro videos skipped (`VICTORY_SKIP_INTRO`,
     /// `bogdy_hle::modules::bink`): 0 off, 1 on.
     SkipIntro,
+    /// HDR10 output (`BOGDY_HDR`, `bogdy_gpu::hdr`): 0 off, 1 auto (on
+    /// while Windows shows the display in HDR).
+    Hdr,
+    /// VIctory Bogdy's FPS mode (`BOGDY_FPS_MODE`): 0 off, 1 on, 2 max.
+    /// Fewer people and cars ([`FPS_MODES`]) and cheaper shadows,
+    /// reflections and small objects; texture and detail distances stay.
+    FpsMode,
     /// What the gamepad button [`PAD_BUTTON_NAMES`]`[n]` gives the title
     /// (`VICTORY_PAD_<NAME>`, `bogdy_hle::modules::gameinput::padmap`): the
     /// index of another of those buttons; default, itself.
@@ -136,6 +143,8 @@ impl Target {
             Target::DiscordPresence => Some("on"),
             Target::Anisotropy => Some("16x"),
             Target::SkipIntro => Some("off"),
+            Target::Hdr => Some("auto"),
+            Target::FpsMode => Some("off"),
             Target::PadButton(n) => Some(PAD_BUTTON_NAMES[n as usize]),
             Target::PadReset => Some("reset"),
             Target::PictureMode => Some("custom"),
@@ -161,6 +170,8 @@ impl Target {
                 | Target::MouseInvertY
                 | Target::Anisotropy
                 | Target::SkipIntro
+                | Target::Hdr
+                | Target::FpsMode
                 | Target::PadButton(_)
         )
     }
@@ -189,6 +200,8 @@ impl Target {
             | Target::DiscordPresence
             | Target::Anisotropy
             | Target::SkipIntro
+            | Target::Hdr
+            | Target::FpsMode
             | Target::PadButton(_)
             | Target::PadReset
             | Target::PictureMode
@@ -299,6 +312,39 @@ pub struct RtPreset {
 /// sun's ray-traced shadows at medium and turns the rest down, and refits
 /// moving structures every other frame; `full` gives the fields back to
 /// the title (its own values) and refits every frame.
+/// One strength of [`Target::FpsMode`].
+pub struct FpsPreset {
+    /// The part of the people and of the cars the title makes.
+    pub people: f32,
+    pub cars: f32,
+    /// Options (the file's key and value) held while it is on.
+    pub sets: &'static [(&'static str, &'static str)],
+}
+
+/// `fps_mode` on, then max.
+pub const FPS_MODES: &[FpsPreset] = &[
+    FpsPreset {
+        people: 0.6,
+        cars: 0.6,
+        sets: &[
+            ("local_shadow_quality", "low"),
+            ("reflection_quality", "low"),
+            ("mirror_quality", "low"),
+            ("small_cull_threshold", "1"),
+        ],
+    },
+    FpsPreset {
+        people: 0.35,
+        cars: 0.4,
+        sets: &[
+            ("local_shadow_quality", "low"),
+            ("reflection_quality", "low"),
+            ("mirror_quality", "low"),
+            ("small_cull_threshold", "1"),
+        ],
+    },
+];
+
 pub const RT_PRESETS: &[RtPreset] = &[
     RtPreset {
         key: "off",
@@ -607,10 +653,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: ultra quality 0.75, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1 (sharpest, slowest), ultra quality 0.75, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
             // 1920x1080 of 2560x1440 (the 1080p-fsr picture mode).
+            c("native", 1.0),
             c("ultra quality", 0.75),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
@@ -749,6 +796,27 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("VICTORY_DISCORD_PRESENCE"),
     },
     Setting {
+        key: "fps_mode",
+        page: Page::Picture,
+        label: "FPS mode",
+        about: "More frames a second in busy places. On: 60% of the people and cars, cheaper local shadows, reflections and mirrors, tiny objects not drawn. Max: about 40% of them, with the same cheaper effects. Textures and detail distance stay. Off: the game as set.",
+        target: Target::FpsMode,
+        choices: &[c("off", 0.0), c("on", 1.0), c("max", 2.0)],
+        when: When::Start("FPS mode is put in once, at start"),
+        env: Some("BOGDY_FPS_MODE"),
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR",
+        about: "Auto (default): HDR10 output while Windows shows the display in HDR, otherwise SDR. Off: always SDR.",
+        // bogdy_gpu::hdr: read once, before the title asks for HDR.
+        target: Target::Hdr,
+        choices: &[c("off", 0.0), c("auto", 1.0)],
+        when: When::Start("the title asks for HDR once, at start"),
+        env: Some("BOGDY_HDR"),
+    },
+    Setting {
         key: "skip_intro",
         page: Page::Picture,
         label: "Skip intro videos",
@@ -883,7 +951,16 @@ pub const SETTINGS: &[Setting] = &[
     untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
     untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
-    untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("0.85", 0.85), c("0.9", 0.9), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    Setting {
+        key: "lod_scale",
+        page: Page::Untested,
+        label: "Object detail distance",
+        about: "Distance scale of object detail.",
+        target: field(0x524, Kind::F32),
+        choices: &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("0.85", 0.85), c("0.9", 0.9), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)],
+        when: When::Now,
+        env: Some("BOGDY_LOD_SCALE"),
+    },
     untested("tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_mat_high", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("tex_lod_scale_mat_med", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
@@ -892,7 +969,16 @@ pub const SETTINGS: &[Setting] = &[
     untested("tex_lod_scale_objects", "Texture distance, objects", "Texture detail distance scale, objects.", 0x53c, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_hd", "Texture distance, HD models", "Texture detail distance scale, high-detail models.", 0x540, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_orphan_hd", "Texture distance, lone HD", "Texture detail distance scale, high-detail models without a parent.", 0x544, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_lod", "Texture distance, distant", "Texture detail distance scale, distant models.", 0x548, Kind::F32, &[c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("8", 8.0)], When::Now),
+    Setting {
+        key: "tex_lod_scale_lod",
+        page: Page::Untested,
+        label: "Texture distance, distant",
+        about: "Texture detail distance scale, distant models.",
+        target: field(0x548, Kind::F32),
+        choices: &[c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("8", 8.0)],
+        when: When::Now,
+        env: Some("BOGDY_TEX_LOD_DISTANT"),
+    },
     untested("tex_lod_scale_slod1", "Texture distance, far 1", "Texture detail distance scale, far models, level 1.", 0x54c, Kind::F32, &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("16", 16.0)], When::Now),
     untested("tex_lod_scale_slod2", "Texture distance, far 2", "Texture detail distance scale, far models, level 2.", 0x550, Kind::F32, &[c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("32", 32.0)], When::Now),
     untested("tex_lod_scale_slod3", "Texture distance, far 3", "Texture detail distance scale, far models, level 3.", 0x554, Kind::F32, &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("64", 64.0)], When::Now),
@@ -937,7 +1023,16 @@ pub const SETTINGS: &[Setting] = &[
     untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
-    untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    Setting {
+        key: "manual_mip_bias",
+        page: Page::Untested,
+        label: "Texture level bias",
+        about: "Texture level bias added by hand (below 0 sharper, above 0 blurrier).",
+        target: field(0x620, Kind::F32),
+        choices: &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)],
+        when: When::Now,
+        env: Some("BOGDY_MIP_BIAS"),
+    },
     // VIctory Bogdy's gamepad remaps (beta.22's VICTORY_PAD_A/B/X/Y, now
     // every button): bogdy_hle::modules::gameinput::padmap reads them through
     // bogdy_core::switches at every change, so they take effect at once.

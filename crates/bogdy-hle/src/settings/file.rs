@@ -159,6 +159,8 @@ fn localize_start_reason(why: &str) -> &str {
         "the window's mode is set once, when its swap chain is made" => "setting.start_reason.display_mode",
         "samplers take it once, when the first one is made" => "setting.start_reason.anisotropy",
         "the intro videos play at start, before the menu can open" => "setting.start_reason.skip_intro",
+        "the title asks for HDR once, at start" => "setting.start_reason.hdr",
+        "FPS mode is put in once, at start" => "setting.start_reason.fps_mode",
         "the launcher starts the game as Series S or Series X" => "setting.start_reason.picture_mode",
         _ => return why,
     };

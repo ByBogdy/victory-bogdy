@@ -51,6 +51,8 @@
     "setting.skip_intro.label": "Pomiń filmy wprowadzające",
     "setting.skip_intro.about": "Filmy otwierające przy starcie kończą się od razu i gra przechodzi dalej. Tylko filmy wymienione w VICTORY_SKIP_INTRO_LIST; filmy w grze (TV, telefon, przerywniki) są zawsze odtwarzane.",
     "setting.start_reason.skip_intro": "filmy wprowadzające są odtwarzane przy starcie, zanim można otworzyć menu",
+    "setting.start_reason.hdr": "gra prosi o HDR tylko raz, przy uruchomieniu",
+    "setting.start_reason.fps_mode": "tryb FPS jest włączany przy uruchomieniu",
     "setting.start_reason.display_mode": "the window's mode is set once, when its swap chain is made",
     "setting.start_reason.anisotropy": "samplers take it once, when the first one is made",
     "menu.choice.windowed": "windowed",
