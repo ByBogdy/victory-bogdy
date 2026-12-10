@@ -1,5 +1,12 @@
 # Changelog
 
+## Launcher 1.3.0 - 2026-12-10
+
+- Play page: HDR switch (automatic when Windows shows the display in HDR) and an Image quality choice (Performance with AMD FSR, Quality at native resolution), next to Frame generation and Ray tracing.
+- From V1.8 the Play choices reach the game through `VICTORY_LAUNCHER_SWITCHES`; before, the start script cleared the frame generation choice.
+- Audit fixes: Play controls only for versions that take them; settings the F1 menu owns hidden on V1.7/V1.8 with a note; unused texture sliders and profiles hidden; install/uninstall refused while the game runs; Latest badge and new-version banner use the newest recommended release; failed installs leave no partial folders; reset covers the new choices; tables file and game folder validated.
+- Download: https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v1.3.0
+
 ## Launcher 1.1.0 - 2026-12-08
 
 - New BY BOGDY logo as the launcher icon.
