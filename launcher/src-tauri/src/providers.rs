@@ -75,16 +75,92 @@ fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+
+const V20_FSR_BASE: &str = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin";
+const V20_FSR_HASHES: [&str; 3] = [
+    "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb",
+    "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace",
+    "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6",
+];
+const V20_D3D12_URL: &str = "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2";
+const V20_D3D12_PACKAGE: &str = "70489669c2bbeaf318b62d72b0ac3e753d521387bfc848c9763791c4e920bfcc";
+const V20_D3D12_FILE: &str = "70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0";
+
+fn file_present(path: &Path) -> bool {
+    path.metadata().is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
+pub fn v20_runtime_missing(version: &Path) -> bool {
+    fsr_missing(&version.join("fsr")) || !file_present(&version.join("D3D12/D3D12Core.dll"))
+}
+
+async fn runtime_download(client: &reqwest::Client, url: &str, hash: &str) -> Result<Vec<u8>, String> {
+    let mut response = client.get(url).timeout(std::time::Duration::from_secs(120))
+        .send().await.and_then(reqwest::Response::error_for_status).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len() + chunk.len() > 128 * 1024 * 1024 {
+            return Err("runtime download exceeds the size limit".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if sha256(&bytes) != hash {
+        return Err("official runtime download failed SHA-256 verification".into());
+    }
+    Ok(bytes)
+}
+
+fn save_runtime(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_PART: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_PART.fetch_add(1, Ordering::Relaxed);
+    let part = path.with_extension(format!("dll.{}.{sequence}.part", std::process::id()));
+    std::fs::create_dir_all(path.parent().ok_or("runtime path has no parent")?).map_err(|e| e.to_string())?;
+    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&part).map_err(|e| e.to_string())?;
+    let result = file.write_all(bytes);
+    drop(file);
+    let result = result.and_then(|_| {
+        if file_present(path) {
+            Ok(())
+        } else {
+            std::fs::rename(&part, path)
+        }
+    });
+    let _ = std::fs::remove_file(part);
+    result.map_err(|e| e.to_string())
+}
+
+/// Repair the official V2.0 ZIP, which ships without the AMD and Microsoft runtimes.
+pub async fn install_v20_runtime(client: &reqwest::Client, version: &Path) -> Result<(), String> {
+    let fsr = version.join("fsr");
+    for (name, hash) in FSR_FILES.into_iter().zip(V20_FSR_HASHES) {
+        let path = fsr.join(name);
+        if !file_present(&path) {
+            let url = format!("{V20_FSR_BASE}/{name}");
+            let bytes = runtime_download(client, &url, hash).await.map_err(|e| format!("{name}: {e}"))?;
+            save_runtime(&path, &bytes)?;
+        }
+    }
+    let core = version.join("D3D12/D3D12Core.dll");
+    if !file_present(&core) {
+        let package = runtime_download(client, V20_D3D12_URL, V20_D3D12_PACKAGE).await?;
+        let dll = runtime_from(&package, V20_D3D12_PACKAGE, V20_D3D12_FILE)?;
+        save_runtime(&core, &dll)?;
+    }
+    Ok(())
+}
+
 /// The runtime out of Microsoft's package, both checked.
-fn runtime_from(package: &[u8]) -> Result<Vec<u8>, String> {
-    if sha256(package) != D3D12_PACKAGE {
+fn runtime_from(package: &[u8], package_hash: &str, file_hash: &str) -> Result<Vec<u8>, String> {
+    if sha256(package) != package_hash {
         return Err("Microsoft's package is not the expected one: nothing was installed".into());
     }
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(package)).map_err(|e| e.to_string())?;
     let entry = archive.by_name(D3D12_ENTRY).map_err(|e| e.to_string())?;
     let mut dll = Vec::new();
     entry.take(16 << 20).read_to_end(&mut dll).map_err(|e| e.to_string())?;
-    if sha256(&dll) != D3D12_FILE {
+    if sha256(&dll) != file_hash {
         return Err("D3D12Core.dll is not the expected one: nothing was installed".into());
     }
     Ok(dll)
@@ -97,7 +173,7 @@ pub async fn install_d3d12(client: reqwest::Client, version: PathBuf) -> Result<
         return Err(format!("NuGet answered {}", r.status()));
     }
     let package = r.bytes().await.map_err(|e| e.to_string())?;
-    let dll = runtime_from(&package)?;
+    let dll = runtime_from(&package, D3D12_PACKAGE, D3D12_FILE)?;
     let dir = version.join("D3D12");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let part = dir.join("D3D12Core.dll.part");
@@ -156,7 +232,7 @@ mod tests {
 
     #[test]
     fn should_refuse_another_package() {
-        assert!(runtime_from(b"not the package").is_err());
+        assert!(runtime_from(b"not the package", D3D12_PACKAGE, D3D12_FILE).is_err());
     }
 
     /// Downloads Microsoft's package (run with --ignored).
