@@ -219,13 +219,38 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// The smallest title buffer whose copy goes to the card's memory, in
 /// bytes. One run's gameplay has ten title buffers of 16 MiB or more, 494
 /// MB, and 1,650 MB of the card's budget free. From 1 MiB up and 1,024 MB
-/// in all ([`CARD_MOST`]; it was 16 and 512): the shader writes of the
-/// smaller buffers are then found by the card's hashes too, and with that
-/// the first room's walls were drawn in every run.
+/// in all at least ([`card_most`]; it was 16 and 512): the shader writes of
+/// the smaller buffers are then found by the card's hashes too, and with
+/// that the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
+/// The bounds of [`card_most`] taken from the card's budget.
+const CARD_MOST_LEAST: u64 = 1 << 30;
+const CARD_MOST_MOST: u64 = 4 << 30;
+
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
-const CARD_MOST: u64 = 1024 << 20;
+///
+/// `BOGDY_CARD_MOST_MB=<n>` (256 to 8192) names it. Unset: an eighth of the
+/// layer's budget of the card's memory (`crate::cardmem::figures`), between
+/// 1 GiB and 4 GiB (about 2.9 GiB on a 24 GB card), read again at each
+/// copy as the budget moves; 1 GiB while the system reports no budget.
+/// `crate::cardmem::may_place` still holds every copy under four fifths of
+/// the budget, so a small card is held by that, not by this.
+fn card_most() -> u64 {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let mb = std::env::var("BOGDY_CARD_MOST_MB").ok()?.trim().parse::<u64>().ok()?.clamp(256, 8192);
+        tracing::info!(mb, "shadow: card-side copies at most {mb} MiB in all (BOGDY_CARD_MOST_MB)");
+        Some(mb << 20)
+    });
+    if let Some(most) = asked {
+        return most;
+    }
+    match crate::cardmem::figures() {
+        Some(f) if f.budget > 0 => (f.budget / 8).clamp(CARD_MOST_LEAST, CARD_MOST_MOST),
+        _ => CARD_MOST_LEAST,
+    }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -263,8 +288,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
-    if size < least || size >= 1 << 30 {
+    if size < CARD_LEAST || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -272,10 +296,11 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
+    // (`crate::cardmem::may_place`), and [`card_most`] at most.
     if !crate::cardmem::may_place(size) {
         return None;
     }
+    let most = card_most();
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
