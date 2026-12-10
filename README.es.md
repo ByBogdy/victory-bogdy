@@ -4,7 +4,9 @@
 
 [![Validación](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml/badge.svg)](https://github.com/ByBogdy/victory-bogdy/actions/workflows/validate.yml) · [English](README.md) · [Web](https://bybogdy.github.io/victory-bogdy/) · [Inicio rápido](docs/QUICK_START.es.md) · [Discord](https://discord.gg/Q2qbVBvW9c)
 
-VIctory Bogdy adapta el entorno de ejecución de consola VIctory a Windows x64, con especial atención a los procesadores AMD Ryzen y las gráficas Radeon. El proyecto mide cómo afectan la compilación de shaders, la decodificación de texturas y la presentación de fotogramas a la imagen y al rendimiento del título compatible. Necesitas tu propia instalación autorizada del juego y tus tablas de texturas BCPack.
+VIctory Bogdy adapta el entorno de ejecución de consola VIctory a Windows x64. V2.0 ofrece rutas para **AMD Radeon** y **NVIDIA GeForce**. Las pruebas en partida se hicieron en AMD Radeon y la ruta NVIDIA sigue siendo experimental. Usa tu propia instalación autorizada del juego.
+
+[Envía un informe de rendimiento](https://github.com/ByBogdy/victory-bogdy/issues/new?template=performance-report.yml) con tus componentes, ajustes y un log depurado.
 
 Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliación ni respaldo de ninguna editora de videojuegos. Todas las marcas pertenecen a sus propietarios.
 
