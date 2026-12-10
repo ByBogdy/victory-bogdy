@@ -668,6 +668,10 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// The stages' own lists last put ([`OwnPut`], [`OWN_PUTS`] of them,
+    /// and the next to be replaced): a bind whose own lists' words are
+    /// those of one, under its stamp, reads them where they lie.
+    own_puts: ([OwnPut; OWN_PUTS], usize),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -1139,6 +1143,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        forget_own_puts(&mut self.own_puts);
         self.tables_gone = true;
     }
 }
@@ -1268,6 +1273,81 @@ struct Built {
     /// Scratch of a walk again ([`State::stand`]): `bytes` as a bit per
     /// slot, so each entry asks one bit instead of scanning the list.
     bytes_bits: Vec<u64>,
+    /// The views of bytes' entries made at single slots of the list's own
+    /// for stages whose program takes such an entry as a slot alone
+    /// ([`State::view_entry`]), one per slot of the table, and where they
+    /// stand ([`ListStamp`]: the part, host list, live serial and view heap
+    /// they were made under; another stamp empties them). A single slot is
+    /// held, with the resource its view shows (`State::held`), until the
+    /// list has run or is reset ([`State::tables_done`], [`State::clear`]),
+    /// both of which end the live serial and empty this ([`Built::reuse`]).
+    byte_views: Vec<ByteView>,
+    byte_stamp: ListStamp,
+}
+
+/// Where words and single slots of a list's own stand: the part of the
+/// title's list ([`State::replay`]), the host list ([`HostList::id`]), the
+/// state's live serial ([`State::live`]) and the view heap (`heap_key`).
+/// A live serial is never given twice, and it ends wherever the list's
+/// dynamic slots, held resources and scratch views are given back.
+type ListStamp = (u64, u64, u64, usize);
+
+/// A view of a bytes' entry made at a single slot of the list's own
+/// ([`Built::byte_views`]): the entry's slot of the table, the 32 bytes of
+/// the record it was made from, the single slot, and its work of making the
+/// view's memory readable: the kind it was done for, whether it is owed at
+/// every use (no steady answer), how long it stands ([`Lasts`]) and the
+/// counts it was done under ([`Counts`]), as an entry of [`Built`] keeps it.
+#[derive(Clone, Copy)]
+struct ByteView {
+    slot: u32,
+    record: [u64; 4],
+    index: u32,
+    kind: ResourceType,
+    owed: bool,
+    lasts: Lasts,
+    counts: Counts,
+}
+
+impl ByteView {
+    /// Whether the work of making its view's memory readable is owed under
+    /// the counts `now`, for a read as `kind`: as [`State::stand`] owes a
+    /// list's entry's again (a staged slot moved has every entry walked
+    /// again, with its work redone).
+    fn owes(&self, kind: ResourceType, now: Counts) -> bool {
+        self.owed
+            || self.kind != kind
+            || self.counts.moved != now.moved
+            || match self.lasts {
+                Lasts::Counts => (self.counts.buffers, self.counts.textures) != (now.buffers, now.textures),
+                Lasts::Opening => self.counts.objects != now.objects,
+                Lasts::List => false,
+            }
+    }
+}
+
+/// How many of the stage's own lists' placings [`State::own_puts`] keeps:
+/// a draw's stages bind in turn, each its own.
+const OWN_PUTS: usize = 4;
+
+/// The words of a bind's own lists as last put into the scratch memory
+/// ([`State::put`]), where they lie, and where that stands ([`ListStamp`]).
+#[derive(Default)]
+struct OwnPut {
+    stamp: ListStamp,
+    chunk: usize,
+    offset: u64,
+    words: Vec<u32>,
+}
+
+/// [`State::own_puts`] emptied, where the scratch memory and its views are
+/// given back: no stamp stands, and no oversized room is kept.
+fn forget_own_puts((puts, next): &mut ([OwnPut; OWN_PUTS], usize)) {
+    for p in puts.iter_mut() {
+        p.stamp = Default::default();
+        reuse_built_vec(&mut p.words);
+    }
+    *next = 0;
 }
 
 /// `slots` as a bit per slot into `bits` (cleared first; as long as the
@@ -1370,6 +1450,8 @@ impl Built {
         reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
+        reuse_built_vec(&mut self.byte_views);
+        self.byte_stamp = Default::default();
     }
 }
 
@@ -2810,6 +2892,7 @@ impl State {
             lent,
             singles,
             list_views,
+            own_puts,
             tables_gone,
             upload_blocks,
             part,
@@ -2881,6 +2964,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        forget_own_puts(own_puts);
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -6044,7 +6128,7 @@ impl State {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
                 for &(k, kind) in viewed.iter() {
-                    let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
+                    let word = self.view_entry(list, host, heap_key, (compute, at), (k, table + u64::from(k) * 32), kind, now)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
@@ -6079,9 +6163,37 @@ impl State {
             words.push(host.title_null());
             starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
         }
-        // The stage's own lists, together.
+        // The stage's own lists, together; where the same words were put
+        // already under the same stamp, read where they lie (no scratch
+        // written, and the same offsets the root constants have), if every
+        // table's list the stage reads lies in that chunk too: else they are
+        // put anew, in the chunk the list writes now, as the copy below asks.
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words)?;
+            let stamp = (self.part, list.id(), self.live.serial(), heap_key);
+            let kept = self
+                .own_puts
+                .0
+                .iter()
+                .find(|p| {
+                    p.stamp == stamp
+                        && p.words[..] == words[..]
+                        && starts.iter().all(|s| matches!(s.source, Source::Own(_)) || s.chunk == p.chunk)
+                })
+                .map(|p| (p.chunk, p.offset));
+            let (chunk, offset) = match kept {
+                Some(place) => place,
+                None => {
+                    let place = self.put(list, heap_key, host, words)?;
+                    let (puts, next) = &mut self.own_puts;
+                    let p = &mut puts[*next];
+                    *next = (*next + 1) % OWN_PUTS;
+                    p.stamp = stamp;
+                    (p.chunk, p.offset) = place;
+                    p.words.clear();
+                    p.words.extend_from_slice(words);
+                    place
+                }
+            };
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -6228,6 +6340,12 @@ impl State {
                 built.at.resize(built.words.len(), 0);
                 built.records.clear();
                 built.records.resize(built.entries.len(), None);
+                // A list built whole: its bytes' views are made again too
+                // (a build from the list before keeps them, as it keeps the
+                // single slots of its entries: same part, host list, live
+                // serial and view heap, and each view is taken again only
+                // for the same record's bytes, `State::view_entry`).
+                built.byte_views.clear();
             }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
@@ -6864,23 +6982,68 @@ impl State {
     /// memory made readable as `kind`, the layout's class of the entry. The
     /// null slot where the record names no view; None if no single slot is
     /// free.
+    ///
+    /// `(compute, at)`: the table's list, which keeps the views made so
+    /// ([`Built::byte_views`]); `(k, handle)`: the entry's slot of the table
+    /// and its record, an entry of the list's `bytes` (so in the heap). A view
+    /// made for the same record's 32 bytes under the same stamp
+    /// ([`ListStamp`]) is taken again with nothing made: its single slot is
+    /// the list's until the list has run, and holds the resource its view
+    /// shows meanwhile. Its memory is made readable again only where that
+    /// work is owed under the counts `now` ([`ByteView::owes`]).
+    #[allow(clippy::too_many_arguments)]
     fn view_entry(
         &mut self,
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
-        handle: u64,
+        (compute, at): (bool, At),
+        (k, handle): (u32, u64),
         kind: ResourceType,
+        now: Counts,
     ) -> Option<u32> {
-        let Some(view) = crate::descriptor::view(handle) else {
+        let stamp = (self.part, list.id(), self.live.serial(), heap_key);
+        // SAFETY: an entry of the list's `bytes`, whose build found its
+        // record in the view heap: 32 bytes of the table there.
+        let record = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let (place, kept) = {
+            let built = self.built_mut(compute, at);
+            if built.byte_stamp != stamp {
+                built.byte_views.clear();
+                built.byte_stamp = stamp;
+            }
+            match built.byte_views.iter().position(|v| v.slot == k) {
+                Some(i) => (Some(i), Some(built.byte_views[i]).filter(|v| v.record == record)),
+                None => (None, None),
+            }
+        };
+        let Some(view) = (match kept {
+            Some(v) if !v.owes(kind, now) => return Some(v.index),
+            _ => crate::descriptor::view(handle),
+        }) else {
+            if let Some(i) = place {
+                self.built_mut(compute, at).byte_views.swap_remove(i);
+            }
             return Some(host.title_null());
         };
-        let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, &view) {
-            self.held.push(HeldResource(resource));
+        let index = match kept {
+            Some(v) => v.index,
+            None => {
+                let index = self.single(heap_key, host)?;
+                if let Some(resource) = host.make_held(index, &view) {
+                    self.held.push(HeldResource(resource));
+                }
+                crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
+                index
+            }
+        };
+        let steady = readable(list, kind, &view, None);
+        let made = ByteView { slot: k, record, index, kind, owed: steady.is_none(), lasts: lasts_of(steady), counts: now };
+        let views = &mut self.built_mut(compute, at).byte_views;
+        match place {
+            Some(i) => views[i] = made,
+            None => views.push(made),
         }
-        readable(list, kind, &view, None);
-        crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         Some(index)
     }
 
