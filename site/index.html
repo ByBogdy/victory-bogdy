@@ -31,6 +31,7 @@
     <a href="#install" data-t="nav.install">Install</a>
     <a href="#pc" data-t="nav.pc">Test PC</a>
     <a href="#status" data-t="nav.status">Status</a>
+    <a href="#report" data-t="nav.report">Report</a>
   </nav>
   <div class="lang" role="group" aria-label="Idioma / Language">
     <button type="button" data-lang="es" aria-pressed="false">ES</button><button type="button" data-lang="en" aria-pressed="true">EN</button>
@@ -45,6 +46,7 @@
         <p class="lead" data-t="hero.p"></p>
         <div class="cta">
           <a class="btn main" data-launcher href="https://github.com/ByBogdy/victory-bogdy/releases" data-t="hero.launcher">Download the launcher</a>
+          <a class="btn" href="#report" data-t="hero.report">Report a bug or performance</a>
           <a class="btn" href="https://discord.gg/Q2qbVBvW9c" rel="noopener">Discord</a>
           <a class="btn" href="https://github.com/ByBogdy/victory-bogdy" rel="noopener">GitHub</a>
         </div>
@@ -132,10 +134,10 @@
     <h2 data-t="status.h">Project status</h2>
     <ul class="states" id="states"></ul>
     <p><span data-t="status.p">AMD gameplay tested. NVIDIA support is experimental.</span> <a data-es="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/TROUBLESHOOTING.es.md" data-en="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/TROUBLESHOOTING.md" href="https://github.com/ByBogdy/victory-bogdy/blob/main/docs/TROUBLESHOOTING.md" data-t="inst.trouble">Troubleshooting</a></p>
-    <section aria-labelledby="report-heading">
+    <section id="report" aria-labelledby="report-heading">
       <h3 id="report-heading" data-t="report.h">Performance reports</h3>
       <p data-t="report.p">Tell us your GPU, runtime version, settings and route. You can paste a sanitized excerpt or attach a log or screenshot. Reports and attachments are public.</p>
-      <p><a href="https://github.com/ByBogdy/victory-bogdy/issues/new?template=performance-report.yml" data-t="report.cta">Send a performance report</a></p>
+      <p class="cta"><a class="btn main" href="https://github.com/ByBogdy/victory-bogdy/issues/new?template=performance-report.yml" rel="noopener" data-t="report.cta">Send a performance report</a> <a class="btn" href="https://github.com/ByBogdy/victory-bogdy/issues/new?template=bug_report.yml" rel="noopener" data-t="report.bug">Report a bug</a></p>
     </section>
   </section>
 
