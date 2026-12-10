@@ -13,8 +13,10 @@ Independent community project under GPL-3.0-or-later. Not affiliated with or end
 | Download | When to use it |
 | --- | --- |
 | [**Launcher 1.4.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.4.0/VIctory-Bogdy-Launcher.exe) | Detects the GPU, verifies downloads and offers AMD/NVIDIA selection for V2.0. |
-| [**V2.0**](https://github.com/ByBogdy/victory-bogdy/releases/tag/v2.0.0) | AMD Nitidez profile, live input prompts and adjustable vehicle camera centering. NVIDIA support is experimental. |
-| [**Recommended · V1.8** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.8.0/victory-bogdy-v1.8.0-windows-x64-x86-64-v3.zip) | For manual setup, on any Ryzen or an Intel processor since Haswell. SHA-256 `dfe8c86997089c29970cb3d2aca2d944eda4f57784aa2d4b79b6126d548613c8`. |
+| [**Recommended · V2.0** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v2.0.0/victory-bogdy-v2.0.0-windows-x64-x86-64-v3.zip) | AMD Radeon (gameplay tested) and NVIDIA GeForce (experimental). AMD Nitidez profile, live input prompts and adjustable vehicle camera centering. Any Ryzen or Intel since Haswell. SHA-256 `696a6f67a5d24da2002428942edd67e64bd2ec24304056d35117df370997f2cd`. |
+| [**Previous · V1.8** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.8.0/victory-bogdy-v1.8.0-windows-x64-x86-64-v3.zip) | For manual setup, on any Ryzen or an Intel processor since Haswell. SHA-256 `dfe8c86997089c29970cb3d2aca2d944eda4f57784aa2d4b79b6126d548613c8`. |
+
+Found a problem? [Report a bug](https://github.com/ByBogdy/victory-bogdy/issues/new?template=bug_report.yml) or [send a performance report](https://github.com/ByBogdy/victory-bogdy/issues/new?template=performance-report.yml).
 
 Older versions and betas are not recommended; they stay on the releases page: [all releases](https://github.com/ByBogdy/victory-bogdy/releases).
 
