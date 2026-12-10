@@ -90,6 +90,7 @@ pub fn sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`BOGDY_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "BOGDY_BARRIER_GROUP_UAV",
     "BOGDY_BVH_FENCES",
     "BOGDY_F16_HIGH_INTERP",
     "BOGDY_HEAP_FIRST_LANE",

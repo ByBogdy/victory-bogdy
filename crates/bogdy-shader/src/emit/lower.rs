@@ -2129,6 +2129,17 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+/// `BOGDY_BARRIER_GROUP_UAV=1` (A/B aid, off by default): a translated `s_barrier` in a
+/// program that writes UAVs fences them for the thread group (`dx.op.barrier` mode
+/// `1 | 4 | 8`, UAV_FENCE_THREAD_GROUP) instead of the whole device (`1 | 2 | 8`,
+/// UAV_FENCE_GLOBAL). The BVH builder's device fences ([`bvh_fences_enabled`]) are not
+/// affected. It changes the translation, but it is not yet in `crate::SWITCHES` (add it
+/// there so the shader cache keys on it; until then clear the cache between A/B runs).
+fn barrier_group_uav() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("BOGDY_BARRIER_GROUP_UAV").ok().as_deref().map(str::trim), Some("1")))
+}
+
 /// `BOGDY_AMD_NO_WIDEN=0` (V1.4 FINAL, bisect aid): compute programs of one console
 /// wave are widened on AMD as in V1.3 (8a22fbc) instead of taking a non-uniform handle
 /// (larp-amd 9c7e9428 turned the widening off on AMD for an amdxc64 crash on RX 9000:
@@ -7900,7 +7911,13 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                // `BOGDY_BARRIER_GROUP_UAV=1` (A/B, off by default): the
+                // UAV fence is the group's (4) instead of the device's (2).
+                let mode = match (self.writes_uavs, barrier_group_uav()) {
+                    (true, true) => 1 | 4 | 8,
+                    (true, false) => 1 | 2 | 8,
+                    (false, _) => 1 | 8,
+                };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
