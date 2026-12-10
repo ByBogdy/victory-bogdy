@@ -1,0 +1,34 @@
+name: Notify Discord of performance reports
+on:
+  issues:
+    types: [opened]
+permissions: {}
+jobs:
+  notify:
+    if: startsWith(github.event.issue.title, '[Performance report] ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send public issue link
+        env:
+          REPORTS_WEBHOOK: ${{ secrets.BOGDY_REPORTS_WEBHOOK }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+        shell: pwsh
+        run: |
+          if (-not $env:REPORTS_WEBHOOK) {
+            Write-Output 'Report notifications are not configured.'
+            exit 0
+          }
+          if ($env:ISSUE_URL -notmatch '^https://github\.com/ByBogdy/victory-bogdy/issues/[0-9]+$') {
+            throw 'Unexpected report URL.'
+          }
+          $body = @{
+            content = "Nuevo informe de rendimiento / New performance report: $env:ISSUE_URL"
+            allowed_mentions = @{ parse = @() }
+          } | ConvertTo-Json -Compress
+          try {
+            Invoke-RestMethod -Uri $env:REPORTS_WEBHOOK -Method Post `
+              -ContentType 'application/json' -Body $body -TimeoutSec 15 | Out-Null
+          } catch {
+            throw 'Could not send report notification to Discord.'
+          }

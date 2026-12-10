@@ -1,0 +1,47 @@
+name: Performance report / Informe de rendimiento
+description: Share a gameplay result or a graphics issue with a sanitized log.
+title: '[Performance report] '
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version / Versión
+      description: Include the exact runtime version and the Launcher version if used.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware and driver / Componentes y controlador
+      description: GPU model, driver version, CPU, RAM, and Windows version. Omit serial numbers and device names.
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings and route / Ajustes y recorrido
+      description: Include resolution, console mode, upscaler, frame generation, profile, scene and steps.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Observed result / Resultado observado
+      description: Describe FPS, stutters or visual changes. Separate generated frames from real FPS. Paste a sanitized excerpt if relevant.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Public report / Informe público
+      options:
+        - label: I removed credentials, personal paths and identifiers. My report and attachments will be public. / He quitado credenciales, rutas personales e identificadores. El informe y los adjuntos serán públicos.
+          required: true
+  - type: upload
+    id: attachments
+    attributes:
+      label: Sanitized log or screenshot / Log depurado o captura (optional)
+      description: Attach only diagnostic text or screenshots. Do not upload game files, saves or crash dumps.
+    validations:
+      required: false
+      accept: '.log,.txt,.csv,.json,.png,.jpg'
