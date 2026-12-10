@@ -5458,6 +5458,19 @@ impl<'a> Lower<'a> {
         if !rtz && super::native_f16_rne() {
             return self.f16_bits_native_rne(f);
         }
+        if rtz && super::native_f16_rne() && !rdna4_f16_enabled() {
+            // Toward zero: `f` made the half it rounds to ([`Self::f16_exact`]: the mantissa
+            // cut, denormals in units of 2^-24, a finite overflow 65504, infinities and NaN
+            // as they are), which `fptrunc` then gives exactly whatever the host's rounding
+            // (about 17 operations for the 27 below). A NaN keeps the top of its payload,
+            // quieted, as in [`Self::f16_bits_native_rne`].
+            let p = self.f16_exact(f, true);
+            let (half, i16t) = (self.s.m.half(), self.s.m.int(16));
+            let h = self.s.m.cast(c, Cast::FpTrunc, p, half);
+            let h = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+            self.s.flags |= flags::NATIVE_16;
+            return self.s.m.cast(c, Cast::ZExt, h, self.s.t.i32);
+        }
         if rdna4_f16_enabled() {
             // On the RDNA4 path, the translator rounds the input before emitting
             // `legacyF32ToF16`, so the host's conversion has nothing left to round (AMD's

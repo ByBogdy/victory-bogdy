@@ -85,7 +85,7 @@ fn build() -> &'static [u8; 32] {
         // Salt: BOGDY_VEC_SBUFFER became on when unset; translations cached
         // unset before read one dword a load.
         hash.update(b"vec-sbuffer:default-on");
-        hash.update(b"native-f16:math-rne-default-on:minmax");
+        hash.update(b"native-f16:math-rne-default-on:minmax:rtz");
         hash.update(&[u8::from(bogdy_shader::emit::hair_wave64_on())]);
         // BOGDY_SPLIT_WAVE64 is in SWITCHES below, but whether it applies also
         // follows from the card's widest wave (not an env var).
