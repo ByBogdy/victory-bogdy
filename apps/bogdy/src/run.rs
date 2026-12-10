@@ -147,38 +147,55 @@ pub fn run(
     }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   BOGDY_PROMPTS=auto (default): PlayStation prompts if a DualSense/DS4 pad is connected
+    //   BOGDY_PROMPTS=auto (default):
+    //     BOGDY_CONTROLS=auto: follow the last device used, prompts already on
+    //       screen included (key caps after a key or the mouse; PlayStation
+    //       symbols after a DualSense/DS4; stock Xbox prompts after another
+    //       pad). Until anything is used, as below. Idea: larp #3135, #5365.
+    //     otherwise, chosen once at start (idea: larp fe27a174):
+    //       BOGDY_CONTROLS=mnk                      -> keyboard key caps
+    //       a DualSense/DS4 pad is connected        -> PlayStation prompts
+    //       BOGDY_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
+    //       no controller at all                    -> keyboard key caps
     //   BOGDY_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   BOGDY_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   BOGDY_PROMPTS=xbox: keep stock Xbox prompts
+    //   BOGDY_PROMPTS=xbox|pad: keep stock Xbox prompts
     {
-        let prompts_env = std::env::var("BOGDY_PROMPTS").ok();
-        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(bogdy_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(bogdy_game::prompts::Style::KeyCaps),
-            _ if bogdy_hle::modules::gameinput::playstation_pad_present() => {
-                Some(bogdy_game::prompts::Style::PlayStation)
-            }
-            _ => None,
+        use bogdy_game::prompts::Style;
+        let asked = prompts_asked(std::env::var("BOGDY_PROMPTS").ok().as_deref());
+        let at_start = match asked {
+            PromptsAsked::Auto => auto_prompt_style(),
+            PromptsAsked::Xbox => None,
+            PromptsAsked::Forced(style) => Some(style),
         };
-        if let Some(style) = style {
-            let label = match style {
-                bogdy_game::prompts::Style::PlayStation => "PlayStation symbols",
-                bogdy_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-
-            if style == bogdy_game::prompts::Style::KeyCaps
-                && bogdy_hle::modules::gameinput::mouse::mnk_enabled()
-            {
+        let live = asked == PromptsAsked::Auto
+            && bogdy_hle::modules::gameinput::mouse::controls_mode()
+                == bogdy_hle::modules::gameinput::mouse::ControlsMode::Auto;
+        let plan: Option<(Vec<Style>, bogdy_game::prompts::hook::Pick, &str)> = if live {
+            Some((
+                vec![Style::KeyCaps, Style::PlayStation],
+                Box::new(move || follow_last_input(bogdy_hle::modules::gameinput::last_input(), at_start)),
+                "Following the last device used",
+            ))
+        } else {
+            at_start.map(|style| {
+                let label = match style {
+                    Style::PlayStation => "PlayStation symbols",
+                    Style::KeyCaps => "Keyboard key caps",
+                };
+                let pick: bogdy_game::prompts::hook::Pick = Box::new(move || Some(style));
+                (vec![style], pick, label)
+            })
+        };
+        if let Some((styles, pick, label)) = plan {
+            if styles.contains(&Style::KeyCaps) && bogdy_hle::modules::gameinput::mouse::mnk_enabled() {
                 bogdy_game::prompts::use_bound_keys(
                     bogdy_hle::modules::gameinput::mouse::bound_keys(),
                 );
             }
 
             if let Some(b) = build {
-                match unsafe { bogdy_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                match unsafe { bogdy_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
@@ -231,6 +248,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
+    crate::hooks::lod_scales(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
@@ -571,5 +589,176 @@ mod title_library_tests {
         let absent = absent_title_dlls(imports.into_iter(), |name| name == "Bink2Scarlett.dll");
         assert_eq!(absent, ["libHttpClient.GDK.dll"]);
         assert!(absent_title_dlls(imports.into_iter(), |_| true).is_empty());
+    }
+}
+
+/// What `BOGDY_PROMPTS` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptsAsked {
+    /// `auto`, and unset, empty or unknown.
+    Auto,
+    /// `xbox` (or `pad`): the title's own prompts.
+    Xbox,
+    /// `playstation` (`ps`, `dualsense`) or `keys` (`keycaps`, `keyboard`, `kb`).
+    Forced(bogdy_game::prompts::Style),
+}
+
+/// `BOGDY_PROMPTS`: trimmed, case ignored; an unknown word is `auto` with a
+/// warning. `pad` is another name for `xbox` (idea: larp fix/prompts-pad-alias).
+fn prompts_asked(value: Option<&str>) -> PromptsAsked {
+    use bogdy_game::prompts::Style;
+    let Some(word) = value.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else {
+        return PromptsAsked::Auto;
+    };
+    match word.as_str() {
+        "auto" => PromptsAsked::Auto,
+        "xbox" | "pad" => PromptsAsked::Xbox,
+        "playstation" | "ps" | "dualsense" => PromptsAsked::Forced(Style::PlayStation),
+        "keys" | "keycaps" | "keyboard" | "kb" => PromptsAsked::Forced(Style::KeyCaps),
+        other => {
+            tracing::warn!(
+                value = other,
+                "BOGDY_PROMPTS: unknown value ignored (auto, xbox, pad, playstation, ps, dualsense, keys, keycaps, keyboard, kb)"
+            );
+            PromptsAsked::Auto
+        }
+    }
+}
+
+/// The prompt style `BOGDY_PROMPTS=auto` picks at start: key caps when
+/// mouse & keyboard is asked for (`BOGDY_CONTROLS=mnk`) or no controller is
+/// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
+/// prompts (`None`). Idea: larp fe27a174.
+fn auto_prompt_style() -> Option<bogdy_game::prompts::Style> {
+    use bogdy_hle::modules::gameinput::{self, mouse::ControlsMode};
+    let mode = gameinput::mouse::controls_mode();
+    let style = pick_prompt_style(mode, gameinput::playstation_pad_present, gameinput::xinput_pad_present);
+    tracing::info!(
+        controls = match mode {
+            ControlsMode::Mnk => "mnk",
+            ControlsMode::Pad => "pad",
+            ControlsMode::Auto => "auto",
+        },
+        style = match style {
+            Some(bogdy_game::prompts::Style::KeyCaps) => "key caps",
+            Some(bogdy_game::prompts::Style::PlayStation) => "PlayStation",
+            None => "Xbox",
+        },
+        "prompts: BOGDY_PROMPTS=auto picked the button style at start"
+    );
+    style
+}
+
+/// What `BOGDY_PROMPTS=auto` shows under `BOGDY_CONTROLS=auto` for the last
+/// device used: key caps for the keyboard and mouse, PlayStation symbols for
+/// a native DualSense/DS4, and for another pad (XInput or SDL, which do not
+/// say what it is) PlayStation symbols when a PlayStation pad was there at
+/// start, else the stock Xbox prompts (`None`). `at_start` until anything is
+/// used. Idea: larp #3135.
+fn follow_last_input(
+    last: Option<bogdy_hle::modules::gameinput::LastInput>,
+    at_start: Option<bogdy_game::prompts::Style>,
+) -> Option<bogdy_game::prompts::Style> {
+    use bogdy_game::prompts::Style;
+    use bogdy_hle::modules::gameinput::LastInput;
+    match last {
+        None => at_start,
+        Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+        Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
+    }
+}
+
+/// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
+/// (an empty XInput slot is slow to answer).
+fn pick_prompt_style(
+    mode: bogdy_hle::modules::gameinput::mouse::ControlsMode,
+    playstation_pad: impl FnOnce() -> bool,
+    xinput_pad: impl FnOnce() -> bool,
+) -> Option<bogdy_game::prompts::Style> {
+    use bogdy_game::prompts::Style;
+    use bogdy_hle::modules::gameinput::mouse::ControlsMode;
+    if mode == ControlsMode::Mnk {
+        Some(Style::KeyCaps)
+    } else if playstation_pad() {
+        Some(Style::PlayStation)
+    } else if mode == ControlsMode::Pad || xinput_pad() {
+        None
+    } else {
+        Some(Style::KeyCaps)
+    }
+}
+
+#[cfg(test)]
+mod prompt_style_tests {
+    use super::{PromptsAsked, follow_last_input, pick_prompt_style, prompts_asked};
+    use bogdy_game::prompts::Style;
+    use bogdy_hle::modules::gameinput::LastInput;
+    use bogdy_hle::modules::gameinput::mouse::ControlsMode;
+
+    #[test]
+    fn prompts_variable_maps_each_word_to_its_style() {
+        let asked = |v: &str| prompts_asked(Some(v));
+        assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
+        assert_eq!(asked("auto"), PromptsAsked::Auto);
+        assert_eq!(asked("xbox"), PromptsAsked::Xbox);
+        assert_eq!(asked(" Pad "), PromptsAsked::Xbox);
+        for v in ["playstation", "ps", "dualsense", " PS "] {
+            assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
+        }
+        for v in ["keys", "keycaps", "keyboard", "kb", "Keys\r"] {
+            assert_eq!(asked(v), PromptsAsked::Forced(Style::KeyCaps), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn prompts_variable_reads_empty_and_unknown_as_auto() {
+        for v in ["", "key", "playstation5", "1"] {
+            assert_eq!(prompts_asked(Some(v)), PromptsAsked::Auto, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
+        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn playstation_pad_shows_playstation_symbols() {
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Some(Style::PlayStation));
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Some(Style::PlayStation));
+    }
+
+    #[test]
+    fn xbox_pad_or_pad_mode_keeps_xbox_prompts() {
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None);
+    }
+
+    #[test]
+    fn no_controller_shows_key_caps() {
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn mnk_never_asks_about_pads() {
+        let style = pick_prompt_style(
+            ControlsMode::Mnk,
+            || panic!("PlayStation check asked"),
+            || panic!("XInput check asked"),
+        );
+        assert_eq!(style, Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn auto_prompts_follow_the_last_device_used() {
+        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation)] {
+            assert_eq!(follow_last_input(None, at_start), at_start, "nothing used yet");
+            assert_eq!(follow_last_input(Some(LastInput::KeyboardMouse), at_start), Some(Style::KeyCaps));
+            assert_eq!(follow_last_input(Some(LastInput::PlayStationPad), at_start), Some(Style::PlayStation));
+        }
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::KeyCaps)), None);
+        assert_eq!(follow_last_input(Some(LastInput::Pad), None), None);
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)), Some(Style::PlayStation));
     }
 }

@@ -199,6 +199,13 @@ impl Opt {
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = bogdy_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
+                    // On an NVIDIA card DLSS is the default where it is there.
+                    Target::Upscaler if bogdy_gpu::vendor::is_nvidia() && bogdy_gpu::dlss::dlss_ready() => {
+                        "DLSS".to_owned()
+                    }
+                    Target::FrameGenerator if bogdy_gpu::vendor::is_nvidia() && bogdy_gpu::dlssfg::dlss_can() => {
+                        "DLSS".to_owned()
+                    }
                     Target::Upscaler | Target::FrameGenerator => {
                         "FSR".to_owned()
                     }
@@ -349,7 +356,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::DlssPreset => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -409,6 +418,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         } else {
             0.0
         }),
+        // As the mouse's reader takes it (`AutoCenterMode::parse`).
+        Target::VehicleAutoCenter => {
+            crate::modules::gameinput::mouse::AutoCenterMode::parse(&text).map(auto_center_value)
+        }
         Target::DiscordPresence => Some(if crate::discord::enabled(Some(&text)) { 1.0 } else { 0.0 }),
         Target::Anisotropy => {
             let t = text.trim().trim_end_matches(['x', 'X']);
@@ -504,6 +517,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::MouseInvertY => {
             crate::modules::gameinput::mouse::set_invert_y_from_settings(value.map(|v| v >= 0.5));
         }
+        Target::VehicleAutoCenter => {
+            crate::modules::gameinput::mouse::set_vehicle_auto_center_from_settings(value.map(auto_center_mode));
+        }
         Target::DiscordPresence => crate::discord::set(value.is_none_or(|v| v >= 0.5)),
         Target::Anisotropy => bogdy_core::switches::set(
             "BOGDY_ANISOTROPY",
@@ -551,7 +567,60 @@ fn ours(target: Target, value: Option<f64>) {
                 .and_then(|v| bogdy_game::settings::RT_PRESETS.get(v as usize))
                 .is_some_and(|p| p.lite),
         ),
+        // NVIDIA's rows only: the preset NGX is asked for at its start.
+        Target::DlssPreset => bogdy_core::switches::set("BOGDY_DLSS_PRESET", value.map(dlss_preset_text)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
+    }
+}
+
+/// The `vehicle_auto_center` value of a mode: 0 off, 1 on, 2 auto.
+fn auto_center_value(mode: crate::modules::gameinput::mouse::AutoCenterMode) -> f64 {
+    use crate::modules::gameinput::mouse::AutoCenterMode;
+    match mode {
+        AutoCenterMode::Off => 0.0,
+        AutoCenterMode::On => 1.0,
+        AutoCenterMode::Auto => 2.0,
+    }
+}
+
+/// The mode of a `vehicle_auto_center` value ([`auto_center_value`]'s inverse).
+fn auto_center_mode(value: f64) -> crate::modules::gameinput::mouse::AutoCenterMode {
+    use crate::modules::gameinput::mouse::AutoCenterMode;
+    if value >= 1.5 {
+        AutoCenterMode::Auto
+    } else if value >= 0.5 {
+        AutoCenterMode::On
+    } else {
+        AutoCenterMode::Off
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn vehicle_auto_center_values_round_trip_through_their_modes() {
+    use crate::modules::gameinput::mouse::AutoCenterMode;
+    for mode in [AutoCenterMode::Off, AutoCenterMode::On, AutoCenterMode::Auto] {
+        assert_eq!(auto_center_mode(auto_center_value(mode)), mode);
+    }
+}
+
+/// The `BOGDY_DLSS_PRESET` text of a `dlss_preset` value: `auto`, else the
+/// preset's letter.
+fn dlss_preset_text(value: f64) -> &'static str {
+    const LETTERS: [&str; 15] = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O"];
+    match value as usize {
+        n @ 1..=15 => LETTERS[n - 1],
+        _ => "auto",
+    }
+}
+
+/// VIctory Bogdy V2.0: the card the rows are for: an NVIDIA card's
+/// generation, anything else [`bogdy_game::settings::Gpu::Other`] (every row
+/// as before).
+fn rows_gpu() -> bogdy_game::settings::Gpu {
+    match bogdy_gpu::vendor::nvidia_arch() {
+        Some(arch) => bogdy_game::settings::Gpu::Nvidia { dlss_fg: arch.dlss_fg(), multi_frame: arch.multi_frame() },
+        None => bogdy_game::settings::Gpu::Other,
     }
 }
 
@@ -704,6 +773,15 @@ fn ours_status(target: Target) -> String {
         Target::PadButton(n) => pad_status(n),
         Target::PictureMode => picture_status(),
         Target::RtPreset => format!("host refits moving structures every {} frame(s)", bogdy_gpu::rt_refit_every()),
+        Target::DlssPreset => bogdy_gpu::dlss::status(),
+        Target::VehicleAutoCenter => {
+            let mode = crate::modules::gameinput::mouse::vehicle_auto_center_mode();
+            if mode != crate::modules::gameinput::mouse::AutoCenterMode::On && !crate::vehicle::auto_center_hook_active() {
+                format!("now {} (camera hook not placed: at the next start)", mode.as_str())
+            } else {
+                format!("now {}", mode.as_str())
+            }
+        }
         Target::PadReset
         | Target::Language
         | Target::FirstPerson
@@ -750,10 +828,12 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
+    // VIctory Bogdy V2.0: the rows for this card (every row as before but on NVIDIA's).
+    let rows = bogdy_game::settings::offered(rows_gpu());
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let text = file::default_text();
+            let text = file::default_text(&rows);
             match save(&path, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",
@@ -778,8 +858,9 @@ pub fn load(path: PathBuf) {
     let taa_bypass = std::env::var("BOGDY_TAA_BYPASS").is_ok_and(|v| v.trim() == "1");
     bogdy_gpu::v12::note("TAA_BYPASS", bogdy_gpu::v12::on_off(taa_bypass));
     let seeded = with_taa_bypass(seeds(std::env::var("VICTORY_TITLE_DEFAULTS").ok().as_deref()), taa_bypass);
-    let mut opts: Vec<Opt> = SETTINGS
+    let mut opts: Vec<Opt> = rows
         .iter()
+        .copied()
         .map(|def| Opt {
             def,
             wanted: None,
@@ -808,6 +889,10 @@ pub fn load(path: PathBuf) {
     }
     for e in file.entries() {
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+            if bogdy_game::settings::nvidia_only_key(e.key) {
+                tracing::debug!("settings: {} line {}: `{}` is an NVIDIA card's, left alone", path.display(), e.line, e.key);
+                continue;
+            }
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
                 path.display(),
@@ -1177,6 +1262,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DisplayMode
             | Target::MouseSensitivity
             | Target::MouseInvertY
+            | Target::VehicleAutoCenter
             | Target::DiscordPresence
             | Target::Anisotropy
             | Target::SkipIntro
@@ -1185,7 +1271,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::PadButton(_)
             | Target::PadReset
             | Target::PictureMode
-            | Target::RtPreset => None,
+            | Target::RtPreset
+            | Target::DlssPreset => None,
         }
     }
 }
@@ -1229,6 +1316,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DisplayMode
             | Target::MouseSensitivity
             | Target::MouseInvertY
+            | Target::VehicleAutoCenter
             | Target::DiscordPresence
             | Target::Anisotropy
             | Target::SkipIntro
@@ -1237,7 +1325,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::PadButton(_)
             | Target::PadReset
             | Target::PictureMode
-            | Target::RtPreset => {}
+            | Target::RtPreset
+            | Target::DlssPreset => {}
         }
     }
 }
@@ -1504,7 +1593,7 @@ mod pad_tests {
 
     #[test]
     fn should_write_every_pad_button_but_not_the_reset_into_the_file() {
-        let text = file::default_text();
+        let text = file::default_text(&SETTINGS.iter().collect::<Vec<_>>());
         assert!(text.contains("[controls]"));
         for s in SETTINGS.iter().filter(|s| matches!(s.target, Target::PadButton(_))) {
             assert!(text.contains(&format!("{} = default", s.key)), "{} missing", s.key);

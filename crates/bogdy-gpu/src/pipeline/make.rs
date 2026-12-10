@@ -67,6 +67,12 @@ pub(crate) struct Pending {
     /// Its making left the library (no usable blob) for the driver's
     /// compile ([`driver_compile_begins`], [`compile_grace`]).
     compiling: AtomicBool,
+    /// When (`crate::host::now_ms`) a draw with it was first skipped while
+    /// a worker made it ([`skips_new`]); `u64::MAX` before that.
+    skipped_since: AtomicU64,
+    /// New to the cache, its draws were not skipped because a program of it
+    /// can store ([`may_skip`]); said once ([`note_kept_for_stores`]).
+    kept_for_stores: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -94,6 +100,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             compiling: AtomicBool::new(false),
+            skipped_since: AtomicU64::new(u64::MAX),
+            kept_for_stores: AtomicBool::new(false),
             base: None,
         }
     }
@@ -115,6 +123,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             compiling: AtomicBool::new(false),
+            skipped_since: AtomicU64::new(u64::MAX),
+            kept_for_stores: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -259,6 +269,7 @@ impl Pending {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
         }
+        note_made_after_skips(self);
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -534,6 +545,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             return p.made.get()?.as_ref();
         }
+        if skips_new(p) {
+            // `BOGDY_PIPELINE_SKIP_NEW_MS`: new to the cache, a worker makes
+            // it (asked ahead of the queue by `start` above); this draw waits
+            // a little for the driver's own cache, and on a first compile is
+            // skipped, not held for it.
+            wait_skip_new(p, frame);
+            if p.made.get().is_none() {
+                note_skipped(p);
+            }
+            return p.made.get()?.as_ref();
+        }
         if compile_drop_on() && !p.lasting() {
             // (quad variants returned above)
             wait_drop(p, frame);
@@ -706,6 +728,123 @@ static QUAD_WAITING: AtomicU64 = AtomicU64::new(0);
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// `BOGDY_PIPELINE_SKIP_NEW_MS=<ms>` (opt-in; unset or 0 = V1.8; upstream
+/// pull request 5350): in play (the title's render phases built), a draw
+/// whose graphics pipeline is new to the cache is skipped while a worker
+/// makes it, for up to `<ms>` from its first skip, and waits as before
+/// after that. New to the cache: not made for its blob in this run
+/// ([`Pending::warmed`]), so its making is likely the driver's full compile
+/// (0.1 to 0.7 s on the drawing thread). Lasting pipelines (dispatches,
+/// bakes) and those whose programs can store anything besides their
+/// targets' pixels ([`may_skip`]) always wait. Each frame first waits up to
+/// [`SKIP_NEW_WAIT`] in all for such pipelines, so one the driver has in
+/// its own cache still draws. A skipped draw is an object missing for the
+/// length of its first compile.
+fn skip_new_for() -> Option<Duration> {
+    static FOR: OnceLock<Option<Duration>> = OnceLock::new();
+    *FOR.get_or_init(|| {
+        let limit = parse_wait_budget(std::env::var("BOGDY_PIPELINE_SKIP_NEW_MS").ok().as_deref());
+        if let Some(d) = limit {
+            tracing::info!(
+                limit_ms = d.as_millis() as u64,
+                "pipelines: in play, draws with a pipeline new to the cache are skipped while a worker makes it \
+                 (BOGDY_PIPELINE_SKIP_NEW_MS)"
+            );
+            crate::v12::note("PIPELINE_SKIP_NEW_MS", d.as_millis().to_string());
+        }
+        limit
+    })
+}
+
+/// What a frame's draws with new pipelines wait, in all, for workers before
+/// they are skipped ([`skips_new`]).
+const SKIP_NEW_WAIT: Duration = Duration::from_millis(4);
+
+/// Waits up to [`SKIP_NEW_WAIT`] per title frame (all threads) for a worker
+/// to finish `p`: a budget of its own.
+fn wait_skip_new(p: &Pending, frame: u64) {
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    run_with_frame_budget(&SPENT, SKIP_NEW_WAIT, frame, |left| {
+        until_made(p, left);
+    });
+}
+
+/// Whether skipping a draw is allowed `now_ms` when its pipeline's first
+/// skip was `first_ms` (`u64::MAX`: none yet) and skips may last `limit_ms`.
+fn skip_window_open(first_ms: u64, now_ms: u64, limit_ms: u64) -> bool {
+    first_ms == u64::MAX || now_ms.saturating_sub(first_ms) < limit_ms
+}
+
+/// Whether this draw with `p`, not made yet, may be skipped
+/// ([`skip_new_for`]) after its short wait.
+fn skips_new(p: &Pending) -> bool {
+    let Some(limit) = skip_new_for() else { return false };
+    if p.base.is_some() || holding_input() || !workers() || !PHASES_DONE.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !may_skip(p) {
+        if !p.lasting() && !p.warmed.load(Ordering::Relaxed) && p.shaders.iter().any(|s| s.stores_anything()) {
+            note_kept_for_stores(p);
+        }
+        return false;
+    }
+    let first = p.skipped_since.load(Ordering::Relaxed);
+    skip_window_open(first, crate::host::now_ms(), limit.as_millis() as u64)
+}
+
+/// Whether a draw with `p` may be skipped at all while it is made: new to
+/// the cache (not [`Pending::warmed`]), not [`Pending::lasting`], and no
+/// program of it can store anything ([`Shader::stores_anything`]), so a
+/// skipped draw leaves out only its pixels in its targets.
+fn may_skip(p: &Pending) -> bool {
+    !p.lasting() && !p.warmed.load(Ordering::Relaxed) && !p.shaders.iter().any(|s| s.stores_anything())
+}
+
+/// New pipelines whose draws waited, not skipped, because a program of them can store.
+static KEPT_FOR_STORES: AtomicU64 = AtomicU64::new(0);
+
+fn note_kept_for_stores(p: &Pending) {
+    if p.kept_for_stores.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let nth = KEPT_FOR_STORES.fetch_add(1, Ordering::Relaxed) + 1;
+    if nth <= 16 || nth.is_power_of_two() {
+        tracing::info!(shaders = ?p.shaders, nth, "pipeline: draws with a new pipeline wait for it, not skipped: a program of it can store");
+    }
+}
+
+/// A draw with `p` is skipped: the first one starts its window.
+fn note_skipped(p: &Pending) {
+    let now = crate::host::now_ms();
+    if p.skipped_since.compare_exchange(u64::MAX, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        SKIPPED_NEW.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// New pipelines whose draws were skipped while a worker made them, and those made since.
+static SKIPPED_NEW: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_NEW_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Says (first 16, then at powers of two) how long draws with a new
+/// pipeline were skipped before a worker made it.
+fn note_made_after_skips(p: &Pending) {
+    let first = p.skipped_since.load(Ordering::Relaxed);
+    if first == u64::MAX {
+        return;
+    }
+    let nth = SKIPPED_NEW_MADE.fetch_add(1, Ordering::Relaxed) + 1;
+    if nth <= 16 || nth.is_power_of_two() {
+        tracing::info!(
+            ms = crate::host::now_ms().saturating_sub(first),
+            shaders = ?p.shaders,
+            nth,
+            new_pipelines_skipped = SKIPPED_NEW.load(Ordering::Relaxed),
+            new_pipelines_kept_for_stores = KEPT_FOR_STORES.load(Ordering::Relaxed),
+            "pipeline: draws with a new pipeline were skipped while a worker made it"
+        );
+    }
 }
 
 /// Opt-in per-frame wait budget (`BOGDY_PIPELINE_WAIT_MS=<ms>`) for
@@ -2898,8 +3037,49 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            stores_any: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    /// A pipeline of `(stage, hash, stores)` programs.
+    fn with_stores(programs: &[(&'static str, &str, bool)]) -> Pending {
+        let shaders = programs.iter().map(|&(stage, hash, stores)| {
+            Arc::new(Shader {
+                stage,
+                hash: hash.to_owned(),
+                container: Default::default(),
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+                stores_any: OnceLock::from(stores),
+            })
+        });
+        Pending::new(shaders.collect(), None)
+    }
+
+    #[test]
+    fn should_skip_only_new_draws_that_store_nothing() {
+        assert!(may_skip(&with_stores(&[("mesh", "m", false), ("pixel", "p", false)])));
+        assert!(!may_skip(&with_stores(&[("mesh", "m", false), ("pixel", "p", true)])));
+        assert!(!may_skip(&with_stores(&[("mesh", "m", true), ("pixel", "p", false)])));
+        // Made for its blob already: made from it in a millisecond, it waits.
+        let warmed = with_stores(&[("vertex", "v", false), ("pixel", "p", false)]);
+        warmed.warmed.store(true, Ordering::Relaxed);
+        assert!(!may_skip(&warmed));
+        // Code not known counts as storing.
+        assert!(!may_skip(&Pending::new(vec![pending("pixel", "unknown").shaders[0].clone()], None)));
+        // Lasting (a dispatch, a bake's pixel program): never skipped.
+        assert!(!may_skip(&with_stores(&[("compute", "c", false)])));
+        let bake = crate::draw::BAKE_PIXEL_SHADERS[0];
+        assert!(!may_skip(&with_stores(&[("vertex", "v", false), ("pixel", bake, false)])));
+    }
+
+    #[test]
+    fn should_skip_new_pipelines_only_within_their_window() {
+        assert!(skip_window_open(u64::MAX, 0, 2000));
+        assert!(skip_window_open(10_000, 11_999, 2000));
+        assert!(!skip_window_open(10_000, 12_000, 2000));
+        assert!(skip_window_open(10_000, 9_000, 2000));
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
@@ -2909,7 +3089,7 @@ mod tests {
     /// Two workers do not start pipelines sharing a new shader at once (larp #4434): the second takes the next one without it.
     #[test]
     fn queue_keeps_workers_off_a_shader_being_compiled() {
-        let shader = |name: &str| Arc::new(Shader { stage: "pixel", hash: name.to_owned(), container: Default::default(), translated: OnceLock::new(), quad: OnceLock::new() });
+        let shader = |name: &str| Arc::new(Shader { stage: "pixel", hash: name.to_owned(), container: Default::default(), translated: OnceLock::new(), quad: OnceLock::new(), stores_any: OnceLock::new() });
         let (a, b) = (shader("a"), shader("b"));
         let [a1, a2, b1] = [Arc::new(Pending::new(vec![a.clone()], None)), Arc::new(Pending::new(vec![a], None)), Arc::new(Pending::new(vec![b], None))];
         let mut queue = Queue::new();

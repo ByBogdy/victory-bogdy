@@ -3357,12 +3357,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             // (`BOGDY_ANISOTROPY`: only plain anisotropic samplers.)
             desc.MaxAnisotropy =
                 crate::sampler::raised_anisotropy(desc.Filter.0 as u32, desc.MaxAnisotropy);
+            // (`BOGDY_SAMPLER_MIP_BIAS`, off by default: `desc` as it is.)
+            let desc = crate::mip_bias::adjust(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::mip_bias::adjust(crate::sampler::console(words));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))

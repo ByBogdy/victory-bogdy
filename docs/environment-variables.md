@@ -26,8 +26,8 @@ Set these in `Bogdy\bin\launch.ps1` (or in your shell before running `bogdy.exe 
 | `BOGDY_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |
 | `BOGDY_MOUSE_INVERT_Y` | `0`, `1` | `0` | Inverts vertical mouse look when `1`. |
 | `BOGDY_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |
-| `BOGDY_VEHICLE_AUTO_CENTER` | `0`, `1` | `1` | Set `0` to disable camera auto-center nudge behavior. |
-| `BOGDY_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style (`auto` = PlayStation symbols if DualSense/DS4 connected; `keys` = PC keyboard key caps). |
+| `BOGDY_VEHICLE_AUTO_CENTER` | `1`/`on`, `auto`, `0`/`off` | unset (`controls.ini`, else on) | `off` keeps the vehicle camera where you left it; `auto` holds it free for 1.5 s after mouse motion, then centers. When set it wins over `controls.ini` and F1 → Controls → Vehicle camera auto-center, and F1's key reset returns to it. The launcher passes it as `VEHICLE_AUTO_CENTER` (on/off/auto) in `VICTORY_LAUNCHER_SWITCHES`. |
+| `BOGDY_PROMPTS` | `auto`, `playstation`, `keys`, `xbox`/`pad` | `auto` | In-game button icon style. `auto` with `BOGDY_CONTROLS=auto` follows the last device used, live (key caps for keyboard/mouse, PlayStation symbols for a DualSense/DS4, otherwise Xbox); with `BOGDY_CONTROLS=mnk`/`pad` it is chosen once at start (key caps with `mnk` or no controller, PlayStation if a DualSense/DS4 is connected, otherwise Xbox); `keys` = PC keyboard key caps. |
 | `BOGDY_DS_TRIGGERS` | `0`, `1` | `0` (`1` in `launch.ps1`) | Enables DualSense adaptive triggers over USB & Bluetooth. |
 | `BOGDY_DS_TRIGGER_RUMBLE` | `0`, `1` | `0` | Mirrors controller rumble onto DualSense triggers. |
 | `BOGDY_DS_LIGHTBAR` | `RRGGBB` hex or `off` | blue | Custom DualSense LED lightbar color (e.g. `FF0080`) or `off`. |

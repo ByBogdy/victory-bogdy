@@ -64,6 +64,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Whether its code can store anything ([`Shader::stores_anything`]).
+    stores_any: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +114,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                stores_any: OnceLock::new(),
             })
         })
         .clone()
@@ -146,6 +149,19 @@ impl Translated {
 }
 
 impl Shader {
+    /// Whether its code can store anything a later pass, a later frame or
+    /// the title's CPU may read: a store or atomic to a buffer, to title
+    /// memory by address, or to a texture through unordered access
+    /// ([`stores`], [`stores_by_address`], [`stores_images`]); true when its
+    /// code is not known. From the translation when that is made, else from
+    /// the console programs alone, so asking makes no translation.
+    pub(crate) fn stores_anything(&self) -> bool {
+        *self.stores_any.get_or_init(|| match self.translated.get() {
+            Some(Some(t)) => t.stores || t.stores_by_address || t.stores_images,
+            _ => container_stores(&self.container),
+        })
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -391,6 +407,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        stores_any: OnceLock::new(),
     }))
 }
 
@@ -478,6 +495,29 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
+/// [`Shader::stores_anything`] of a container not translated: whether its
+/// console programs can store anything ([`programs_store`]); true when
+/// they cannot be read.
+fn container_stores(container: &[u8]) -> bool {
+    use bogdy_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
+        return true;
+    };
+    let Some(part) = c.part(FourCC::DXIL) else {
+        return true;
+    };
+    let Ok(programs) = bogdy_shader::native_programs(part.data) else {
+        return true;
+    };
+    programs_store(&programs)
+}
+
+/// Whether any of `programs` can store anything; true for none, as
+/// [`native_half`] counts it.
+fn programs_store(programs: &[bogdy_shader::NativeProgram]) -> bool {
+    programs.is_empty() || programs.iter().any(|p| stores(p) || stores_by_address(p) || stores_images(p))
+}
+
 fn native_half(host: bogdy_shader::emit::HostShader, programs: Vec<bogdy_shader::NativeProgram>) -> Translated {
     use bogdy_shader::HwStage;
     let stores = programs.is_empty() || programs.iter().any(stores);
@@ -1102,6 +1142,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

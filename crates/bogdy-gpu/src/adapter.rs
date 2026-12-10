@@ -33,6 +33,8 @@ use windows::core::Interface;
 pub(crate) struct Listed {
     pub(crate) name: String,
     pub(crate) vendor: u32,
+    /// The PCI device id (VIctory Bogdy V2.0: NVIDIA's generation).
+    pub(crate) device: u32,
     /// Dedicated video memory in bytes.
     pub(crate) dedicated: u64,
     /// The software rasterizer (or a remote adapter): never picked.
@@ -67,6 +69,39 @@ pub(crate) enum Why {
     /// DXGI's first card is not integrated (DXCore; without it: at least half
     /// the dedicated memory of the high-performance one): two dedicated cards.
     FirstLooksDedicated,
+    /// VIctory Bogdy V2.0: `BOGDY_GPU_VENDOR` named its maker.
+    VendorAsked,
+}
+
+/// VIctory Bogdy V2.0: the card of `vendor` the picker takes for
+/// `BOGDY_GPU_VENDOR`: the first hardware card of that vendor in DXGI's
+/// high-performance order (a dedicated card before an integrated one), else
+/// in DXGI's own order. `None`: no such card (the pick as without it).
+pub(crate) fn vendor_card(listed: &[Listed], high_performance_first: &[usize], vendor: u32) -> Option<usize> {
+    let of_vendor = |at: &usize| listed.get(*at).is_some_and(|card| !card.software && card.vendor == vendor);
+    high_performance_first
+        .iter()
+        .copied()
+        .find(|at| of_vendor(at))
+        .or_else(|| (0..listed.len()).find(|at| of_vendor(at)))
+}
+
+/// The card picked: `BOGDY_ADAPTER`'s (`asked`, already looked up), else
+/// `BOGDY_GPU_VENDOR`'s (`vendor`), else [`automatic`]'s.
+pub(crate) fn decide(
+    listed: &[Listed],
+    high_performance_first: &[usize],
+    asked: Option<usize>,
+    vendor: Option<u32>,
+    windows_preference: impl FnOnce() -> bool,
+) -> (Pick, Why) {
+    if let Some(at) = asked {
+        return (Pick::Listed(at), Why::Asked);
+    }
+    if let Some(at) = vendor.and_then(|v| vendor_card(listed, high_performance_first, v)) {
+        return (if at == 0 { Pick::Default } else { Pick::Listed(at) }, Why::VendorAsked);
+    }
+    automatic(listed, high_performance_first, windows_preference())
 }
 
 /// The card `asked` names (`BOGDY_ADAPTER`): its place in `listed`, or the
@@ -190,9 +225,11 @@ pub(crate) fn names_a_preference(value: &str) -> bool {
 /// The picked card (its LUID); `None`: DXGI's first card (no adapter
 /// given). Decided once, on first use.
 pub(crate) fn chosen() -> Option<Picked<LUID>> {
-    static CHOSEN: OnceLock<Option<Picked<LUID>>> = OnceLock::new();
-    CHOSEN.get_or_init(choose).clone()
+    CHOSEN_DONE.get_or_init(choose).clone()
 }
+
+/// [`chosen`]'s pick, once made.
+static CHOSEN_DONE: OnceLock<Option<Picked<LUID>>> = OnceLock::new();
 
 /// The picked card, for `D3D12CreateDevice`; `None`: no adapter given.
 pub(crate) fn chosen_adapter() -> Option<Picked<IDXGIAdapter1>> {
@@ -267,7 +304,10 @@ fn listed_of(desc: &DXGI_ADAPTER_DESC1, integrated: Option<bool>) -> Listed {
     let flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
     Listed {
         name: name_of(desc),
-        vendor: desc.VendorId,
+        // VIctory Bogdy V2.0: the real vendor (`crate::vendor`), DXGI's on
+        // every card nothing spoofs.
+        vendor: crate::vendor::of_desc(desc),
+        device: desc.DeviceId,
         dedicated: desc.DedicatedVideoMemory as u64,
         // The Basic Render Driver, also when not flagged.
         software: desc.Flags & flags != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c),
@@ -323,12 +363,11 @@ fn same(a: LUID, b: LUID) -> bool {
     a.LowPart == b.LowPart && a.HighPart == b.HighPart
 }
 
-fn choose() -> Option<Picked<LUID>> {
-    if crate::host::on_wine() {
-        return None;
-    }
+/// DXGI's cards, their LUIDs and DXGI's high-performance order (places in
+/// the list).
+fn enumerate() -> Option<(Vec<Listed>, Vec<LUID>, Vec<usize>)> {
     // SAFETY: plain factory and adapter queries.
-    let (listed, luids, order) = unsafe {
+    Some(unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let mut descs = Vec::new();
         while let Ok(adapter) = factory.EnumAdapters1(descs.len() as u32) {
@@ -357,7 +396,47 @@ fn choose() -> Option<Picked<LUID>> {
             }
         }
         (listed, luids, order)
+    })
+}
+
+/// VIctory Bogdy V2.0: the card [`choose`] picks (its real vendor), asked
+/// without its log lines (for the F1 menu, before the device is made).
+pub(crate) fn quiet_card() -> Option<crate::vendor::Card> {
+    let known = MADE_ON.get().copied().or_else(|| CHOSEN_DONE.get().and_then(|c| c.as_ref().map(|p| p.card)));
+    if let Some(luid) = known {
+        // SAFETY: plain factory and adapter queries.
+        return unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+                .and_then(|adapter| adapter.GetDesc1())
+                .ok()
+                .map(|desc| crate::vendor::Card::of_desc(&desc))
+        };
+    }
+    let (listed, _, order) = enumerate()?;
+    if crate::host::on_wine() {
+        // The layer below picks: DXGI's first card.
+        return listed.first().map(card_of);
+    }
+    let asked = std::env::var("BOGDY_ADAPTER").ok().and_then(|a| asked_card(&listed, &a));
+    let vendor = crate::vendor::preferred(std::env::var("BOGDY_GPU_VENDOR").ok().as_deref());
+    let (pick, _) = decide(&listed, &order, asked, vendor, || windows_preference(false));
+    let at = match pick {
+        Pick::Default => 0,
+        Pick::Listed(at) => at,
     };
+    listed.get(at).map(card_of)
+}
+
+fn card_of(listed: &Listed) -> crate::vendor::Card {
+    crate::vendor::Card { vendor: listed.vendor, device: listed.device, name: listed.name.clone() }
+}
+
+fn choose() -> Option<Picked<LUID>> {
+    if crate::host::on_wine() {
+        return None;
+    }
+    let (listed, luids, order) = enumerate()?;
     for (at, card) in listed.iter().enumerate() {
         tracing::info!(
             at,
@@ -372,17 +451,35 @@ fn choose() -> Option<Picked<LUID>> {
     let asked = std::env::var("BOGDY_ADAPTER")
         .ok()
         .filter(|v| !v.trim().is_empty());
-    let mut pick = None;
+    let mut asked_at = None;
     if let Some(asked) = &asked {
         match asked_card(&listed, asked) {
-            Some(at) => pick = Some((Pick::Listed(at), Why::Asked)),
+            Some(at) => asked_at = Some(at),
             None => tracing::warn!(
                 asked = %asked,
                 "host adapter: BOGDY_ADAPTER names no hardware card listed; picked as without it"
             ),
         }
     }
-    let (pick, why) = pick.unwrap_or_else(|| automatic(&listed, &order, windows_preference()));
+    // VIctory Bogdy V2.0: `BOGDY_GPU_VENDOR` (unset: nothing changes).
+    let vendor_text = std::env::var("BOGDY_GPU_VENDOR").ok().filter(|v| !v.trim().is_empty());
+    let vendor = crate::vendor::preferred(vendor_text.as_deref());
+    if asked_at.is_none()
+        && let Some(text) = &vendor_text
+    {
+        match vendor {
+            Some(v) if vendor_card(&listed, &order, v).is_none() => tracing::warn!(
+                asked = %text,
+                "host adapter: BOGDY_GPU_VENDOR names no hardware card listed; picked as without it"
+            ),
+            Some(_) => {}
+            None => tracing::warn!(
+                asked = %text,
+                "host adapter: BOGDY_GPU_VENDOR is not AMD, NVIDIA or INTEL; picked as without it"
+            ),
+        }
+    }
+    let (pick, why) = decide(&listed, &order, asked_at, vendor, || windows_preference(true));
     let at = match pick {
         Pick::Default => 0,
         Pick::Listed(at) => at,
@@ -402,14 +499,14 @@ fn choose() -> Option<Picked<LUID>> {
         Pick::Listed(at) => luids.get(at).map(|&card| Picked {
             card,
             first: at == 0,
-            asked: why == Why::Asked,
+            asked: matches!(why, Why::Asked | Why::VendorAsked),
         }),
     }
 }
 
 /// Whether Windows has a per-app graphics preference for this program
 /// (`HKCU\Software\Microsoft\DirectX\UserGpuPreferences`, by its path).
-fn windows_preference() -> bool {
+fn windows_preference(log: bool) -> bool {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -442,7 +539,7 @@ fn windows_preference() -> bool {
     let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     let text = String::from_utf16_lossy(&buffer[..len]);
     let named = names_a_preference(&text);
-    if named {
+    if named && log {
         tracing::info!(preference = %text, "host adapter: Windows' preference followed");
     }
     named
@@ -456,6 +553,7 @@ mod tests {
         Listed {
             name: name.to_owned(),
             vendor,
+            device: 0,
             dedicated: dedicated_mb << 20,
             software: false,
             integrated: None,
@@ -675,5 +773,36 @@ mod tests {
         });
         assert_eq!(made, Err("no enhanced barriers"));
         assert_eq!(tried, [Some("iGPU")]);
+    }
+
+    /// VIctory Bogdy V2.0: without `BOGDY_GPU_VENDOR` the pick is
+    /// [`automatic`]'s, exactly.
+    #[test]
+    fn should_pick_as_before_when_no_vendor_is_asked() {
+        for (order, pref) in [(&[1usize, 0, 2][..], false), (&[1, 0, 2][..], true), (&[][..], false)] {
+            assert_eq!(decide(&hybrid(), order, None, None, || pref), automatic(&hybrid(), order, pref));
+        }
+    }
+
+    #[test]
+    fn should_pick_the_asked_vendors_card_on_a_hybrid_laptop() {
+        assert_eq!(decide(&hybrid(), &[1, 0, 2], None, Some(0x1002), || true), (Pick::Default, Why::VendorAsked));
+        assert_eq!(decide(&hybrid(), &[1, 0, 2], None, Some(0x10de), || true), (Pick::Listed(1), Why::VendorAsked));
+        // No card of that vendor: as without it.
+        assert_eq!(decide(&hybrid(), &[1, 0, 2], None, Some(0x8086), || false), (Pick::Listed(1), Why::HighPerformance));
+        // BOGDY_ADAPTER wins.
+        assert_eq!(decide(&hybrid(), &[1, 0, 2], Some(0), Some(0x10de), || false), (Pick::Listed(0), Why::Asked));
+    }
+
+    #[test]
+    fn should_prefer_the_dedicated_card_of_the_asked_vendor() {
+        let mut listed = vec![
+            card("AMD Radeon(TM) 780M", 0x1002, 512),
+            card("AMD Radeon(TM) RX 7700S", 0x1002, 8176),
+        ];
+        listed[0].integrated = Some(true);
+        assert_eq!(vendor_card(&listed, &[1, 0], 0x1002), Some(1));
+        assert_eq!(vendor_card(&listed, &[], 0x1002), Some(0));
+        assert_eq!(vendor_card(&[basic_render()], &[0], 0x1414), None);
     }
 }

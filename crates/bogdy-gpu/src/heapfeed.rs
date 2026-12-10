@@ -51,7 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -433,6 +433,87 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// `BOGDY_FEED_UNLOCKED=1` (default off): a direct (large) write's bytes are
+/// read into its upload memory after the feed's lock is let go ([`Owed`]),
+/// instead of under it; the announcing title threads then stop standing in
+/// line for each other's copies. Off: every byte is taken under the lock,
+/// exactly as before. After the larp project's heap-feed change that copies
+/// the fed heap's bytes outside the lock (GPL-3.0).
+fn feed_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bogdy_core::switches::var("BOGDY_FEED_UNLOCKED").is_some_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("the fed graphics heap: large writes' bytes taken with the feed's lock let go (BOGDY_FEED_UNLOCKED=1)");
+        }
+        on
+    })
+}
+
+/// Bytes a queued copy is still owed: `len` of title memory at `src`, into
+/// its upload memory at `dst`. Good while the copy stays in [`Feed::queued`]:
+/// taken under the feed's lock, or handed to a [`Taking`] under it.
+#[must_use]
+struct Owed {
+    src: usize,
+    dst: *mut u8,
+    len: usize,
+}
+
+impl Owed {
+    fn take(self) {
+        take(self.src, self.dst, self.len);
+    }
+}
+
+/// Threads taking bytes with the feed's lock let go. Counted up only under
+/// the lock; waited for under it before the queue is drained ([`drain_wait`]),
+/// so none begins during a wait.
+static UNFINISHED: AtomicUsize = AtomicUsize::new(0);
+
+/// One thread's owed bytes, counted in [`UNFINISHED`] until it goes,
+/// however it goes (taken, unwound): while its pointer can be used the
+/// drain waits, the copy stays queued, and its upload memory is neither cut
+/// again nor given back.
+#[must_use]
+struct Taking(Owed);
+
+impl Taking {
+    /// Begun under the feed's lock (`_locked`).
+    fn begin(_locked: &mut Feed, owed: Owed) -> Taking {
+        UNFINISHED.fetch_add(1, Ordering::Relaxed);
+        Taking(owed)
+    }
+
+    fn take(self) {
+        let Owed { src, dst, len } = self.0;
+        take(src, dst, len);
+        // `self` drops here: counted down after the bytes are written.
+    }
+}
+
+impl Drop for Taking {
+    fn drop(&mut self) {
+        UNFINISHED.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Under the feed's lock, before its queue is taken: returns once every
+/// [`Taking`] begun has ended, its bytes visible here. Nothing to wait for
+/// (no load beyond one) when `BOGDY_FEED_UNLOCKED` is off.
+fn drain_wait() {
+    let mut turns = 0u32;
+    while UNFINISHED.load(Ordering::Acquire) != 0 {
+        turns += 1;
+        match turns {
+            0..=256 => std::hint::spin_loop(),
+            257..=512 => std::thread::yield_now(),
+            // A taker off its processor needs one to finish.
+            _ => std::thread::sleep(std::time::Duration::from_micros(100)),
+        }
+    }
+}
+
 impl Feed {
     /// Flushes `pending_small` into `self.queued` as coalesced sequential
     /// upload-staging writes. Returns `Err(want)` if upload staging needs a new
@@ -519,7 +600,12 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    ///
+    /// `owe` (`BOGDY_FEED_UNLOCKED`): a direct write's bytes are not taken
+    /// here but returned owed, its copy already queued, for the caller to
+    /// take before it returns ([`Owed`], [`Taking`]); every other path takes
+    /// its bytes here as before and returns `None`.
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>, owe: bool) -> Result<Option<Owed>, Want> {
         let byte_len = to - from;
         if coalesce_on() && byte_len <= SMALL_MAX && self.scratch.len() + byte_len <= SCRATCH_CAP {
             let scratch_off = self.scratch.len();
@@ -533,7 +619,7 @@ impl Feed {
             let seq = self.pending_small.len() as u32;
             self.pending_small.push(SmallWrite { at: (from - start) as u64, len: byte_len, scratch_off, seq });
             QUEUED.store(true, Ordering::Release);
-            return Ok(());
+            return Ok(None);
         }
         // Preserve strict chronological ordering before a direct large write.
         self.flush_pending(made)?;
@@ -550,12 +636,20 @@ impl Feed {
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, byte_len) };
             self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
             QUEUED.store(true, Ordering::Release);
-            return Ok(());
+            return Ok(None);
+        }
+        if owe {
+            // Read after the copy has its place in the queue: of two copies
+            // of the same bytes the later still holds every write announced
+            // before it was queued.
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            QUEUED.store(true, Ordering::Release);
+            return Ok(Some(Owed { src: from, dst: data, len: byte_len }));
         }
         take(from, data, byte_len);
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -589,7 +683,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        // (Never owed: an announcement is before the fill or after it.)
+        if let Err(want) = feed.queue(start, start, end, &mut made, false) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -721,12 +816,19 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        // `BOGDY_FEED_UNLOCKED`: the last direct range's bytes, taken with
+        // the lock let go (an earlier one is taken under it, as before).
+        let unlocked = feed_unlocked();
+        let mut owed: Option<Owed> = None;
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
+                match feed.queue(start, a, b, &mut made, unlocked) {
+                    Ok(bytes) => {
+                        if let Some(before) = std::mem::replace(&mut owed, bytes) {
+                            before.take();
+                        }
                         kept += b - a;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
@@ -752,8 +854,12 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        let taking = owed.map(|owed| Taking::begin(&mut feed, owed));
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(taking) = taking {
+            taking.take();
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1832,6 +1938,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                     let mut guard = feed();
                     guard.pending_small.clear();
                     guard.scratch.clear();
+                    // (Copies owed with the lock let go, BOGDY_FEED_UNLOCKED, finished first.)
+                    drain_wait();
                     QUEUED.store(false, Ordering::Release);
                     let queued = std::mem::take(&mut guard.queued);
                     for q in &queued {
@@ -1842,6 +1950,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                 }
             }
         }
+        // (Copies owed with the lock let go, BOGDY_FEED_UNLOCKED, finished first.)
+        drain_wait();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut guard.queued);
         for q in &queued {
@@ -1859,6 +1969,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
+        // (Copies owed with the lock let go, BOGDY_FEED_UNLOCKED, finished first.)
+        drain_wait();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
@@ -1906,6 +2018,38 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod taking_tests {
+    use super::*;
+
+    /// `BOGDY_FEED_UNLOCKED`: a taking begun under the lock holds a drain
+    /// (under the lock) until its bytes are written, and counts itself out.
+    #[test]
+    fn a_drain_waits_for_bytes_taken_outside_the_lock() {
+        let pattern = |i: usize| (i * 7) as u8;
+        let src: Vec<u8> = (0..1 << 20).map(pattern).collect();
+        let mut dst = vec![0u8; src.len()];
+        let (d, len) = (dst.as_mut_ptr() as usize, dst.len());
+        let taking = {
+            let mut locked = feed();
+            Taking::begin(&mut locked, Owed { src: src.as_ptr() as usize, dst: d as *mut u8, len })
+        };
+        assert_eq!(UNFINISHED.load(Ordering::Acquire), 1);
+        let drainer = std::thread::spawn(move || {
+            let _locked = feed();
+            drain_wait();
+            // SAFETY: `dst` outlives the join below; the taking has ended.
+            let seen = unsafe { std::slice::from_raw_parts(d as *const u8, len) };
+            seen.iter().enumerate().all(|(i, &b)| b == pattern(i))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        taking.take();
+        assert!(drainer.join().unwrap(), "the drain returned before the owed bytes were written");
+        assert_eq!(UNFINISHED.load(Ordering::Acquire), 0);
+        drop(dst);
     }
 }
 

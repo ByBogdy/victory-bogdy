@@ -19,12 +19,18 @@ mod submitzones;
 mod submittimes;
 mod cores;
 mod lean;
+/// `BOGDY_SAMPLER_MIP_BIAS`: an opt-in level bias on the title's samplers.
+mod mip_bias;
 mod lockwait;
 pub mod branding;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod adapter;
+/// VIctory Bogdy V2.0: the card's real vendor (NVIDIA support, AMD unchanged).
+pub mod vendor;
+/// VIctory Bogdy V2.0: NVIDIA's mapped shader cache out of the working set (NVIDIA only).
+mod drivercache;
 mod allocators;
 mod askwhy;
 mod texheap;

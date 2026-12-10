@@ -2820,6 +2820,59 @@ pub(crate) fn mip_slots_to_remake(handle: u64) -> (Vec<u64>, BTreeSet<u64>) {
     })
 }
 
+/// [`mip_slots_to_remake`] for every handle of one drain under one registry
+/// lock (`BOGDY_MIPS_DEDUP`): each distinct title slot once, in first-seen
+/// order, and every handle's creation views.
+pub(crate) fn mip_slots_to_remake_batch(handles: &[u64]) -> (Vec<u64>, BTreeSet<u64>) {
+    if handles.is_empty() {
+        return (Vec::new(), BTreeSet::new());
+    }
+    with_registry(|r| {
+        let shown = collect_slots_showing(handles, &r.by_address);
+        let mut creation = BTreeSet::new();
+        let mut seen = crate::host::FastSet::default();
+        for &handle in handles {
+            if seen.insert(handle) {
+                creation.append(&mut r.take_creation_slots(handle));
+            }
+        }
+        (shown, creation)
+    })
+}
+
+/// Every distinct title slot showing a texture at any of `addresses`, in
+/// first-seen order.
+fn collect_slots_showing<T>(addresses: &[u64], by_address: &BTreeMap<u64, Vec<(u64, T)>>) -> Vec<u64> {
+    let mut seen_addresses = crate::host::FastSet::default();
+    let mut seen_slots = crate::host::FastSet::default();
+    let mut out = Vec::new();
+    for &address in addresses {
+        if !seen_addresses.insert(address) {
+            continue;
+        }
+        if let Some(entries) = by_address.get(&address) {
+            for &(slot, _) in entries {
+                if seen_slots.insert(slot) {
+                    out.push(slot);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn should_collect_each_slot_once_across_the_handles_of_a_drain() {
+    let mut by_address: BTreeMap<u64, Vec<(u64, ())>> = BTreeMap::new();
+    by_address.insert(0x1000, vec![(11, ()), (12, ())]);
+    by_address.insert(0x2000, vec![(12, ()), (13, ())]);
+    by_address.insert(0x3000, vec![(14, ())]);
+    let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
+    assert_eq!(slots, vec![11, 12, 13]);
+    assert!(collect_slots_showing(&[], &by_address).is_empty());
+}
+
 /// `len` bytes of the upload memory the registry's copies are cut from: the
 /// buffer, the offset in it, where the CPU writes them (`crate::mips`).
 pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {

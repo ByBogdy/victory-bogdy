@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
-    WaitForSingleObject as host_wait_for_single_object,
+    SwitchToThread, WaitForSingleObject as host_wait_for_single_object,
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
 
@@ -35,10 +35,116 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
-    // SAFETY: plain wait.
-    bogdy_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
+    bogdy_gpu::framewaits::title_sleep(place, ms, || match (ms, sleep0()) {
+        // SAFETY: plain yield.
+        (0, Sleep0::Switch) => unsafe {
+            SwitchToThread();
+        },
+        (0, Sleep0::Micros(us)) => wait_micros(us),
+        // SAFETY: plain wait.
+        _ => unsafe { windows_sys::Win32::System::Threading::Sleep(ms) },
     });
+}
+
+/// What the title's `Sleep(0)` does (`BOGDY_SLEEP0`, default `host` = V1.8).
+/// Its render thread spins on `Sleep(0)` where it ends a frame; the host's
+/// `Sleep(0)` gives the processor only to a ready thread of the same priority
+/// or above, so on 6 cores a high-priority spinner can keep it from the
+/// title's lower-priority workers that the frame waits for.
+/// - `host`: the host's `Sleep(0)`.
+/// - `switch`: `SwitchToThread`, any ready thread on this processor, of any
+///   priority; the spin goes on at once when none is.
+/// - 1 to 1000: waits that many microseconds on a high-resolution timer.
+///
+/// The idea is from the anxity-stack Zen 3 performance fork upstream.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sleep0 {
+    Host,
+    Switch,
+    Micros(u32),
+}
+
+fn sleep0() -> Sleep0 {
+    static ZERO: OnceLock<Sleep0> = OnceLock::new();
+    *ZERO.get_or_init(|| {
+        let value = std::env::var("BOGDY_SLEEP0").unwrap_or_default();
+        let zero = parse_sleep0(&value);
+        if zero != Sleep0::Host {
+            tracing::info!("title Sleep(0): BOGDY_SLEEP0={value:?} -> {zero:?}");
+            bogdy_gpu::v12::note("SLEEP0", format!("{zero:?}"));
+        }
+        zero
+    })
+}
+
+fn parse_sleep0(value: &str) -> Sleep0 {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "host" | "0" | "off" => Sleep0::Host,
+        "switch" | "1" | "on" => Sleep0::Switch,
+        other => match other.parse::<u32>() {
+            Ok(us @ 2..=1000) => Sleep0::Micros(us),
+            _ => {
+                tracing::warn!("BOGDY_SLEEP0={other:?} is not host, switch or 2 to 1000 microseconds: host");
+                Sleep0::Host
+            }
+        },
+    }
+}
+
+thread_local! {
+    /// This thread's high-resolution timer for [`Sleep0::Micros`] (null: not made yet).
+    static SLEEP0_TIMER: std::cell::Cell<HANDLE> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// Waits `us` microseconds on this thread's high-resolution timer; the
+/// host's `Sleep(0)` where none can be made.
+fn wait_micros(us: u32) {
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS,
+    };
+    SLEEP0_TIMER.with(|timer| {
+        let mut handle = timer.get();
+        if handle.is_null() {
+            // SAFETY: plain call; a null result is handled.
+            handle = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            if handle.is_null() {
+                // SAFETY: plain wait.
+                return unsafe { windows_sys::Win32::System::Threading::Sleep(0) };
+            }
+            timer.set(handle);
+        }
+        // Relative due time in 100 ns units.
+        let due: i64 = -(i64::from(us) * 10);
+        // SAFETY: the handle is this thread's live timer.
+        unsafe {
+            if SetWaitableTimer(handle, &due, 0, None, std::ptr::null(), 0) != 0 {
+                host_wait_for_single_object(handle, INFINITE);
+            } else {
+                windows_sys::Win32::System::Threading::Sleep(0);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn should_keep_host_sleep0_unless_switch_or_micros_asked() {
+    assert_eq!(parse_sleep0(""), Sleep0::Host);
+    assert_eq!(parse_sleep0("host"), Sleep0::Host);
+    assert_eq!(parse_sleep0("0"), Sleep0::Host);
+    assert_eq!(parse_sleep0(" Switch "), Sleep0::Switch);
+    assert_eq!(parse_sleep0("1"), Sleep0::Switch);
+    assert_eq!(parse_sleep0("50"), Sleep0::Micros(50));
+    assert_eq!(parse_sleep0("1000"), Sleep0::Micros(1000));
+    assert_eq!(parse_sleep0("5000"), Sleep0::Host);
+    assert_eq!(parse_sleep0("fast"), Sleep0::Host);
 }
 
 /// Maximum spin window accepted from the environment. Longer windows

@@ -14,8 +14,17 @@ param([string]$GameDirectory, [string]$Executable, [string]$LogDirectory,
     [ValidateRange(0,8192)][Nullable[int]]$TextureTargetReserveMB,
     [ValidateSet('default','1080p-to-1440p','native-1440p','1080p-fsr')][string]$Picture='default',
     [switch]$NoConsole, [switch]$Intro,
+    [switch]$KeepUploadArenas,
+    [switch]$PrecreateMipTextures,
+    [switch]$DeduplicateMipUploads,
+    [switch]$BatchMipBarriers,
+    [switch]$IndexMipUploads,
+    [switch]$YieldReadyThreads,
+    [switch]$FlushDenormals,
+    [switch]$TextureLevelsLog,
+    [ValidateSet('default','detail','detail-and-streaming','max-distance','model-distance','model-distance-max','far-levels','far-levels-max','far-textures-only','model-distance-only')][string]$TextureProfile='default',
     # Comparison runs only. (No comments inside this ValidateSet: the AMD launcher reads its names from the text.)
-    [ValidateSet('none','wave64','threads-default')][string]$Experiment='none'
+    [ValidateSet('none','wave64','threads-default','feed-unlocked','pager-backoff','detile-bands','arena-keep','cpu-pack','reverb-bypass','mip-bias-auto','tree-lod','skyline-lod')][string]$Experiment='none'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -23,6 +32,14 @@ $root = Split-Path $PSScriptRoot -Parent
 if ([string]::IsNullOrWhiteSpace($Executable)) { $Executable = Join-Path $root 'victory-amd.exe' }
 if (!(Test-Path -LiteralPath $Executable -PathType Leaf)) { throw "victory-amd.exe not found: $Executable" }
 if ([string]::IsNullOrWhiteSpace($GameDirectory)) { $GameDirectory = $env:VICTORY_GAME_DIR }
+if ([string]::IsNullOrWhiteSpace($GameDirectory)) {
+    # The folder the launcher already knows (its wizard saved it), so a direct start does not ask again.
+    $launcherConfig = Join-Path $env:LOCALAPPDATA 'VIctoryBogdy\launcher\config.json'
+    if (Test-Path -LiteralPath $launcherConfig -PathType Leaf) {
+        try { $saved = (Get-Content -LiteralPath $launcherConfig -Raw | ConvertFrom-Json).game_dir } catch { $saved = $null }
+        if ($saved -and (Test-Path -LiteralPath (Join-Path $saved 'game_scarlett_master.exe') -PathType Leaf)) { $GameDirectory = $saved }
+    }
+}
 if ([string]::IsNullOrWhiteSpace($GameDirectory)) { $GameDirectory = Read-Host 'Folder containing your authorized local game installation' }
 $title = Join-Path (Get-Item -LiteralPath $GameDirectory -ErrorAction Stop).FullName 'game_scarlett_master.exe'
 if (!(Test-Path -LiteralPath $title -PathType Leaf)) { throw "game_scarlett_master.exe is not in $GameDirectory" }
@@ -54,9 +71,84 @@ Get-ChildItem env:BOGDY_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
 if ($env:VICTORY_LAUNCHER_SWITCHES) {
     foreach ($kv in $env:VICTORY_LAUNCHER_SWITCHES.Split(';')) {
         $k, $v = $kv.Split('=', 2)
-        if ($k -in @('XESS_FG', 'FRAME_GENERATION', 'HDR', 'UPSCALER_SCALE') -and $v -match '^[A-Za-z0-9.]{1,8}$') { Set-Item "env:BOGDY_$k" $v }
+        if ($k -in @('XESS_FG', 'FRAME_GENERATION', 'FRAME_GENERATOR', 'HDR', 'UPSCALER_SCALE') -and $v -match '^[A-Za-z0-9.]{1,8}$') { Set-Item "env:BOGDY_$k" $v }
+        # V2.0: the vendor whose card a hybrid laptop runs on, and NVIDIA's opt-in MFG unlocker.
+        elseif ($k -eq 'GPU_VENDOR' -and $v -match '^(AMD|NVIDIA)$') { Set-Item "env:BOGDY_$k" $v }
+        elseif ($k -eq 'MFG_UNLOCKER' -and $v -match '^[01]$') { Set-Item "env:BOGDY_$k" $v }
+        # V2.0: the vehicle camera's auto-center (on|off|auto); unset leaves it to F1 / controls.ini.
+        elseif ($k -eq 'VEHICLE_AUTO_CENTER' -and $v -match '^(on|off|auto)$') { Set-Item "env:BOGDY_$k" $v.ToLowerInvariant() }
+        elseif ($k -eq 'REVERB_BYPASS' -and $v -eq '1') { $env:BOGDY_REVERB_BYPASS = '1' }
     }
 }
+if ($TextureProfile -ne 'default') {
+    $env:BOGDY_GPU_VENDOR = 'AMD'
+    $env:BOGDY_MIP_BIAS = '-0.5'
+    Write-Host 'Texture test: detail (mip bias -0.5)'
+    if ($TextureProfile -eq 'model-distance-only') {
+        $env:BOGDY_LOD_SCALE = '2'
+        Write-Host 'Texture test: model LOD scale 2, original texture distances'
+    }
+    if ($TextureProfile -in 'max-distance','model-distance','model-distance-max','far-levels','far-levels-max') {
+        $env:BOGDY_TEX_LOD_DISTANT = '8'
+        Write-Host 'Texture test: distant models scale 8'
+        if ($TextureProfile -in 'model-distance','far-levels','far-levels-max') {
+            $env:BOGDY_LOD_SCALE = '2'
+            Write-Host 'Texture test: model LOD scale 2'
+        }
+        elseif ($TextureProfile -eq 'model-distance-max') {
+            $env:BOGDY_LOD_SCALE = '4'
+            Write-Host 'Texture test: model LOD scale 4'
+        }
+    }
+    if ($TextureProfile -in 'far-levels','far-textures-only') {
+        # The four far-model texture scales (0x54c-0x558) the earlier trials never touched,
+        # raised to at least 16/32/64/128 on top of VIctory Bogdy's usual seeds.
+        $env:VICTORY_TITLE_DEFAULTS = 'vehicle_lod_bias=0.5,shadow_grass_shadows=0,texture_quality>=2,directional_shadow_quality=1,local_shadow_quality=1,reflection_quality=1,shadow_long_shadows=0,lod_scale=1.5,tex_lod_scale_slod1>=16,tex_lod_scale_slod2>=32,tex_lod_scale_slod3>=64,tex_lod_scale_slod4>=128'
+        Write-Host 'Texture test: far model texture levels 1-4 raised'
+    }
+    elseif ($TextureProfile -eq 'far-levels-max') {
+        # far-levels gave a partial gain (the title's 4/8/16/32 made 16/32/64/128): twice that, with
+        # trees and imposters at ultra, which that run left at the title's medium.
+        $env:VICTORY_TITLE_DEFAULTS = 'vehicle_lod_bias=0.5,shadow_grass_shadows=0,texture_quality>=2,directional_shadow_quality=1,local_shadow_quality=1,reflection_quality=1,shadow_long_shadows=0,lod_scale=1.5,tex_lod_scale_slod1>=32,tex_lod_scale_slod2>=64,tex_lod_scale_slod3>=128,tex_lod_scale_slod4>=256,tree_quality>=3,imposter_quality>=3'
+        Write-Host 'Texture test: far model texture levels 1-4 at 8x, trees and imposters ultra'
+    }
+}
+
+if ($BatchMipBarriers) {
+    $env:BOGDY_MIP_BATCH_BARRIERS = '1'
+    Write-Host 'Texture test: batch mip upload barriers'
+}
+
+if ($IndexMipUploads) {
+    $env:BOGDY_MIP_SEEN_INDEX = '1'
+    Write-Host 'Texture test: index large mip upload batches'
+}
+
+if ($DeduplicateMipUploads -or $TextureProfile -eq 'detail-and-streaming') {
+    $env:BOGDY_MIPS_DEDUP = '1'
+    Write-Host 'Texture test: deduplicate mip upload retirement'
+}
+
+# Diagnostics build only: log, every report, the bound texture views drawn coarser than the title asks.
+if ($TextureLevelsLog) {
+    $env:BOGDY_LOG = 'info,bogdy_gpu::texlevels=debug'
+    Write-Host 'Texture diagnostics: texture levels lines in the log'
+}
+
+# AMD comparison with V1.5: retain spare upload arenas for this run.
+if ($KeepUploadArenas) {
+    $env:BOGDY_GPU_VENDOR = 'AMD'
+    $env:BOGDY_UPLOAD_TRIM = '0'
+    Write-Host 'Texture comparison: retaining upload arenas (V1.5 policy)'
+}
+
+# AMD comparison: prepare GPU textures for requested mip changes off the submit thread.
+if ($PrecreateMipTextures) {
+    $env:BOGDY_GPU_VENDOR = 'AMD'
+    $env:BOGDY_MIP_PRECREATE = '1'
+    Write-Host 'Texture comparison: prepare requested mip textures ahead of submission'
+}
+
 # The cache of the engine's earlier name: kept by renaming it (its pipelines are not made again).
 $oldCache = Join-Path (Split-Path -Parent $cache) ('la' + 'rp-cache')
 if ((Test-Path -LiteralPath $oldCache) -and -not (Test-Path -LiteralPath $cache)) { Rename-Item -LiteralPath $oldCache -NewName (Split-Path -Leaf $cache) }
@@ -74,9 +166,27 @@ $env:BOGDY_HOST_MAX_WAVE = '32'
 foreach ($name in 'SKIP_EMPTY_LISTS', 'TEX_PRERESERVE', 'TEX_SIZE_ONCE', 'HEAP_PASS_FAST', 'TEXTURE_AT_CACHE',
     'OPT_VIEW_MIRROR', 'OPT_COPY_BATCH', 'OPT_RELEASE_HELD') { Set-Item "env:BOGDY_$name" '1' }
 $env:BOGDY_WAIT_SPIN_US = '50'
+if ($FlushDenormals) {
+    $env:BOGDY_DENORMALS = 'flush'
+}
+
+if ($YieldReadyThreads) {
+    $env:BOGDY_SLEEP0 = 'switch'
+}
+
 switch ($Experiment) {
+    'reverb-bypass' { $env:BOGDY_REVERB_BYPASS = '1' }
     'wave64' { Remove-Item env:BOGDY_HOST_MAX_WAVE }
     'threads-default' { Remove-Item env:BOGDY_PRELOAD_THREADS }
+    # V2.0 CPU/texture candidates (each off by default in the engine; one opt-in per run for A/B).
+    'feed-unlocked' { $env:BOGDY_FEED_UNLOCKED = '1' }
+    'pager-backoff' { $env:BOGDY_PAGER_BACKOFF = '1' }
+    'detile-bands' { $env:BOGDY_DETILE_BANDS = '1' }
+    'arena-keep' { $env:BOGDY_ARENA_KEEP = '256' }
+    'cpu-pack' { foreach ($name in 'FEED_UNLOCKED', 'PAGER_BACKOFF', 'DETILE_BANDS') { Set-Item "env:BOGDY_$name" '1' }; $env:BOGDY_ARENA_KEEP = '256' }
+    'mip-bias-auto' { $env:BOGDY_SAMPLER_MIP_BIAS = 'auto' }
+    'tree-lod' { $env:BOGDY_TREE_LOD_MULT = '1.5' }
+    'skyline-lod' { $env:BOGDY_SKYLINE_LOD_MULT = '2' }
 }
 
 # The F1 menu's picture mode (picture_mode in the settings file beside the saves, or VICTORY_PICTURE_MODE)

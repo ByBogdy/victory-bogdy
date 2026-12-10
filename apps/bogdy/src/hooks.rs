@@ -2289,6 +2289,138 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The LOD scales (`bogdy_game::hooks::LodScales`) that follow the object
+/// detail distance: trees and props.
+const TREE_LOD_INDICES: [usize; 8] = [0, 11, 12, 13, 14, 15, 16, 17];
+/// The LOD scale of the far city skyline.
+const SKYLINE_LOD_INDEX: usize = 29;
+/// Where the multipliers lie in the hook's page, after its code.
+const LOD_TABLE_AT: usize = 0x800;
+
+/// A multiplier switch: unset (or `1`) is `None`, nothing touched; a value
+/// out of `0..=16` is said and ignored.
+fn lod_mult(name: &str) -> Option<f32> {
+    let raw = bogdy_core::switches::var(name)?;
+    match raw.trim().parse::<f32>() {
+        Ok(v) if v.is_finite() && (0.0..=16.0).contains(&v) => (v != 1.0).then_some(v),
+        _ => {
+            tracing::warn!("{name}={raw}: not a multiplier from 0 to 16; ignored");
+            None
+        }
+    }
+}
+
+/// The code put after the title's last LOD scale store (`s`, image at
+/// `base`) at `at`: that store; `ymm0` kept on the stack; each scale whose
+/// multiplier is not 1 multiplied by it (the 32 f32 at `at` +
+/// [`LOD_TABLE_AT`]); `ymm0` back; a jump to the title's next instruction.
+/// No flags change (`lea`, moves, `vmulss`).
+fn lod_scales_code(at: usize, base: usize, s: &bogdy_game::hooks::LodScales, mults: &[f32; 32]) -> Vec<u8> {
+    let back = base + s.store + s.store_bytes.len();
+    let disp = i32::from_le_bytes([s.store_bytes[4], s.store_bytes[5], s.store_bytes[6], s.store_bytes[7]]);
+    let stored = back.wrapping_add_signed(disp as isize);
+    let mut c: Vec<u8> = Vec::with_capacity(LOD_TABLE_AT + 128);
+    // An instruction whose last 4 bytes are a displacement to `target`
+    // from its end.
+    let rel = |c: &mut Vec<u8>, op: &[u8], target: usize| {
+        c.extend_from_slice(op);
+        let end = at + c.len() + 4;
+        c.extend_from_slice(&((target as i64 - end as i64) as i32).to_le_bytes());
+    };
+    rel(&mut c, &[0xC5, 0xFA, 0x11, 0x35], stored); // vmovss [stored], xmm6 (the title's store)
+    c.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0xE0]); // lea rsp, [rsp - 32]
+    c.extend_from_slice(&[0xC5, 0xFE, 0x7F, 0x04, 0x24]); // vmovdqu [rsp], ymm0
+    for (i, &m) in mults.iter().enumerate() {
+        if m == 1.0 {
+            continue;
+        }
+        let scale = base + s.block + 4 * i;
+        rel(&mut c, &[0xC5, 0xFA, 0x10, 0x05], scale); // vmovss xmm0, [scale]
+        rel(&mut c, &[0xC5, 0xFA, 0x59, 0x05], at + LOD_TABLE_AT + 4 * i); // vmulss xmm0, xmm0, [mult]
+        rel(&mut c, &[0xC5, 0xFA, 0x11, 0x05], scale); // vmovss [scale], xmm0
+    }
+    c.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x04, 0x24]); // vmovdqu ymm0, [rsp]
+    c.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0x20]); // lea rsp, [rsp + 32]
+    rel(&mut c, &[0xE9], back); // jmp back
+    assert!(c.len() <= LOD_TABLE_AT, "the LOD scales' code runs into its table");
+    c.resize(LOD_TABLE_AT, 0xCC);
+    for m in mults {
+        c.extend_from_slice(&m.to_le_bytes());
+    }
+    c
+}
+
+/// `BOGDY_TREE_LOD_MULT=<x>` (trees and props, scales 0 and 11-17) and
+/// `BOGDY_SKYLINE_LOD_MULT=<x>` (the far skyline, scale 29), default unset:
+/// the title's 32 per-frame LOD scales (`bogdy_game::hooks::LodScales`)
+/// multiplied right after the title works them out, in the image at `base`,
+/// if it is a build we have them for and the store there is the one the
+/// table names. Unset: nothing is placed. In-process version of the
+/// victory-rx580 project's WORLD menu (GPL-3.0). Call before the title runs.
+pub fn lod_scales(blake3_hex: &str, base: usize) {
+    let (trees, skyline) = (lod_mult("BOGDY_TREE_LOD_MULT"), lod_mult("BOGDY_SKYLINE_LOD_MULT"));
+    if trees.is_none() && skyline.is_none() {
+        return;
+    }
+    const WITHOUT: &str = "the LOD multipliers do nothing";
+    let Some(s) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scales.as_ref()) else {
+        tracing::warn!("hook: none for this build (LOD scales): {WITHOUT}");
+        return;
+    };
+    let mut mults = [1.0f32; 32];
+    if let Some(m) = trees {
+        TREE_LOD_INDICES.iter().for_each(|&i| mults[i] = m);
+    }
+    if let Some(m) = skyline {
+        mults[SKYLINE_LOD_INDEX] = m;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // `jump_stub` compares the store's bytes first; no title code runs yet;
+    // the code keeps every register and flag the title's code goes on with.
+    match unsafe { bogdy_loader::jump_stub(base + s.store, &s.store_bytes, |at| lod_scales_code(at, base, s, &mults)) } {
+        Ok(at) => tracing::info!(
+            trees = trees.unwrap_or(1.0),
+            skyline = skyline.unwrap_or(1.0),
+            "hook: the title's LOD scales at title+{:#x} multiplied each frame (code at {at:#x}; BOGDY_TREE_LOD_MULT, \
+             BOGDY_SKYLINE_LOD_MULT)",
+            s.block
+        ),
+        Err(e) => tracing::warn!("hook: the LOD scales' store at title+{:#x} not placed: {e}; {WITHOUT}", s.store),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lod_scales_code_stores_multiplies_and_jumps_back() {
+    let s = bogdy_game::hooks::LodScales {
+        store: 0x3E5_7A75,
+        store_bytes: [0xC5, 0xFA, 0x11, 0x35, 0xAB, 0x66, 0x30, 0x06],
+        block: 0x0A15_E100,
+    };
+    let (base, at) = (0x1_4000_0000usize, 0x1_3FFF_0000usize);
+    let rel = |code: &[u8], end: usize| {
+        let d = i32::from_le_bytes([code[end - 4], code[end - 3], code[end - 2], code[end - 1]]);
+        (at + end).wrapping_add_signed(d as isize)
+    };
+    // Nothing multiplied: the store, ymm0 kept and back, the jump.
+    let code = lod_scales_code(at, base, &s, &[1.0; 32]);
+    assert_eq!(&code[..4], &[0xC5, 0xFA, 0x11, 0x35]);
+    assert_eq!(rel(&code, 8), base + 0x0A15_E128, "the title's own store, to scale 10");
+    assert_eq!(code[18..28], [0xC5, 0xFE, 0x6F, 0x04, 0x24, 0x48, 0x8D, 0x64, 0x24, 0x20]);
+    assert_eq!(code[28], 0xE9);
+    assert_eq!(rel(&code, 33), base + 0x3E5_7A7D, "back after the replaced store");
+    // Skyline 0.5: one load, multiply and store of scale 29, its multiplier in the table.
+    let mut mults = [1.0f32; 32];
+    mults[SKYLINE_LOD_INDEX] = 0.5;
+    let code = lod_scales_code(at, base, &s, &mults);
+    assert_eq!(rel(&code, 26), base + 0x0A15_E100 + 4 * 29);
+    assert_eq!(rel(&code, 34), at + LOD_TABLE_AT + 4 * 29);
+    assert_eq!(rel(&code, 42), base + 0x0A15_E100 + 4 * 29);
+    assert_eq!(code[LOD_TABLE_AT + 4 * 29..LOD_TABLE_AT + 4 * 30], 0.5f32.to_le_bytes());
+    assert_eq!(code[52], 0xE9);
+    assert_eq!(rel(&code, 57), base + 0x3E5_7A7D);
+}
+
 /// Detours the title's camera selector in the image at `base`, if it is a
 /// build we have it for: the `first_person` option (the settings file, the
 /// menu's row, F7) then switches the title's first-person view. Call

@@ -60,6 +60,17 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
+/// The fewest counts one raw mouse packet moves for the mouse to count as
+/// used (`super::last_input`): a nudged desk does not switch the prompts.
+#[cfg(any(windows, test))]
+const DELIBERATE_MOTION_COUNTS: i32 = 4;
+
+/// Whether one raw packet of `dx`, `dy` counts as the player using the mouse.
+#[cfg(any(windows, test))]
+fn deliberate_motion(dx: i32, dy: i32) -> bool {
+    dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
+}
+
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
@@ -1000,7 +1011,7 @@ fn sync_atomics(s: &LiveStore) {
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
     WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
-    crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
+    crate::vehicle::set_auto_center_mode(auto_center_over(s.vehicle_auto_center));
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
@@ -1022,11 +1033,10 @@ fn store() -> &'static Mutex<LiveStore> {
         let mut wheel_inv = std::env::var("BOGDY_WHEEL_SCROLL_INVERT")
             .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
             .is_ok_and(|v| v.trim() == "1");
-        let mut auto_center = std::env::var("BOGDY_VEHICLE_AUTO_CENTER")
-            .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
-            .ok()
-            .and_then(|v| AutoCenterMode::parse(&v))
-            .unwrap_or(AutoCenterMode::On);
+        // The launcher's choice (`BOGDY_VEHICLE_AUTO_CENTER`) wins over
+        // controls.ini, as the F1 menu shows it.
+        let env_auto_center = env_vehicle_auto_center();
+        let mut auto_center = env_auto_center.unwrap_or(AutoCenterMode::On);
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
@@ -1088,7 +1098,8 @@ fn store() -> &'static Mutex<LiveStore> {
         if let Some(v) = custom.get("wheel_invert") {
             wheel_inv = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         }
-        if let Some(v) = custom.get("vehicle_auto_center")
+        if env_auto_center.is_none()
+            && let Some(v) = custom.get("vehicle_auto_center")
             && let Some(mode) = AutoCenterMode::parse(v)
         {
             auto_center = mode;
@@ -1818,6 +1829,19 @@ pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
     })
 }
 
+/// `BOGDY_VEHICLE_AUTO_CENTER` (the launcher's choice), if set to a mode.
+fn env_vehicle_auto_center() -> Option<AutoCenterMode> {
+    std::env::var("BOGDY_VEHICLE_AUTO_CENTER")
+        .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
+        .ok()
+        .and_then(|v| AutoCenterMode::parse(&v))
+}
+
+/// The vehicle camera's mode without controls.ini: the launcher's, else on.
+fn default_vehicle_auto_center() -> AutoCenterMode {
+    env_vehicle_auto_center().unwrap_or(AutoCenterMode::On)
+}
+
 fn default_controls_ini_text(keyboard_driving: bool) -> String {
     let mut lines = vec![
         "# Mouse & Keyboard controls for VIctory Bogdy (editable live via F1 -> Controls)".to_owned(),
@@ -1825,7 +1849,8 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
-        "vehicle_auto_center = 1".to_owned(),
+        // No vehicle_auto_center line: a reset leaves it to the launcher's
+        // default (idea: larp #3321).
         format!(
             "keyboard_driving = {}",
             if keyboard_driving { "1" } else { "0" }
@@ -1846,7 +1871,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
-        s.vehicle_auto_center = AutoCenterMode::On;
+        s.vehicle_auto_center = default_vehicle_auto_center();
         s.enabled = controls_mode() != ControlsMode::Pad;
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
         s.profile = Profile::Classic;
@@ -2042,9 +2067,48 @@ fn walk_stick(x: f32, y: f32, scale: f32) -> (f32, f32) {
 }
 
 /// Vehicle camera auto-center mode (`vehicle_auto_center`, `BOGDY_VEHICLE_AUTO_CENTER`).
+/// The settings file's (the F1 menu's) choice wins over `controls.ini`.
 pub fn vehicle_auto_center_mode() -> AutoCenterMode {
     let _ = load_config();
-    AutoCenterMode::from_u8(VEHICLE_AUTO_CENTER_MODE.load(Ordering::Relaxed))
+    auto_center_over(AutoCenterMode::from_u8(VEHICLE_AUTO_CENTER_MODE.load(Ordering::Relaxed)))
+}
+
+/// The settings file's (the F1 menu's) vehicle camera mode as the mode's
+/// number + 1, 0 for none (then `controls.ini`'s or the launcher's; not
+/// given while `BOGDY_VEHICLE_AUTO_CENTER` is set: `crate::settings`).
+static AUTO_CENTER_FROM_SETTINGS: AtomicU8 = AtomicU8::new(0);
+
+/// `controls_ini`'s mode, unless the settings file gives one.
+fn auto_center_over(controls_ini: AutoCenterMode) -> AutoCenterMode {
+    auto_center_of(AUTO_CENTER_FROM_SETTINGS.load(Ordering::Relaxed), controls_ini)
+}
+
+/// [`auto_center_over`] for a settings code (`AUTO_CENTER_FROM_SETTINGS`).
+fn auto_center_of(code: u8, controls_ini: AutoCenterMode) -> AutoCenterMode {
+    match code {
+        0 => controls_ini,
+        n => AutoCenterMode::from_u8(n - 1),
+    }
+}
+
+/// The settings code after F8 cycled to `next`: `None` (unchanged) while
+/// the settings file gives nothing.
+fn cycled_code(code: u8, next: AutoCenterMode) -> Option<u8> {
+    (code != 0).then_some(next as u8 + 1)
+}
+
+/// The settings file's (the F1 menu's) vehicle camera auto-center, `None`
+/// for none: at once while the camera hook is placed
+/// (`crate::vehicle::install`, which reads [`vehicle_auto_center_mode`]).
+pub fn set_vehicle_auto_center_from_settings(mode: Option<AutoCenterMode>) {
+    AUTO_CENTER_FROM_SETTINGS.store(mode.map_or(0, |m| m as u8 + 1), Ordering::Relaxed);
+    crate::vehicle::set_auto_center_mode(vehicle_auto_center_mode());
+}
+
+/// F8 cycled the live mode to `next`: a choice of the settings file's
+/// follows it for this run, so the next sync does not undo the key.
+fn auto_center_cycled(next: AutoCenterMode) {
+    let _ = AUTO_CENTER_FROM_SETTINGS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| cycled_code(n, next));
 }
 
 /// Whether the title's vehicle camera auto-center is enabled (`on` or `auto`).
@@ -2264,6 +2328,20 @@ pub fn handle_window_message(
         set_capture(hwnd, true);
     }
 
+    // Prompts that follow the last device used (idea: larp #3135).
+    if !menu_open
+        && matches!(
+            message,
+            wm::WM_LBUTTONDOWN
+                | wm::WM_RBUTTONDOWN
+                | wm::WM_MBUTTONDOWN
+                | wm::WM_XBUTTONDOWN
+                | wm::WM_MOUSEWHEEL
+        )
+    {
+        super::note_input(super::LastInput::KeyboardMouse);
+    }
+
     match message {
         wm::WM_SIZE | wm::WM_MOVE => {
             if CAPTURED.load(Ordering::Relaxed) {
@@ -2409,6 +2487,7 @@ pub fn handle_window_message(
                     && crate::vehicle::auto_center_hook_active()
                 {
                     let next = crate::vehicle::cycle_auto_center();
+                    auto_center_cycled(next);
                     let _ = set_vehicle_auto_center_mode(next);
                     return true;
                 } else if CAPTURED.load(Ordering::Relaxed) {
@@ -2450,6 +2529,9 @@ pub fn handle_window_message(
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                         if m.lLastX != 0 || m.lLastY != 0 {
                             crate::vehicle::note_mouse_motion();
+                        }
+                        if deliberate_motion(m.lLastX, m.lLastY) {
+                            super::note_input(super::LastInput::KeyboardMouse);
                         }
                         // The direct camera's share (BOGDY_MOUSE_CAMERA=direct; nothing otherwise).
                         if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
@@ -3091,6 +3173,69 @@ mod tests {
     }
 
     #[test]
+    fn reset_text_leaves_vehicle_auto_center_to_the_launcher() {
+        let mut text = default_controls_ini_text(true);
+        let mut entries = parse_ini_text(&text);
+        apply_profile_to(&mut text, &mut entries, Profile::Classic);
+        assert!(!entries.contains_key("vehicle_auto_center"));
+        assert!(!parse_ini_text(&text).contains_key("vehicle_auto_center"));
+    }
+
+    #[test]
+    fn launcher_vehicle_auto_center_wins_over_controls_ini_and_survives_a_reset() {
+        // The store and the environment are process-wide: each case runs in
+        // its own test process with a real controls.ini holding an old
+        // choice. Idea: larp #3321.
+        const CASE: &str = "BOGDY_TEST_RESET_CAMERA_EXPECTED";
+        if let Ok(expected) = std::env::var(CASE) {
+            let ini = PathBuf::from(std::env::var_os("BOGDY_CONTROLS_INI").unwrap());
+            assert!(ini.starts_with(std::env::temp_dir()));
+            assert_eq!(controls_path(), ini);
+            assert_eq!(vehicle_auto_center_mode().as_str(), expected);
+            let saved = reset_defaults().unwrap();
+            assert_eq!(saved, ini);
+            assert_eq!(vehicle_auto_center_mode().as_str(), expected);
+            let text = std::fs::read_to_string(saved).unwrap();
+            assert!(!parse_ini_text(&text).contains_key("vehicle_auto_center"));
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("bogdy-reset-camera-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("controls.ini");
+        let thread = std::thread::current();
+        for (value, expected, old) in [("0", "off", "auto"), ("1", "on", "0"), ("auto", "auto", "1")] {
+            std::fs::write(&ini, format!("vehicle_auto_center = {old}\n")).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture"])
+                .env("BOGDY_VEHICLE_AUTO_CENTER", value)
+                .env("BOGDY_CONTROLS_INI", &ini)
+                .env(CASE, expected)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_vehicle_auto_center_wins_and_follows_f8() {
+        // Nothing from the settings file: controls.ini's mode, and F8 keeps it so.
+        assert_eq!(auto_center_of(0, AutoCenterMode::Off), AutoCenterMode::Off);
+        assert_eq!(cycled_code(0, AutoCenterMode::Auto), None);
+        // The settings file's mode wins; F8 moves it along.
+        let auto = AutoCenterMode::Auto as u8 + 1;
+        assert_eq!(auto_center_of(auto, AutoCenterMode::On), AutoCenterMode::Auto);
+        let after_f8 = cycled_code(auto, AutoCenterMode::Off).unwrap();
+        assert_eq!(auto_center_of(after_f8, AutoCenterMode::On), AutoCenterMode::Off);
+    }
+
+    #[test]
     fn reset_controls_text_preserves_keyboard_driving_on_and_off() {
         for (enabled, expected) in [(false, "0"), (true, "1")] {
             let parsed = parse_ini_text(&default_controls_ini_text(enabled));
@@ -3329,6 +3474,15 @@ mod tests {
             assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
         }
         assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+    }
+
+    #[test]
+    fn only_a_deliberate_mouse_movement_counts_as_using_the_mouse() {
+        assert!(!deliberate_motion(0, 0));
+        assert!(!deliberate_motion(1, -2));
+        assert!(deliberate_motion(-4, 0));
+        assert!(deliberate_motion(2, 2));
+        assert!(deliberate_motion(i32::MIN, i32::MIN));
     }
 
     #[test]

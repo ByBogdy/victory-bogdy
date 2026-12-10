@@ -10,11 +10,12 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
 
@@ -163,11 +164,44 @@ static POOL: Pool = Pool {
     ready: Condvar::new(),
 };
 
+/// Workers the thread pool started (counted only with [`pool_max`]).
+static POOL_STARTED: AtomicUsize = AtomicUsize::new(0);
+
+/// `BOGDY_XASYNC_POOL_MAX=<n>` (2 to 64; unset or 0 = V1.8, no cap): the
+/// thread pool starts at most `n` workers, so a burst does not flood 6
+/// cores with threads (upstream pull request 4173). A callback that blocks
+/// on another queued one can then wait for a free worker.
+fn pool_max() -> Option<usize> {
+    static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = parse_pool_max(std::env::var("BOGDY_XASYNC_POOL_MAX").ok().as_deref());
+        if let Some(n) = max {
+            tracing::info!(n, "xasync: thread pool capped at {n} workers (BOGDY_XASYNC_POOL_MAX)");
+            bogdy_gpu::v12::note("XASYNC_POOL_MAX", n.to_string());
+        }
+        max
+    })
+}
+
+fn parse_pool_max(raw: Option<&str>) -> Option<usize> {
+    let n = raw?.trim().parse::<usize>().ok()?;
+    (n > 0).then(|| n.clamp(2, 64))
+}
+
 impl Pool {
     fn submit(&'static self, task: Task) {
         let mut state = lock(&self.state);
         state.0.push_back(task);
-        if state.0.len() > state.1 {
+        // (Counted under the pool's lock.)
+        let spawn = state.0.len() > state.1
+            && pool_max().is_none_or(|max| {
+                let started = POOL_STARTED.load(Ordering::Relaxed);
+                started < max && {
+                    POOL_STARTED.store(started + 1, Ordering::Relaxed);
+                    true
+                }
+            });
+        if spawn {
             std::thread::spawn(move || {
                 bogdy_tracy::thread_name("xasync: worker");
                 super::placement::title_thread();
@@ -193,6 +227,112 @@ impl Pool {
             }
             state = lock(&self.state);
         }
+    }
+}
+
+/// `BOGDY_XASYNC_TIMER=1` (off by default = V1.8: one thread per delayed
+/// task, which sleeps and then delivers it): one timer thread delivers
+/// every delayed task at its time, in deadline order (upstream pull request
+/// 4173), so the title's frequent delayed tasks start no thread each.
+fn one_timer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("BOGDY_XASYNC_TIMER")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("xasync: delayed tasks delivered by one timer thread (BOGDY_XASYNC_TIMER=1)");
+            bogdy_gpu::v12::note("XASYNC_TIMER", "one thread");
+        }
+        on
+    })
+}
+
+/// A delayed task for the timer thread ([`one_timer`]), ordered by
+/// deadline and then by submission.
+struct Delayed {
+    deadline: Instant,
+    seq: u64,
+    queue: Arc<Queue>,
+    port: u32,
+    task: Task,
+}
+
+impl PartialEq for Delayed {
+    fn eq(&self, other: &Self) -> bool {
+        (self.deadline, self.seq) == (other.deadline, other.seq)
+    }
+}
+impl Eq for Delayed {}
+impl PartialOrd for Delayed {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Delayed {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.deadline, self.seq).cmp(&(other.deadline, other.seq))
+    }
+}
+
+/// The timer thread's tasks (earliest first) and the next sequence number.
+static DELAYED: Mutex<(BinaryHeap<Reverse<Delayed>>, u64)> = Mutex::new((BinaryHeap::new(), 0));
+static DELAYED_WAKE: Condvar = Condvar::new();
+
+impl Delayed {
+    fn push(deadline: Instant, queue: Arc<Queue>, port: u32, task: Task) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let started = std::thread::Builder::new().name("xasync: timer".to_owned()).spawn(|| {
+                bogdy_tracy::thread_name("xasync: timer");
+                super::placement::title_thread();
+                Delayed::run_timer();
+            });
+            if let Err(e) = started {
+                tracing::error!(error = %e, "xasync: the timer thread did not start");
+            }
+        });
+        let mut delayed = lock(&DELAYED);
+        let seq = delayed.1;
+        delayed.1 = seq.wrapping_add(1);
+        delayed.0.push(Reverse(Delayed { deadline, seq, queue, port, task }));
+        DELAYED_WAKE.notify_one();
+    }
+
+    /// Delivers each task at its deadline, outside the lock.
+    fn run_timer() -> ! {
+        loop {
+            let due = {
+                let mut delayed = lock(&DELAYED);
+                loop {
+                    let now = Instant::now();
+                    match delayed.0.peek() {
+                        Some(Reverse(top)) if top.deadline <= now => break delayed.0.pop(),
+                        Some(Reverse(top)) => {
+                            let wait = top.deadline.saturating_duration_since(now);
+                            delayed = DELAYED_WAKE.wait_timeout(delayed, wait).unwrap_or_else(|e| e.into_inner()).0;
+                        }
+                        None => delayed = DELAYED_WAKE.wait(delayed).unwrap_or_else(|e| e.into_inner()),
+                    }
+                }
+            };
+            if let Some(Reverse(d)) = due {
+                d.queue.deliver(d.port, d.task);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod six_core_tests {
+    use super::*;
+
+    #[test]
+    fn should_leave_the_pool_uncapped_unless_asked() {
+        assert_eq!(parse_pool_max(None), None);
+        assert_eq!(parse_pool_max(Some("0")), None);
+        assert_eq!(parse_pool_max(Some("1")), Some(2));
+        assert_eq!(parse_pool_max(Some(" 8 ")), Some(8));
+        assert_eq!(parse_pool_max(Some("x")), None);
     }
 }
 
@@ -222,6 +362,8 @@ impl Queue {
         }
         if delay_ms == 0 {
             self.deliver(port, task);
+        } else if one_timer() {
+            Delayed::push(Instant::now() + Duration::from_millis(delay_ms.into()), self.clone(), port, task);
         } else {
             let queue = self.clone();
             std::thread::spawn(move || {
