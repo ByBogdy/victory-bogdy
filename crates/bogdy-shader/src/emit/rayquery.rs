@@ -179,12 +179,20 @@ impl<'a> Lower<'a> {
         };
         bits.push(tmin_bits);
         let x: Vec<V> = bits.iter().map(|&b| self.as_float(b)).collect();
+        // A negative t min is undefined to the host's rays (it can hang the
+        // card) where the console takes it: clamped to 0 (larp 67f33f49).
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let negative = self.s.m.cmp(c, pred::OLT, x[7], zero);
+        let tmin = self.s.m.select(c, negative, zero, x[7]);
+        let mut bits = bits;
+        bits[7] = self.as_int(tmin);
         Ok(Ray {
             handle,
             tmax: x[0],
             origin: [x[1], x[2], x[3]],
             direction: [x[4], x[5], x[6]],
-            tmin: x[7],
+            tmin,
             // (as samples keep it: origin, direction, t min, t max)
             ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
         })

@@ -51,6 +51,8 @@
     "setting.skip_intro.label": "Giriş videolarını atla",
     "setting.skip_intro.about": "Başlangıçtaki açılış videoları hemen biter ve oyun doğrudan devam eder. Yalnızca VICTORY_SKIP_INTRO_LIST içinde adı geçen videolar; oyun içi videolar (TV, telefon, ara sahneler) her zaman oynatılır.",
     "setting.start_reason.skip_intro": "giriş videoları başlangıçta, menü açılabilmeden önce oynatılır",
+    "setting.start_reason.hdr": "oyun HDR’yi yalnızca başlangıçta bir kez ister",
+    "setting.start_reason.fps_mode": "FPS modu başlangıçta uygulanır",
     "setting.start_reason.display_mode": "the window's mode is set once, when its swap chain is made",
     "setting.start_reason.anisotropy": "samplers take it once, when the first one is made",
     "menu.choice.windowed": "windowed",

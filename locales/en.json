@@ -51,6 +51,8 @@
     "setting.skip_intro.label": "Skip intro videos",
     "setting.skip_intro.about": "The opening videos at start end at once and the game goes straight on. Only the videos named in VICTORY_SKIP_INTRO_LIST; videos in the game (TV, phone, cutscenes) always play.",
     "setting.start_reason.skip_intro": "the intro videos play at start, before the menu can open",
+    "setting.start_reason.hdr": "the title asks for HDR once, at start",
+    "setting.start_reason.fps_mode": "FPS mode is put in once, at start",
     "setting.start_reason.display_mode": "the window's mode is set once, when its swap chain is made",
     "setting.start_reason.anisotropy": "samplers take it once, when the first one is made",
     "menu.choice.windowed": "windowed",

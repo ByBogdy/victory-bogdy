@@ -1801,6 +1801,19 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
+#[cfg(feature = "diagnostics")]
+pub(crate) const RECORDING_SHARDS: usize = 32;
+
+/// Recording threads use separate counter shards while the report drains them
+/// (from skuza-oss/vodka 354bac4).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn recording_shard() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! { static SHARD: usize = NEXT.fetch_add(1, Relaxed) % RECORDING_SHARDS; }
+    SHARD.with(|&shard| shard)
+}
+
 /// `DispatchX` calls since the last report line, by the value of their
 /// flags.
 #[cfg(feature = "diagnostics")]

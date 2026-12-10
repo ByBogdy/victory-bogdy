@@ -18,13 +18,19 @@ use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Whether HDR10 output was opted in via `BOGDY_HDR=1`.
+/// Whether HDR10 output is allowed: auto by default (V1.8, after the black screen fix 46aae50b);
+/// `BOGDY_HDR` (the environment, else the F1 menu's `hdr`) = 0/off turns it off. It still needs
+/// Windows to show the display in HDR ([`display_info`]), else the output stays SDR.
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("BOGDY_HDR").is_some_and(|v| v == "1")
-            || std::env::var_os("DARNER_HDR").is_some_and(|v| v == "1")
+        let value = bogdy_core::switches::var("BOGDY_HDR").or_else(|| std::env::var("DARNER_HDR").ok());
+        allowed(value.as_deref())
     })
+}
+
+fn allowed(value: Option<&str>) -> bool {
+    value.is_none_or(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "" | "1" | "on" | "true" | "yes" | "auto"))
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
@@ -49,10 +55,36 @@ pub fn paper_white() -> f32 {
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let output = adapter.EnumOutputs(0).ok()?;
-        let output6: IDXGIOutput6 = output.cast().ok()?;
-        output6.GetDesc1().ok()
+        // Every display of every adapter, an HDR one preferred (as larp-amd
+        // 877c2b3e does): the first one is not always the one in HDR.
+        let mut first = None;
+        for a in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(a) else { break };
+            for o in 0.. {
+                let Ok(output) = adapter.EnumOutputs(o) else { break };
+                let Ok(output6) = output.cast::<IDXGIOutput6>() else { continue };
+                let Ok(desc) = output6.GetDesc1() else { continue };
+                if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                    return Some(desc);
+                }
+                first.get_or_insert(desc);
+            }
+        }
+        first
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed;
+
+    #[test]
+    fn hdr_is_off_unless_asked_for() {
+        assert!(allowed(None));
+        assert!(allowed(Some("1")));
+        assert!(allowed(Some("auto")));
+        assert!(!allowed(Some("0")));
+        assert!(!allowed(Some(" OFF ")));
     }
 }
 

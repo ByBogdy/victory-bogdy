@@ -463,6 +463,7 @@ fn current_thread() -> *mut c_void {
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
+    console_float_mode();
     bind(current_thread(), Side::Title);
 }
 
@@ -500,6 +501,60 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// `BOGDY_DENORMALS=flush` (or `1`): the title's threads flush denormal
+/// floats to zero, so that decaying values (reverb tails, physics) do not
+/// take the processor's slow path. Off unless set. The idea is larp pull
+/// request 4630's.
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flush_denormals_from(std::env::var("BOGDY_DENORMALS").ok().as_deref());
+        bogdy_gpu::v12::note("DENORMALS", if on { "flush" } else { "as the title sets them" });
+        on
+    })
+}
+
+fn flush_denormals_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "flush" | "1" | "on"))
+}
+
+fn set_ftz_daz() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: reads and writes this thread's own MXCSR; only the two flush
+    // bits change.
+    unsafe {
+        let mut csr = 0u32;
+        std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+        csr |= FTZ_DAZ;
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+    }
+}
+
+/// The calling thread's float mode, where `BOGDY_DENORMALS` asks for it.
+pub fn console_float_mode() {
+    if flush_denormals() {
+        set_ftz_daz();
+    }
+}
+
+/// A title thread's routine and parameter, for [`flushed_start`].
+struct Start {
+    routine: extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+extern "system" fn flushed_start(start: *mut c_void) -> u32 {
+    // SAFETY: the box `CreateThread` made for this thread alone.
+    let start = unsafe { Box::from_raw(start.cast::<Start>()) };
+    let (routine, parameter) = (start.routine, start.parameter);
+    drop(start);
+    set_ftz_daz();
+    routine(parameter)
+}
+
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
 /// unless the title asked for it suspended.
@@ -512,10 +567,26 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+    let (start, parameter, boxed) = if flush_denormals() && !start.is_null() {
+        // SAFETY: the title's thread routine, of this signature.
+        let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
+        let boxed = Box::into_raw(Box::new(Start { routine, parameter })).cast::<c_void>();
+        (flushed_start as *const c_void, boxed, boxed)
+    } else {
+        (start, parameter, std::ptr::null_mut())
+    };
+    let thread = if bound_to().is_none() {
+        create(attributes, stack, start, parameter, flags, id)
+    } else {
+        create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id)
+    };
+    if thread.is_null() && !boxed.is_null() {
+        // SAFETY: no thread took the box.
+        drop(unsafe { Box::from_raw(boxed.cast::<Start>()) });
     }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    if bound_to().is_none() {
+        return thread;
+    }
     if thread.is_null() {
         return thread;
     }
@@ -915,5 +986,18 @@ mod priority_tests {
             assert_eq!(get(me), 2);
         });
         thread.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod denormal_tests {
+    use super::flush_denormals_from;
+
+    #[test]
+    fn denormals_are_flushed_only_when_asked() {
+        assert!(!flush_denormals_from(None));
+        assert!(!flush_denormals_from(Some("0")));
+        assert!(flush_denormals_from(Some("flush")));
+        assert!(flush_denormals_from(Some(" 1 ")));
     }
 }

@@ -1072,6 +1072,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("bogdy XMA decoder".into())
                 .spawn(move || {
+                    super::placement::console_float_mode();
                     #[cfg(windows)]
                     if priority != 0 {
                         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
