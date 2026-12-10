@@ -1,5 +1,10 @@
 # Changelog
 
+## Launcher 1.4.1 - 2026-12-10
+
+- Fixes "Missing DLLs" when playing V2.0: after installing V2.0 and before Play, the launcher downloads the AMD FSR DLLs (official FidelityFX SDK, `fsr\`) from AMD and Microsoft's `D3D12Core.dll` (DirectX Agility SDK 1.620.2, `D3D12\`) from Microsoft, beside `victory-amd.exe`, and verifies them against pinned SHA-256 values.
+- Download: https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v1.4.1
+
 ## V2.0 and Launcher 1.4
 
 - AMD Radeon gameplay-tested path and an experimental NVIDIA GeForce path with GPU detection and manual selection.
