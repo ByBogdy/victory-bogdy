@@ -6,32 +6,30 @@
 
 VIctory Bogdy adapta el entorno de ejecución de consola VIctory a Windows x64. V2.0 ofrece rutas para **AMD Radeon** y **NVIDIA GeForce**. Las pruebas en partida se hicieron en AMD Radeon y la ruta NVIDIA sigue siendo experimental. Usa tu propia instalación autorizada del juego.
 
-[Envía un informe de rendimiento](https://github.com/ByBogdy/victory-bogdy/issues/new?template=performance-report.yml) con tus componentes, ajustes y un log depurado.
-
 Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliación ni respaldo de ninguna editora de videojuegos. Todas las marcas pertenecen a sus propietarios.
 
 ## Qué descargar
 
 | Descarga | Cuándo elegirla |
 | --- | --- |
-| [**Lanzador 1.3.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.3.0/VIctory-Bogdy-Launcher.exe) | Recomendado para la primera instalación. Verifica las descargas, recuerda tus ajustes e instala la versión del juego por ti. |
+| [**Launcher 1.4.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.4.0/VIctory-Bogdy-Launcher.exe) | Detecta la GPU, verifica las descargas y ofrece selección AMD/NVIDIA para V2.0. |
+| [**V2.0**](https://github.com/ByBogdy/victory-bogdy/releases/tag/v2.0.0) | Nitidez en AMD, avisos de controles en vivo y centrado de cámara configurable. NVIDIA experimental. |
 | [**Recomendada · V1.8** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.8.0/victory-bogdy-v1.8.0-windows-x64-x86-64-v3.zip) | Para instalar a mano, en cualquier Ryzen o en Intel desde Haswell. SHA-256 `dfe8c86997089c29970cb3d2aca2d944eda4f57784aa2d4b79b6126d548613c8`. |
-| [**También recomendada · V1.7** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.7.0/victory-bogdy-v1.7.0-windows-x64-x86-64-v3.zip) | Para instalar a mano, en cualquier Ryzen o en Intel desde Haswell. SHA-256 `4107c303d106aefc0aa55c8e7f6b4a5f4eab43cf4883574823675c68034d5747`. |
 
 Las versiones antiguas y las betas no se recomiendan; siguen en la página de versiones: [todas las versiones](https://github.com/ByBogdy/victory-bogdy/releases).
 
 ## Antes de empezar
 
-- Windows 10 u 11 de 64 bits, PowerShell 7 y una tarjeta gráfica DirectX 12 Ultimate con mesh shaders: **AMD Radeon RX 6000 (RDNA 2) o más nueva**. Las RX 5000 (RDNA 1) no son compatibles ([por qué](docs/TROUBLESHOOTING.es.md#tarjetas-gráficas-compatibles)). El lanzador gráfico también utiliza WebView2.
+- Windows 10 u 11 de 64 bits, PowerShell 7 y una gráfica DirectX 12 Ultimate con mesh shaders. La ruta AMD requiere **Radeon RX 6000 (RDNA 2) o posterior**. La ruta NVIDIA requiere hardware compatible y sigue siendo experimental. El Launcher utiliza WebView2.
 - Conserva el juego completo en su propia carpeta. El lanzador te pedirá esa carpeta y el archivo autorizado de tablas BCPack.
 - Los modos AMD FSR utilizan las DLL oficiales del SDK FidelityFX v2.4.0. La descarga incluye un script para instalarlas y verificarlas.
 
 ### Primer inicio con el lanzador
 
 1. Abre `VIctory-Bogdy-Launcher.exe`. En **Ajustes**, selecciona la carpeta que contiene `game_scarlett_master.exe` y el archivo de tablas BCPack.
-2. En **Versiones**, instala la V1.8. El lanzador comprueba el ZIP con el SHA-256 publicado por GitHub y el ejecutable extraído con `build-info.json`.
+2. En **Versiones**, elige V2.0 o V1.8. El Launcher comprueba el ZIP con el SHA-256 publicado por GitHub y el ejecutable extraído con `build-info.json`.
 3. Abre **Mi PC** para revisar el modo de imagen, la calidad de FSR y los ajustes de texturas que recomienda para tu equipo. Pulsa **Aplicar** si quieres usarlos.
-4. Abre **Jugar**, elige la V1.8 y deja que termine la primera preparación de shaders y pipelines. El lanzador recuerda la preparación de cada versión y modo.
+4. Abre **Jugar**, elige la versión instalada y deja que termine la primera preparación de shaders y pipelines. En V2.0, elige AMD o NVIDIA. En AMD, selecciona **Nitidez** para usar el perfil de texturas probado.
 5. Pulsa **F1** en el juego para ajustar la imagen o la generación de fotogramas. Guarda la partida antes de elegir **Guardar y reiniciar**. Al salir, abre **Rendimiento** para comparar partidas.
 
 ### Instalación manual con el ZIP
@@ -52,6 +50,13 @@ Get-FileHash .\victory-bogdy-v1.8.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
 ## Rendimiento en el equipo de pruebas
 
 Componentes, Windows y ajustes de AMD Adrenalin: **[equipo de pruebas](docs/TEST_PC.md)**. Siguen pendientes unos 30 FPS base estables, las sesiones largas y la fiabilidad al guardar y cargar.
+
+## Novedades de V2.0
+
+- Rutas AMD y NVIDIA experimental, con detección y selección manual de fabricante en Launcher 1.4.
+- Avisos de teclado y mando en vivo, centrado de cámara del vehículo configurable y perfil AMD **Nitidez** opcional.
+- En una comparación en Radeon, V2.0 dio 23,05 frente a 20,88 FPS reales con 6.000–7.999 llamadas de dibujo por fotograma. Con 8.000 o más ambas dieron 19,56. Sigue pendiente mejorar los árboles lejanos. Consulta las [notas de V2.0](docs/releases/v2.0.0.md).
+- [Envía un informe de rendimiento](https://github.com/ByBogdy/victory-bogdy/issues/new?template=performance-report.yml) con tus componentes, ajustes y un log depurado.
 
 ## Novedades de la V1.8
 
