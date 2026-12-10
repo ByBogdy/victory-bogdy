@@ -16254,8 +16254,12 @@ mod native_rne_tests {
     }
 }
 
-/// `BOGDY_VEC_SBUFFER=1`: `s_buffer_load` x2-x16 reads up to 4 dwords with one raw load; else 1.
+/// `BOGDY_VEC_SBUFFER` (on unless `0`): `s_buffer_load` x2-x16 reads up to 4 dwords with one
+/// raw load; with `0`, 1. The same dwords either way, out of bounds too: a raw load zeroes
+/// each 32-bit component out of the view's bounds alone (D3D11.3 functional spec, 22.4.10
+/// `ld_raw`). RX 7900 XTX, settled world scene: 27.84 -> 27.28 ms a frame (3 interleaved
+/// runs each), 28.09 -> 27.49 (4 more); frame captures match.
 fn sbuffer_width() -> u32 {
     static W: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *W.get_or_init(|| if std::env::var("BOGDY_VEC_SBUFFER").is_ok_and(|v| v.trim() == "1") { 4 } else { 1 })
+    *W.get_or_init(|| if std::env::var("BOGDY_VEC_SBUFFER").is_ok_and(|v| v.trim() == "0") { 1 } else { 4 })
 }

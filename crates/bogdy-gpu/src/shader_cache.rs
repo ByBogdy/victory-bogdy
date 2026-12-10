@@ -82,6 +82,9 @@ fn build() -> &'static [u8; 32] {
         // Salt: the first-lane heap read became pixel-only (build4); compute
         // translations cached with it on must never be served again.
         hash.update(b"heap-first-lane:pixel-only:v2");
+        // Salt: BOGDY_VEC_SBUFFER became on when unset; translations cached
+        // unset before read one dword a load.
+        hash.update(b"vec-sbuffer:default-on");
         hash.update(&[u8::from(bogdy_shader::emit::hair_wave64_on())]);
         // BOGDY_SPLIT_WAVE64 is in SWITCHES below, but whether it applies also
         // follows from the card's widest wave (not an env var).
