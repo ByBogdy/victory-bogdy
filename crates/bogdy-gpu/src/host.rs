@@ -14642,9 +14642,10 @@ impl Host {
     /// if captures are on), with the planes `over` laid over it in their
     /// order (`crate::planes`); the window's picture has the size of the
     /// largest of them. The title has handed them to the display, which
-    /// on the host is the common layout (`crate::barriers`): the copy and
-    /// the draws read them there, bracketed like any of the layer's own at
-    /// a submission if they are not. `None` if nothing was shown; else, in
+    /// on the host is GENERIC_READ (`crate::barriers`), holding both the
+    /// copy's and the draws' reads: they read them there, bracketed from
+    /// the layouts they have (`HostTexture::layouts`) like any of the
+    /// layer's own at a submission if they are not. `None` if nothing was shown; else, in
     /// diagnostics builds, whether the frame was black.
     pub(crate) fn present(
         &self,

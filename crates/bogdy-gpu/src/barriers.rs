@@ -48,8 +48,9 @@
 //!   with no barrier of the layer's. A list cannot bracket such a read: it
 //!   does not know the layout a texture has at its start.
 //! - Layout 31, the back buffer handed to the display (state 22), becomes
-//!   the common layout with any access: the layer reads the frame from it
-//!   there (`crate::host` `present`).
+//!   GENERIC_READ with the shaders' and copies' reads (not COMMON, whose
+//!   move decompresses the picture on RDNA, nor SYNC_ALL): the layer reads
+//!   the frame from it there (`crate::host` `present`).
 //! - UNORDERED_ACCESS on a depth texture becomes the common layout with
 //!   any access. The host gives a depth texture no unordered access: the
 //!   shaders write its colour twin (`crate::resource::Twin`), and the
@@ -281,7 +282,14 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     match layout {
-        LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
+        // A read layout, not COMMON: on RDNA a move to COMMON decompresses
+        // the target's DCC (the whole picture, each frame) and SYNC_ALL
+        // drains the pipe; GENERIC_READ keeps it compressed and holds the
+        // present's copy and draws (`crate::host::Host::present`, by
+        // [`bracket`]).
+        LAYOUT_DISPLAYED => {
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_ALL_SHADING | SYNC_COPY)
+        }
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
@@ -728,7 +736,8 @@ pub(crate) struct Read {
     /// `copies`, its twin and the entry's subresource range. The twin is
     /// given what the depth texture holds behind the first kind, the depth
     /// texture what the twin holds ahead of the second (not where the
-    /// other layout is UNDEFINED: nothing is held).
+    /// other layout is UNDEFINED, nor into UNORDERED_ACCESS with a
+    /// discard: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
@@ -954,7 +963,12 @@ impl Read {
         }
         if let Some(twin) = backing.twin {
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            // (A discard leaves the depth texture's contents undefined as
+            // UNDEFINED does: nothing to give the twin.)
+            if to == LAYOUT_UNORDERED_ACCESS
+                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+                && r.flags & FLAG_DISCARD == 0
+            {
                 self.twins.push((true, at, twin, r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((false, at, twin, r.sub));
@@ -1525,9 +1539,9 @@ fn layout_holds(layout: u32) -> u32 {
         8 => 0x400,
         9 => 0x2000,
         10 => 0x1000,
-        // The back buffer handed to the display: the common layout on the
-        // host ([`side`]).
-        31 => SHADER | 0x400 | 0x800,
+        // The back buffer handed to the display: GENERIC_READ on the host
+        // ([`side`]).
+        31 => SHADER | 0x800,
         // The direct queue's COMMON, GENERIC_READ, UNORDERED_ACCESS,
         // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST.
         18 => SHADER | 0x400 | 0x800 | 0x8,
