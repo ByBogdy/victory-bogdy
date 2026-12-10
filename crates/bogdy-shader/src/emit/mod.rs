@@ -358,7 +358,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let wave32 = host_uses_wave32();
     let first = translate_for_host(container);
     let split = lower::take_hit_split_wave(outer);
-    // `BOGDY_SPLIT_WAVE64=1`: a compute program whose 32-lane form splits each console wave
+    // `BOGDY_SPLIT_WAVE64` (on unless `0`): a compute program whose 32-lane form splits each console wave
     // into two host waves that meet through group memory (its LDS, or the lane exchange) is
     // translated once more for the card's own waves of 64, and kept so when it translates.
     if split && wave32 && lower::split_wave64_on() {
@@ -533,7 +533,7 @@ thread_local! {
 
 /// The program hash of the last translation on this thread that was kept in the card's
 /// native waves of 64 because its 32-lane form split each console wave in two host waves
-/// meeting through group memory (`BOGDY_SPLIT_WAVE64=1`, [`split_wave64_on`]); taken once.
+/// meeting through group memory (`BOGDY_SPLIT_WAVE64`, [`split_wave64_on`]); taken once.
 pub fn take_promoted_wave64() -> Option<u64> {
     PROMOTED_WAVE64.take()
 }

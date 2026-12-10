@@ -2561,16 +2561,19 @@ pub fn hair_wave64_on() -> bool {
         && *SWITCH.get_or_init(|| std::env::var("BOGDY_HAIR_WAVE64").map_or(true, |v| v.trim() != "0"))
 }
 
-/// `BOGDY_SPLIT_WAVE64=1` (A/B, off by default; in `crate::SWITCHES`): on a card that has
+/// `BOGDY_SPLIT_WAVE64` (on unless `0`; in `crate::SWITCHES`): on a card that has
 /// waves of 64 though the run uses waves of 32, a console wave64 compute program whose
 /// 32-lane form splits it into two host waves that meet through group memory (its LDS or
 /// its cross-half lane exchange, as [`native_wave64_program`] does for the hair shadow
 /// masks by hash) is translated once more for waves of 64 ([`with_native_wave64`]) and
-/// kept in that form when it translates.
+/// kept in that form when it translates. RX 7900 XTX, settled world scene, three
+/// interleaved runs each: 29.09 +/- 0.31 ms a frame off, 28.30 +/- 0.38 on (faster in
+/// every round, by 0.66-0.92 ms); default build, three more each: 28.75 +/- 0.15 off,
+/// 27.80 +/- 0.04 on.
 pub fn split_wave64_on() -> bool {
     static SWITCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     CARD_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) >= 64
-        && *SWITCH.get_or_init(|| matches!(std::env::var("BOGDY_SPLIT_WAVE64").ok().as_deref().map(str::trim), Some("1")))
+        && *SWITCH.get_or_init(|| std::env::var("BOGDY_SPLIT_WAVE64").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether a wave32 pixel/vertex program's lane-mask reads (`s_bcnt1`,
