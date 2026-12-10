@@ -92,7 +92,7 @@ Object.assign(STRINGS.es, {
   'pre.fgpic': 'La generación de fotogramas está en 2X, pero la imagen elegida no usa FSR y no se activará. ¿Cambiar la imagen a Series S + FSR? Si cancelas, el juego empieza con tu imagen y sin generación de fotogramas.',
   'pre.d3d12': 'Tu Windows 10 no llega a Shader Model 6.6 y el juego no puede dibujar. ¿Descargar D3D12Core.dll 1.614 de Microsoft (NuGet) en la carpeta de esta versión? Los archivos de Windows no se tocan.',
   'pre.d3d12.no': 'Sin ese archivo lo más probable es que el juego falle. ¿Continuar de todos modos?',
-  'pre.fetching': 'Descargando y comprobando...', 'pre.fetched': 'Instalado y comprobado', 'pre.fetchfail': 'No se pudo instalar. ¿Empezar sin ello? ',
+  'pre.fetching': 'Descargando y comprobando...', 'pre.fetched': 'Instalado y comprobado', 'pre.fetchfail': 'No se pudo instalar. ¿Empezar sin ello? ', 'pre.rtfail': 'No se pudieron descargar las DLL de AMD/Microsoft (revisa la conexión): ',
   'pre.vcruntime': 'Falta Microsoft Visual C++ 2015-2022 x64: instálalo desde la web de Microsoft y vuelve a probar. ¿Continuar de todos modos?',
   'pre.cpu': 'Esta versión está compilada para AMD Zen 2 o superior y tu procesador no tiene todas sus instrucciones: puede cerrarse. Si la versión ofrece ZIP genérico, desinstálala y vuelve a instalarla. ¿Continuar de todos modos?',
   'saves.title': 'Partidas', 'saves.over': 'Empezar de cero', 'saves.now': 'En el juego ahora', 'saves.copies': 'Copias guardadas', 'saves.keep': 'Guardar copia',
@@ -154,7 +154,7 @@ Object.assign(STRINGS.en, {
   'pre.fgpic': 'Frame generation is set to 2X, but the chosen picture does not use FSR, so it will not turn on. Change the picture to Series S + FSR? Cancel starts with your picture and no frame generation.',
   'pre.d3d12': "Your Windows 10 stops below Shader Model 6.6 and the game cannot draw. Download Microsoft's D3D12Core.dll 1.614 (NuGet) into this version's folder? Windows' own files are not touched.",
   'pre.d3d12.no': 'Without that file the game will most likely fail. Continue anyway?',
-  'pre.fetching': 'Downloading and checking...', 'pre.fetched': 'Installed and checked', 'pre.fetchfail': 'It could not be installed. Start without it? ',
+  'pre.fetching': 'Downloading and checking...', 'pre.fetched': 'Installed and checked', 'pre.fetchfail': 'It could not be installed. Start without it? ', 'pre.rtfail': 'The AMD/Microsoft DLLs could not be downloaded (check the connection): ',
   'pre.vcruntime': 'Microsoft Visual C++ 2015-2022 x64 is missing: install it from Microsoft and try again. Continue anyway?',
   'pre.cpu': 'This version is built for AMD Zen 2 or newer and your processor lacks some of its instructions: it may crash. If the version offers a generic ZIP, remove it and install it again. Continue anyway?',
   'saves.title': 'Saved games', 'saves.over': 'Start from zero', 'saves.now': 'In the game now', 'saves.copies': 'Kept copies', 'saves.keep': 'Keep a copy',
@@ -748,7 +748,16 @@ async function startGame(tag, skip = false) {
       if (!(await ask(t('pp.gpu.ask')))) return;
       gpuAccepted = true;
     }
-    const dlls = preplay.find((c) => c.code === 'dlls' && c.level === 'warn');
+    let dlls = preplay.find((c) => c.code === 'dlls' && c.level === 'warn');
+    // Launcher 1.4.1: V2.0's ZIP lacks AMD's FSR and Microsoft's D3D12Core; they are fetched from
+    // their makers (pinned SHA-256) before asking anything. Only what is still missing is asked about.
+    if (dlls && tag === 'v2.0.0') {
+      toast(t('pre.fetching'), 'ok');
+      try { if (await invoke('repair_runtime', { tag })) toast(t('pre.fetched'), 'ok'); }
+      catch (e) { toast(t('pre.rtfail') + errText(e), 'err'); }
+      await loadPreplay();
+      dlls = preplay.find((c) => c.code === 'dlls' && c.level === 'warn');
+    }
     if (dlls && !(await ask(fill(t('pp.dlls.ask'), { files: dlls.files.join(', ') })))) return;
     for (const why of await invoke('preflight', { tag })) {
       if (dlls && why === 'fsr') continue; // already named and answered above

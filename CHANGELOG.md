@@ -1,5 +1,9 @@
 # Changelog
 
+## Launcher 1.4.1 — not released yet (test build, fix for engine V2.0)
+
+- **V2.0 starts without manual steps:** the published V2.0 ZIP lacks AMD's FSR libraries (`fsr\amd_fidelityfx_loader_dx12.dll`, `..._upscaler_dx12.dll`, `..._framegeneration_dx12.dll`) and Microsoft's `D3D12\D3D12Core.dll` (Agility SDK 1.620.2), so PLAY said "Missing DLLs". The launcher now fetches them from their makers right after installing V2.0, and again before PLAY (and before `--play`) if any is missing: AMD's from FidelityFX-SDK commit 7539ae8b, Microsoft's from NuGet `Microsoft.Direct3D.D3D12` 1.620.2; every file is checked against pinned SHA-256 values (the exact files V2.0 was tested with), written through a part file and never over an existing one. Only V2.0.0 is repaired this way; other versions keep their own packaging. If a download fails the old question is shown.
+
 ## Launcher 1.4.0 — not released yet (test build, for engine V2.0)
 
 - **AMD / NVIDIA beside PLAY:** a two-way choice, pre-selected from the PC's own adapters (DXGI; the AMD or NVIDIA card with the most dedicated memory, so the discrete one on a hybrid laptop; Microsoft Basic Render is ignored) and kept in the launcher's settings. A choice that matches no card found shows a warning but is allowed. A start sends `GPU_VENDOR=AMD|NVIDIA` in `VICTORY_LAUNCHER_SWITCHES` only when the version's `PLAY_AMD.ps1` names `GPU_VENDOR`; with V1.8 and earlier the page and the start are exactly launcher 1.3.0's.

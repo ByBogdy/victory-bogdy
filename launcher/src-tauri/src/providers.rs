@@ -90,6 +90,17 @@ fn file_present(path: &Path) -> bool {
     path.metadata().is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
+/// The published versions whose ZIP left AMD's FSR and Microsoft's D3D12Core out: the
+/// launcher fetches the exact files those versions were tested with (pinned SHA-256).
+pub fn runtime_repair_for(tag: &str) -> bool {
+    tag == "v2.0.0"
+}
+
+/// Whether the launcher should fetch the runtime of `tag` before a start.
+pub fn runtime_repair_needed(tag: &str, version: &Path) -> bool {
+    runtime_repair_for(tag) && v20_runtime_missing(version)
+}
+
 pub fn v20_runtime_missing(version: &Path) -> bool {
     fsr_missing(&version.join("fsr")) || !file_present(&version.join("D3D12/D3D12Core.dll"))
 }
@@ -227,6 +238,44 @@ mod tests {
         std::fs::create_dir_all(dir.join("D3D12")).unwrap();
         std::fs::write(dir.join("D3D12").join("D3D12Core.dll"), b"x").unwrap();
         assert!(!needs_d3d12(Some(19045), Some(false), &dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_repair_only_v200_when_its_runtime_is_missing() {
+        let dir = std::env::temp_dir().join(format!("victory-rt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("fsr")).unwrap();
+        assert!(runtime_repair_needed("v2.0.0", &dir));
+        assert!(!runtime_repair_needed("v1.8.0", &dir), "other versions keep their own packaging");
+        for f in FSR_FILES {
+            std::fs::write(dir.join("fsr").join(f), b"x").unwrap();
+        }
+        assert!(runtime_repair_needed("v2.0.0", &dir), "D3D12Core still missing");
+        save_runtime(&dir.join("D3D12/D3D12Core.dll"), b"y").unwrap();
+        assert!(!runtime_repair_needed("v2.0.0", &dir));
+        // A second save over a present file keeps it and leaves no part file behind.
+        save_runtime(&dir.join("D3D12/D3D12Core.dll"), b"z").unwrap();
+        assert_eq!(std::fs::read(dir.join("D3D12/D3D12Core.dll")).unwrap(), b"y");
+        assert_eq!(std::fs::read_dir(dir.join("D3D12")).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Downloads V2.0's four runtime files from AMD and Microsoft into an empty folder (run with --ignored).
+    #[test]
+    #[ignore]
+    fn should_fetch_and_verify_the_v20_runtime() {
+        let dir = std::env::temp_dir().join(format!("victory-rt-net-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(runtime_repair_needed("v2.0.0", &dir));
+        let client = reqwest::Client::builder().https_only(true).build().unwrap();
+        tauri::async_runtime::block_on(install_v20_runtime(&client, &dir)).unwrap();
+        assert!(!runtime_repair_needed("v2.0.0", &dir));
+        for (name, hash) in FSR_FILES.into_iter().zip(V20_FSR_HASHES) {
+            assert_eq!(sha256(&std::fs::read(dir.join("fsr").join(name)).unwrap()), hash);
+        }
+        assert_eq!(sha256(&std::fs::read(dir.join("D3D12/D3D12Core.dll")).unwrap()), V20_D3D12_FILE);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
