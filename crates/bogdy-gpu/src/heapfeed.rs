@@ -192,7 +192,39 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// Where the CPU writes the piece (`Piece::data`, write-combined upload
+    /// memory: written only, never read). While the entry is still in
+    /// `Feed::queued` (not yet taken by a submission) a later write wholly
+    /// inside it may be written here in place ([`Feed::queue`]).
+    data: *mut u8,
 }
+
+// SAFETY: `data` is dereferenced only under the feed's lock, and only while
+// its entry is still in `Feed::queued` (unsent, its arena piece waiting or its
+// own buffer held by `buffer`); once taken for a submission it is never used.
+// D3D12 objects are free-threaded.
+unsafe impl Send for Queued {}
+
+/// Of copies queued (their `(at, len)` in the card buffer, in queued order),
+/// the one a write `[at, end)` may be written into in place: the latest copy
+/// that overlaps it, only if it holds the whole write; none if a later copy
+/// overlaps the write without holding it, or none of the last `scan` copies
+/// overlaps it (then the write is queued as a copy of its own).
+fn in_place<I>(spans: I, at: u64, end: u64, scan: usize) -> Option<usize>
+where
+    I: DoubleEndedIterator<Item = (u64, u64)> + ExactSizeIterator,
+{
+    for (i, (q_at, q_len)) in spans.enumerate().rev().take(scan) {
+        let q_end = q_at + q_len;
+        if q_at < end && at < q_end {
+            return (q_at <= at && end <= q_end).then_some(i);
+        }
+    }
+    None
+}
+
+/// How many of the latest queued copies [`in_place`] looks through.
+const IN_PLACE_SCAN: usize = 64;
 
 /// The card buffer and what it is of.
 struct Heap {
@@ -325,6 +357,13 @@ struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     pending_small: Vec<SmallWrite>,
+    /// The hull `[pending_lo, pending_hi)` (from the heap's start) of the
+    /// writes in `pending_small`, gaps between them included: a coalesced
+    /// block's span lies inside it ([`coalesce_spans`]). Meaningful only while
+    /// `pending_small` holds writes; may be wider than they are (a superset is
+    /// safe: a write it intersects is only ordered behind them).
+    pending_lo: u64,
+    pending_hi: u64,
     scratch: Vec<u8>,
     block_buf: Vec<u8>,
     staging: Staging,
@@ -348,6 +387,8 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     pending_small: Vec::new(),
+    pending_lo: 0,
+    pending_hi: 0,
     scratch: Vec::new(),
     block_buf: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
@@ -514,7 +555,27 @@ fn drain_wait() {
     }
 }
 
+/// Whether `[at, end)` intersects the hull `[lo, hi)`.
+fn hull_hits(lo: u64, hi: u64, at: u64, end: u64) -> bool {
+    at < hi && lo < end
+}
+
 impl Feed {
+    /// Whether a write `[at, end)` (from the heap's start) intersects the
+    /// hull of the writes waiting in `pending_small` (gaps a flush would fill
+    /// from title memory included).
+    fn pending_hits(&self, at: u64, end: u64) -> bool {
+        !self.pending_small.is_empty() && hull_hits(self.pending_lo, self.pending_hi, at, end)
+    }
+
+    /// Drops what waits in `pending_small` (and its scratch bytes) unflushed.
+    fn clear_pending(&mut self) {
+        self.pending_small.clear();
+        self.scratch.clear();
+        self.pending_lo = 0;
+        self.pending_hi = 0;
+    }
+
     /// Flushes `pending_small` into `self.queued` as coalesced sequential
     /// upload-staging writes. Returns `Err(want)` if upload staging needs a new
     /// buffer; remaining blocks stay in `pending_small` to resume on retry.
@@ -522,12 +583,10 @@ impl Feed {
         if self.pending_small.is_empty() {
             return Ok(());
         }
-        let Some(heap) = &self.heap else {
-            self.pending_small.clear();
-            self.scratch.clear();
+        let Some(heap_start) = self.heap.as_ref().map(|h| h.start) else {
+            self.clear_pending();
             return Ok(());
         };
-        let heap_start = heap.start;
         let writes = std::mem::take(&mut self.pending_small);
         let (gap, block_most) = coalesce_bounds();
         let blocks = coalesce_spans(writes, heap_start, &self.cards_own, gap, block_most);
@@ -540,6 +599,12 @@ impl Feed {
                     // retrying after `want.make()` emits them in exact order.
                     for (_, _, rem) in &blocks[idx..] {
                         self.pending_small.extend_from_slice(rem);
+                    }
+                    // Renumbered `0..n` in their order, so a write pushed
+                    // after them (`seq` = the count) still comes last.
+                    self.pending_small.sort_unstable_by_key(|w| w.seq);
+                    for (i, w) in self.pending_small.iter_mut().enumerate() {
+                        w.seq = i as u32;
                     }
                     return Err(want);
                 }
@@ -580,9 +645,12 @@ impl Feed {
                     std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
                 }
             }
-            self.queued.push(Queued { buffer, offset, arena, at: *span_start, len: block_len as u64 });
+            self.queued.push(Queued { buffer, offset, arena, at: *span_start, len: block_len as u64, data });
             QUEUED.store(true, Ordering::Release);
         }
+        // (On `Err` above the remaining writes keep the old hull: a superset.)
+        self.pending_lo = 0;
+        self.pending_hi = 0;
         self.scratch.clear();
         if self.scratch.capacity() > SCRATCH_CAP {
             self.scratch.shrink_to(SCRATCH_CAP / 2);
@@ -607,7 +675,15 @@ impl Feed {
     /// its bytes here as before and returns `None`.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>, owe: bool) -> Result<Option<Owed>, Want> {
         let byte_len = to - from;
-        if coalesce_on() && byte_len <= SMALL_MAX && self.scratch.len() + byte_len <= SCRATCH_CAP {
+        let (at, end) = ((from - start) as u64, (to - start) as u64);
+        let small = coalesce_on() && byte_len <= SMALL_MAX && self.scratch.len() + byte_len <= SCRATCH_CAP;
+        if small {
+            // Pending writes go up after every copy queued now: a write their
+            // hull meets waits behind them, so a later write is never put
+            // before an earlier one.
+            if !self.pending_hits(at, end) && self.write_in_place(start, from, to) {
+                return Ok(None);
+            }
             let scratch_off = self.scratch.len();
             self.scratch.resize(scratch_off + byte_len, 0);
             // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
@@ -616,13 +692,30 @@ impl Feed {
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
             }
+            if self.pending_small.is_empty() {
+                (self.pending_lo, self.pending_hi) = (at, end);
+            } else {
+                self.pending_lo = self.pending_lo.min(at);
+                self.pending_hi = self.pending_hi.max(end);
+            }
             let seq = self.pending_small.len() as u32;
-            self.pending_small.push(SmallWrite { at: (from - start) as u64, len: byte_len, scratch_off, seq });
+            self.pending_small.push(SmallWrite { at, len: byte_len, scratch_off, seq });
             QUEUED.store(true, Ordering::Release);
             return Ok(None);
         }
-        // Preserve strict chronological ordering before a direct large write.
-        self.flush_pending(made)?;
+        // Strict chronological order: pending writes whose hull (gaps a
+        // flush fills included) meets this write go up before it; disjoint
+        // ones may go up after it, since neither touches the other's bytes.
+        // A small write here found the scratch full: flushed to make room
+        // (`SCRATCH_CAP`), whether or not it meets the pending writes.
+        let scratch_full = coalesce_on() && byte_len <= SMALL_MAX;
+        if scratch_full || self.pending_hits(at, end) {
+            self.flush_pending(made)?;
+        }
+        // (Pending writes, if any, are now apart from `[at, end)`.)
+        if self.write_in_place(start, from, to) {
+            return Ok(None);
+        }
         let len = byte_len as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -634,7 +727,7 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `byte_len` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, byte_len) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            self.queued.push(Queued { buffer, offset, arena, at, len, data });
             QUEUED.store(true, Ordering::Release);
             return Ok(None);
         }
@@ -642,14 +735,55 @@ impl Feed {
             // Read after the copy has its place in the queue: of two copies
             // of the same bytes the later still holds every write announced
             // before it was queued.
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, data });
             QUEUED.store(true, Ordering::Release);
             return Ok(Some(Owed { src: from, dst: data, len: byte_len }));
         }
         take(from, data, byte_len);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        self.queued.push(Queued { buffer, offset, arena, at, len, data });
         QUEUED.store(true, Ordering::Release);
         Ok(None)
+    }
+
+    /// Title bytes `[from, to)` of the heap written straight into the upload
+    /// memory of a copy queued and not yet sent that holds them whole, where
+    /// no copy queued after it overlaps them ([`in_place`]): that copy then
+    /// carries the later bytes, in its place in the queue, as a copy of their
+    /// own queued after it would. The caller has made sure no pending write's
+    /// hull meets `[from, to)` (those go up after every queued copy). False,
+    /// with nothing taken, where there is no such copy.
+    fn write_in_place(&mut self, start: usize, from: usize, to: usize) -> bool {
+        // Not with `BOGDY_FEED_UNLOCKED`: a queued copy's bytes may still be owed
+        // ([`Owed`]), taken with the lock let go after a later write put its own here.
+        if feed_unlocked() {
+            return false;
+        }
+        let (at, end) = ((from - start) as u64, (to - start) as u64);
+        let Some(i) = in_place(self.queued.iter().map(|q| (q.at, q.len)), at, end, IN_PLACE_SCAN) else {
+            return false;
+        };
+        let byte_len = to - from;
+        let q = &self.queued[i];
+        // SAFETY: `[at, end)` lies inside `q`'s `[q.at, q.at + q.len)`, so
+        // `[at - q.at, end - q.at)` lies inside its piece of mapped upload
+        // memory, unsent (still in `queued`) and written only under the
+        // feed's lock.
+        let dst = unsafe { q.data.add((at - q.at) as usize) };
+        // With the check: taken into the model, and from there into the
+        // upload memory (write-combined: not read back).
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[from - start..to - start];
+            take(from, beside.as_mut_ptr(), byte_len);
+            // SAFETY: `dst` is mapped upload memory of `byte_len` bytes,
+            // apart from the model.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, byte_len) };
+            QUEUED.store(true, Ordering::Release);
+            return true;
+        }
+        take(from, dst, byte_len);
+        QUEUED.store(true, Ordering::Release);
+        true
     }
 }
 
@@ -1936,8 +2070,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                 None => {
                     no_upload_memory();
                     let mut guard = feed();
-                    guard.pending_small.clear();
-                    guard.scratch.clear();
+                    guard.clear_pending();
                     // (Copies owed with the lock let go, BOGDY_FEED_UNLOCKED, finished first.)
                     drain_wait();
                     QUEUED.store(false, Ordering::Release);
@@ -1966,19 +2099,10 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
+/// Small writes waiting in `pending_small` are flushed first
+/// ([`drain_for_send`]), so they go up with this submission, not a later one.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        // (Copies owed with the lock let go, BOGDY_FEED_UNLOCKED, finished first.)
-        drain_wait();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
-    };
+    let (queued, buffer) = drain_for_send(number)?;
     if queued.is_empty() {
         return None;
     }
@@ -2096,5 +2220,41 @@ mod coalesce_tests {
         // An overlapping write joins past the bound (its order needs one block).
         let blocks = coalesce_spans(vec![w(0, 90, 0), w(80, 40, 1)], 0, &[], 4096, 100);
         assert_eq!(blocks.iter().map(|b| (b.0, b.1)).collect::<Vec<_>>(), vec![(0, 120)]);
+    }
+
+    #[test]
+    fn a_write_meets_the_pending_hull_gaps_included() {
+        // Pending writes at [100, 164) and [400, 432): hull [100, 432).
+        assert!(hull_hits(100, 432, 200, 300), "inside the gap a flush fills");
+        assert!(hull_hits(100, 432, 0, 101));
+        assert!(hull_hits(100, 432, 431, 5000));
+        assert!(!hull_hits(100, 432, 0, 100), "touching below");
+        assert!(!hull_hits(100, 432, 432, 5000), "touching above");
+    }
+
+    #[test]
+    fn writes_in_place_only_into_the_latest_overlapping_copy_that_holds_them() {
+        let spans = |v: &[(u64, u64)]| v.to_vec().into_iter();
+        // Lone container.
+        assert_eq!(in_place(spans(&[(0, 4096)]), 100, 200, 64), Some(0));
+        // A later disjoint copy does not hide the container.
+        assert_eq!(in_place(spans(&[(0, 4096), (8192, 64)]), 100, 200, 64), Some(0));
+        // A later copy overlapping in part: queued as its own.
+        assert_eq!(in_place(spans(&[(0, 4096), (150, 100)]), 100, 200, 64), None);
+        // A later copy holding it whole is the latest: it is the one.
+        assert_eq!(in_place(spans(&[(0, 4096), (64, 256)]), 100, 200, 64), Some(1));
+        // The latest overlapping copy holds only part (an earlier one holds
+        // it whole): never written into the earlier one.
+        assert_eq!(in_place(spans(&[(0, 4096), (0, 150)]), 100, 200, 64), None);
+        // Exact bounds count as held.
+        assert_eq!(in_place(spans(&[(100, 100)]), 100, 200, 64), Some(0));
+        // Touching is not overlapping.
+        assert_eq!(in_place(spans(&[(0, 4096), (200, 16)]), 100, 200, 64), Some(0));
+        // None queued, or the container is past the scan.
+        assert_eq!(in_place(Vec::<(u64, u64)>::new().into_iter(), 100, 200, 64), None);
+        let mut far = vec![(0u64, 4096u64)];
+        far.extend((0..4).map(|k| (10_000 + 100 * k, 16)));
+        assert_eq!(in_place(far.clone().into_iter(), 100, 200, 4), None);
+        assert_eq!(in_place(far.into_iter(), 100, 200, 5), Some(0));
     }
 }
