@@ -2116,6 +2116,22 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether every buffer access's offset or element index is clamped below 2 GiB of
+/// bytes (`shader::Shader::op`): for a host that adds an offset to a view's address
+/// without bounding it (NVIDIA under vkd3d-proton, base project pull requests 526 and
+/// 542). On by default except on AMD GPUs, whose native D3D12 views bound every access
+/// themselves (zeros past the end either way), where the clamp is only a `UMin` per
+/// access; overrideable via `BOGDY_ACCESS_CLAMP=0|1`. RX 7900 XTX, settled world
+/// scene: see the commit that made it.
+pub fn access_clamp_enabled() -> bool {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    match env_once(&ENV, "BOGDY_ACCESS_CLAMP").map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default

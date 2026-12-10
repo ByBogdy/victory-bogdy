@@ -121,7 +121,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, host_amd_now, heap_first_lane, heap_nonuniform_programs, host_uses_wave32, hair_wave64_on, native_wave64_program, set_card_max_wave, split_wave64_on, quad_live_on, set_host_amd, set_host_max_wave, set_host_rdna2,
+    access_clamp_enabled, bvh_fences_enabled, host_amd_now, heap_first_lane, heap_nonuniform_programs, host_uses_wave32, hair_wave64_on, native_wave64_program, set_card_max_wave, split_wave64_on, quad_live_on, set_host_amd, set_host_max_wave, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
