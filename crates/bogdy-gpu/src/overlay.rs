@@ -923,8 +923,38 @@ pub(crate) enum Texel {
     Rgba8,
     Bgra8,
     Rgb10a2,
+    /// Ten bits on an HDR10 swap chain (PQ, BT.2020): the colours are
+    /// encoded with [`srgb_to_hdr10_pq`] at the paper white in nits.
+    Rgb10a2Pq { paper_white: u16 },
     /// Four half floats; the colours are made linear.
     Rgba16f,
+}
+
+/// An sRGB colour (each in [0, 1]) as HDR10 signal values: made linear,
+/// taken from BT.709 to BT.2020 primaries (ITU-R BT.2087), scaled so that
+/// white is `paper_white` nits of PQ's 10,000, and encoded with the
+/// ST.2084 PQ curve.
+pub(crate) fn srgb_to_hdr10_pq(rgb: [f32; 3], paper_white: f32) -> [f32; 3] {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = 2523.0 / 32.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 128.0;
+    const C3: f32 = 2392.0 / 128.0;
+    let linear = |c: f32| {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let [r, g, b] = rgb.map(linear);
+    let wide = [
+        0.627404 * r + 0.329283 * g + 0.043313 * b,
+        0.069097 * r + 0.919540 * g + 0.011362 * b,
+        0.016391 * r + 0.088013 * g + 0.895595 * b,
+    ];
+    wide.map(|c| {
+        let y = (c * paper_white / 10000.0).clamp(0.0, 1.0);
+        let ym1 = y.powf(M1);
+        ((C1 + C2 * ym1) / (1.0 + C3 * ym1)).powf(M2)
+    })
 }
 
 impl Texel {
@@ -949,7 +979,7 @@ fn half(v: f32) -> u16 {
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight- and
 /// ten-bit formats (which the title's frame fills with display values),
-/// made linear for the float one.
+/// made linear for the float one, PQ-encoded for an HDR10 output.
 ///
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
@@ -962,6 +992,16 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
         } else {
             ((c + 0.055) / 1.055).powf(2.4)
         }
+    };
+    // HDR10: a panel has few distinct colours (flat fills, and the edges of
+    // its text), each encoded once.
+    let mut pq: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
+    let mut pq_of = |paper_white: u16, rgb: [u8; 3]| {
+        *pq.entry(rgb).or_insert_with(|| {
+            let [r, g, b] = srgb_to_hdr10_pq(rgb.map(|v| f32::from(v) / 255.0), f32::from(paper_white))
+                .map(|c| (c * 1023.0).round().clamp(0.0, 1023.0) as u32);
+            r | g << 10 | b << 20 | 3 << 30
+        })
     };
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
@@ -983,6 +1023,9 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
                         let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
+                    }
+                    Texel::Rgb10a2Pq { paper_white } => {
+                        out.add(4 * x).cast::<u32>().write_unaligned(pq_of(paper_white, [r, g, b]));
                     }
                     Texel::Rgba16f => {
                         let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
@@ -1212,6 +1255,8 @@ mod copy {
     /// on with the lists that copy from it.
     struct Drawn {
         output: (u32, u32, i32, (u32, u32)),
+        /// How the buffer is encoded (SDR or HDR10 on the same format).
+        texel: Texel,
         /// The place's epoch when this was made ([`super::epoch_at`]).
         epoch: u64,
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
@@ -1246,6 +1291,8 @@ mod copy {
     /// output's format at the copy's pitch.
     struct Ready {
         output: (u32, u32, i32, (u32, u32)),
+        /// How `encoded` is encoded.
+        texel: Texel,
         /// The place's epoch when its making began ([`super::epoch_at`]).
         epoch: u64,
         number: u64,
@@ -1317,10 +1364,16 @@ mod copy {
         Some((number, picture, inset))
     }
 
+    /// How a panel is laid out in a back buffer of `format`: PQ-encoded at
+    /// the paper white when the swap chain presents HDR10 (only ever ten-bit:
+    /// `crate::hdr::apply_swap_chain`).
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Texel::Rgba8,
             DXGI_FORMAT_B8G8R8A8_UNORM => Texel::Bgra8,
+            DXGI_FORMAT_R10G10B10A2_UNORM if crate::hdr::hdr_active() => {
+                Texel::Rgb10a2Pq { paper_white: crate::hdr::paper_white().round() as u16 }
+            }
             DXGI_FORMAT_R10G10B10A2_UNORM => Texel::Rgb10a2,
             DXGI_FORMAT_R16G16B16A16_FLOAT => Texel::Rgba16f,
             _ => return None,
@@ -1439,10 +1492,12 @@ mod copy {
         let epoch = super::epoch_at(place);
         // On the overlay's thread path a picture of what the place showed
         // before it was put away is not shown while the new one is made.
-        if drawn.as_ref().is_some_and(|d| d.output != output || (off_present && d.epoch != epoch)) {
+        // A change between SDR and HDR10 keeps the format but not the encoding.
+        if drawn.as_ref().is_some_and(|d| d.output != output || d.texel != texel || (off_present && d.epoch != epoch)) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, epoch, buffer: None, number: 0, inset: 0, strips: Vec::new() });
+        let d = drawn
+            .get_or_insert_with(|| Drawn { output, texel, epoch, buffer: None, number: 0, inset: 0, strips: Vec::new() });
         let pitch_of =
             move |w: u32| (w as u64 * texel.bytes() as u64).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
         // The corner's panel (the performance panel, made anew four times a
@@ -1453,6 +1508,8 @@ mod copy {
             let ready = {
                 let mut ready = READY[place as usize].lock().unwrap_or_else(|e| e.into_inner());
                 match ready.take() {
+                    // Encoded for SDR when the output is now HDR10, or the other way.
+                    Some(r) if r.texel != texel => None,
                     Some(r) => match verdict((r.output, r.epoch, r.number), output, epoch, d.number) {
                         Verdict::Take => Some(r),
                         Verdict::Keep => {
@@ -1486,7 +1543,7 @@ mod copy {
                         // SAFETY: `encoded` is `pitch` bytes a row for the picture's rows.
                         unsafe { encode(&picture, texel, encoded.as_mut_ptr(), pitch as usize) };
                         *READY[place as usize].lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(Ready { output, epoch, number, picture, inset, encoded });
+                            Some(Ready { output, texel, epoch, number, picture, inset, encoded });
                     }
                 });
                 if let Err(job) = queued {
@@ -1781,5 +1838,43 @@ mod tests {
         let png = preview::png(3, 2, &[[1, 2, 3]; 6]);
         assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         assert_eq!(&png[16..24], &[0, 0, 0, 3, 0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn should_encode_srgb_as_hdr10_pq_at_paper_white() {
+        let black = srgb_to_hdr10_pq([0.0; 3], 150.0);
+        // PQ(0) is c1^m2, about 7.3e-7: black to well under a ten-bit step.
+        assert!(black.iter().all(|&c| c.abs() < 1e-4), "{black:?}");
+        let white = srgb_to_hdr10_pq([1.0; 3], 150.0);
+        assert!(white.iter().all(|&c| (c - 0.55).abs() < 0.01), "{white:?}");
+        // Brighter paper white, brighter signal.
+        assert!(srgb_to_hdr10_pq([1.0; 3], 300.0)[1] > white[1]);
+        let mut last = [-1.0f32; 3];
+        for i in 0..=255u8 {
+            let v = f32::from(i) / 255.0;
+            let now = srgb_to_hdr10_pq([v; 3], 150.0);
+            assert!(now.iter().zip(&last).all(|(n, l)| n >= l), "not monotonic at {i}: {last:?} -> {now:?}");
+            last = now;
+        }
+    }
+
+    #[test]
+    fn should_write_hdr10_texels_only_for_the_pq_texel() {
+        let picture = Picture { width: 2, height: 1, radius: 0, pixels: vec![[0, 0, 0], [255, 255, 255]] };
+        let mut sdr = [0u8; 8];
+        let mut hdr = [0u8; 8];
+        // SAFETY: two four-byte texels in one row of eight bytes.
+        unsafe {
+            encode(&picture, Texel::Rgb10a2, sdr.as_mut_ptr(), 8);
+            encode(&picture, Texel::Rgb10a2Pq { paper_white: 150 }, hdr.as_mut_ptr(), 8);
+        }
+        let texel = |b: &[u8; 8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+        assert_eq!(texel(&sdr, 1), 1023 | 1023 << 10 | 1023 << 20 | 3 << 30);
+        assert_eq!(texel(&hdr, 0), 3 << 30);
+        let white = texel(&hdr, 1);
+        for shift in [0, 10, 20] {
+            let c = (white >> shift) & 1023;
+            assert!((548..=570).contains(&c), "{c}");
+        }
     }
 }
