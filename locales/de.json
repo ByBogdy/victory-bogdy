@@ -46,6 +46,8 @@
     "setting.mouse_sensitivity.about": "How fast the mouse turns the camera, a factor on the layer's own speed. Default: controls.ini's sensitivity, else 1. Wins over controls.ini.",
     "setting.mouse_invert_y.label": "Invert mouse Y",
     "setting.mouse_invert_y.about": "Moving the mouse forward looks down instead of up. Default: controls.ini's invert_y, else off. Wins over controls.ini.",
+    "setting.vehicle_auto_center.label": "Vehicle camera auto-center",
+    "setting.vehicle_auto_center.about": "On: the vehicle camera swings back behind the car (the game's own). Off: it stays where you left it. Auto: it stays put for 1.5 s after you move the mouse, then centers. F8 cycles it while driving. Default: controls.ini's vehicle_auto_center, else on. Wins over controls.ini. If it was on at start, off or auto take effect at the next start.",
     "setting.discord_presence.label": "Discord Rich Presence",
     "setting.discord_presence.about": "Shows on your Discord profile that you play BY BOGDY 6 PC EDITION. Local only: it speaks to the Discord app on this PC through its pipe (needs PowerShell 7), no other network.",
     "setting.skip_intro.label": "Intro-Videos überspringen",

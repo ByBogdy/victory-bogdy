@@ -71,7 +71,7 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
 }
 
 /// A resource bound by register, as `PSV0` lists it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 3 to 5 SRV (typed, raw,
     /// structured), 6 to 9 UAV (the same, and structured with a counter).
@@ -151,6 +151,8 @@ struct File {
 
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+/// The folder [`FOLDER`] was read from.
+static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -190,7 +192,16 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER
+        .get_or_init(|| {
+            folder().and_then(|dir| {
+                let _ = DIR.set(dir.clone());
+                read(&dir)
+            })
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -597,10 +608,149 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// The shadow replacement NVIDIA's 616.00..621.00 drivers run out of memory
+/// compiling (MiniXS `NVIDIA_SHADOW_REPLACE`, upstream issue #249).
+const NVIDIA_OOM_SHADOW: &str = "191ecaed66eea3b1";
+
+/// VIctory Bogdy V2.0: whether [`NVIDIA_OOM_SHADOW`]'s replacement is left
+/// for the translated program: only on an NVIDIA card, on drivers
+/// 616.00..621.00 unless `BOGDY_NVIDIA_SHADOW_REPLACE=1` (`=0` skips it on any
+/// NVIDIA driver). Never on AMD or any other card, nor without a host device
+/// (`crate::vendor::nvidia_driver` is `None` there, and the switch is not read).
+fn skip_nvidia_shadow_now() -> bool {
+    let Some(version) = crate::vendor::nvidia_driver() else {
+        return false;
+    };
+    let skip = skip_nvidia_shadow(version, std::env::var("BOGDY_NVIDIA_SHADOW_REPLACE").ok().as_deref());
+    if skip {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                hash = NVIDIA_OOM_SHADOW,
+                driver = format_args!("{}.{:02}", version / 100, version % 100),
+                "shader replacement skipped on this NVIDIA driver (its compiler runs out of memory on it); the \
+                 translated program runs (BOGDY_NVIDIA_SHADOW_REPLACE=1 forces the replacement)"
+            );
+        }
+    }
+    skip
+}
+
+/// VIctory Bogdy V2.0: whether the ray-tracing replacements are taken from
+/// their NVIDIA build, every ray traced opaque (`nvidia-opaque\`, built by
+/// `apps/bogdy/build.rs`): their non-opaque candidate walks hang NVIDIA
+/// cards (DXGI_ERROR_DEVICE_HUNG; idea: upstream #3813, verified there on an RTX
+/// 4080). Only with an NVIDIA host device (native Windows), unless
+/// `BOGDY_OPAQUE_RAYS=0`; never on AMD or any other card.
+fn opaque_rays_now() -> bool {
+    static NOW: OnceLock<bool> = OnceLock::new();
+    if crate::vendor::nvidia_driver().is_none() {
+        return false;
+    }
+    *NOW.get_or_init(|| {
+        let on = opaque_rays(true, std::env::var("BOGDY_OPAQUE_RAYS").ok().as_deref());
+        tracing::info!(
+            on,
+            "NVIDIA: ray-tracing replacements traced with opaque rays (BOGDY_OPAQUE_RAYS=0 turns it off)"
+        );
+        on
+    })
+}
+
+/// [`opaque_rays_now`]'s rule: on an NVIDIA card unless switched off.
+fn opaque_rays(nvidia: bool, switch: Option<&str>) -> bool {
+    nvidia && !matches!(switch.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off"))
+}
+
+/// The NVIDIA builds that load, read once at their first use.
+static OPAQUE: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new();
+
+/// Program `hash`'s NVIDIA build when it is to run instead of `file`: on an
+/// NVIDIA card, when there is one and it binds exactly what `file` binds.
+fn opaque_build(hash: &str, stage: &str, file: &File) -> Option<&'static File> {
+    if !opaque_rays_now() {
+        return None;
+    }
+    let builds = OPAQUE.get_or_init(|| {
+        let Some(dir) = DIR.get().map(|d| d.join("nvidia-opaque")) else {
+            return HashMap::new();
+        };
+        let mut builds = HashMap::new();
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "dxil"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            match load(&path) {
+                Ok((key, build)) => {
+                    builds.insert(key, build);
+                }
+                Err(why) => tracing::warn!(file = %path.display(), "NVIDIA opaque-ray build refused: {why}"),
+            }
+        }
+        tracing::info!(folder = %dir.display(), builds = builds.len(), "NVIDIA opaque-ray builds read");
+        builds
+    });
+    let build = builds.get(&(hash.to_owned(), STAGES.iter().find(|s| s.0 == stage)?.0))?;
+    if build.bindings != file.bindings {
+        tracing::warn!(hash, stage, "NVIDIA opaque-ray build binds otherwise than its program: not used");
+        return None;
+    }
+    tracing::info!(hash, stage, file = %build.path.display(), "NVIDIA: replacement taken with opaque rays");
+    Some(build)
+}
+/// [`skip_nvidia_shadow_now`]'s rule for an NVIDIA driver `version`
+/// (hundredths) and the switch's text.
+fn skip_nvidia_shadow(version: u32, switch: Option<&str>) -> bool {
+    match switch.map(str::trim) {
+        Some("1") => false,
+        Some("0") => true,
+        _ => (61600..62100).contains(&version),
+    }
+}
+
+#[cfg(test)]
+mod nvidia_shadow_tests {
+    use super::{opaque_rays, skip_nvidia_shadow};
+
+    #[test]
+    fn should_trace_opaque_only_on_nvidia_unless_switched_off() {
+        assert!(opaque_rays(true, None));
+        assert!(opaque_rays(true, Some("1")));
+        assert!(!opaque_rays(true, Some(" 0 ")));
+        assert!(!opaque_rays(true, Some("OFF")));
+        assert!(!opaque_rays(false, None));
+        assert!(!opaque_rays(false, Some("1")));
+    }
+
+    #[test]
+    fn should_skip_only_on_the_affected_nvidia_drivers_unless_switched() {
+        assert!(skip_nvidia_shadow(61600, None));
+        assert!(skip_nvidia_shadow(62099, None));
+        assert!(!skip_nvidia_shadow(61599, None));
+        assert!(!skip_nvidia_shadow(62100, None));
+        assert!(!skip_nvidia_shadow(61620, Some("1")));
+        assert!(skip_nvidia_shadow(58000, Some(" 0 ")));
+    }
+
+    #[test]
+    fn should_never_skip_without_an_nvidia_host_device() {
+        // No NVIDIA device made (AMD, tests): the driver version is unknown.
+        assert!(!super::skip_nvidia_shadow_now());
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if stage == "compute" && hash == NVIDIA_OOM_SHADOW && skip_nvidia_shadow_now() {
+        return None;
+    }
     let file = file(hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
@@ -632,7 +782,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     *host = with;
-    host.dxil = file.bytes.clone();
+    // VIctory Bogdy V2.0: on an NVIDIA card, the build tracing every ray opaque
+    // where there is one (`nvidia-opaque\`); every other card runs the file's.
+    host.dxil = opaque_build(hash, stage, file).map_or_else(|| file.bytes.clone(), |b| b.bytes.clone());
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();

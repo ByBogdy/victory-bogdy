@@ -366,3 +366,45 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
 }
+
+/// Puts the code `build` makes for the address it is given (a page of ours
+/// within rel32 reach of `target`, up to 4096 bytes, made read-only and
+/// executable) there, and writes a jump to it over the instructions `old`
+/// at `target` (whole instructions, five bytes or more; what is left of
+/// them becomes no-ops). The code does what `old` did and jumps back to
+/// `target + old.len()` itself. Returns the code's address. On an error the
+/// title's code is as it was.
+///
+/// # Safety
+/// As [`call_stub`], with a jump instead of a call: `build`'s code may run
+/// in place of `old` with the stack and registers as they are there.
+pub unsafe fn jump_stub(target: usize, old: &[u8], build: impl FnOnce(usize) -> Vec<u8>) -> Result<usize, DetourError> {
+    if !(5..=MAX_DISPLACED).contains(&old.len()) {
+        return Err(DetourError::Length(old.len()));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))? as usize;
+    let code = build(page);
+    if code.len() > PAGE {
+        return Err(DetourError::Length(code.len()));
+    }
+    // SAFETY: our fresh page, writable; made executable for the title.
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+        let mut was = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was) == 0 {
+            return Err(DetourError::Protect(page));
+        }
+        FlushInstructionCache(GetCurrentProcess(), page as *const _, code.len());
+    }
+    let to = i32::try_from(page as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(page))?;
+    let mut new = vec![0x90u8; old.len()];
+    new[0] = 0xE9;
+    new[1..5].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }?;
+    Ok(page)
+}

@@ -1,6 +1,6 @@
 //! Maintainer-requested visible identity. Upstream notices stay unchanged.
 
-pub const WINDOW_TITLE: &str = "BY BOGDY 6 PC EDITION";
+pub const WINDOW_TITLE: &str = "GRAND THEFT AUTO 6 - BY BOGDY";
 
 /// The product name shown to the player (overlay headers, message boxes).
 pub const PRODUCT_NAME: &str = "BY BOGDY 6 PC EDITION";

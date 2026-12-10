@@ -29,6 +29,8 @@ use std::time::SystemTime;
 #[allow(dead_code)]
 #[path = "../../crates/bogdy-gpu/src/branding.rs"]
 mod branding;
+// VIctory Bogdy V2.0: the NVIDIA build of the ray-tracing replacements.
+mod opaque_rays;
 
 fn icon_resource() {
     use std::path::PathBuf;
@@ -176,9 +178,19 @@ fn dxc() -> PathBuf {
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+    compile_in(dxc, from, None, to, profile)
+}
+
+/// [compile], with `includes` searched for `#include` (a source written
+/// away from its folder).
+fn compile_in(dxc: &Path, from: &Path, includes: Option<&Path>, to: &Path, profile: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+    let mut command = Command::new(dxc);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    if let Some(dir) = includes {
+        command.arg("-I").arg(dir);
+    }
+    let run = command
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -239,5 +251,63 @@ fn replacements() {
             failed.push(e);
         }
     }
+    opaque_builds(&sources, &out, include, &mut compiler, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+/// VIctory Bogdy V2.0: the NVIDIA build of each program of
+/// [`opaque_rays::OPAQUE_RAY_PROGRAMS`], into `<out>\nvidia-opaque\` (the
+/// layer takes it on an NVIDIA card only; every other card runs the build
+/// beside it, unchanged). Its source is written into `OUT_DIR` and compiled
+/// with the sources' folder searched for includes.
+fn opaque_builds(
+    sources: &Path,
+    out: &Path,
+    include: Option<SystemTime>,
+    compiler: &mut Option<PathBuf>,
+    failed: &mut Vec<String>,
+) {
+    let to_dir = out.join("nvidia-opaque");
+    if let Err(e) = std::fs::create_dir_all(&to_dir) {
+        failed.push(format!("{}: {e}", to_dir.display()));
+        return;
+    }
+    let work = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("nvidia-opaque");
+    if let Err(e) = std::fs::create_dir_all(&work) {
+        failed.push(format!("{}: {e}", work.display()));
+        return;
+    }
+    let script = modified(Path::new(env!("CARGO_MANIFEST_DIR")).join("opaque_rays.rs").as_path());
+    println!("cargo:rerun-if-changed=opaque_rays.rs");
+    for hash in opaque_rays::OPAQUE_RAY_PROGRAMS {
+        let name = format!("{hash}.compute");
+        let path = sources.join(format!("{name}.hlsl"));
+        let Some(from) = modified(&path) else {
+            failed.push(format!("{}: missing (named in opaque_rays.rs)", path.display()));
+            continue;
+        };
+        let to = to_dir.join(format!("{name}.dxil"));
+        if modified(&to).is_some_and(|made| Some(made) >= Some(from) && Some(made) >= include && Some(made) >= script) {
+            continue;
+        }
+        let source = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                failed.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        let Some(variant) = opaque_rays::opaque_variant(&source) else {
+            failed.push(format!("{}: no ray query to trace opaque (opaque_rays.rs)", path.display()));
+            continue;
+        };
+        let written = work.join(format!("{name}.hlsl"));
+        if let Err(e) = std::fs::write(&written, variant) {
+            failed.push(format!("{}: {e}", written.display()));
+            continue;
+        }
+        if let Err(e) = compile_in(compiler.get_or_insert_with(dxc), &written, Some(sources), &to, "cs_6_6") {
+            failed.push(e);
+        }
+    }
 }

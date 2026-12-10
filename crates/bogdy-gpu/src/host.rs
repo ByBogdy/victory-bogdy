@@ -820,6 +820,49 @@ pub(crate) fn retire<T: 'static>(object: T) {
         .push((started, Retired(Box::new(object))));
 }
 
+/// [`retire`] for many objects with one lock of the retired list.
+pub(crate) fn retire_all<T: 'static>(objects: Vec<T>) {
+    if objects.is_empty() {
+        return;
+    }
+    let started = STARTED.load(Ordering::Acquire);
+    if started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(objects.len() as u64, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    retired.extend(objects.into_iter().map(|object| (started, Retired(Box::new(object)))));
+}
+
+/// Keeps the first of each key, in order (`BOGDY_MIPS_DEDUP`): upload
+/// buffers cut from one arena come once per upload.
+fn dedup_by_key<T>(items: impl IntoIterator<Item = T>, mut key_of: impl FnMut(&T) -> usize) -> Vec<T> {
+    let mut seen = FastSet::default();
+    items.into_iter().filter(|item| seen.insert(key_of(item))).collect()
+}
+
+/// Retires upload buffers until this submission has finished: each one
+/// once, in one batch, with `BOGDY_MIPS_DEDUP`; else each as V1.8 did.
+fn retire_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
+    if crate::perf_flags::mips_dedup() {
+        retire_all(dedup_by_key(buffers, |b| b.as_raw() as usize));
+    } else {
+        for buffer in buffers {
+            retire(buffer);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn should_keep_each_upload_buffer_once_in_first_seen_order() {
+    let kept = dedup_by_key([0x1000usize, 0x1000, 0x2000, 0x1000, 0x3000, 0x2000], |&p| p);
+    assert_eq!(kept, vec![0x1000, 0x2000, 0x3000]);
+    assert!(dedup_by_key(Vec::<usize>::new(), |&p| p).is_empty());
+}
+
 /// Background reaper channel so heavy COM `Release()` drops of completed
 /// uploads/shadows do not stall `larp-relay` or `Host::submit`.
 fn reaper_tx() -> Option<&'static std::sync::mpsc::Sender<Vec<(u64, Retired)>>> {
@@ -1732,6 +1775,24 @@ fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: b
     Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
 }
 
+/// The NVIDIA driver version (hundredths) of a user-mode driver version
+/// `a.b.c.d`: the last digit of `c` and the four of `d` (`32.0.15.6161` is
+/// 561.61).
+pub(crate) fn nvidia_version_of_umd(umd: u64) -> u32 {
+    let c = ((umd >> 16) & 0xFFFF) as u32;
+    let d = (umd & 0xFFFF) as u32;
+    (c % 10) * 10000 + d
+}
+
+#[cfg(test)]
+#[test]
+fn should_read_nvidia_driver_versions_from_the_umd_version() {
+    let umd = |a: u64, b: u64, c: u64, d: u64| a << 48 | b << 32 | c << 16 | d;
+    assert_eq!(nvidia_version_of_umd(umd(32, 0, 15, 6161)), 56161);
+    assert_eq!(nvidia_version_of_umd(umd(32, 0, 16, 1620)), 61620);
+    assert_eq!(nvidia_version_of_umd(umd(32, 0, 16, 2100)), 62100);
+}
+
 #[cfg(test)]
 #[test]
 fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
@@ -1825,6 +1886,9 @@ fn create() -> windows::core::Result<Host> {
             // What the TDR settings are, also when no card made the device.
             .inspect_err(|_| crate::tdr::log())?;
         crate::adapter::made_on(device.GetAdapterLuid(), fell_back);
+        // VIctory Bogdy V2.0, NVIDIA only (idea: larp #1858): the title's static
+        // samplers before anything else has one; nothing on any other card.
+        crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
@@ -1891,10 +1955,36 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let is_amd = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x1002);
+        // VIctory Bogdy V2.0: the real vendor (`crate::vendor`): DXGI's own
+        // id on every card nothing spoofs, so an AMD card stays AMD.
+        let real_vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| {
+            let real = crate::vendor::of_desc(&d);
+            if real != d.VendorId {
+                tracing::warn!(
+                    dxgi_vendor = format_args!("{:#06x}", d.VendorId),
+                    real_vendor = format_args!("{real:#06x}"),
+                    "host device: DXGI's vendor id is spoofed (OptiScaler's Dxgi spoofing, or DXVK); the card's real \
+                     vendor decides the GPU paths"
+                );
+            }
+            crate::vendor::device_made(crate::vendor::Card { vendor: real, device: d.DeviceId, name: crate::adapter::name_of(&d) });
+            real
+        });
+        // NVIDIA only: the driver's mapped shader cache out of the working set.
+        if real_vendor == Some(crate::vendor::NVIDIA) {
+            crate::drivercache::second();
+            if native && let Some(a) = adapter.as_ref() {
+                if let Ok(umd) = a.CheckInterfaceSupport(&IDXGIDevice::IID) {
+                    let version = nvidia_version_of_umd(umd as u64);
+                    crate::vendor::nvidia_driver_found(version);
+                    tracing::info!(
+                        driver = format_args!("{}.{:02}", version / 100, version % 100),
+                        "host device: NVIDIA card (NVIDIA paths on; AMD paths off)"
+                    );
+                }
+            }
+        }
+        let is_amd = real_vendor == Some(crate::vendor::AMD);
         bogdy_shader::emit::set_host_amd(is_amd);
         // AMD RDNA 2 under Windows, by what its driver lacks: byte offset views
         // (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see `crate::byteviews`).
@@ -7908,11 +7998,7 @@ impl Host {
             keep_small(number, (lease, list), Vec::new());
         }
         // Until this submission has finished (it is counted started).
-        for upload in drained.uploads {
-            if let Some(buffer) = upload.buffer() {
-                retire(buffer);
-            }
-        }
+        retire_upload_buffers(drained.uploads.into_iter().filter_map(|upload| upload.buffer()));
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -7941,6 +8027,14 @@ impl Host {
             static ON: OnceLock<bool> = OnceLock::new();
             *ON.get_or_init(|| bogdy_core::switches::var("BOGDY_MIP_BATCH_BARRIERS").is_some_and(|v| v == "1"))
         }
+        fn mip_seen_index() -> bool {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| {
+                let on = crate::perf_flags::env_on("BOGDY_MIP_SEEN_INDEX");
+                tracing::info!(on, "perf: index large mip upload batches (BOGDY_MIP_SEEN_INDEX)");
+                on
+            })
+        }
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
@@ -7956,14 +8050,29 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        // Keep the linear scan for small batches. Seen owns the Arcs until
+        // submission ends, so their identities cannot be reused in the map.
+        fn find(
+            seen: &mut Vec<Seen>, index: &mut Option<FastMap<usize, usize>>, hosted: &std::sync::Arc<Hosted>,
+        ) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            let existing = match index {
+                Some(index) => index.get(&key).copied(),
+                None => seen.iter().position(|entry| std::sync::Arc::ptr_eq(&entry.hosted, hosted)),
+            };
+            if let Some(i) = existing {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            let i = seen.len() - 1;
+            if let Some(index) = index {
+                index.insert(key, i);
+            } else if seen.len() == 96 && mip_seen_index() {
+                *index = Some(seen.iter().enumerate().map(|(i, entry)| (std::sync::Arc::as_ptr(&entry.hosted) as usize, i)).collect());
+            }
+            Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -7978,6 +8087,7 @@ impl Host {
         };
         crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut seen_index = None;
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
@@ -8012,7 +8122,7 @@ impl Host {
                         match op {
                             Op::Upload { into, buffer, copies } => {
                                 buffers.push(buffer.clone());
-                                let Some(i) = find(&mut seen, into) else { continue };
+                                let Some(i) = find(&mut seen, &mut seen_index, into) else { continue };
                                 batch.resize(seen.len(), None);
                                 if conflicts(&batch, i, D3D12_RESOURCE_STATE_COPY_DEST) {
                                     flush(&mut barriers, &mut pending, &mut batch);
@@ -8034,7 +8144,7 @@ impl Host {
                                 }
                             }
                             Op::Copy { from, into, subresources } => {
-                                let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                                let (Some(f), Some(i)) = (find(&mut seen, &mut seen_index, from), find(&mut seen, &mut seen_index, into)) else {
                                     continue;
                                 };
                                 batch.resize(seen.len(), None);
@@ -8063,7 +8173,7 @@ impl Host {
                                 }
                             }
                             Op::Shows { handle, hosted } => {
-                                let _ = find(&mut seen, hosted);
+                                let _ = find(&mut seen, &mut seen_index, hosted);
                                 shows.push((*handle, hosted.clone()));
                             }
                         }
@@ -8075,7 +8185,7 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut seen, &mut seen_index, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -8095,7 +8205,7 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (find(&mut seen, &mut seen_index, from), find(&mut seen, &mut seen_index, into)) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
@@ -8118,7 +8228,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut seen_index, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -8172,11 +8282,21 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire(buffer);
-        }
+        retire_upload_buffers(buffers);
         drop(seen);
         drop(ops);
+        if crate::perf_flags::mips_dedup() {
+            let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+            let (slots, creation_slots) = crate::texevents::mip_slots_to_remake_batch(&handles);
+            crate::mips::remade((slots.len() + creation_slots.len()) as u64);
+            for slot in slots {
+                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+            }
+            for slot in creation_slots {
+                crate::descriptor::mirror_now(slot);
+            }
+            return;
+        }
         for (handle, _) in shows {
             let (slots, creation_slots) = crate::texevents::mip_slots_to_remake(handle);
             crate::mips::remade((slots.len() + creation_slots.len()) as u64);
@@ -14988,12 +15108,13 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
-    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`, the
+    /// real one: `crate::vendor`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+            .is_some_and(|d| crate::vendor::of_desc(&d) == crate::vendor::AMD)
     }
 
     /// The host GPU adapter's PCI vendor and device ids.
@@ -15001,7 +15122,7 @@ impl Host {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .map(|d| (d.VendorId, d.DeviceId))
+            .map(|d| (crate::vendor::of_desc(&d), d.DeviceId))
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
@@ -15009,7 +15130,7 @@ impl Host {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+            .is_some_and(|d| crate::vendor::of_desc(&d) == crate::vendor::NVIDIA && d.DedicatedVideoMemory > 0)
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

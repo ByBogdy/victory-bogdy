@@ -370,7 +370,11 @@ fn key_row(i: usize) -> (&'static str, String, &'static str) {
             if mouse::keyboard_driving_wanted() { "on" } else { "off" }.to_owned(),
             "At the wheel W / S are gas / brake, Shift / Ctrl lean.",
         ),
-        2 => ("Reset keys", "Enter".to_owned(), "Classic PC keys, sensitivity 1, nothing inverted."),
+        2 => (
+            "Reset keys",
+            "Enter".to_owned(),
+            "Classic PC keys, sensitivity 1, nothing inverted, vehicle camera auto-center back to the launcher's choice (else on).",
+        ),
         _ => mouse::CONTROLS
             .get(i - KEY_HEAD)
             .map_or(("", String::new(), ""), |m| (m.label, mouse::format_binding(m.key), m.about)),

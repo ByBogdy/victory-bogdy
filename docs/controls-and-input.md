@@ -35,7 +35,7 @@ Open **`F1`** and go to the **Keys & mouse** page: pick a control, press `Enter`
 Any gamepad button (XInput, SDL and PlayStation pads) can give the game another button: the F1 menu's **Controls** page has one entry per button (takes effect at once) and **Reset gamepad buttons** puts them all back. The same values can be set as `pad_a = B` ... in `controls.ini` (see the example file), in the settings file's `[controls]` section, or with `VICTORY_PAD_<BUTTON>` (environment wins, then the settings file, then `controls.ini`). The F1 menu itself always reads the buttons as they are. `VICTORY_PAD_REMAP=0` turns every remap off.
 
 ### Showing PC Key-Cap Button Prompts In-Game
-To replace in-game Xbox controller icons with PC Keyboard key caps, set in `Bogdy\bin\launch.ps1`:
+With `BOGDY_PROMPTS=auto` (the default) and `BOGDY_CONTROLS=auto`, prompts follow the last device you used: key caps after a key, a mouse click or a deliberate mouse movement; PlayStation symbols after a DualSense/DS4; Xbox prompts after another pad. Prompts already on screen (doors, vehicle and quick-time prompts, cached hints) switch as soon as you change device. With `BOGDY_CONTROLS=mnk` or `pad`, `auto` is chosen once at start (key caps for `mnk` or when no controller is connected). `BOGDY_PROMPTS=xbox` (or `pad`) keeps the stock Xbox icons. To force key caps always, set in `Bogdy\bin\launch.ps1`:
 ```powershell
 $env:BOGDY_PROMPTS = 'keys'
 ```

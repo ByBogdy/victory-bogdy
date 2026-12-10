@@ -37,6 +37,24 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+/// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
+/// any of the four slots right now. Asked once at start for the prompt style:
+/// an empty slot can take up to ~67 ms to answer. Idea: larp fe27a174.
+#[cfg(windows)]
+pub fn xinput_pad_present() -> bool {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    (0..4u32).any(|slot| {
+        let mut state = XINPUT_STATE::default();
+        // SAFETY: room for the state.
+        unsafe { XInputGetState(slot, &mut state) == 0 }
+    })
+}
+
+#[cfg(not(windows))]
+pub fn xinput_pad_present() -> bool {
+    false
+}
+
 /// Installs the DualSense adaptive-trigger hook when `BOGDY_DS_TRIGGERS=1` is set.
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
@@ -122,6 +140,58 @@ impl PadState {
                 .iter()
                 .any(|v| v.abs() > 0.25)
     }
+}
+
+/// The kind of device the player used last, for prompts that follow it
+/// (`BOGDY_PROMPTS=auto`). Idea: larp #3135.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key, a mouse button or a mouse movement.
+    KeyboardMouse,
+    /// A host pad read through XInput or SDL, which do not say what it is.
+    Pad,
+    /// A DualSense or DualShock 4 read over native HID.
+    PlayStationPad,
+}
+
+/// [`LastInput`] as a number; 0 until anything is used.
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+fn note_input(input: LastInput) {
+    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The kind of device the player used last; `None` until any is used.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
+    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
+        assert_eq!(LastInput::from_code(input.code()), Some(input));
+    }
+    assert_eq!(LastInput::from_code(0), None);
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -238,6 +308,9 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
+        if pad.pressed() {
+            note_input(LastInput::Pad);
+        }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
@@ -838,6 +911,9 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        if !keys.is_empty() {
+            note_input(LastInput::KeyboardMouse);
+        }
         let any_pad = pads.iter().any(Option::is_some);
         // While a host pad is in use (pressed in the last 300 ms) the keyboard
         // is a keyboard; after that the keyboard and mouse press the pads
@@ -1642,6 +1718,9 @@ mod host {
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 PS_SLOT_IDS[slot].store(ps_id, Ordering::Relaxed);
+                if ps_pad.pressed() {
+                    super::note_input(super::LastInput::PlayStationPad);
+                }
                 return Some(ps_pad);
             }
             PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);

@@ -78,6 +78,10 @@ pub enum Target {
     /// The mouse's vertical look inverted (`BOGDY_MOUSE_INVERT_Y`): 0 off,
     /// 1 on.
     MouseInvertY,
+    /// The vehicle camera's auto-center (`BOGDY_VEHICLE_AUTO_CENTER`,
+    /// `bogdy_hle::vehicle`): 0 off, 1 on (the title's own), 2 auto (held
+    /// free 1.5 s after mouse motion).
+    VehicleAutoCenter,
     /// VIctory Bogdy's Discord Rich Presence (`VICTORY_DISCORD_PRESENCE`,
     /// `bogdy_hle::discord`): 0 off, 1 on.
     DiscordPresence,
@@ -110,6 +114,10 @@ pub enum Target {
     /// [`RtPreset::sets`] together and the host's bottom-level update rate
     /// (`bogdy_gpu::rt::set_lite`). Never removes ray tracing from the build.
     RtPreset,
+    /// VIctory Bogdy V2.0, NVIDIA cards only: DLSS's preset
+    /// (`BOGDY_DLSS_PRESET`, `bogdy_gpu::dlss`): 0 auto (by mode), else
+    /// NGX's preset number (5 E, 10 J ... 13 M); default the card's.
+    DlssPreset,
 }
 
 /// The gamepad buttons a [`Target::PadButton`] remaps, by index: the
@@ -140,6 +148,7 @@ impl Target {
             Target::DisplayMode => Some("windowed"),
             Target::MouseSensitivity => Some("controls.ini, else 1"),
             Target::MouseInvertY => Some("off"),
+            Target::VehicleAutoCenter => Some("controls.ini, else on"),
             Target::DiscordPresence => Some("on"),
             Target::Anisotropy => Some("16x"),
             Target::SkipIntro => Some("off"),
@@ -149,6 +158,7 @@ impl Target {
             Target::PadReset => Some("reset"),
             Target::PictureMode => Some("custom"),
             Target::RtPreset => Some("custom"),
+            Target::DlssPreset => Some("the card's"),
         }
     }
 
@@ -168,11 +178,13 @@ impl Target {
                 | Target::DisplayMode
                 | Target::MouseSensitivity
                 | Target::MouseInvertY
+                | Target::VehicleAutoCenter
                 | Target::Anisotropy
                 | Target::SkipIntro
                 | Target::Hdr
                 | Target::FpsMode
                 | Target::PadButton(_)
+                | Target::DlssPreset
         )
     }
 
@@ -197,6 +209,7 @@ impl Target {
             | Target::DisplayMode
             | Target::MouseSensitivity
             | Target::MouseInvertY
+            | Target::VehicleAutoCenter
             | Target::DiscordPresence
             | Target::Anisotropy
             | Target::SkipIntro
@@ -205,7 +218,8 @@ impl Target {
             | Target::PadButton(_)
             | Target::PadReset
             | Target::PictureMode
-            | Target::RtPreset => false,
+            | Target::RtPreset
+            | Target::DlssPreset => false,
         }
     }
 }
@@ -786,6 +800,18 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("BOGDY_MOUSE_INVERT_Y"),
     },
     Setting {
+        key: "vehicle_auto_center",
+        page: Page::Controls,
+        label: "Vehicle camera auto-center",
+        about: "On: the vehicle camera swings back behind the car (the game's own). Off: it stays where you left it. Auto: it stays put for 1.5 s after you move the mouse, then centers. F8 cycles it while driving. Default: controls.ini's vehicle_auto_center, else on. Wins over controls.ini. If it was on at start, off or auto take effect at the next start.",
+        // bogdy_hle::vehicle: the camera hook is placed at start unless the
+        // mode is on; once placed, every mode switches at once.
+        target: Target::VehicleAutoCenter,
+        choices: &[c("on", 1.0), c("off", 0.0), c("auto", 2.0)],
+        when: When::Now,
+        env: Some("BOGDY_VEHICLE_AUTO_CENTER"),
+    },
+    Setting {
         key: "discord_presence",
         page: Page::Picture,
         label: "Discord Rich Presence",
@@ -1062,6 +1088,177 @@ pub const SETTINGS: &[Setting] = &[
     pad("pad_right", "Gamepad d-pad right", 13, "VICTORY_PAD_RIGHT"),
 ];
 
+/// VIctory Bogdy V2.0: the card the rows are offered for ([`offered`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gpu {
+    /// AMD, Intel, or not known: [`SETTINGS`] exactly, as before V2.0.
+    Other,
+    /// An NVIDIA card: whether DLSS frame generation runs natively on it (Ada
+    /// and newer) and whether its multi frame generation does (Blackwell).
+    Nvidia { dlss_fg: bool, multi_frame: bool },
+}
+
+/// NVIDIA's own rows, and the rows that take another form on an NVIDIA card
+/// (same key: the file keeps one value whatever the card).
+mod nvidia {
+    use super::{Page, SWITCH, Setting, Target, When, c};
+
+    pub(super) const UPSCALER: Setting = Setting {
+        key: "upscaler",
+        page: Page::Picture,
+        label: "Upscaler",
+        about: "What upscales the picture: NVIDIA DLSS (the default where its files are there: the dlss folder or BOGDY_DLSS_PATH), or AMD FSR 3.1, in place of the title's own, which renders at two thirds of the output size (off).",
+        target: Target::Upscaler,
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0)],
+        when: When::Reset,
+        env: Some("BOGDY_UPSCALER"),
+    };
+
+    pub(super) const UPSCALER_MODE: Setting = Setting {
+        key: "upscaler_mode",
+        page: Page::Picture,
+        label: "Upscaler mode",
+        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1 (DLAA under DLSS: sharpest, slowest), ultra quality 0.75, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        target: Target::UpscalerScale,
+        choices: super::UPSCALER_SCALES,
+        when: When::Reset,
+        env: Some("BOGDY_UPSCALER_SCALE"),
+    };
+
+    pub(super) const DLSS_PRESET: Setting = Setting {
+        key: "dlss_preset",
+        page: Page::Picture,
+        label: "DLSS preset",
+        about: "DLSS's model: default, the card's (E, the CNN model, on RTX 20 and 30; M, the transformer, on RTX 40 and 50); auto, Streamline's choice by mode (K for DLAA, quality and balanced, M for performance, L for ultra performance); or one preset for every mode.",
+        target: Target::DlssPreset,
+        choices: &[c("auto", 0.0), c("E", 5.0), c("J", 10.0), c("K", 11.0), c("L", 12.0), c("M", 13.0)],
+        when: When::Start("DLSS's preset is read once, when NGX is made ready"),
+        env: Some("BOGDY_DLSS_PRESET"),
+    };
+
+    const FG_ABOUT: &str = "Pictures generated between the title's frames: 2x one to each, 3x two, 4x three (DLSS, MVFG), 6x five (DLSS multi frame generation where the driver offers it); FSR makes one. Needs DLSS or FSR upscaling.";
+
+    pub(super) const FRAME_GENERATION_MULTI: Setting = Setting {
+        key: "frame_generation",
+        page: Page::Picture,
+        label: "Frame generation",
+        about: FG_ABOUT,
+        target: Target::FrameGeneration,
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("6x", 5.0)],
+        when: When::Now,
+        env: Some("BOGDY_FRAME_GENERATION"),
+    };
+
+    pub(super) const FRAME_GENERATOR_DLSS: Setting = Setting {
+        key: "frame_generator",
+        page: Page::Picture,
+        label: "Frame generator",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS (the default where the driver offers it, with Reflex), AMD FSR's, MVFG (the layer's own, up to 4x) or Intel XeSS (2x, takes effect at the next start; needs the xess folder's DLLs). DLSS, FSR and MVFG work live.",
+        target: Target::FrameGenerator,
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("xess", 4.0)],
+        when: When::Now,
+        env: Some("BOGDY_FRAME_GENERATOR"),
+    };
+
+    /// RTX 20 and 30 (no DLSS frame generation of the driver's): FSR 3's
+    /// frame generation runs on DLSS's upscaled frames, which give it the
+    /// same depth and motion vectors as FSR's would.
+    pub(super) const FRAME_GENERATOR_NO_DLSS: Setting = Setting {
+        key: "frame_generator",
+        page: Page::Picture,
+        label: "Frame generator",
+        about: "What generates the pictures between the title's frames on this card (no DLSS frame generation of the driver's): AMD FSR 3's (with DLSS or FSR upscaling), MVFG (the layer's own, up to 4x) or Intel XeSS (2x, at the next start; needs the xess folder's DLLs). FSR and MVFG work live.",
+        target: Target::FrameGenerator,
+        choices: &[c("fsr", 2.0), c("mvfg", 3.0), c("xess", 4.0)],
+        when: When::Now,
+        env: Some("BOGDY_FRAME_GENERATOR"),
+    };
+
+    pub(super) const REFLEX: Setting = Setting {
+        key: "reflex",
+        page: Page::Picture,
+        label: "NVIDIA Reflex",
+        about: "NVIDIA's low latency mode: the driver holds the game's tick until the card can take its frame, so input is read late and no frame queues. On (default), on with boost (the card's clock kept high), or off. Works alone and with frame generation.",
+        target: Target::Reflex,
+        choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
+        when: When::Now,
+        env: None,
+    };
+
+    pub(super) const NVAPI_CVV: Setting = Setting {
+        key: "nvapi_cvv",
+        page: Page::Picture,
+        label: "NVIDIA CPU-visible VRAM",
+        about: "Card memory the processor writes directly through NVAPI (Resizable BAR, more than 256 MiB) where D3D12's GPU upload heaps are not there. Off by default.",
+        target: Target::NvapiCvv,
+        choices: SWITCH,
+        when: When::Start("NVAPI's card memory is chosen once, at start"),
+        env: Some("BOGDY_CVV"),
+    };
+
+    /// Rows not offered on an NVIDIA card: the FSR version (FSR 4 is AMD's
+    /// only; FSR's runtime picks 3.1 on NVIDIA by itself).
+    pub(super) const HIDDEN: &[&str] = &["fsr_version"];
+
+    /// Keys only NVIDIA's rows have: on another card the file may hold them
+    /// (written on an NVIDIA card) and they are left alone.
+    pub(super) const OWN_KEYS: &[&str] = &["dlss_preset", "reflex", "nvapi_cvv"];
+}
+
+/// The upscaler mode's choices.
+const UPSCALER_SCALES: &[Choice] = &[
+    // 1920x1080 of 2560x1440 (the 1080p-fsr picture mode).
+    c("native", 1.0),
+    c("ultra quality", 0.75),
+    c("quality", 2.0 / 3.0),
+    c("balanced", 0.58),
+    c("performance", 0.5),
+    c("ultra performance", 1.0 / 3.0),
+];
+
+/// Whether `key` is one of the NVIDIA-only rows ([`offered`]): left alone in
+/// the file on another card.
+pub fn nvidia_only_key(key: &str) -> bool {
+    nvidia::OWN_KEYS.contains(&key)
+}
+
+/// VIctory Bogdy V2.0: the rows of the file and the F1 menu for `gpu`. On
+/// any card but NVIDIA's, every row of [`SETTINGS`] in its order, exactly as
+/// before. On NVIDIA: the AMD-only rows left out ([`nvidia::HIDDEN`]), the
+/// upscaler with DLSS, DLSS's preset after it, the frame generator with DLSS
+/// (Ada and newer) or with FSR 3 on DLSS (Turing, Ampere), 6x frame
+/// generation on Blackwell, Reflex after the frame generator and the NVAPI
+/// card memory switch after the texture detail.
+pub fn offered(gpu: Gpu) -> Vec<&'static Setting> {
+    let Gpu::Nvidia { dlss_fg, multi_frame } = gpu else {
+        return SETTINGS.iter().collect();
+    };
+    let mut out = Vec::with_capacity(SETTINGS.len() + 3);
+    for s in SETTINGS {
+        if nvidia::HIDDEN.contains(&s.key) {
+            continue;
+        }
+        match s.key {
+            "upscaler" => {
+                out.push(&nvidia::UPSCALER);
+                out.push(&nvidia::DLSS_PRESET);
+            }
+            "upscaler_mode" => out.push(&nvidia::UPSCALER_MODE),
+            "frame_generation" if multi_frame => out.push(&nvidia::FRAME_GENERATION_MULTI),
+            "frame_generator" => {
+                out.push(if dlss_fg { &nvidia::FRAME_GENERATOR_DLSS } else { &nvidia::FRAME_GENERATOR_NO_DLSS });
+                out.push(&nvidia::REFLEX);
+            }
+            "texture_detail" => {
+                out.push(s);
+                out.push(&nvidia::NVAPI_CVV);
+            }
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1121,6 +1318,74 @@ mod tests {
         for (i, a) in SETTINGS.iter().enumerate() {
             assert!(SETTINGS[i + 1..].iter().all(|b| b.key != a.key), "duplicate key {}", a.key);
         }
+    }
+
+    #[test]
+    fn should_offer_every_row_unchanged_on_amd_and_other_cards() {
+        let rows = offered(Gpu::Other);
+        assert_eq!(rows.len(), SETTINGS.len());
+        for (a, b) in rows.iter().zip(SETTINGS) {
+            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        }
+    }
+
+    fn keys(gpu: Gpu) -> Vec<&'static str> {
+        offered(gpu).iter().map(|s| s.key).collect()
+    }
+
+    #[test]
+    fn should_offer_dlss_reflex_and_no_fsr_version_on_nvidia() {
+        for gpu in [
+            Gpu::Nvidia { dlss_fg: false, multi_frame: false },
+            Gpu::Nvidia { dlss_fg: true, multi_frame: false },
+            Gpu::Nvidia { dlss_fg: true, multi_frame: true },
+        ] {
+            let rows = offered(gpu);
+            let k = keys(gpu);
+            assert!(!k.contains(&"fsr_version"));
+            for own in ["dlss_preset", "reflex", "nvapi_cvv"] {
+                assert_eq!(k.iter().filter(|x| **x == own).count(), 1, "{own}");
+                assert!(nvidia_only_key(own));
+            }
+            for (i, a) in k.iter().enumerate() {
+                assert!(k[i + 1..].iter().all(|b| b != a), "duplicate key {a}");
+            }
+            let upscaler = rows.iter().find(|s| s.key == "upscaler").unwrap();
+            assert!(upscaler.choices.iter().any(|c| c.text == "dlss" && c.value == 1.0));
+            assert!(upscaler.choices.iter().any(|c| c.text == "fsr" && c.value == 2.0));
+            let pos = |key: &str| k.iter().position(|x| *x == key).unwrap();
+            assert_eq!(pos("dlss_preset"), pos("upscaler") + 1);
+            assert_eq!(pos("reflex"), pos("frame_generator") + 1);
+            // Every picture mode's value is still one of the row's.
+            for m in PICTURE_MODES {
+                for (key, value) in m.sets {
+                    let s = rows.iter().find(|s| s.key == *key).unwrap();
+                    assert!(*value == "default" || s.choices.iter().any(|c| c.text == *value), "{key} = {value}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn should_offer_dlss_frame_generation_only_where_the_card_runs_it() {
+        let generator = |gpu| offered(gpu).into_iter().find(|s| s.key == "frame_generator").unwrap();
+        let has_dlss = |s: &Setting| s.choices.iter().any(|c| c.text == "dlss");
+        assert!(!has_dlss(generator(Gpu::Nvidia { dlss_fg: false, multi_frame: false })));
+        assert!(has_dlss(generator(Gpu::Nvidia { dlss_fg: true, multi_frame: false })));
+        assert!(!has_dlss(generator(Gpu::Other)));
+        let most = |gpu| {
+            offered(gpu)
+                .into_iter()
+                .find(|s| s.key == "frame_generation")
+                .unwrap()
+                .choices
+                .iter()
+                .map(|c| c.value)
+                .fold(0.0, f64::max)
+        };
+        assert_eq!(most(Gpu::Other), 3.0);
+        assert_eq!(most(Gpu::Nvidia { dlss_fg: true, multi_frame: false }), 3.0);
+        assert_eq!(most(Gpu::Nvidia { dlss_fg: true, multi_frame: true }), 5.0);
     }
 
     #[test]

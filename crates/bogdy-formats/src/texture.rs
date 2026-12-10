@@ -30,7 +30,8 @@
 //! Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 //! EXPRESS OR IMPLIED.
 
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, OnceLock};
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -933,6 +934,14 @@ impl Layout {
         let tile_rows = (m.height as usize).div_ceil(bh);
         let tile_cols = (m.width as usize).div_ceil(bw);
 
+        if DETILE && detile_bands_on() {
+            // (Off unless `BOGDY_DETILE_BANDS=1`: the loop below is then the
+            // one that runs, unchanged.)
+            if let Some(done) = self.walk_banded(src, dst, m, first, need, row_pitch, depth_pitch, table, slab) {
+                return done;
+            }
+        }
+
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = if self.thick {
@@ -968,6 +977,178 @@ impl Layout {
             }
         }
         Ok(())
+    }
+
+    /// `BOGDY_DETILE_BANDS=1`: a detile of 16 MiB or more (a 4K level 0 of 4
+    /// bytes a texel or a block of 16, a 3D level of many slices) split into
+    /// up to 4 bands of macro-tile rows across all its slices, each band
+    /// writing its own rows of the linear copy: the caller runs the last band
+    /// and helper threads the others, as many as the process-wide budget has
+    /// free ([`Helpers`]). `None`: not worth bands (too small, too few rows,
+    /// or slices whose rows overlap); the caller detiles inline as always.
+    /// After the larp project's parallel large-detile change (GPL-3.0).
+    #[allow(clippy::too_many_arguments)]
+    fn walk_banded(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        need: usize,
+        row_pitch: usize,
+        depth_pitch: usize,
+        table: &SwizzleTable,
+        slab: u64,
+    ) -> Option<Result<(), Error>> {
+        // At 8 MiB (4K BC1) a large-cache desktop CPU detiles in ~0.2 ms,
+        // less than starting and joining the threads costs.
+        const PARALLEL_MIN_BYTES: usize = 16 << 20;
+        let depth = m.depth;
+        let n = self.desc.element_bytes as usize;
+        let bytes = m.width as usize * n;
+        let block_log2 = self.alignment.trailing_zeros();
+        let block_bytes = self.alignment as usize;
+        let bw = self.block[0] as usize;
+        let bh = self.block[1] as usize;
+        let blocks_per_row = (m.pitch >> self.block_log2[0]) as usize;
+        let tile_rows = (m.height as usize).div_ceil(bh);
+        let tile_cols = (m.width as usize).div_ceil(bw);
+        let units = depth as usize * tile_rows;
+        let total = depth as usize * m.height as usize * bytes;
+        // Bands split the linear rows in order: they must not overlap, which
+        // a depth pitch shorter than a slice's rows would make them.
+        let ordered = depth == 1 || depth_pitch >= (m.height as usize - 1) * row_pitch + bytes;
+        if !ordered || units < 8 || total < PARALLEL_MIN_BYTES {
+            return None;
+        }
+        let wanted = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(4)
+            .min(total / (2 << 20))
+            .min(units);
+        let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
+        let workers = 1 + helpers.0;
+        if workers <= 1 {
+            return None;
+        }
+
+        // One row of macro-tiles (`by`) of slice `z`, out of `src` into
+        // `dst`, whose first byte is linear offset `dst_at`.
+        let tile_row = |dst: &mut [u8], dst_at: usize, z: u32, by: usize| {
+            let (s, inner) = self.split(first + z);
+            let base = if self.thick {
+                m.offset + u64::from(s) * slab
+            } else {
+                u64::from(s) * self.slice_size + m.offset
+            } as usize;
+            let z_off = table.axes[2][inner as usize] as usize;
+            let linear_z = z as usize * depth_pitch;
+            let y0 = by * bh;
+            let tile_h = (m.height as usize - y0).min(bh);
+            let tile_row_base = base + ((by * blocks_per_row) << block_log2);
+            for bx in 0..tile_cols {
+                let x0 = bx * bw;
+                let tile_w = (m.width as usize - x0).min(bw);
+                let block = BlockCopy {
+                    block_start: tile_row_base + (bx << block_log2),
+                    block_bytes,
+                    lin_base: linear_z + y0 * row_pitch + x0 * n - dst_at,
+                    row_pitch,
+                    elem_bytes: n,
+                    z_off,
+                    table,
+                };
+                copy_block::<true>(src, dst, &block, tile_w, tile_h, block_log2);
+            }
+        };
+        let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
+        let per_band = units.div_ceil(workers);
+        let tile_row = &tile_row;
+        std::thread::scope(|scope| {
+            let mut rest = &mut dst[..need];
+            let mut at = 0usize;
+            let mut u0 = 0usize;
+            while u0 < units {
+                let u1 = (u0 + per_band).min(units);
+                let band_end = if u1 < units { unit_at(u1) } else { need };
+                let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+                rest = tail;
+                let band_start = at;
+                at = band_end;
+                let mut run = move || {
+                    for u in u0..u1 {
+                        tile_row(band, band_start, (u / tile_rows) as u32, u % tile_rows);
+                    }
+                };
+                if u1 < units {
+                    scope.spawn(run);
+                } else {
+                    // The last band: the caller's own.
+                    run();
+                }
+                u0 = u1;
+            }
+        });
+        drop(helpers);
+        Some(Ok(()))
+    }
+}
+
+/// `BOGDY_DETILE_BANDS=1` (default off): large detiles split into row bands
+/// on up to four threads ([`Layout::walk_banded`]).
+fn detile_bands_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    if FORCE_BANDS.get() {
+        return true;
+    }
+    *ON.get_or_init(|| std::env::var_os("BOGDY_DETILE_BANDS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread's detiles band as with `BOGDY_DETILE_BANDS=1`.
+    static FORCE_BANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Helper threads that all detiles in the process may run at once. The
+/// texture thread, the drains, mip readbacks and copy-outs can each be in a
+/// large detile at the same time: between them they start no more than this
+/// many threads, beside their own.
+const DETILE_HELPERS: usize = 3;
+
+/// How many of [`DETILE_HELPERS`] are running now.
+static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+/// Helper threads one detile holds from a budget, given back on drop.
+struct Helpers<'a>(usize, &'a AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    /// Up to `want` helpers, as many as are free now (none if none are): a
+    /// detile that finds the budget spent runs inline.
+    fn take(busy: &'a AtomicUsize, want: usize) -> Self {
+        if want == 0 {
+            return Helpers(0, busy);
+        }
+        let mut now = busy.load(Ordering::Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Helpers(0, busy);
+            }
+            match busy.compare_exchange_weak(now, now + n, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Helpers(n, busy),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            self.1.fetch_sub(self.0, Ordering::AcqRel);
+        }
     }
 }
 
@@ -1557,6 +1738,47 @@ mod tests {
         assert!(l.mips[0].tail.is_none());
         assert!(l.mips[1].tail.is_none());
         assert!(l.mips[2].tail.is_some());
+    }
+
+    /// `BOGDY_DETILE_BANDS`: a detile of 16 MiB or more in row bands matches
+    /// the inline one byte for byte (2D with and without row padding, and a
+    /// 3D level of many slices); a small one does not band.
+    #[test]
+    fn banded_large_detile_matches_inline() {
+        let cases = [
+            (Dimension::Tex2d, 2048u32, 2048u32, 1u32, 4u32, 0usize),
+            (Dimension::Tex2d, 2048, 2048, 1, 4, 64),
+            (Dimension::Tex2d, 1024, 1024, 1, 16, 0),
+            (Dimension::Tex3d, 256, 256, 64, 4, 0),
+        ];
+        for (dimension, width, height, depth, bpe, extra) in cases {
+            let layout = Layout::new(&Desc {
+                dimension,
+                width,
+                height,
+                depth,
+                mips: 1,
+                element_bytes: bpe,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            })
+            .unwrap();
+            let m = &layout.mips[0];
+            let row_pitch = m.width as usize * bpe as usize + extra;
+            let depth_pitch = row_pitch * m.height as usize;
+            let len = depth_pitch * m.depth as usize;
+            let tiled: Vec<u8> = (0..layout.size as usize).map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8).collect();
+            let mut inline = vec![0xAAu8; len];
+            layout.detile(&tiled, 0, 0, &mut inline, row_pitch, depth_pitch).unwrap();
+            FORCE_BANDS.set(true);
+            let mut banded = vec![0xAAu8; len];
+            let done = layout.detile(&tiled, 0, 0, &mut banded, row_pitch, depth_pitch);
+            FORCE_BANDS.set(false);
+            done.unwrap();
+            assert!(inline == banded, "{dimension:?} {width}x{height}x{depth} bpe {bpe} pad {extra}: bands differ");
+        }
+        assert_eq!(DETILE_HELPERS_BUSY.load(Ordering::Relaxed), 0);
     }
 
     #[test]

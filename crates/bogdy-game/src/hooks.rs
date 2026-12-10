@@ -634,6 +634,22 @@ pub struct LodScale {
     pub metres: usize,
 }
 
+/// The title's 32 LOD scales (f32 at `block + 4 * index`), worked out once
+/// a frame: indices 0 and 11-17 follow the object detail distance (trees,
+/// props), 29 the far city skyline, 7 vehicles, 1-2 lights. `store` (8
+/// bytes, `store_bytes`) is the computation's last store, after which the
+/// layer may scale them (`BOGDY_TREE_LOD_MULT`, `BOGDY_SKYLINE_LOD_MULT`).
+/// Places found live by the victory-rx580 project's WORLD menu (GPL-3.0).
+#[derive(Debug, Clone, Copy)]
+pub struct LodScales {
+    /// Offset in the image of the last store of the computation.
+    pub store: usize,
+    /// The store's bytes (`vmovss [rip + disp32], xmm6`).
+    pub store_bytes: [u8; 8],
+    /// Offset in the image of the 32 scales.
+    pub block: usize,
+}
+
 /// The title's settings manager, through which the layer's settings
 /// (`crate::settings`) reach it: at every apply of a settings block, and
 /// for a change made while the game runs, by the route the title's own
@@ -1278,6 +1294,9 @@ pub struct Hooks {
     /// the layer's `lod_scale` option holds (`apps/bogdy` `hooks.rs`
     /// `lod_scale`).
     pub lod_scale: Option<LodScale>,
+    /// The title's 32 per-frame LOD scales and the last store of their
+    /// computation (`apps/bogdy` `hooks.rs` `lod_scales`).
+    pub lod_scales: Option<LodScales>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1736,6 +1755,13 @@ const HOOKS: &[Hooks] = &[Hooks {
     // The world LOD scale (reset to 1.0 at +0x1df504d, zeroed at +0x5c7c855)
     // and the metres global made of it (never clobbered, not written).
     lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
+    // vmovss [rip + 0x63066ab], xmm6: the store of scale 10 (+0xa15e128), the
+    // last of the 32 the title works out at +0x3e579f5..+0x3e57a75.
+    lod_scales: Some(LodScales {
+        store: 0x3E5_7A75,
+        store_bytes: [0xC5, 0xFA, 0x11, 0x35, 0xAB, 0x66, 0x30, 0x06],
+        block: 0x0A15_E100,
+    }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },

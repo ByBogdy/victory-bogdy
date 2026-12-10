@@ -124,8 +124,34 @@ pub(crate) fn release_waited() -> [u64; 5] {
 static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
-/// How often the memory of a value wait a queue stands at is read.
-const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
+/// How often the memory of a value wait a queue stands at is read
+/// (`BOGDY_VALUE_WATCH_US`, 20 to 2000, default 100 = V1.8; upstream pull
+/// request 4173 reads it every 500: fewer wakes beside the title's threads
+/// on 6 cores, a value met up to that much later).
+fn value_watch() -> std::time::Duration {
+    static WATCH: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *WATCH.get_or_init(|| {
+        let us = parse_value_watch_us(std::env::var("BOGDY_VALUE_WATCH_US").ok().as_deref());
+        if us != 100 {
+            tracing::info!(us, "queues: memory value waits read every {us} us (BOGDY_VALUE_WATCH_US)");
+            crate::v12::note("VALUE_WATCH_US", us.to_string());
+        }
+        std::time::Duration::from_micros(us)
+    })
+}
+
+fn parse_value_watch_us(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).map_or(100, |us| us.clamp(20, 2000))
+}
+
+#[cfg(test)]
+#[test]
+fn should_read_value_waits_every_100_us_unless_asked() {
+    assert_eq!(parse_value_watch_us(None), 100);
+    assert_eq!(parse_value_watch_us(Some("500")), 500);
+    assert_eq!(parse_value_watch_us(Some("1")), 20);
+    assert_eq!(parse_value_watch_us(Some("x")), 100);
+}
 
 /// The thread that reads the memory value a queue stands at, while one
 /// does, and has the queues looked at once it is met.
@@ -152,7 +178,7 @@ fn watch_values() {
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
             }
         }
-        std::thread::sleep(VALUE_WATCH);
+        std::thread::sleep(value_watch());
         // Without a wait for a lock a looker holds: it looks itself.
         let met = WAITING.try_lock().is_ok_and(|waiting| {
             waiting.iter().any(|&q| {

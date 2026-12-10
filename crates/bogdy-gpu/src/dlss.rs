@@ -110,6 +110,11 @@ fn ready(upscaler: u32) -> bool {
     }
 }
 
+/// DLSS can upscale in this run (NGX made ready; for the menu's default).
+pub fn dlss_ready() -> bool {
+    ready(DLSS)
+}
+
 fn name(upscaler: u32) -> &'static str {
     match upscaler {
         DLSS => "DLSS",
@@ -152,6 +157,12 @@ pub fn missing(upscaler: u32, why: &str) {
     if let Some(slot) = upscaler.checked_sub(1).and_then(|i| MISSING.get(i as usize)) {
         let _ = slot.set(why.to_owned());
     }
+}
+
+/// VIctory Bogdy V2.0 (idea: larp #4191): why `upscaler` cannot answer in this
+/// run, where [`missing`] was told.
+pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
+    MISSING.get(upscaler.checked_sub(1)? as usize)?.get().map(String::as_str)
 }
 
 /// Asks for a render size of `scale` of the output size (to the title's
@@ -276,6 +287,11 @@ pub fn resetting() {
     crate::slotfree::frame_reset();
     REMAKE.store(false, Relaxed);
     let asked = asked_for();
+    // `BOGDY_SAMPLER_MIP_BIAS` (nothing stored while it is off): no
+    // upscaler of ours, no ratio.
+    if !(wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN) {
+        crate::mip_bias::set_scale(None);
+    }
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -330,9 +346,89 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset asked by default.
 const PRESET_M: u32 = 13;
+/// `..._Preset_E`: the CNN model, the default on Turing and Ampere (no FP8
+/// tensor cores: the transformer presets cost them much more; upstream #2546).
+const PRESET_E: u32 = 5;
+/// `..._Preset_K` and `_L`: Streamline's defaults for DLAA, Quality and
+/// Balanced, and for Ultra Performance (upstream #3142's `auto`).
+const PRESET_K: u32 = 11;
+const PRESET_L: u32 = 12;
+
+/// The preset NGX is asked for (`BOGDY_DLSS_PRESET`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresetChoice {
+    /// One preset for every quality mode.
+    Fixed(u32),
+    /// By quality mode, as NVIDIA Streamline's `sl_dlss.h`: K for DLAA,
+    /// Ultra Quality, Quality and Balanced, M for Performance, L for Ultra
+    /// Performance.
+    Auto,
+}
+
+impl PresetChoice {
+    /// The preset for `PerfQualityValue` `quality` (0 MaxPerf, 1 Balanced,
+    /// 2 MaxQuality, 3 UltraPerformance, 4 UltraQuality, 5 DLAA).
+    fn for_quality(self, quality: i32) -> u32 {
+        match self {
+            Self::Fixed(p) => p,
+            Self::Auto => match quality {
+                0 => PRESET_M,
+                3 => PRESET_L,
+                _ => PRESET_K,
+            },
+        }
+    }
+
+    fn name(self) -> String {
+        match self {
+            Self::Fixed(p) => preset_name(p),
+            Self::Auto => "auto (K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance)".to_owned(),
+        }
+    }
+}
+
+/// `BOGDY_DLSS_PRESET`'s text: `auto`, a letter `A`..`O` or a number 0..15;
+/// `Ok(None)` unset or blank (the card's default), `Err` refused.
+fn parse_preset(value: Option<&str>) -> Result<Option<PresetChoice>, String> {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if v.eq_ignore_ascii_case("auto") {
+        return Ok(Some(PresetChoice::Auto));
+    }
+    match v.parse::<u32>() {
+        Ok(n @ 0..=15) => Ok(Some(PresetChoice::Fixed(n))),
+        Ok(_) => Err(v.to_owned()),
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => Ok(Some(PresetChoice::Fixed(u32::from(c - b'A') + 1))),
+            _ => Err(v.to_owned()),
+        },
+    }
+}
+
+/// The card's default preset: E on Turing and Ampere, else M.
+const fn default_preset(pre_ada: bool) -> u32 {
+    if pre_ada { PRESET_E } else { PRESET_M }
+}
+
+/// The preset asked (`value`), else the card's default; and whether the
+/// default was taken.
+fn resolve_preset(value: Option<&str>, pre_ada: bool) -> (PresetChoice, bool) {
+    let default = PresetChoice::Fixed(default_preset(pre_ada));
+    match parse_preset(value) {
+        Ok(Some(p)) => (p, false),
+        Ok(None) => (default, true),
+        Err(v) => {
+            tracing::warn!(
+                "BOGDY_DLSS_PRESET=\"{v}\" is no preset NGX has (auto, A to O, or 0 to 15): the card's default {} is asked",
+                default.name()
+            );
+            (default, true)
+        }
+    }
+}
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -504,7 +600,7 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
+    preset: PresetChoice,
     negate_jitter: bool,
 }
 
@@ -633,21 +729,12 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`BOGDY_DLSS_PRESET`: a letter or the number), else M.
-fn preset() -> u32 {
-    match std::env::var("BOGDY_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
-    }
+/// The preset asked (`BOGDY_DLSS_PRESET`, the environment's or the F1
+/// menu's: `auto`, a letter or the number), else the card's default (E on
+/// Turing and Ampere, else M); and whether the default was taken.
+fn preset() -> (PresetChoice, bool) {
+    let pre_ada = crate::vendor::nvidia_arch().is_some_and(crate::vendor::NvArch::pre_ada);
+    resolve_preset(bogdy_core::switches::var("BOGDY_DLSS_PRESET").as_deref(), pre_ada)
 }
 
 fn preset_name(preset: u32) -> String {
@@ -655,6 +742,26 @@ fn preset_name(preset: u32) -> String {
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
     }
+}
+
+/// NGX's model folder (`nvngx_dlss.dll`, `nvngx_dlssg.dll`):
+/// `BOGDY_DLSS_PATH`; else, on an NVIDIA card only (VIctory Bogdy V2.0, upstream
+/// #4637), `dlss\` beside the program or `..\dlss\` (the package root's,
+/// outside `bin\`, where OptiScaler's scan does not find it). Elsewhere as
+/// before: `BOGDY_DLSS_PATH` or none.
+fn model_folder(asked: Option<String>, nvidia: bool, exe: Option<&std::path::Path>) -> Option<String> {
+    if let Some(asked) = asked.filter(|p| !p.trim().is_empty()) {
+        return Some(asked);
+    }
+    if !nvidia {
+        return None;
+    }
+    let bin = exe?.parent()?;
+    [Some(bin.join("dlss")), bin.parent().map(|root| root.join("dlss"))]
+        .into_iter()
+        .flatten()
+        .find(|d| d.is_dir())
+        .map(|d| d.display().to_string())
 }
 
 /// Makes NGX ready on the host device, before the title runs: loads the
@@ -693,7 +800,11 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     // The model's folder, searched after the program's own.
-    let model = std::env::var("BOGDY_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    let model = model_folder(
+        std::env::var("BOGDY_DLSS_PATH").ok(),
+        crate::vendor::is_nvidia(),
+        std::env::current_exe().ok().as_deref(),
+    );
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
@@ -750,7 +861,7 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: BOGDY_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let (preset, card_default) = preset();
     let negate_jitter = std::env::var("BOGDY_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -764,9 +875,10 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {}{}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        preset.name(),
+        if card_default { " (the card's default; BOGDY_DLSS_PRESET or F1 changes it)" } else { "" },
         layout.name,
         if negate_jitter { ", jitter negated (BOGDY_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1153,15 +1265,15 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    for hint in [
-        c"DLSS.Hint.Render.Preset.DLAA",
-        c"DLSS.Hint.Render.Preset.Quality",
-        c"DLSS.Hint.Render.Preset.Balanced",
-        c"DLSS.Hint.Render.Preset.Performance",
-        c"DLSS.Hint.Render.Preset.UltraPerformance",
-        c"DLSS.Hint.Render.Preset.UltraQuality",
+    for (hint, mode) in [
+        (c"DLSS.Hint.Render.Preset.DLAA", 5),
+        (c"DLSS.Hint.Render.Preset.Quality", 2),
+        (c"DLSS.Hint.Render.Preset.Balanced", 1),
+        (c"DLSS.Hint.Render.Preset.Performance", 0),
+        (c"DLSS.Hint.Render.Preset.UltraPerformance", 3),
+        (c"DLSS.Hint.Render.Preset.UltraQuality", 4),
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, ngx.preset.for_quality(mode));
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1186,7 +1298,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(ngx.preset.for_quality(quality)),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1279,6 +1391,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
+    }
+    // `BOGDY_SAMPLER_MIP_BIAS=auto` (nothing stored while it is off).
+    if upscale[0] > 0 && render[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1496,4 +1612,58 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod v20_tests {
+    use super::{PRESET_E, PRESET_K, PRESET_L, PRESET_M, PresetChoice, model_folder, parse_preset, resolve_preset};
+
+    #[test]
+    fn should_default_to_e_on_turing_and_ampere_and_m_elsewhere() {
+        for unset in [None, Some(""), Some("  ")] {
+            assert_eq!(resolve_preset(unset, true), (PresetChoice::Fixed(PRESET_E), true));
+            assert_eq!(resolve_preset(unset, false), (PresetChoice::Fixed(PRESET_M), true));
+        }
+        assert_eq!(resolve_preset(Some("M"), true), (PresetChoice::Fixed(PRESET_M), false));
+        assert_eq!(resolve_preset(Some("Z"), true), (PresetChoice::Fixed(PRESET_E), true));
+        assert_eq!(resolve_preset(Some("16"), false), (PresetChoice::Fixed(PRESET_M), true));
+    }
+
+    #[test]
+    fn should_parse_auto_letters_and_numbers() {
+        assert_eq!(parse_preset(Some(" AUTO ")), Ok(Some(PresetChoice::Auto)));
+        assert_eq!(parse_preset(Some(" k ")), Ok(Some(PresetChoice::Fixed(11))));
+        assert_eq!(parse_preset(Some("0")), Ok(Some(PresetChoice::Fixed(0))));
+        assert_eq!(parse_preset(Some("15")), Ok(Some(PresetChoice::Fixed(15))));
+        assert!(parse_preset(Some("P")).is_err());
+    }
+
+    #[test]
+    fn should_pick_k_m_and_l_by_mode_under_auto() {
+        let auto = PresetChoice::Auto;
+        for mode in [5, 4, 2, 1] {
+            assert_eq!(auto.for_quality(mode), PRESET_K);
+        }
+        assert_eq!(auto.for_quality(0), PRESET_M);
+        assert_eq!(auto.for_quality(3), PRESET_L);
+        assert!((0..6).all(|m| PresetChoice::Fixed(12).for_quality(m) == 12));
+    }
+
+    #[test]
+    fn should_look_beside_the_program_only_on_nvidia() {
+        let root = std::env::temp_dir().join(format!("bogdy-dlss-{}", std::process::id()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(root.join("dlss")).unwrap();
+        let exe = bin.join("victory-amd.exe");
+        // Not NVIDIA: as before, only BOGDY_DLSS_PATH.
+        assert_eq!(model_folder(None, false, Some(&exe)), None);
+        assert_eq!(model_folder(Some("X:\\m".into()), false, Some(&exe)).as_deref(), Some("X:\\m"));
+        // NVIDIA: ..\dlss when bin\dlss is not there, bin\dlss first.
+        assert_eq!(model_folder(None, true, Some(&exe)), Some(root.join("dlss").display().to_string()));
+        std::fs::create_dir_all(bin.join("dlss")).unwrap();
+        assert_eq!(model_folder(None, true, Some(&exe)), Some(bin.join("dlss").display().to_string()));
+        assert_eq!(model_folder(Some(" ".into()), true, None), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

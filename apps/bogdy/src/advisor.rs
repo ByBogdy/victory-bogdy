@@ -22,6 +22,11 @@ pub fn check() {
         if heap_mb.is_none_or(|mb| mb < 1024) {
             eprintln!("{}", bogdy_core::i18n::text("advisor.nv_heap_warn"));
             eprintln!("{}", bogdy_core::i18n::text("advisor.nv_heap_fix"));
+            // VIctory Bogdy V2.0: said in the log too (upstream #4980's idea, no dialog).
+            tracing::warn!(
+                heap_mb = ?heap_mb,
+                "NVIDIA shader heap under 1024 MiB (the driver's default 512): device removals (0x887A0005) are more likely; `victory-amd.exe nv-profile --mb 2048` as administrator raises it"
+            );
         }
     }
 

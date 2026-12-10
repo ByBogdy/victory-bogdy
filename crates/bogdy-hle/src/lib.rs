@@ -58,6 +58,8 @@ pub use bogdy_gpu::unsupported;
 pub use bogdy_gpu::copyback;
 pub use bogdy_gpu::descriptor::translate_as_host;
 pub use bogdy_gpu::reflex;
+/// VIctory Bogdy V2.0: the card's real vendor (NVIDIA paths, AMD unchanged).
+pub use bogdy_gpu::vendor;
 pub use bogdy_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use bogdy_gpu::antilag;
 pub use modules::xmem::alias_pool_pages;

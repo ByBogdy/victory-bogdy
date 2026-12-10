@@ -81,6 +81,19 @@ pub(crate) fn env_off(var: &str) -> bool {
     std::env::var(var).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+/// `BOGDY_MIPS_DEDUP=1` (off by default = V1.8; upstream pull request 5399):
+/// a mip drain retires each upload buffer once (many uploads share one arena
+/// buffer) under one lock of the retired list, and gathers the slots of all
+/// its shown handles under one registry lock, each slot made again once.
+pub(crate) fn mips_dedup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = env_on("BOGDY_MIPS_DEDUP");
+        tracing::info!(on, "perf: mip drain retires unique upload buffers, slots in one batch (BOGDY_MIPS_DEDUP)");
+        on
+    })
+}
+
 /// `var` set to `1`, `on`, `true` or `yes` (larp's `switch::on` spelling).
 pub(crate) fn env_on(var: &str) -> bool {
     std::env::var(var).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))

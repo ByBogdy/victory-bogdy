@@ -103,6 +103,16 @@ const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 /// The most frames generated to one of the title's (a 4x rate).
 const MOST_GENERATED: u32 = 3;
 
+/// VIctory Bogdy V2.0: on an NVIDIA card, up to five (6x), where NGX's
+/// `DLSSG.MultiFrameCountMax` offers them (DLSS 4.5 on Blackwell).
+const MOST_GENERATED_NVIDIA: u32 = 5;
+
+/// The most frames asked for: [`MOST_GENERATED`], except on an NVIDIA card
+/// ([`MOST_GENERATED_NVIDIA`]). Every other card stays at 3.
+fn most_generated(nvidia: bool) -> u32 {
+    if nvidia { MOST_GENERATED_NVIDIA } else { MOST_GENERATED }
+}
+
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -183,13 +193,48 @@ fn can(generator: Generator) -> bool {
     GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
 }
 
+/// DLSS frame generation can generate in this run (for the menu's default).
+pub fn dlss_can() -> bool {
+    can(Generator::Dlss)
+}
+
 /// The most frames `generator` can generate to one of the title's, or why
 /// it cannot in this run.
 fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
     }
-    OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
+    OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(not_prepared(generator)))
+}
+
+/// VIctory Bogdy V2.0 (NVIDIA's generator only; idea: larp #4191): why
+/// `generator` has no answer of [`prepare`]'s. For DLSS, where that is because
+/// its runtime is not there (no `dlss\` folder), that is what is said: it is
+/// what the user can mend. FSR and MVFG say exactly what they said before.
+fn not_prepared(generator: Generator) -> String {
+    match generator {
+        Generator::Dlss => no_upscaler(crate::dlss::why_missing(crate::dlss::DLSS)),
+        Generator::Fsr | Generator::Mvfg => NO_UPSCALER.to_owned(),
+    }
+}
+
+/// [`not_prepared`]'s words for DLSS, by why its runtime is not there.
+fn no_upscaler(runtime: Option<&str>) -> String {
+    match runtime {
+        Some(why) => format!("its runtime is not there ({why}), so the layer does not answer the title's upscaler"),
+        None => NO_UPSCALER.to_owned(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn should_say_why_the_dlss_runtime_is_missing_and_keep_the_fsr_words() {
+    let said = no_upscaler(Some("no dlss/nvngx_dlssg.dll"));
+    assert!(said.starts_with("its runtime is not there (no dlss/nvngx_dlssg.dll)"), "{said}");
+    assert_eq!(no_upscaler(None), NO_UPSCALER);
+    // The AMD generator's words are untouched whatever was missing.
+    assert_eq!(not_prepared(Generator::Fsr), NO_UPSCALER);
+    assert_eq!(not_prepared(Generator::Mvfg), NO_UPSCALER);
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
@@ -225,7 +270,7 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    ASKED.store(count.min(most_generated(crate::vendor::is_nvidia())), Relaxed);
     wanted().1
 }
 
@@ -443,7 +488,7 @@ fn available_dlss() -> Result<u32, String> {
              {init_result:?}; the model nvngx_dlssg.dll is looked for in the model folder BOGDY_DLSS_PATH)"
         ));
     }
-    Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
+    Ok(most.unwrap_or(1).clamp(1, most_generated(crate::vendor::is_nvidia())))
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not

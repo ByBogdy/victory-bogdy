@@ -1,6 +1,7 @@
 //! Native mod DLL/ASI loader and MFG Unlocker loader for `bogdy`.
 //!
-//! - `BOGDY_MFG_UNLOCKER=1` or `BOGDY_MFG_UNLOCKER_DLL=<path>`: loads MFG Unlocker (`winmm.dll`)
+//! - `BOGDY_MFG_UNLOCKER=1` (NVIDIA only, V2.0): loads the player-placed `mfg\winmm.dll` (MFG Unlocker,
+//!   third-party, unsupported)
 //!   before the D3D12 device or Streamline initializes, unlocking DLSS Frame Generation / MFG
 //!   on RTX 30-series GPUs.
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<bogdy-root>\mods`, `<exe-dir>\mods`,
@@ -42,48 +43,43 @@ fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
-fn find_mfg_dll() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("BOGDY_MFG_UNLOCKER_DLL")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        return Some(explicit);
-    }
-    let enabled = std::env::var("BOGDY_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1");
-    if !enabled {
-        return None;
-    }
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
-            candidates.push(bin_dir.join("mfg").join("winmm.dll"));
-            if let Some(root) = bin_dir.parent() {
-                candidates.push(root.join("mfg").join("winmm.dll"));
-            }
-        }
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.push(local.join("bogdy").join("mfg").join("winmm.dll"));
-        candidates.push(local.join("darner").join("mfg").join("winmm.dll"));
-    }
-    candidates.into_iter().find(|p| p.is_file())
+/// `BOGDY_MFG_UNLOCKER=1`: the player asks for the third-party MFG Unlocker.
+fn mfg_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
-/// Loads MFG Unlocker before D3D12 / Streamline initialization when requested.
+/// VIctory Bogdy V2.0: the only place MFG Unlocker is taken from: `mfg\winmm.dll`
+/// beside the program, where the player put it. Nothing of it ships with
+/// VIctory Bogdy, nor is it downloaded or named from anywhere.
+fn mfg_dll(exe: Option<&Path>) -> Option<PathBuf> {
+    exe?.parent().map(|bin| bin.join("mfg").join("winmm.dll"))
+}
+
+/// Loads MFG Unlocker before D3D12 / NGX initialization, when the player asks
+/// for it (`BOGDY_MFG_UNLOCKER=1`, default off), the card is NVIDIA's and the
+/// player placed `<exe>\mfg\winmm.dll`. Never on AMD or any other card.
 pub fn load_mfg() {
-    let Some(dll) = find_mfg_dll() else {
-        if std::env::var("BOGDY_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1") {
-            tracing::warn!(
-                "BOGDY_MFG_UNLOCKER=1 set, but winmm.dll was not found in mfg\\, %LOCALAPPDATA%\\bogdy\\mfg\\, or %LOCALAPPDATA%\\darner\\mfg\\"
-            );
-        }
+    if !mfg_asked(std::env::var("BOGDY_MFG_UNLOCKER").ok().as_deref()) {
+        return;
+    }
+    if !bogdy_hle::vendor::is_nvidia() {
+        tracing::warn!("BOGDY_MFG_UNLOCKER=1 is for NVIDIA cards only: not loaded on this card");
+        return;
+    }
+    let Some(dll) = mfg_dll(std::env::current_exe().ok().as_deref()).filter(|p| p.is_file()) else {
+        tracing::warn!("BOGDY_MFG_UNLOCKER=1 set, but there is no mfg\\winmm.dll beside the program: not loaded");
         return;
     };
+    tracing::warn!(
+        path = %dll.display(),
+        "MFG Unlocker: a THIRD-PARTY program the player placed, not part of VIctory Bogdy and not supported by it; \
+         loading it (BOGDY_MFG_UNLOCKER=0 turns it off; report problems without it first)"
+    );
     match load_library(&dll) {
         Ok(()) => {
             MFG_LOADED.store(true, Ordering::Relaxed);
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
-            eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
+            eprintln!("MFG Unlocker (third-party, unsupported) loaded ({}). Backspace opens its menu.", dll.display());
         }
         Err(code) => {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
@@ -92,6 +88,25 @@ pub fn load_mfg() {
     }
 }
 
+#[cfg(test)]
+mod mfg_tests {
+    use super::{mfg_asked, mfg_dll};
+
+    #[test]
+    fn should_be_off_unless_asked_with_1() {
+        assert!(!mfg_asked(None));
+        assert!(!mfg_asked(Some("0")));
+        assert!(!mfg_asked(Some("yes")));
+        assert!(mfg_asked(Some(" 1 ")));
+    }
+
+    #[test]
+    fn should_look_only_in_the_programs_mfg_folder() {
+        let exe = std::path::Path::new(r"C:\Games\VIctory\bin\victory-amd.exe");
+        assert_eq!(mfg_dll(Some(exe)).unwrap(), std::path::Path::new(r"C:\Games\VIctory\bin\mfg\winmm.dll"));
+        assert_eq!(mfg_dll(None), None);
+    }
+}
 /// Loads `.dll` and `.asi` mods from `<bogdy-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\bogdy\mods`.
 pub fn load_mods() {
     if std::env::var("BOGDY_NO_MODS").is_ok_and(|v| v.trim() == "1") {

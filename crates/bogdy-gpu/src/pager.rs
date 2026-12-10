@@ -486,6 +486,28 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// `BOGDY_ARENA_KEEP`: arena pages given back but kept committed, one
+    /// bit a page (empty with the switch off), and how many.
+    kept_bits: Vec<u64>,
+    kept: u32,
+}
+
+/// `BOGDY_ARENA_KEEP=<MB>` (default 0, off): up to this many megabytes of
+/// arena pages given back stay committed instead of being decommitted and
+/// committed again at the next hand-out (they keep the last owner's bytes,
+/// as on the console, where the next owner reads what the last wrote). Off:
+/// every page given back is decommitted, as always. After the vodka/larp
+/// arena page retention (`LARP_ARENA_KEEP`, 256 MB there; GPL-3.0).
+fn keep_pages() -> u32 {
+    static PAGES: OnceLock<u32> = OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let mb: u64 = bogdy_core::switches::var("BOGDY_ARENA_KEEP").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let pages = (mb.min(1 << 20) << 20) / PAGE as u64;
+        if pages > 0 {
+            tracing::info!(mb, "streamed memory: up to {mb} MB of arena pages given back stay committed (BOGDY_ARENA_KEEP)");
+        }
+        u32::try_from(pages).unwrap_or(u32::MAX)
+    })
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -524,7 +546,57 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            kept_bits: if keep_pages() > 0 { vec![0; (pages as usize).div_ceil(64)] } else { Vec::new() },
+            kept: 0,
         }
+    }
+
+    /// The `pages` committed pages from `page`, of a block that goes back
+    /// to the free ones: kept committed while [`keep_pages`] has room,
+    /// else decommitted as always.
+    fn let_go_at(base: usize, kept_bits: &mut [u64], kept: &mut u32, page: u32, pages: u32) {
+        let limit = keep_pages();
+        if limit > 0 && kept.saturating_add(pages) <= limit {
+            for p in page..page + pages {
+                let (w, b) = ((p / 64) as usize, p % 64);
+                if let Some(word) = kept_bits.get_mut(w)
+                    && *word & (1 << b) == 0
+                {
+                    *word |= 1 << b;
+                    *kept += 1;
+                }
+            }
+            return;
+        }
+        Self::decommit_at(base, page, pages);
+    }
+
+    /// Whether every one of `pages` pages from `page` is kept committed.
+    fn all_kept(&self, page: u32, pages: u32) -> bool {
+        if self.kept < pages {
+            return false;
+        }
+        (page..page + pages).all(|p| self.kept_bits.get((p / 64) as usize).is_some_and(|w| w & (1 << (p % 64)) != 0))
+    }
+
+    /// The kept pages among `pages` from `page` are handed out again: no
+    /// longer kept. How many were.
+    fn unkeep(&mut self, page: u32, pages: u32) -> u32 {
+        if self.kept == 0 {
+            return 0;
+        }
+        let mut taken = 0u32;
+        for p in page..page + pages {
+            let (w, b) = ((p / 64) as usize, p % 64);
+            if let Some(word) = self.kept_bits.get_mut(w)
+                && *word & (1 << b) != 0
+            {
+                *word &= !(1 << b);
+                self.kept -= 1;
+                taken += 1;
+            }
+        }
+        taken
     }
 
     fn address(&self, page: u32) -> usize {
@@ -562,7 +634,7 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
+            Self::let_go_at(self.base, &mut self.kept_bits, &mut self.kept, page, committed);
             self.buddy.give(page, order);
         }
     }
@@ -570,12 +642,12 @@ impl State {
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let (resting, buddy, kept_bits, kept) = (&mut self.resting, &mut self.buddy, &mut self.kept_bits, &mut self.kept);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+                Self::let_go_at(base, kept_bits, kept, page, committed);
                 buddy.give(page, order);
             },
         );
@@ -583,7 +655,12 @@ impl State {
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
     /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
+        // `BOGDY_ARENA_KEEP`: pages kept committed need no call.
+        if self.all_kept(page, pages) {
+            self.unkeep(page, pages);
+            return true;
+        }
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = bogdy_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
@@ -601,7 +678,9 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
-        COMMITTED.fetch_add(len as u64, Relaxed);
+        // (Pages kept committed among them were counted already.)
+        let kept_taken = self.unkeep(page, pages);
+        COMMITTED.fetch_add(len as u64 - u64::from(kept_taken) * PAGE as u64, Relaxed);
         true
     }
 
@@ -609,10 +688,6 @@ impl State {
     /// to the free ones, go back to the system. Refused (said): they stay
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
-    }
-
     fn decommit_at(base: usize, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = bogdy_tracy::zone_fine!("streamed: arena pages decommitted");
@@ -813,6 +888,101 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
 }
 
+/// `BOGDY_PAGER_BACKOFF=1` (default off): a title thread refused a hand-out
+/// many times in a row with nothing given back meanwhile parks up to 1 ms,
+/// woken at once by the next release ([`backoff_refusal`]). Off: a refusal
+/// returns at once, as always. After the larp project's pager refusal
+/// backoff change (GPL-3.0).
+fn backoff_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bogdy_core::switches::var("BOGDY_PAGER_BACKOFF").is_some_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("streamed memory: refused hand-outs back off until memory is given back (BOGDY_PAGER_BACKOFF=1)");
+        }
+        on
+    })
+}
+
+/// Bumped by [`free_map`] after the pager's locks are let go, waking any
+/// thread parked in [`backoff_refusal`].
+static FREE_GEN: AtomicU64 = AtomicU64::new(0);
+/// Threads parked in [`backoff_refusal`], so [`notify_freed`] takes
+/// [`FREE_WAIT`]'s lock only when one is.
+static FREE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static FREE_WAIT: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+
+/// Refusals in a row on one thread, with no release between, before it
+/// parks: short bursts (probing sizes) return at once.
+const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+/// The longest one park lasts if nothing is given back sooner.
+const REFUSAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1);
+
+fn notify_freed() {
+    FREE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if FREE_WAITERS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        let _guard = FREE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+        FREE_WAIT.1.notify_all();
+    }
+}
+
+thread_local! {
+    /// This thread's refusals in a row: the release generation they began
+    /// in, and how many.
+    static REFUSAL_SPIN: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn reset_refusal_spin() {
+    REFUSAL_SPIN.set((FREE_GEN.load(std::sync::atomic::Ordering::Acquire), 0));
+}
+
+struct Waiter;
+
+impl Waiter {
+    fn enter() -> Waiter {
+        FREE_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Waiter
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        FREE_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// After a refusal, with the pager's locks let go: past
+/// [`REFUSAL_SPIN_THRESHOLD`] refusals in a row with nothing given back,
+/// waits up to `most` for a release ([`free_map`]).
+fn backoff_refusal_with(most: std::time::Duration) {
+    use std::sync::atomic::Ordering;
+    let generation = FREE_GEN.load(Ordering::Acquire);
+    let (began, streak) = REFUSAL_SPIN.get();
+    if began != generation {
+        REFUSAL_SPIN.set((generation, 1));
+        return;
+    }
+    let streak = streak.saturating_add(1);
+    REFUSAL_SPIN.set((generation, streak));
+    if streak <= REFUSAL_SPIN_THRESHOLD {
+        return;
+    }
+    let _waiter = Waiter::enter();
+    let guard = FREE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+    if FREE_GEN.load(Ordering::SeqCst) == generation {
+        let _ = FREE_WAIT
+            .1
+            .wait_timeout_while(guard, most, |()| FREE_GEN.load(Ordering::Acquire) == generation)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn backoff_refusal() {
+    if backoff_on() {
+        backoff_refusal_with(REFUSAL_BACKOFF);
+    }
+}
+
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
@@ -844,6 +1014,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
         add(REFUSED_BUDGET, 1);
+        drop(t);
+        backoff_refusal();
         return false;
     }
     let mut g = state();
@@ -880,6 +1052,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             }
         }
         add(REFUSED_MAPS, 1);
+        drop(g);
+        drop(t);
+        backoff_refusal();
         return false;
     }
     for i in 0..count {
@@ -896,6 +1071,11 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
+    if backoff_on() {
+        drop(g);
+        drop(t);
+        reset_refusal_spin();
+    }
     true
 }
 
@@ -957,6 +1137,12 @@ pub unsafe fn free_map(map: *mut u8) {
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
         }
+    }
+    // `BOGDY_PAGER_BACKOFF`: threads parked on a refusal wake to try again.
+    if backoff_on() && (virtuals + physicals > 0 || kept != 0) {
+        drop(g);
+        drop(t);
+        notify_freed();
     }
 }
 
@@ -1167,6 +1353,63 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `BOGDY_PAGER_BACKOFF`: short refusal bursts never wait; a release
+    /// starts a new burst; a parked thread wakes at the release.
+    #[test]
+    fn refusal_backoff_skips_short_bursts_and_wakes_on_release() {
+        use std::time::{Duration, Instant};
+        let burst = || {
+            let t = Instant::now();
+            for _ in 0..REFUSAL_SPIN_THRESHOLD {
+                backoff_refusal_with(Duration::from_millis(200));
+            }
+            t.elapsed()
+        };
+        reset_refusal_spin();
+        assert!(burst() < Duration::from_millis(50), "a short burst must not wait");
+        notify_freed();
+        assert!(burst() < Duration::from_millis(50), "a release must start a new burst");
+        let parked = std::thread::spawn(|| {
+            reset_refusal_spin();
+            for _ in 0..REFUSAL_SPIN_THRESHOLD {
+                backoff_refusal_with(Duration::from_secs(5));
+            }
+            let t = Instant::now();
+            backoff_refusal_with(Duration::from_secs(5));
+            t.elapsed()
+        });
+        // Until the thread is parked (or has seen a release already).
+        let t = Instant::now();
+        while FREE_WAITERS.load(std::sync::atomic::Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        notify_freed();
+        let waited = parked.join().unwrap();
+        assert!(waited < Duration::from_secs(2), "a release must wake a parked thread (waited {waited:?})");
+        assert_eq!(FREE_WAITERS.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// `BOGDY_ARENA_KEEP`: off, nothing is kept; kept pages are found whole
+    /// or not at all and leave the count when handed out again.
+    #[test]
+    fn kept_pages_are_found_whole_and_unkept_once() {
+        let mut st = State::new(0, 256);
+        assert_eq!(keep_pages(), 0, "off unless BOGDY_ARENA_KEEP is set");
+        assert!(st.kept_bits.is_empty() && !st.all_kept(0, 1));
+        st.kept_bits = vec![0; 4];
+        for p in 64..68 {
+            st.kept_bits[1] |= 1 << (p % 64);
+        }
+        st.kept = 4;
+        assert!(st.all_kept(64, 4));
+        assert!(!st.all_kept(63, 4) && !st.all_kept(64, 5));
+        assert_eq!(st.unkeep(62, 4), 2);
+        assert_eq!(st.kept, 2);
+        assert!(st.all_kept(66, 2));
+        assert_eq!(st.unkeep(66, 2), 2);
+        assert_eq!((st.kept, st.kept_bits[1]), (0, 0));
+    }
 
     #[test]
     fn category_budgets_keep_the_titles_by_default() {
