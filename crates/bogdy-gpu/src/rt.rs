@@ -3376,6 +3376,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    // The arrays this loop has written since its last barrier (their offsets in the pool, the
+    // one buffer all arrays share): empty only before its first dispatch.
+    let mut arrays_written: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3421,10 +3424,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
+            // read it (one barrier before the loop's first dispatch), and after this loop's
+            // own write of it (a second job for the same top level).
+            if arrays_written.is_empty() || arrays_written.contains(&array.at) {
+                l.list.ResourceBarrier(&[uav_barrier()]);
+                arrays_written.clear();
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
+        arrays_written.push(array.at);
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
