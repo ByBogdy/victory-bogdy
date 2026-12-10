@@ -186,17 +186,31 @@ pub fn uniform_loads() -> bool {
     *ON.get_or_init(|| std::env::var_os("BOGDY_UNIFORM_LOADS").is_some_and(|v| v == "1"))
 }
 
-/// `BOGDY_NATIVE_F16_RNE=1`: an f32 narrowed to f16 rounding to nearest even (`f16_bits` without
+/// `BOGDY_NATIVE_F16_RNE` (on unless `0`): an f32 narrowed to f16 rounding to nearest even (`f16_bits` without
 /// `rtz`: about 42 integer operations on the bits) takes about 18 operations with the native
 /// half type (SM 6.2; the module already says SM 6.6): the f32 adder rounds the value to the half
 /// grid and `fptrunc float to half` (exact then) gives the bits (`f16_bits_native_rne`). A bare
 /// `fptrunc` is not used: AMD's driver rounds it toward zero. The shader then declares
 /// LowPrecisionPresent and UseNativeLowPrecision (`SFI0` 0x40000), only if a half or i16 is left
-/// in it after the clean-up. Off by default.
+/// in it after the clean-up.
 /// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+/// `BOGDY_NATIVE_F16_MATH` (on unless `0`): the console's 16-bit float adds, multiplies and fused
+/// multiply-adds (`v_add_f16`, `v_mul_f16`, `v_fma_f16`, their packed `v_pk_` forms and the
+/// rest of [`crate::emit::lower`]'s list) are the host's own half operations where MODE rounds
+/// 16-bit results to nearest even, as the console's do: one IEEE operation on halves, rounded
+/// once, with half denormals kept (SM 6.2's rule for native 16-bit types), the result the
+/// console's bit for bit (a fused multiply-add included, which the f32 form rounds twice).
+/// Otherwise each is computed in f32 and rounded back to 16 bits on the integer bits
+/// ([`crate::emit::lower`]'s `f16_bits`: about 42 operations a result). Where the program sets
+/// rounding toward zero the f32 form stays. Part of the translation ([`crate::SWITCHES`]).
+pub fn native_f16_math() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_NATIVE_F16_MATH").map_or(true, |v| v.trim() != "0"))
+}
+
 pub fn native_f16_rne() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("BOGDY_NATIVE_F16_RNE").ok().as_deref().map(str::trim), Some("1")))
+    *ON.get_or_init(|| std::env::var("BOGDY_NATIVE_F16_RNE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The clean-up passes that run over a translated program before it is

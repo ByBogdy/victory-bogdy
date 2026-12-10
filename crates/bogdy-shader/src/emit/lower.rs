@@ -11966,6 +11966,48 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        if v.omod == 0
+            && matches!(
+                name,
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_fmac_f16" | "v_max_f16"
+                    | "v_min_f16" | "v_max3_f16" | "v_min3_f16"
+            )
+            && self.native16()
+        {
+            let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
+            let h = match name {
+                "v_max_f16" => self.half_op("max", &[a, b], v.clamp),
+                "v_min_f16" => self.half_op("min", &[a, b], v.clamp),
+                "v_max3_f16" | "v_min3_f16" => {
+                    let third = self.half_hsrc(inst, 2)?;
+                    self.half_op(&name[2..6], &[a, b, third], v.clamp)
+                }
+                "v_add_f16" => self.half_op("add", &[a, b], v.clamp),
+                "v_sub_f16" => self.half_op("sub", &[a, b], v.clamp),
+                "v_subrev_f16" => self.half_op("sub", &[b, a], v.clamp),
+                "v_mul_f16" => self.half_op("mul", &[a, b], v.clamp),
+                _ => {
+                    let acc = if name == "v_fmac_f16" {
+                        // The accumulator is the destination's half that is written.
+                        let Some(Operand::Vector { reg, .. }) = v.dst else {
+                            return Err("an accumulator");
+                        };
+                        let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                        let x = if v.opsel >> 3 & 1 != 0 {
+                            let k16 = self.s.m.i32(16);
+                            self.s.m.bin(c, Bin::LShr, x, k16)
+                        } else {
+                            x
+                        };
+                        self.to_half(x)
+                    } else {
+                        self.half_hsrc(inst, 2)?
+                    };
+                    self.half_op("fma", &[a, b, acc], v.clamp)
+                }
+            };
+            return self.write_half(inst, h, guard);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -12217,6 +12259,98 @@ impl<'a> Lower<'a> {
     /// 16 bits: op_sel picks the half the low result reads, op_sel_hi the
     /// half the high result reads. Packed integer instructions see the f32
     /// bits of an inline float constant.
+    /// Whether 16-bit float results here are the host's own half operations
+    /// (`BOGDY_NATIVE_F16_MATH`; MODE rounds them to nearest even here, [`Self::f16_narrow`]).
+    fn native16(&self) -> bool {
+        super::native_f16_math() && self.mode16 != Some(3)
+    }
+
+    /// The low 16 bits of `x` as a half.
+    fn to_half(&mut self, x: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.m.int(16);
+        let half = self.s.m.half();
+        self.s.flags |= flags::NATIVE_16;
+        let t = self.s.m.cast(c, Cast::Trunc, x, i16t);
+        self.s.m.cast(c, Cast::Bitcast, t, half)
+    }
+
+    /// A half's bits in the low 16 bits of an i32 (the rest 0).
+    fn from_half(&mut self, h: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.m.int(16);
+        let t = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, t, self.s.t.i32)
+    }
+
+    /// The half operation `name` (`add`, `sub`, `mul`, `fma`, `max`, `min`, `max3`, `min3`)
+    /// of halves `x`, clamped to [0, 1] with `clamp`, as the bits of its half result
+    /// (`BOGDY_NATIVE_F16_MATH`).
+    fn half_op(&mut self, name: &str, x: &[V], clamp: bool) -> V {
+        let c = self.cur;
+        let half = self.s.m.half();
+        let mut r = match name {
+            "add" => self.s.m.bin(c, Bin::Add, x[0], x[1]),
+            "sub" => self.s.m.bin(c, Bin::Sub, x[0], x[1]),
+            "mul" => self.s.m.bin(c, Bin::Mul, x[0], x[1]),
+            "fma" => self.s.op(c, "tertiary.f16", Attr::ReadNone, half, 46, &[x[0], x[1], x[2]]),
+            "max" | "min" => {
+                let r = self.max_min_half(name == "max", x[0], x[1]);
+                self.to_half(r)
+            }
+            _ => {
+                let max = name == "max3";
+                let t = self.max_min_half(max, x[0], x[1]);
+                let t = self.to_half(t);
+                let r = self.max_min_half(max, t, x[2]);
+                self.to_half(r)
+            }
+        };
+        if clamp {
+            r = self.s.op(c, "unary.f16", Attr::ReadNone, half, 7, &[r]);
+        }
+        self.from_half(r)
+    }
+
+    /// [`Self::max_min`] of halves, as the bits of the result: the host's FMax/FMin on
+    /// halves, -0 ordered below +0 as the hardware orders them. The result is one of the
+    /// operands, so nothing is rounded (the f32 form rounds it back to 16 bits all the same).
+    fn max_min_half(&mut self, max: bool, a: V, b: V) -> V {
+        let c = self.cur;
+        let half = self.s.m.half();
+        let r = self.s.op(c, "binary.f16", Attr::ReadNone, half, if max { 35 } else { 36 }, &[a, b]);
+        let r = self.from_half(r);
+        let (ia, ib) = (self.from_half(a), self.from_half(b));
+        let either = self.s.m.bin(c, Bin::Or, ia, ib);
+        let magnitude = self.s.m.i32(0x7FFF);
+        let either = self.s.m.bin(c, Bin::And, either, magnitude);
+        let zero = self.s.m.i32(0);
+        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
+        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
+        let op = if max { Bin::And } else { Bin::Or };
+        let sign = self.s.m.bin(c, op, ia, ib);
+        self.s.m.select(c, zeros, sign, r)
+    }
+
+    /// Source `k` of a 16-bit operation as a half, its abs and neg modifiers
+    /// applied to the sign bit as the console applies them.
+    fn half_hsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let mut h = self.half_src(inst, k)?;
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let m = self.s.m.i32(0x7FFF);
+            h = self.s.m.bin(c, Bin::And, h, m);
+        }
+        if v.neg >> k & 1 != 0 {
+            let m = self.s.m.i32(0x8000);
+            h = self.s.m.bin(c, Bin::Xor, h, m);
+        }
+        Ok(self.to_half(h))
+    }
+
     fn packed_src(&mut self, inst: &Inst, k: usize, high: bool, float: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -12259,7 +12393,23 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
+        let native = float && matches!(op, "add_f16" | "mul_f16" | "fma_f16" | "max_f16" | "min_f16") && self.native16();
         for high in [false, true] {
+            if native {
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let mut h = self.packed_src(inst, k, high, float)?;
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let m = self.s.m.i32(0x8000);
+                        h = self.s.m.bin(c, Bin::Xor, h, m);
+                    }
+                    xs.push(self.to_half(h));
+                }
+                let name = op.trim_end_matches("_f16");
+                halves.push(self.half_op(name, &xs, v.clamp));
+                continue;
+            }
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
