@@ -1,7 +1,7 @@
 {
   "name": "victory-bogdy-launcher",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "VIctory Bogdy launcher: install, configure and start the AMD port's releases.",
   "license": "GPL-3.0-or-later",
   "scripts": {

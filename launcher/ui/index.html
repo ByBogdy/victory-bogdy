@@ -83,6 +83,14 @@
                 <option value="off" data-i18n="fg.off">Apagada</option>
               </select>
             </div>
+            <div class="field">
+              <label for="play-quality" data-i18n="play.quality">Imagen</label>
+              <select id="play-quality">
+                <option value="performance" data-i18n="q.perf">Rendimiento (AMD FSR)</option>
+                <option value="quality" data-i18n="q.quality">Calidad (nativa, menos FPS)</option>
+              </select>
+            </div>
+            <label class="switch" id="play-hdr-switch"><input type="checkbox" id="play-hdr"><span></span><b data-i18n="s.hdr">HDR</b></label>
             <label class="switch" id="play-rt-switch"><input type="checkbox" id="play-rt"><span></span><b data-i18n="s.rt">Ray tracing</b></label>
             <button id="btn-play" class="play" data-i18n="play.button">JUGAR</button>
           </div>

@@ -189,6 +189,12 @@ pub struct Config {
     /// Frame generation of the Play page: "" or "fsr" (AMD FSR 2X, the game's own menu decides), "xess" (Intel XeSS 2X, V1.7 on)
     /// or "off".
     frame_generator: String,
+    /// HDR of the Play page (launcher 1.3.0): off only when the player turns it off; on, the engine
+    /// outputs HDR10 while Windows shows the display in HDR (V1.8's auto).
+    hdr_off: bool,
+    /// Picture quality of the Play page (launcher 1.3.0): "" or "performance" (AMD FSR upscales, the
+    /// F1 menu's own render size), "quality" (native render size, sharper, slower).
+    quality: String,
     /// Ray tracing starts prepared so far, by version (kept by the launcher,
     /// not by the settings page).
     rt_prepared: BTreeMap<String, u32>,
@@ -389,6 +395,20 @@ fn frame_generator_env(choice: &str, args: &mut Vec<String>) -> Vec<(&'static st
         "off" => vec![("BOGDY_FRAME_GENERATION", "off")],
         _ => Vec::new(),
     }
+}
+
+/// The Play page's choices as the start script's `VICTORY_LAUNCHER_SWITCHES` (`KEY=value;...`,
+/// V1.8 on): the start script clears inherited `BOGDY_*`, so only this list reaches the engine.
+fn launcher_switches(frame_env: &[(&'static str, &'static str)], hdr_off: bool, quality: &str) -> String {
+    let mut parts: Vec<String> =
+        frame_env.iter().filter_map(|(k, v)| k.strip_prefix("BOGDY_").map(|k| format!("{k}={v}"))).collect();
+    if hdr_off {
+        parts.push("HDR=0".into());
+    }
+    if quality == "quality" {
+        parts.push("UPSCALER_SCALE=1".into());
+    }
+    parts.join(";")
 }
 
 /// What a start adds after its picture: preparation and comparison set.
@@ -677,6 +697,9 @@ fn save_config(config: Config) -> Result<State, String> {
     }
     if !matches!(c.frame_generator.as_str(), "" | "fsr" | "xess" | "off") {
         return Err("invalid frame generator".into());
+    }
+    if !matches!(c.quality.as_str(), "" | "performance" | "quality") {
+        return Err("invalid quality".into());
     }
     if c.experiment.len() > 40 || !c.experiment.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-') {
         return Err("invalid test mode".into());
@@ -2027,6 +2050,7 @@ fn start_plan(tag: &str, prepared: Option<bool>) -> Result<StartPlan, String> {
     args.extend(mode);
     let frame_env = frame_generator_env(&config.frame_generator, &mut args);
     let mut cmd = std::process::Command::new(shell);
+    cmd.env("VICTORY_LAUNCHER_SWITCHES", launcher_switches(&frame_env, config.hdr_off, &config.quality));
     cmd.envs(frame_env);
     cmd.args(&args).current_dir(&dir).env("NoDefaultCurrentDirectoryInExePath", "1");
     // From beta.23 the program carries its BCPack tables: the player's file is neither needed nor handed on.
@@ -2702,6 +2726,13 @@ mod tests {
         assert_eq!(picture_args("series-s-fsr", fallback).last().map(String::as_str), Some("-FsrFallback"));
         assert!(!picture_args("series-x", fallback).iter().any(|a| a == "-FsrFallback"));
         assert_eq!(picture_args("series-s", script), ["-Console", "series-s"]);
+    }
+
+    #[test]
+    fn play_choices_reach_the_start_script() {
+        assert_eq!(launcher_switches(&[], false, ""), "");
+        assert_eq!(launcher_switches(&[("BOGDY_XESS_FG", "2")], true, "quality"), "XESS_FG=2;HDR=0;UPSCALER_SCALE=1");
+        assert_eq!(launcher_switches(&[("BOGDY_FRAME_GENERATION", "off")], false, "performance"), "FRAME_GENERATION=off");
     }
 
     #[test]
