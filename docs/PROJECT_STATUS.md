@@ -1,5 +1,7 @@
 # Project status
 
+> **Current (2026-12-10):** [V2.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/v2.0.0) is the recommended release (AMD Radeon path tested in gameplay, NVIDIA GeForce path experimental); V1.8 is the previous one. Use [Launcher 1.4.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v1.4.1), which installs the AMD FSR and `D3D12Core.dll` files V2.0 needs. The sections below are the historical log.
+
 ## Beta.19 AMD released — 2026-12-03
 
 [v0.2.0-beta.19](https://github.com/ByBogdy/victory-bogdy/releases/tag/v0.2.0-beta.19) (signed `799bafc`, EXE `efadec7b…2693`, AMD ZIP `afbe5767…169a`, Intel ZIP `57547ba6…c032`): graphics heap twin, longroad pieces and texture look backoff as the defaults; ray tracing keeps the beta.18 values. The FPS figures are an indication, not a strict comparison; one black texture seen, cause unknown; long sessions, 8 GB cards, NVIDIA and Intel not verified. See [audit 023](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/reports/AUDIT_023_BETA19_SOURCE.md).

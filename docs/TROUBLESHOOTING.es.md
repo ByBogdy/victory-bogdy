@@ -2,11 +2,11 @@
 
 [English](TROUBLESHOOTING.md)
 
-Fallos conocidos de V1 y de las betas y qué hacer con cada uno. «Conocido» no significa arreglado.
+Fallos conocidos de V2.0, V1 y las betas y qué hacer con cada uno. «Conocido» no significa arreglado.
 
 ## Tarjetas gráficas compatibles
 
-V1 necesita una tarjeta **AMD Radeon RX 6000 (RDNA 2) o más nueva**. También son compatibles las RX 7000 (RDNA 3) y las RX 9000 (RDNA 4). En las RX 6000 el juego detecta RDNA 2 solo y les aplica arreglos propios. Aún no están probadas en nuestro PC y tienen el mismo cierre en el mundo que se explica más abajo.
+V2.0 tiene una ruta AMD Radeon, probada en partida, y una ruta NVIDIA GeForce experimental; las notas de abajo son sobre tarjetas AMD. La ruta AMD necesita una tarjeta **AMD Radeon RX 6000 (RDNA 2) o más nueva**. También son compatibles las RX 7000 (RDNA 3) y las RX 9000 (RDNA 4). En las RX 6000 el juego detecta RDNA 2 solo y les aplica arreglos propios. Aún no están probadas en nuestro PC y tienen el mismo cierre en el mundo que se explica más abajo.
 
 **Las RX 5000 (RDNA 1: RX 5500, 5600, 5700) no son compatibles.** Les faltan dos cosas que necesita el juego: los mesh shaders, que dibujan parte del mundo, y las barreras mejoradas de D3D12. En estas tarjetas el juego se para al arrancar con `the host device has no D3D12 enhanced barriers`, o faltan partes del mundo. No se puede arreglar cambiando ajustes. Las tarjetas más antiguas (RX 500, Vega) tampoco son compatibles.
 
@@ -15,11 +15,12 @@ V1 necesita una tarjeta **AMD Radeon RX 6000 (RDNA 2) o más nueva**. También s
 | Qué ves | Por qué | Qué hacer |
 | --- | --- | --- |
 | `PLAY_AMD.ps1` no está firmado digitalmente | Tienes el código fuente (**Code → Download ZIP**, carpeta `victory-bogdy-main`), que no trae `victory-amd.exe`. | Usa el launcher o el ZIP de Releases. Si te sale con el ZIP de la release: clic derecho en el ZIP → Propiedades → Desbloquear, y extráelo otra vez. No cambies la política de ejecución de Windows. |
-| El programa muestra la ayuda y se cierra | Se abrió `victory-amd.exe` directamente. | Arranca desde el launcher o desde un `.cmd` del ZIP completo. |
+| El programa muestra la ayuda y se cierra | Se abrió `victory-amd.exe` directamente. | Arranca desde el launcher o con `scripts\PLAY_AMD.ps1` del ZIP completo. |
 | PowerShell 7 is required | Falta PowerShell 7. | Instálalo y abre una terminal nueva. |
 | Selected runtime does not match its build manifest | Hay archivos de dos versiones mezclados. | Extrae el ZIP de la release en una carpeta vacía y deja juntos `victory-amd.exe` y `build-info.json`. |
 | The required local title executable is missing | La carpeta del juego no es la correcta o el archivo cambió de nombre. | Elige la carpeta correcta y conserva el nombre original. |
-| AMD PC SDK is missing | Se saltó el paso del SDK. | Repite el paso 3 de la guía rápida. |
+| Missing DLLs (V2.0) | Faltan las DLL de AMD FSR (`fsr\`) o `D3D12Core.dll` de Microsoft (`D3D12\`) junto a `victory-amd.exe`; el ZIP no las incluye. | Actualiza al Launcher 1.4.1 y pulsa Jugar: las descarga y las verifica. Para instalar a mano, sigue el paso 2 de la [guía rápida](QUICK_START.es.md). |
+| AMD PC SDK is missing (betas antiguas) | Se saltó el paso del SDK. | Usa V2.0 con el Launcher 1.4.1, o repite el paso del SDK de esa beta. |
 | El registro nombra funciones de `libHttpClient.GDK.dll` que faltan (`HCInitialize`, `HCHttpCallRequestSetUrl`…) y el juego se cierra con `0x80000003` | Esa biblioteca es un archivo del propio juego y no está en la carpeta elegida. El Microsoft GDK público no la trae y no existe ningún paquete de dependencias aparte. | Comprueba que la carpeta es la que tiene `game_scarlett_master.exe`, que `libHttpClient.GDK.dll` está en ella y que el antivirus no la ha puesto en cuarentena. Recupérala de tu propia copia; no la descargues de otros sitios. |
 | External format tables are not configured / cannot read | Falta el archivo BCPack o su ruta está mal. | Revisa la ruta en los Ajustes del launcher o en `VICTORY_BCPACK_TABLES`. Este proyecto no proporciona ese archivo. |
 

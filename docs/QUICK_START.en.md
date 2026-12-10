@@ -1,34 +1,64 @@
-# Starting beta.22, step by step
+# Starting V2.0, step by step
 
-> **V1 (1.0.0) is now the recommended release:** see the [README](../README.md#whats-new-in-v1-100) and the [V1 notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v1.0.0). This guide is for beta.22.
+**V2.0** ([notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/v2.0.0)) is the recommended release. The AMD Radeon path has been tested in gameplay; the NVIDIA GeForce path is experimental. V1.8 stays available as the previous release.
 
-You need Windows x64, PowerShell 7, compatible hardware, your authorized local game installation and the required external data. This experimental runtime download does not include the game, BCPack tables or AMD SDK. Working on the maintainer's PC does not establish compatibility with every system.
+You need Windows 10 or 11 x64, PowerShell 7, the x64 Visual C++ Redistributable, a CPU with AVX2/BMI2/FMA (any Ryzen, or Intel since Haswell), a compatible DirectX 12 graphics card, your authorized local game installation and the required external data. The download does not include the game, the BCPack tables, the AMD FSR DLLs or Microsoft's `D3D12Core.dll`. Working on the maintainer's PC does not establish compatibility with every system.
 
-> **Easiest:** the [VIctory Bogdy Launcher](https://github.com/ByBogdy/victory-bogdy/blob/experiment/amd-preload/docs/LAUNCHER.md) ([1.1.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v1.1.0)) does steps 1, 4 and 5 for you, checks every download's SHA-256, prepares shaders on the first start of each mode and recommends settings for your PC (*My PC*). The steps below are the manual way.
+## Easiest: the launcher
 
-## 1. Download and extract the complete ZIP
+1. Download [Launcher 1.4.1](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.4.1/VIctory-Bogdy-Launcher.exe) ([notes](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v1.4.1)). An older launcher updates itself; if it does not, download it again from that link.
+2. Open `VIctory-Bogdy-Launcher.exe`. Under **Settings**, select the folder containing `game_scarlett_master.exe` and your BCPack tables file.
+3. Under **Versions**, install **V2.0**. The launcher checks the ZIP's SHA-256 and the extracted executable against `build-info.json`. It then downloads the AMD FSR DLLs from AMD and `D3D12Core.dll` from Microsoft and verifies them against pinned SHA-256 values.
+4. Open **My PC** to review the suggested settings for your PC and select **Apply** if you want them.
+5. Open **Play**, select V2.0 and choose **AMD** or **NVIDIA** (the launcher detects your GPU). On AMD, select **Nitidez** to use the tested texture profile. Let the first shader and pipeline preparation finish; it happens once.
 
-[Download the beta.22 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v0.2.0-beta.22/victory-bogdy-v0.2.0-beta.22-windows-x64-znver2.zip).
+In the game, **F1** opens the settings menu. Save in the game before choosing **Save and restart**.
 
-Right-click the ZIP → **Extract all**. Use a new folder such as `C:\VIctory-Bogdy`. Open the extracted folder; these files must stay together:
+## Manual setup with the ZIP
+
+### 1. Download and extract the complete ZIP
+
+[Download the V2.0 ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v2.0.0/victory-bogdy-v2.0.0-windows-x64-x86-64-v3.zip). To verify it, run `Get-FileHash .\victory-bogdy-v2.0.0-windows-x64-x86-64-v3.zip -Algorithm SHA256` and compare with `696a6f67a5d24da2002428942edd67e64bd2ec24304056d35117df370997f2cd`.
+
+Right-click the ZIP → **Extract all** into a new folder such as `C:\VIctory-Bogdy`. These files must stay together:
 
 ```text
 C:\VIctory-Bogdy\
     victory-amd.exe
-    PLAY_AMD_1440P.cmd
-    PLAY_AMD_FSR.cmd
-    PLAY_AMD.cmd
-    PREPARE_AMD.cmd
     build-info.json
+    SDL3.dll
+    LICENSE, NOTICE.md, README.md, SDL3-LICENSE.txt
     scripts\
+        default-settings.ini
         PLAY_AMD.ps1
         PREPARE_AMD.ps1
-        INSTALL_AMD_FSR.ps1
 ```
 
-The separate `victory-amd.exe` asset is a command-line runtime. With no arguments it prints help and exits with code 2; double-clicking it can make the console disappear immediately. **Start with the full ZIP and the `.cmd` launcher.**
+`victory-amd.exe` is a command-line runtime. With no arguments it prints help and exits with code 2; double-clicking it can make the console disappear immediately. Start it with the launcher or `PLAY_AMD.ps1`.
 
-## 2. Keep the complete game in its own folder
+### 2. Add the AMD FSR and Microsoft DLLs
+
+The ZIP does not include them. Place them beside `victory-amd.exe`:
+
+```text
+C:\VIctory-Bogdy\
+    victory-amd.exe
+    fsr\
+        amd_fidelityfx_loader_dx12.dll
+        amd_fidelityfx_upscaler_dx12.dll
+        amd_fidelityfx_framegeneration_dx12.dll
+    D3D12\
+        D3D12Core.dll
+```
+
+- **AMD FSR:** the three signed DLLs of the official AMD FidelityFX SDK, from [`Kits/FidelityFX/signedbin`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin).
+- **Microsoft D3D12Core:** DirectX Agility SDK 1.620.2, NuGet package [Microsoft.Direct3D.D3D12 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2). Download the package, rename the `.nupkg` to `.zip`, extract it and copy `build/native/bin/x64/D3D12Core.dll`.
+
+### 3. Install the Visual C++ Redistributable and PowerShell 7
+
+Install the [x64 Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) and [PowerShell 7 from Microsoft](https://learn.microsoft.com/powershell/scripting/install/install-powershell-on-windows). Windows PowerShell 5.1 is a different version.
+
+### 4. Keep the complete game in its own folder
 
 Keep the original executable and its name. Your existing installation can stay where it is, for example:
 
@@ -38,56 +68,34 @@ D:\Games\Title\
     ... all other original game files and folders ...
 ```
 
-Keep `victory-amd.exe` in `C:\VIctory-Bogdy`. Keep `game_scarlett_master.exe` with the rest of the game. Copying only the game's EXE into the runtime folder does not make a complete game installation.
+Copying only the game's EXE into the runtime folder does not make a complete game installation.
 
-## 3. Install PowerShell 7 and the AMD provider
+### 5. Set your BCPack tables file and play
 
-Install [PowerShell 7 from Microsoft](https://learn.microsoft.com/powershell/scripting/install/install-powershell-on-windows). Windows PowerShell 5.1 is a different version.
+You need a compatible, authorized table file you already have. This project neither includes it nor supplies a download link. Textures requiring BCPack cannot decode without it.
 
-Right-click an empty area inside `C:\VIctory-Bogdy` → **Open in Terminal**. If unavailable, open PowerShell and run `Set-Location -LiteralPath 'C:\VIctory-Bogdy'`. Then run:
-
-```powershell
-pwsh -NoProfile -File .\scripts\INSTALL_AMD_FSR.ps1
-```
-
-The installer fetches the pinned official AMD SDK and verifies identities/signatures. It uses VIctory Bogdy's local application data; copying those DLLs into the game directory is unnecessary.
-
-## 4. Configure your external BCPack table file
-
-You need a compatible, authorized table file you already have. This project neither includes it nor supplies a download link. Textures requiring BCPack cannot decode without it; the game EXE and AMD SDK do not replace it.
-
-In the same terminal, replace this example with your actual table-file path:
+Right-click an empty area inside `C:\VIctory-Bogdy` → **Open in Terminal** (or run `Set-Location -LiteralPath 'C:\VIctory-Bogdy'`). Replace the example with your real table-file path:
 
 ```powershell
 $env:VICTORY_BCPACK_TABLES = 'D:\My data\bcpack-tables.bin'
-.\PLAY_AMD_FSR.cmd
+pwsh -NoProfile -File .\scripts\PLAY_AMD.ps1
 ```
 
-This setting belongs to that terminal and its child process. Repeat these two commands after opening a new terminal. If the variable is already configured in your environment, you can open `PLAY_AMD_FSR.cmd` directly.
+The variable belongs to that terminal; repeat both commands after opening a new one. At `Folder containing your authorized local game installation`, enter the folder containing `game_scarlett_master.exe` (for example `D:\Games\Title`), not the EXE itself or `C:\VIctory-Bogdy`.
 
-## 5. Enter the game directory when asked
-
-At `Folder containing your authorized local game installation`, enter the directory containing the original executable:
-
-```text
-D:\Games\Title
-```
-
-Press Enter. Enter the folder containing `game_scarlett_master.exe`, rather than the EXE file itself or `C:\VIctory-Bogdy`.
-
-First preparation can take time. The launcher prepares shaders and then attempts to start the game. Frame generation starts OFF. Exclude preparation and initial loading from FPS comparisons.
+The first start prepares shaders and can take time. Exclude preparation and initial loading from FPS comparisons.
 
 ## Troubleshooting
 
 - **PLAY_AMD.ps1 … is not digitally signed:** almost always the source code was downloaded with **Code → Download ZIP** (the folder is named `victory-bogdy-main` and has no `victory-amd.exe`, so it cannot start the game). Download the release ZIP or use the launcher. If the release ZIP shows it: right-click the ZIP → **Properties** → **Unblock** → OK, and extract it again into a new folder. There is no need to change Windows' execution policy.
 - **PowerShell 7 is required:** install PowerShell 7 and reopen the terminal.
-- **The required local title executable is missing:** check the directory in step 5 and retain the original filename.
-- **AMD PC SDK is missing:** repeat step 3 from the extracted runtime directory.
-- **external format tables are not configured / cannot read configured external format tables:** check the variable and file from step 4.
+- **Missing DLLs:** the AMD FSR DLLs or `D3D12Core.dll` are not beside `victory-amd.exe`. Update to Launcher 1.4.1 and press **Play** again, or place the DLLs as in step 2 of the manual setup. If the game does not start at all, also install the x64 Visual C++ Redistributable.
+- **The required local title executable is missing:** check the folder entered in step 5 and keep the original filename.
+- **external format tables are not configured / cannot read configured external format tables:** check the BCPack file in the launcher **Settings** or the `VICTORY_BCPACK_TABLES` variable from step 5.
 - **Selected runtime does not match its build manifest:** extract the complete ZIP into a new folder, keeping its EXE and `build-info.json` together.
-- For other failures, report the **exact error/code**, CPU, GPU and Windows version. Keep raw logs, saves and personal paths private.
+- For other failures, [report a bug](https://github.com/ByBogdy/victory-bogdy/issues/new?template=bug_report.yml) with the **exact error/code**, CPU, GPU, driver and Windows version. For FPS results, [send a performance report](https://github.com/ByBogdy/victory-bogdy/issues/new?template=performance-report.yml). Keep raw logs, saves and personal paths private.
 
-Beta.19 is experimental and targets `znver2`. Startup and performance on every CPU/GPU are unverified. `PLAY_AMD_1440P.cmd` gives the best picture on a 1440p screen; `PLAY_AMD_FSR.cmd` is the Series S + AMD FSR mode, and both prepare the same way. In the game, **F1** opens the AMD settings menu: save in the game before using "SAVE AND RESTART NOW". The maintainer's about 18 FPS in-world at 1440p without forest flicker is one local observation; prolonged stability, full image quality and save/reload remain pending. Download only from the official releases page; there is no official installer that includes the game.
+Download only from the official releases page; there is no official installer that includes the game.
 
 ## Optional Discord presence
 

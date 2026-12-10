@@ -2,11 +2,11 @@
 
 [Español](TROUBLESHOOTING.es.md)
 
-Known faults of V1 and the betas, with what to do about each. "Known" does not mean fixed.
+Known faults of V2.0, V1 and the betas, with what to do about each. "Known" does not mean fixed.
 
 ## Supported graphics cards
 
-V1 needs an **AMD Radeon RX 6000 (RDNA 2) or newer** card. RX 7000 (RDNA 3) and RX 9000 (RDNA 4) cards are supported too. On RX 6000 cards the game detects RDNA 2 by itself and applies fixes for it. They are not tested on our PC yet, and they share the in-world crash described below.
+V2.0 has an AMD Radeon path, tested in gameplay, and an experimental NVIDIA GeForce path; the notes below are about AMD cards. The AMD path needs an **AMD Radeon RX 6000 (RDNA 2) or newer** card. RX 7000 (RDNA 3) and RX 9000 (RDNA 4) cards are supported too. On RX 6000 cards the game detects RDNA 2 by itself and applies fixes for it. They are not tested on our PC yet, and they share the in-world crash described below.
 
 **RX 5000 cards (RDNA 1: RX 5500, 5600, 5700) are not supported.** They lack two things the game needs: mesh shaders, which draw part of the world, and D3D12 enhanced barriers. On these cards the game stops at startup with `the host device has no D3D12 enhanced barriers`, or parts of the world are missing. A settings change cannot fix this. Older cards (RX 500, Vega) are not supported either.
 
@@ -15,11 +15,12 @@ V1 needs an **AMD Radeon RX 6000 (RDNA 2) or newer** card. RX 7000 (RDNA 3) and 
 | What you see | Why | What to do |
 | --- | --- | --- |
 | `PLAY_AMD.ps1` is not digitally signed | You have the source code (**Code → Download ZIP**, folder `victory-bogdy-main`), which has no `victory-amd.exe`. | Use the launcher or the ZIP from Releases. If the release ZIP shows it: right-click the ZIP → Properties → Unblock, then extract it again. Do not change Windows' execution policy. |
-| The program prints help and closes | `victory-amd.exe` was opened directly. | Start from the launcher or a `.cmd` file of the complete ZIP. |
+| The program prints help and closes | `victory-amd.exe` was opened directly. | Start from the launcher or with `scripts\PLAY_AMD.ps1` from the complete ZIP. |
 | PowerShell 7 is required | PowerShell 7 is missing. | Install it and open a new terminal. |
 | Selected runtime does not match its build manifest | Files of two versions are mixed. | Extract the release ZIP into an empty folder and keep `victory-amd.exe` and `build-info.json` together. |
 | The required local title executable is missing | The game folder is wrong or the file was renamed. | Choose the right folder and keep the original file name. |
-| AMD PC SDK is missing | The SDK step was skipped. | Repeat step 3 of the quick start guide. |
+| Missing DLLs (V2.0) | The AMD FSR DLLs (`fsr\`) or Microsoft's `D3D12Core.dll` (`D3D12\`) are not beside `victory-amd.exe`; the ZIP does not include them. | Update to Launcher 1.4.1 and press Play: it downloads and verifies them. For a manual install, follow step 2 of the [quick start guide](QUICK_START.en.md). |
+| AMD PC SDK is missing (older betas) | The SDK step was skipped. | Use V2.0 with Launcher 1.4.1, or repeat that beta's SDK step. |
 | The log names missing `libHttpClient.GDK.dll` functions (`HCInitialize`, `HCHttpCallRequestSetUrl`…) and the game exits with `0x80000003` | That library is one of the game's own files and is not in the selected game folder. The public Microsoft GDK does not provide it, and there is no extra dependency package. | Check that the folder is the one with `game_scarlett_master.exe`, that `libHttpClient.GDK.dll` is in it, and that your antivirus has not quarantined it. Restore it from your own copy; do not download it from other sites. |
 | External format tables are not configured / cannot be read | The BCPack file is missing or its path is wrong. | Check the path in the launcher's Settings or in `VICTORY_BCPACK_TABLES`. This project does not supply that file. |
 

@@ -12,7 +12,7 @@ Proyecto comunitario independiente con licencia GPL-3.0-or-later, sin afiliació
 
 | Descarga | Cuándo elegirla |
 | --- | --- |
-| [**Launcher 1.4.0**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.4.0/VIctory-Bogdy-Launcher.exe) | Detecta la GPU, verifica las descargas y ofrece selección AMD/NVIDIA para V2.0. |
+| [**Launcher 1.4.1**](https://github.com/ByBogdy/victory-bogdy/releases/download/launcher-v1.4.1/VIctory-Bogdy-Launcher.exe) | Detecta la GPU, verifica las descargas y ofrece selección AMD/NVIDIA para V2.0. Corrige el error «Missing DLLs» de V2.0 descargando las DLL de AMD FSR y `D3D12Core` de Microsoft. |
 | [**Recomendada · V2.0** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v2.0.0/victory-bogdy-v2.0.0-windows-x64-x86-64-v3.zip) | AMD Radeon (probada en partida) y NVIDIA GeForce (experimental). Perfil Nitidez en AMD, avisos de controles en vivo y centrado de cámara configurable. Cualquier Ryzen o Intel desde Haswell. SHA-256 `696a6f67a5d24da2002428942edd67e64bd2ec24304056d35117df370997f2cd`. |
 | [**Anterior · V1.8** · ZIP](https://github.com/ByBogdy/victory-bogdy/releases/download/v1.8.0/victory-bogdy-v1.8.0-windows-x64-x86-64-v3.zip) | Para instalar a mano, en cualquier Ryzen o en Intel desde Haswell. SHA-256 `dfe8c86997089c29970cb3d2aca2d944eda4f57784aa2d4b79b6126d548613c8`. |
 
@@ -24,7 +24,7 @@ Las versiones antiguas y las betas no se recomiendan; siguen en la página de ve
 
 - Windows 10 u 11 de 64 bits, PowerShell 7 y una gráfica DirectX 12 Ultimate con mesh shaders. La ruta AMD requiere **Radeon RX 6000 (RDNA 2) o posterior**. La ruta NVIDIA requiere hardware compatible y sigue siendo experimental. El Launcher utiliza WebView2.
 - Conserva el juego completo en su propia carpeta. El lanzador te pedirá esa carpeta y el archivo autorizado de tablas BCPack.
-- Los modos AMD FSR utilizan las DLL oficiales del SDK FidelityFX v2.4.0. La descarga incluye un script para instalarlas y verificarlas.
+- V2.0 necesita las DLL oficiales del SDK AMD FidelityFX y `D3D12Core.dll` de Microsoft (DirectX Agility SDK) junto a `victory-amd.exe`; el ZIP no las incluye. El Launcher 1.4.1 las descarga de AMD y Microsoft y las verifica automáticamente. Para instalar a mano, consulta el [inicio rápido](docs/QUICK_START.es.md).
 
 ### Primer inicio con el lanzador
 
@@ -36,17 +36,17 @@ Las versiones antiguas y las betas no se recomiendan; siguen en la página de ve
 
 ### Instalación manual con el ZIP
 
-Extrae el ZIP completo en una carpeta nueva. Desde esa carpeta, en PowerShell 7, prepara una vez y después juega:
+Extrae el ZIP completo en una carpeta nueva y coloca las DLL de AMD FSR y `D3D12Core.dll` como explica el [inicio rápido](docs/QUICK_START.es.md). Desde esa carpeta, en PowerShell 7, prepara una vez y después juega:
 
 ```powershell
 pwsh -NoProfile -File .\scripts\PREPARE_AMD.ps1
 pwsh -NoProfile -File .\scripts\PLAY_AMD.ps1
 ```
 
-Para verificar el archivo, ejecuta esto en la carpeta de descargas y compara el resultado con `dfe8c86997089c29970cb3d2aca2d944eda4f57784aa2d4b79b6126d548613c8`.
+Para verificar el ZIP de V2.0, ejecuta esto en la carpeta de descargas y compara el resultado con `696a6f67a5d24da2002428942edd67e64bd2ec24304056d35117df370997f2cd`.
 
 ```powershell
-Get-FileHash .\victory-bogdy-v1.8.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
+Get-FileHash .\victory-bogdy-v2.0.0-windows-x64-x86-64-v3.zip -Algorithm SHA256
 ```
 
 ## Rendimiento en el equipo de pruebas
@@ -55,7 +55,7 @@ Componentes, Windows y ajustes de AMD Adrenalin: **[equipo de pruebas](docs/TEST
 
 ## Novedades de V2.0
 
-- Rutas AMD y NVIDIA experimental, con detección y selección manual de fabricante en Launcher 1.4.
+- Rutas AMD y NVIDIA experimental, con detección y selección manual de fabricante en Launcher 1.4 (usa la 1.4.1 o posterior).
 - Avisos de teclado y mando en vivo, centrado de cámara del vehículo configurable y perfil AMD **Nitidez** opcional.
 - En una comparación en Radeon, V2.0 dio 23,05 frente a 20,88 FPS reales con 6.000–7.999 llamadas de dibujo por fotograma. Con 8.000 o más ambas dieron 19,56. Sigue pendiente mejorar los árboles lejanos. Consulta las [notas de V2.0](docs/releases/v2.0.0.md).
 - [Envía un informe de rendimiento](https://github.com/ByBogdy/victory-bogdy/issues/new?template=performance-report.yml) con tus componentes, ajustes y un log depurado.
@@ -111,7 +111,8 @@ Componentes, Windows y ajustes de AMD Adrenalin: **[equipo de pruebas](docs/TEST
 
 | Síntoma | Qué comprobar |
 | --- | --- |
-| El ejecutable muestra la ayuda y se cierra | Inicia el juego desde el lanzador o el archivo `.cmd` del ZIP completo. |
+| El ejecutable muestra la ayuda y se cierra | Inicia el juego desde el lanzador o con `scripts\PLAY_AMD.ps1` del ZIP completo. |
+| «Missing DLLs» al iniciar V2.0 | Actualiza al Launcher 1.4.1, o coloca las DLL de AMD FSR y `D3D12Core.dll` como explica el [inicio rápido](docs/QUICK_START.es.md). |
 | Faltan texturas o aparece un error de tablas externas | Comprueba que el archivo BCPack sea legible y que la ruta de Ajustes o `VICTORY_BCPACK_TABLES` apunte al archivo. |
 | El ejecutable no coincide con el manifiesto | Extrae la misma versión del ZIP en una carpeta vacía. Conserva juntos el ejecutable y su manifiesto. |
 | Pantalla negra al activar el trazado de rayos | El primer arranque puede tardar varios minutos en compilar shaders. El trazado de rayos es experimental y consume más VRAM. |

@@ -1,6 +1,6 @@
 # Roadmap
 
-State as of beta.19 (2026-12-03). Every line links to measured evidence in the audits; nothing is dated or guaranteed.
+State as of beta.19 (2026-12-03). Every line links to measured evidence in the audits; nothing is dated or guaranteed. Since then V2.0 became the recommended release, adding an experimental NVIDIA GeForce path next to the AMD Radeon path; see the [README](../README.md).
 
 | Stage | State | Evidence |
 | --- | --- | --- |
