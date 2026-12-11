@@ -599,14 +599,20 @@ pub const SETTINGS: &[Setting] = &[
         about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
-        // the title's own fixed list (these five sizes; one not in it
-        // becomes a listed one there, while the frame resets take the
-        // setting as it is). rdev_init makes the window and the back
+        // the title's own fixed list (the five 16:9 sizes; a wider one is
+        // put in it at start, bogdy's hooks::mode_list_for_resolution). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
+            // Wider than 16:9 (21:9, 32:9): not in the title's own list;
+            // put there at start, the UI laid out for the aspect.
+            c("5120x2160", size(5120, 2160)),
+            c("5120x1440", size(5120, 1440)),
+            c("3840x1600", size(3840, 1600)),
+            c("3440x1440", size(3440, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
