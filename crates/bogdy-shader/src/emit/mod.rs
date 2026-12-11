@@ -233,6 +233,24 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
 }
 
+/// `BOGDY_LIMIT_EXITS` (on unless `0`; in [`crate::SWITCHES`]): in a compute
+/// program, a counted loop whose back edge goes back without a test of its own
+/// leaves at the iteration limit ([`loop_limit`]) by an exit branch it already
+/// has, one before every such back edge, and goes on after the loop, as a lane
+/// does from a loop whose back edge has a test. Without it (or where the loop
+/// has no such exit) the back edge gets a way out to the end of the program: a
+/// way out of every loop around it too, which the AMD compiler of the PC
+/// driver joins at the end of each of them with all the values they carry
+/// (CS 7a071f90, gfx1100: 2368 bytes of scratch and 256 VGPRs with those ways
+/// out, none and 193 VGPRs without). (Flags that kept a lane the limit stopped
+/// out of the loops after it cost CS 39f0e9ae twice the scratch reloads of
+/// none, 8006 against 3948, so a lane in nested loops can come to the limit
+/// again in each, as from loops whose back edge has the test.)
+pub fn limit_exits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("BOGDY_LIMIT_EXITS").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// `BOGDY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
