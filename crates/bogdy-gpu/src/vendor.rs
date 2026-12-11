@@ -233,6 +233,13 @@ pub(crate) fn nvidia_driver_found(version: u32) {
     let _ = NVIDIA_DRIVER.set(version);
 }
 
+/// V2.1: the default of a change that is on for every card but NVIDIA's: the card is not
+/// NVIDIA's (AMD, Intel, unknown). NVIDIA keeps V2.0's behaviour until a tester's log says the
+/// change helps there; the change's own switch (`=1`) still turns it on.
+pub(crate) fn not_nvidia() -> bool {
+    card_vendor() != Some(NVIDIA)
+}
+
 /// [`NVIDIA_DRIVER`]: `None` until an NVIDIA host device is made, and on
 /// every other card.
 pub(crate) fn nvidia_driver() -> Option<u32> {

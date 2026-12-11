@@ -172,7 +172,7 @@ fn run_writes(
         })
         .collect();
     let runs: Vec<_> = lists.iter().collect();
-    let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
+    let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands").list;
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
     commands.push(Some(behind));
     gpu_finished(host, queue, &commands);
@@ -244,7 +244,8 @@ fn compare_full_object(
     let list = host.new_list().unwrap();
     list.close();
     let behind = copyback::behind(host, &[&list], number, &mut Vec::new())
-        .expect("full-object diagnostic compare");
+        .expect("full-object diagnostic compare")
+        .list;
     gpu_finished(
         host,
         queue,

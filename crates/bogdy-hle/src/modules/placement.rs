@@ -465,6 +465,16 @@ fn current_thread() -> *mut c_void {
 pub fn title_thread() {
     console_float_mode();
     bind(current_thread(), Side::Title);
+    // SAFETY: no arguments.
+    bogdy_gpu::core_threads_title(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+}
+
+/// [`title_thread`] for the title's main thread; with
+/// `BOGDY_CORE_THREADS=main` it also takes a core of its own.
+pub fn title_main_thread() {
+    title_thread();
+    super::waitstats::main_thread();
+    bogdy_gpu::core_threads_main_started();
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
@@ -583,6 +593,10 @@ pub extern "system" fn CreateThread(
     if thread.is_null() && !boxed.is_null() {
         // SAFETY: no thread took the box.
         drop(unsafe { Box::from_raw(boxed.cast::<Start>()) });
+    }
+    if !thread.is_null() && bogdy_gpu::core_threads_main() {
+        // SAFETY: the handle the host just returned.
+        bogdy_gpu::core_threads_title(unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) });
     }
     if bound_to().is_none() {
         return thread;
@@ -831,6 +845,9 @@ pub extern "system" fn SetThreadGroupAffinity(
         && is_recording_mask(asked.mask as u64)
     {
         recording_thread(thread, level);
+    }
+    if is_recording_mask(asked.mask as u64) && super::waitstats::on() {
+        super::waitstats::recorder(host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread));
     }
     let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
     match placed {

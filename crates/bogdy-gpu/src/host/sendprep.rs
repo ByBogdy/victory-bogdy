@@ -14,9 +14,14 @@
 //!
 //! Port of larpcity/larp PR #3326 (larping-clanker, GPL-3.0; author's A/B:
 //! GPU idle "submission not yet sent" 5.24 -> 3.28 ms, p99 96 -> 88 ms) to
-//! this tree. V1.4 FINAL: the first stage of the async-submit plan. On by
-//! default; `BOGDY_SENDPREP=0` sends the lists before the first cut as one
-//! group, as before.
+//! this tree. V1.4 FINAL: the first stage of the async-submit plan.
+//!
+//! Adaptive by default (`BOGDY_SENDPREP` unset, `1` or `auto`): a submission
+//! is split only while the target host queue has no work in flight, since
+//! splitting only helps when the card is idle waiting for the first draws and
+//! otherwise just multiplies the per-submit cost. `BOGDY_SENDPREP=always`
+//! splits every heavy submission (the old behaviour, for A/B);
+//! `BOGDY_SENDPREP=0` sends the lists before the first cut as one group.
 
 use crate::object::This;
 
@@ -185,7 +190,8 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
 /// through `Host::execute_late` as soon as it is prepared.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     let n = lists.len();
-    let bounds = if n < 2 || !on() || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+    let split = n >= 2 && splits(mode(), || host.has_flights(queue, 0));
+    let bounds = if !split || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         vec![0, n]
     } else {
         let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
@@ -202,19 +208,84 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     }
 }
 
-/// `BOGDY_SENDPREP` (default on; `0` off).
-fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !crate::perf_flags::env_off("BOGDY_SENDPREP");
-        tracing::info!(on, "perf: large submissions sent in closed groups (BOGDY_SENDPREP, larp #3326)");
-        on
+/// How `BOGDY_SENDPREP` chooses whether to split a submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Never split (`0`/`off`/`false`/`no`).
+    Off,
+    /// Split only while the target host queue has nothing in flight
+    /// (default; unset, `1`, `auto`, or anything else).
+    Auto,
+    /// Always split heavy submissions (`always`; the old behaviour, for A/B).
+    Always,
+}
+
+fn parse_mode(value: Option<&str>) -> Mode {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => Mode::Off,
+        Some(v) if v == "always" => Mode::Always,
+        _ => Mode::Auto,
+    }
+}
+
+/// Whether to plan a split under `mode`; `busy` (whether the target queue
+/// already has work in flight) is only asked in [`Mode::Auto`]. With work in
+/// flight the card is not waiting for the first group, so splitting would
+/// only multiply the per-submit cost.
+fn splits(mode: Mode, busy: impl FnOnce() -> bool) -> bool {
+    match mode {
+        Mode::Off => false,
+        Mode::Always => true,
+        Mode::Auto => !busy(),
+    }
+}
+
+/// `BOGDY_SENDPREP` (`auto`; `always`, the default unless BOGDY_SUBMIT153; `0` off).
+fn mode() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        // Unset: `auto` with BOGDY_SUBMIT153 (framepace PR #153), else `always` (V1.4 FINAL,
+        // measured); `1`/`on` keeps its old meaning, `always`.
+        let set = std::env::var("BOGDY_SENDPREP").ok().filter(|v| !v.trim().is_empty());
+        let mode = match set.as_deref().map(|v| v.trim().to_ascii_lowercase()) {
+            None if crate::perf_flags::submit153() => Mode::Auto,
+            None => Mode::Always,
+            Some(v) if matches!(v.as_str(), "1" | "on" | "true" | "yes") => Mode::Always,
+            Some(v) => parse_mode(Some(&v)),
+        };
+        tracing::info!(
+            ?mode,
+            "perf: large submissions sent in closed groups (BOGDY_SENDPREP auto|always|0, larp #3326)"
+        );
+        mode
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{K_COPY, K_REFRESH, Summary, plan_bounds};
+    use super::{K_COPY, K_REFRESH, Mode, Summary, parse_mode, plan_bounds, splits};
+
+    #[test]
+    fn parses_mode() {
+        assert_eq!(parse_mode(None), Mode::Auto);
+        assert_eq!(parse_mode(Some("1")), Mode::Auto);
+        assert_eq!(parse_mode(Some(" auto ")), Mode::Auto);
+        assert_eq!(parse_mode(Some("ALWAYS")), Mode::Always);
+        for off in ["0", "off", "False", "no"] {
+            assert_eq!(parse_mode(Some(off)), Mode::Off);
+        }
+    }
+
+    #[test]
+    fn auto_mode_splits_only_when_queue_idle() {
+        assert!(splits(Mode::Auto, || false));
+        assert!(!splits(Mode::Auto, || true));
+        assert!(splits(Mode::Always, || true));
+        assert!(!splits(Mode::Off, || false));
+        // `busy` is not queried outside auto mode.
+        assert!(splits(Mode::Always, || unreachable!()));
+        assert!(!splits(Mode::Off, || unreachable!()));
+    }
 
     #[test]
     fn splits_independent_heavy_lists_into_groups() {

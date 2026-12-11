@@ -2,3 +2,6 @@
 # Keep cache keys stable across Git checkout settings.
 crates/bogdy-shader/src/**/*.rs text eol=lf
 crates/bogdy-gpu/src/shader_cache.rs text eol=lf
+
+# Double-click start files of the ZIP: Windows line endings.
+*.cmd text eol=crlf

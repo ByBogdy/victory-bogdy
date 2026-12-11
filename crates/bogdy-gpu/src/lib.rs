@@ -47,6 +47,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod memhook;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
@@ -54,7 +55,10 @@ pub mod heapfeed;
 #[cfg(feature = "diagnostics")]
 mod passes;
 mod perf_flags;
-pub use perf_flags::opt_fence_wait;
+mod streamstats;
+pub use perf_flags::{core_waits, opt_fence_wait};
+/// V2.1 core T2 (`BOGDY_CORE_THREADS=main`): the main thread's core of its own.
+pub use cores::{core_threads_main, core_threads_main_started, core_threads_title};
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
@@ -91,6 +95,8 @@ mod own_heap;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod vodkacpu;
+mod coldskip;
 /// Set when the first slow descriptor pass (the log's `first_pass=true`) ran:
 /// the heavy scene began (read by dstorage's prefetch list; larp #2582).
 pub static HEAVY_SCENE_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -125,6 +125,74 @@ pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usi
     }
 }
 
+/// `BOGDY_CORE_WAITS=1` (V2.1 core W2): the fence qwords the title's fence
+/// wait (`apps/bogdy` hooks, +0x4FB0AD0) sleeps on, so that a value landed
+/// by a list (`WriteValue32/64` -> `queue::Written::write`) wakes it as
+/// `fence::set` does; before, only `set` woke and the other writers left
+/// the waiter to its timeout (the lost wakes of larp #4477). A slot holds
+/// an 8-aligned address or 0. Writers read [`WAITED_COUNT`] only, one
+/// relaxed load, while nobody waits (always, with the switch off).
+const WAITED_SLOTS: usize = 64;
+static WAITED: [std::sync::atomic::AtomicUsize; WAITED_SLOTS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; WAITED_SLOTS];
+static WAITED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Waiters woken by a landed write ([`stored`]), not by `set`.
+static STORED_WAKES: AtomicU64 = AtomicU64::new(0);
+
+/// Registers `addr` as waited on before the caller reads it and sleeps on
+/// it; the slot to give to [`waited_done`], or `None` when the table is full
+/// (the caller then relies on its timeout).
+pub fn waited_begin(addr: usize) -> Option<usize> {
+    let key = addr & !7;
+    if key == 0 {
+        return None;
+    }
+    for (i, slot) in WAITED.iter().enumerate() {
+        if slot.compare_exchange(0, key, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+            WAITED_COUNT.fetch_add(1, Ordering::SeqCst);
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Ends the wait [`waited_begin`] registered.
+pub fn waited_done(slot: usize) {
+    if let Some(s) = WAITED.get(slot) {
+        s.store(0, Ordering::Release);
+        WAITED_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Waiters woken by a landed write so far.
+pub fn stored_wakes() -> u64 {
+    STORED_WAKES.load(Ordering::Relaxed)
+}
+
+/// A value just landed at `at` (a list's bottom-of-pipe write): wakes a
+/// fence wait sleeping on that qword. One relaxed load while nobody waits.
+/// A store racing the waiter's registration may miss it; the waiter's short
+/// timeout (at most 4 ms) covers that, as it covers the title's own stores.
+#[inline]
+pub(crate) fn stored(at: *const u8) {
+    if WAITED_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    stored_slow(at as usize & !7);
+}
+
+#[cold]
+fn stored_slow(key: usize) {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if WAITED.iter().any(|slot| slot.load(Ordering::Acquire) == key)
+        && let Some(wake) = address_wait().wake
+    {
+        STORED_WAKES.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the address is only a key for waking blocked threads.
+        unsafe { wake(key as *const c_void) };
+    }
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         FENCE,
@@ -220,9 +288,15 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return fence.wait_null_event_with(value, || {
             // With submissions sent to the card and not waited for
             // (`crate::host::late`) the signal may be behind them: settle
-            // them without holding `fence.waiters` before blocking.
+            // them without holding `fence.waiters` before blocking, only
+            // until this fence reaches `value` (not every flight).
             if crate::host::late() {
-                crate::host::settle_for_fence();
+                // (`BOGDY_SETTLE_NARROW` off: every flight, as before PR #153.)
+                if crate::perf_flags::settle_narrow() {
+                    crate::host::settle_for_fence_value(this, value);
+                } else {
+                    crate::host::settle_for_fence();
+                }
             }
         });
     }
@@ -291,6 +365,31 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn should_wake_a_registered_waiter_when_a_list_write_lands() {
+        let word = Arc::new(AtomicU64::new(5));
+        let addr = Arc::as_ptr(&word) as usize;
+        let slot = waited_begin(addr).expect("a free slot");
+        let w = Arc::clone(&word);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            w.store(6, Ordering::SeqCst);
+            stored(Arc::as_ptr(&w).cast());
+        });
+        let before = stored_wakes();
+        let observed = 5u64;
+        let start = Instant::now();
+        let mut woken = false;
+        while word.load(Ordering::SeqCst) == observed && start.elapsed() < Duration::from_secs(5) {
+            // SAFETY: a live aligned qword and a local of the same width.
+            woken = unsafe { wait_on_address((&raw const *word).cast(), (&raw const observed).cast(), 8, 2000) };
+        }
+        writer.join().unwrap();
+        waited_done(slot);
+        assert!(woken, "woken before the 2 s timeout");
+        assert!(stored_wakes() > before);
+    }
 
     struct TestFence(This);
     // SAFETY: `Fence` synchronizes all mutable fields via atomics, `Mutex`, and `Condvar`.

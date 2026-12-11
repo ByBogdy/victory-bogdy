@@ -932,7 +932,19 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
-        if voice.trace.bad_frames <= 2 {
+        // The first few of the whole run are warnings: a dropout heard.
+        static FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let failed = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if failed < 8 {
+            tracing::warn!(
+                at,
+                bits = frame.bits,
+                failed = failed + 1,
+                head = ?&frame.data[..frame.data.len().min(8)],
+                %e,
+                "XMA frame did not decode"
+            );
+        } else if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
                 bits = frame.bits,
@@ -1051,6 +1063,23 @@ fn voice_log(xma: &Xma) {
     }
 }
 
+/// A wake of the decoder is pending: set by [`wake_decoder`], cleared by
+/// the decoder before each pump (`BOGDY_XMA_WAKE_COALESCE=1` only).
+static XMA_WAKE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `BOGDY_XMA_WAKE_COALESCE=1` (V2.1, off by default): wakes of the XMA
+/// decoder while one is pending are coalesced (fewer unpark system calls
+/// from the title's audio threads).
+fn xma_wake_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("BOGDY_XMA_WAKE_COALESCE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        tracing::info!(on, "XMA decoder: wakes coalesced while one is pending (BOGDY_XMA_WAKE_COALESCE)");
+        bogdy_gpu::v12::note("XMA_WAKE_COALESCE", bogdy_gpu::v12::on_off(on));
+        on
+    })
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `BOGDY_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
@@ -1062,6 +1091,13 @@ fn voice_log(xma: &Xma) {
 /// rather keeps the decoder out of the way of everything sets 0.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
+    // `BOGDY_XMA_WAKE_COALESCE=1`: a wake while one is already pending (the
+    // decoder has not begun its next pump) is not passed on: the pump to
+    // come sees this voice's data too (and the 2 ms timeout stands behind it).
+    let coalesce = xma_wake_coalesce();
+    if coalesce && DECODER.get().is_some() && XMA_WAKE_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     DECODER
         .get_or_init(|| {
             let priority = std::env::var("BOGDY_XMA_PRIORITY")
@@ -1083,6 +1119,10 @@ fn wake_decoder() {
                     loop {
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());
+                        // Wakes from here on are passed on again (`BOGDY_XMA_WAKE_COALESCE`).
+                        if coalesce {
+                            XMA_WAKE_PENDING.store(false, std::sync::atomic::Ordering::Release);
+                        }
                         xma().pump(&mut busy);
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
@@ -1166,7 +1206,14 @@ impl State {
         }
         if self.messages.len() >= self.capacity {
             self.dropped = self.dropped.saturating_add(1);
-            tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
+            // The first few of the whole run are warnings: a full queue
+            // after a stall is not to go unseen.
+            static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::warn!(kind, dropped = self.dropped, capacity = self.capacity, "coprocessor message dropped: queue full");
+            } else {
+                tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
+            }
             return;
         }
         let mut message = Message {
@@ -1266,9 +1313,16 @@ extern "system" fn submit(
     notification: u32,
 ) -> HRESULT {
     static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
-        tracing::info!(command, "first coprocessor command of this kind");
+    if command < 64 {
+        let first = {
+            let mut seen = lock(&SEEN);
+            let first = *seen & 1 << command == 0;
+            *seen |= 1 << command;
+            first
+        };
+        if first {
+            tracing::info!(command, "first coprocessor command of this kind");
+        }
     }
     let mut state = state(this);
     let word = |at: usize| -> Option<u32> {

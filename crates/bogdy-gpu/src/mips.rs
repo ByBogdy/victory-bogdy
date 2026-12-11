@@ -379,6 +379,8 @@ struct Change {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+    /// When it opened (`BOGDY_STREAM_STATS` only).
+    opened: Option<std::time::Instant>,
 }
 
 /// A handle's record.
@@ -627,7 +629,14 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found,
         found_hashes,
         hashes: Hashes::new(),
+        opened: crate::streamstats::opened(),
     });
+}
+
+/// What a change brings, for the stream stats' resource classes.
+fn brought(shape: &crate::texevents::Shape, first: u32) -> crate::streamstats::Brought {
+    let d = &shape.layout().desc;
+    crate::streamstats::Brought { width: d.width, height: d.height, block: d.block, element_bytes: d.element_bytes, first }
 }
 
 /// The levels of `r`'s description.
@@ -1504,6 +1513,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             store.release(name, &hosted);
             return;
         }
+        crate::streamstats::exchanged(c.opened, true, brought(&shape, c.first));
         exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
@@ -1573,6 +1583,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         add(CARD_COPIES, subresources.len() as u64);
         add(CARD_BYTES, copied_bytes);
     }
+    crate::streamstats::exchanged(c.opened, false, brought(&shape, c.first));
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -1774,6 +1785,9 @@ struct Store<T = Arc<Hosted>> {
     trimming: bool,
     /// The frame empty texture heaps were last given back in.
     freed_heaps_at: u64,
+    /// The V2.1 VRAM guard is acting (`crate::cardmem::guard_on`): the use
+    /// went over its enter line and has not come under its leave line.
+    guarding: bool,
 }
 
 impl<T> Default for Store<T> {
@@ -1790,6 +1804,7 @@ impl<T> Default for Store<T> {
             limit: None,
             trimming: false,
             freed_heaps_at: 0,
+            guarding: false,
         }
     }
 }
@@ -1969,7 +1984,14 @@ impl<T: StoreTexture> Store<T> {
         // `BOGDY_KEPT_MIPS_CEILING=1` (opt-in, larp e1594294): unset, a ceiling
         // of the card's target / 24 (128..512 MiB).
         self.limit = kept_limit(f.target(), kept_cap(), kept_ceiling_on());
+        let guard_entered = crate::cardmem::guard_on() && self.guard(f.used, f.budget);
         self.trim_to_limit(frame);
+        if guard_entered || (self.guarding && frame >= self.freed_heaps_at + FREE_EMPTY_FRAMES) {
+            // Over the guard's line: empty heaps back at once, whatever the trim policy.
+            self.freed_heaps_at = frame;
+            let freed = crate::texheap::free_empty();
+            crate::v12::HEAPS_FREED.fetch_add(u64::from(freed), std::sync::atomic::Ordering::Relaxed);
+        }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let policy = trim_policy();
         let (asked, urgent) = trim_goal(policy, &mut self.trimming, f.used, f.target(), f.reserve());
@@ -2002,6 +2024,39 @@ impl<T: StoreTexture> Store<T> {
             let freed = crate::texheap::free_empty();
             crate::v12::HEAPS_FREED.fetch_add(u64::from(freed), std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// The V2.1 VRAM guard's look (`crate::cardmem::guard_step`): while it
+    /// acts, the kept side's ceiling is at most `GUARD_FLOOR`. Logs each
+    /// event once (entry and leave). True when it entered at this look.
+    fn guard(&mut self, used: u64, budget: u64) -> bool {
+        let (active, entered) = crate::cardmem::guard_step(self.guarding, used, budget);
+        if entered {
+            let n = crate::cardmem::GUARD_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            tracing::warn!(
+                "card memory: VRAM guard #{n}: {} of {} MB budget ({}%, over {}%): kept mip textures {} MB -> at most \
+                 {} MB, empty texture heaps given back (BOGDY_VRAM_GUARD=0: off)",
+                used >> 20,
+                budget >> 20,
+                u128::from(used) * 100 / u128::from(budget.max(1)),
+                crate::cardmem::GUARD_ENTER_PCT,
+                self.kept_bytes >> 20,
+                crate::cardmem::GUARD_FLOOR >> 20,
+            );
+        } else if self.guarding && !active {
+            tracing::info!(
+                "card memory: VRAM guard: {} of {} MB budget, under {}%: kept mip textures may grow again",
+                used >> 20,
+                budget >> 20,
+                crate::cardmem::GUARD_LEAVE_PCT,
+            );
+        }
+        self.guarding = active;
+        if active {
+            let floor = crate::cardmem::GUARD_FLOOR;
+            self.limit = Some(self.limit.map_or(floor, |l| l.min(floor)));
+        }
+        entered
     }
 
     /// Drops the least recently kept until the kept side is within the
@@ -2327,6 +2382,34 @@ mod content_index_tests {
         assert!(s.find(coarse_live, &key, 0).is_some());
     }
 
+    /// V2.1 VRAM guard: over its line the kept side goes to the floor, and
+    /// the event is entered once until the use comes under the leave line.
+    #[test]
+    fn should_drop_kept_to_the_guard_floor_when_over_the_line() {
+        let mut s = store(false);
+        let key = [9u32; 14];
+        let textures: Vec<Fake> = (0..4).map(|_| Fake::made(128 << 20)).collect();
+        for (i, t) in textures.iter().enumerate() {
+            let n = name(40, i as u32, 0);
+            assert!(s.enter_at(n, key, t, None, 1));
+            assert!(s.release_at(n, t, 2));
+        }
+        assert_eq!(s.kept_bytes, 512 << 20);
+        let gb = 1u64 << 30;
+        assert!(!s.guard(gb / 100 * 89, gb), "under the enter line: nothing");
+        assert!(s.limit.is_none());
+        assert!(s.guard(gb / 100 * 95, gb), "over it: entered");
+        assert_eq!(s.limit, Some(crate::cardmem::GUARD_FLOOR));
+        s.trim_to_limit(3);
+        assert!(s.kept_bytes <= crate::cardmem::GUARD_FLOOR);
+        assert_eq!(s.kept_bytes, 256 << 20, "least recently kept dropped first, no more than needed");
+        assert!(!s.guard(gb / 100 * 88, gb), "still over the leave line: no second event");
+        assert!(s.guarding);
+        s.limit = None;
+        assert!(!s.guard(gb / 100 * 80, gb));
+        assert!(!s.guarding && s.limit.is_none(), "left: the ceiling is the usual one");
+    }
+
     #[test]
     fn should_never_evict_a_set_with_users_when_a_finer_one_is_kept() {
         let mut s = store(true);
@@ -2575,14 +2658,18 @@ struct Loading {
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
-    /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    /// Keeps the memory mapped (cloned by [`level_image`] to read it with
+    /// the lock let go: `BOGDY_MIP_LOCK_SPLIT`).
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: the mapping of a live upload buffer the card only reads. Detiling
+// finishes before the handle is published, and the cut is from an
+// append-only arena or a buffer of its own (`texevents::upload_memory`),
+// whose heap piece goes back only when the last reference is released; so
+// a reader holding a clone of `buffer` may read it with no lock held.
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -2657,7 +2744,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -2948,8 +3035,10 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = bogdy_tracy::zone!("mips: a loaded level's image");
     enum Got {
         Image(CpuImage),
+        Upload(ID3D12Resource, *const u8, Plan),
         Card(Arc<Hosted>, Plan),
     }
+    let split = crate::perf_flags::mip_lock_split();
     let got = with_mips(|m| {
         let r = match record(m, handle) {
             Ok(r) => r,
@@ -2973,11 +3062,22 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
             return None;
         };
-        let Some(plan) = plan(&shape, &hosted, level) else {
+        let Some(mut plan) = plan(&shape, &hosted, level) else {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
             return None;
         };
         match &l.unsent {
+            Some(u) if split => {
+                // larp #4448: the pieces' footprints in the upload memory,
+                // the copy made after the lock is let go.
+                if let Err(sub) = upload_footprints(&mut plan.parts, &u.copies) {
+                    premise(NOT_READ, || {
+                        format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
+                    });
+                    return None;
+                }
+                Some(Got::Upload(u.buffer.clone(), u.base, plan))
+            }
             Some(u) => {
                 // Each piece where the detiling put it.
                 let mut at = Vec::with_capacity(plan.parts.len());
@@ -3005,6 +3105,15 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     })?;
     let (hosted, plan) = match got {
         Got::Image(image) => return Some(image),
+        Got::Upload(buffer, base, plan) => {
+            // SAFETY: the cloned resource keeps the mapping alive even if the
+            // handle is sent or released meanwhile; the footprints name an
+            // immutable upload cut, which the drain only reads.
+            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+            drop(buffer);
+            add(IMAGES_UPLOAD, 1);
+            return Some(plan.image(bytes));
+        }
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
@@ -3161,6 +3270,42 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+/// `BOGDY_MIP_LOCK_SPLIT` (larp #4448): each of the level's pieces gets the
+/// footprint the detiling gave it in the upload memory, the pieces' order
+/// kept. The first piece not detiled is the error.
+fn upload_footprints(
+    parts: &mut [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+) -> Result<(), u32> {
+    for (sub, footprint) in parts {
+        *footprint = copies.iter().find(|c| c.0 == *sub).ok_or(*sub)?.1;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod upload_image_tests {
+    use super::*;
+
+    // Port of larp #4448's test (13d9b4f1, owsware).
+    #[test]
+    fn unsent_image_uses_upload_footprints_in_level_order() {
+        let footprint = |offset, pitch| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: 1, ..Default::default() },
+        };
+        let mut level = [(2, footprint(0, 2)), (6, footprint(4, 2))];
+        let copies = [(6, footprint(0, 3)), (2, footprint(8, 4))];
+        upload_footprints(&mut level, &copies).unwrap();
+
+        let mapped = [21u8, 22, 0, 23, 24, 0, 0, 0, 11, 12, 0, 0, 13, 14];
+        // SAFETY: both remapped footprints are within `mapped`.
+        let image = unsafe { tight(mapped.as_ptr(), &level, 2, 2) };
+        assert_eq!(image, [11, 12, 13, 14, 21, 22, 23, 24]);
+        assert_eq!(upload_footprints(&mut level, &copies[..1]), Err(2));
+    }
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with

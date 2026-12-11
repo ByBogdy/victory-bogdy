@@ -87,6 +87,47 @@ struct OverrideVersion {
     id: u64,
 }
 
+/// `BOGDY_FSR_FG_FALLBACK=1` (V2.1 test3, off by default; idea of larpcity/larp #5617, e674cb49,
+/// LouisBunt): when the frame generation context cannot be made with the runtime's newest
+/// version (nor the pinned one), the older versions it offers are tried, newest first. Off: the
+/// failure stands, as before.
+fn provider_fallback() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("BOGDY_FSR_FG_FALLBACK").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        tracing::info!(on, "FSR frame generation: older offered versions tried when the newest is refused (BOGDY_FSR_FG_FALLBACK; larp #5617)");
+        on
+    })
+}
+
+/// A version name's numbers (`4.0.2` -> 4, 0, 2; what is not a number reads 0).
+fn version_tuple(name: &str) -> Vec<u32> {
+    name.trim()
+        .split('.')
+        .map(|part| part.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().unwrap_or(0))
+        .collect()
+}
+
+/// The offered versions but the newest (the one already tried), newest first (larp #5617).
+fn older_versions(offered: &[(u64, String)]) -> Vec<(u64, String)> {
+    let mut sorted = offered.to_vec();
+    sorted.sort_by(|(_, a), (_, b)| version_tuple(b).cmp(&version_tuple(a)));
+    sorted.into_iter().skip(1).collect()
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[test]
+    fn should_try_older_versions_newest_first_after_the_newest() {
+        let offered = vec![(10, "2.3.4".to_owned()), (30, "4.0.1".to_owned()), (20, "3.1.6".to_owned()), (25, "3.10.0".to_owned())];
+        let ids: Vec<u64> = older_versions(&offered).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, [25, 20, 10]);
+        assert!(older_versions(&offered[..1]).is_empty());
+    }
+}
+
 /// The version id `BOGDY_FSR_FG_VERSION` asks for (`3.1`, `4.0`, `3.1.6`: the first version
 /// the runtime offers whose name holds it), if it names one the card has. `None`: the
 /// runtime picks the newest, as without the switch.
@@ -922,6 +963,23 @@ impl Context {
             // The pin refused: the runtime's own pick, as without the switch.
             tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
             (result, handle) = create(None)?;
+        }
+        if (result != OK || handle.is_null()) && provider_fallback() {
+            // `BOGDY_FSR_FG_FALLBACK` (larp #5617): the older versions the runtime offers, newest
+            // first, until one is made.
+            let first = result;
+            tracing::warn!(result, "FSR frame generation: the newest version was refused; trying the older ones (BOGDY_FSR_FG_FALLBACK)");
+            for (id, name) in older_versions(&ffx::versions(ffx::CREATE_FRAMEGENERATION)) {
+                (result, handle) = create(Some(id))?;
+                if result == OK && !handle.is_null() {
+                    tracing::info!(version = %name, "FSR frame generation: made with an older version (BOGDY_FSR_FG_FALLBACK)");
+                    break;
+                }
+                tracing::warn!(version = %name, result, "FSR frame generation: an older version was refused too");
+            }
+            if result != OK || handle.is_null() {
+                result = first;
+            }
         }
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));

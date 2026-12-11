@@ -118,7 +118,12 @@ impl Figures {
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
         let target = self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST));
-        match target_percent().or_else(|| small_card_percent(self.system).filter(|_| small_card_asked())) {
+        // V2.1 VRAM guard: an asked share is held at 88% at most.
+        let asked = target_percent().map(|pct| if guard_on() { pct.min(GUARD_TARGET_MOST) } else { pct });
+        match asked
+            .or_else(|| small_card_percent(self.system).filter(|_| small_card_asked()))
+            .or_else(amd_target_percent)
+        {
             Some(pct) => target.min(self.budget / 100 * pct),
             None => target,
         }
@@ -159,6 +164,107 @@ fn target_percent() -> Option<u64> {
         std::env::var("BOGDY_VRAM_TARGET_PCT").ok()?.trim().parse::<u64>().ok().map(|p| p.clamp(50, 95))
     })
 }
+
+/// V2.1 VRAM guard (`BOGDY_VRAM_GUARD`): on by default on an AMD card, `=0`
+/// off, `=1` on any card. Players' crashes (DEVICE_HUNG on RX 9070 XT at 97%
+/// with shared-memory spill, RX 6800 XT at 95-96%) came with the card's
+/// memory at the edge of the system's budget. With the guard on, a use above
+/// [`GUARD_ENTER_PCT`] of the budget drops the kept mip textures (a cache:
+/// they are read again when needed) to [`GUARD_FLOOR`] and gives back empty
+/// texture heaps until the use is under [`GUARD_LEAVE_PCT`]
+/// (`crate::mips` `Store::trim`); and `BOGDY_VRAM_TARGET_PCT` (the
+/// launcher's texture room) cannot ask for more than [`GUARD_TARGET_MOST`].
+pub(crate) fn guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        // The card is the one `crate::vendor::card` settles on once (the
+        // adapter's pick, then the device's: the same card).
+        let asked = parse_guard(bogdy_core::switches::var("BOGDY_VRAM_GUARD").as_deref());
+        let on = asked.unwrap_or_else(|| crate::vendor::card_vendor() == Some(crate::vendor::AMD));
+        tracing::info!(
+            on,
+            enter_pct = GUARD_ENTER_PCT,
+            leave_pct = GUARD_LEAVE_PCT,
+            floor_mb = GUARD_FLOOR >> 20,
+            "card memory: VRAM guard (BOGDY_VRAM_GUARD; default on on AMD) - over the enter line the kept mip \
+             textures drop to the floor and empty texture heaps are given back"
+        );
+        crate::v12::note("VRAM_GUARD", if on { "on" } else { "off" });
+        on
+    })
+}
+
+/// `BOGDY_VRAM_GUARD`: `0`/`off` off, `1`/`on` on; anything else (or unset): by the card (AMD on).
+fn parse_guard(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+/// The use, as a share of the budget, over which the guard acts.
+pub(crate) const GUARD_ENTER_PCT: u64 = 90;
+/// The use under which the guard stops.
+pub(crate) const GUARD_LEAVE_PCT: u64 = 85;
+/// The most kept mip textures the guard leaves.
+pub(crate) const GUARD_FLOOR: u64 = 256 << 20;
+/// The highest `BOGDY_VRAM_TARGET_PCT` with the guard on.
+pub(crate) const GUARD_TARGET_MOST: u64 = 88;
+
+/// Guard events (entries over the line) so far.
+pub(crate) static GUARD_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// The guard's next state from `active` and the figures: (active now,
+/// entered just now). Enters above [`GUARD_ENTER_PCT`], leaves below
+/// [`GUARD_LEAVE_PCT`]; a budget of 0 leaves it as it was.
+pub(crate) fn guard_step(active: bool, used: u64, budget: u64) -> (bool, bool) {
+    if budget == 0 {
+        return (active, false);
+    }
+    let pct = u128::from(used) * 100 / u128::from(budget);
+    if !active && pct > u128::from(GUARD_ENTER_PCT) {
+        (true, true)
+    } else if active && pct < u128::from(GUARD_LEAVE_PCT) {
+        (false, false)
+    } else {
+        (active, false)
+    }
+}
+
+/// VIctory Bogdy V2.1 (GPU hangs #127/#138/#123: AMD cards hung with the
+/// use at 89-98% of the budget and GBs demoted to the PC's memory): on an
+/// AMD card, where no other target is asked for, the target is 88% of the
+/// budget instead of 93.75%. `BOGDY_AMD_VRAM_PCT=<50-95>` names another
+/// share, `=0` keeps 93.75%. Other vendors: unchanged.
+fn amd_target_percent() -> Option<u64> {
+    static PCT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        let pct = amd_percent_of(
+            crate::vendor::card_vendor(),
+            bogdy_core::switches::var("BOGDY_AMD_VRAM_PCT").as_deref(),
+        );
+        if let Some(pct) = pct {
+            tracing::info!(pct, "card memory: AMD card, target {pct}% of the budget (BOGDY_AMD_VRAM_PCT, 0 = 93.75%)");
+        }
+        pct
+    })
+}
+
+/// [`amd_target_percent`]'s rule: the card's vendor and the switch's value.
+fn amd_percent_of(vendor: Option<u32>, asked: Option<&str>) -> Option<u64> {
+    if vendor != Some(crate::vendor::AMD) {
+        return None;
+    }
+    match asked.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(p) => Some(p.clamp(50, 95)),
+        None => Some(AMD_TARGET_PCT),
+    }
+}
+
+/// The AMD card's default target share ([`amd_target_percent`]).
+const AMD_TARGET_PCT: u64 = 88;
 
 /// The most looks [`BudgetMean`] averages.
 const BUDGET_MEAN_MOST: usize = 32;
@@ -450,6 +556,31 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 }
 
 #[cfg(test)]
+mod amd_target_tests {
+    use super::*;
+    use crate::vendor::{AMD, NVIDIA};
+
+    #[test]
+    fn should_target_88_when_amd_and_nothing_asked() {
+        assert_eq!(amd_percent_of(Some(AMD), None), Some(88));
+    }
+
+    #[test]
+    fn should_keep_the_usual_target_when_zero_or_not_amd() {
+        assert_eq!(amd_percent_of(Some(AMD), Some("0")), None);
+        assert_eq!(amd_percent_of(Some(NVIDIA), None), None);
+        assert_eq!(amd_percent_of(None, None), None);
+    }
+
+    #[test]
+    fn should_clamp_an_asked_share_when_amd() {
+        assert_eq!(amd_percent_of(Some(AMD), Some(" 85 ")), Some(85));
+        assert_eq!(amd_percent_of(Some(AMD), Some("99")), Some(95));
+        assert_eq!(amd_percent_of(Some(AMD), Some("x")), Some(88));
+    }
+}
+
+#[cfg(test)]
 mod budget_mean_tests {
     use super::*;
 
@@ -469,6 +600,35 @@ mod budget_mean_tests {
         assert_eq!(m.smoothed(200, 4), 175);
         assert_eq!(m.smoothed(200, 4), 200);
         assert_eq!(m.smoothed(80, 4), 80);
+    }
+}
+
+#[cfg(test)]
+mod vram_guard_tests {
+    use super::*;
+
+    #[test]
+    fn should_parse_the_guard_switch_and_leave_unset_to_the_card() {
+        assert_eq!(parse_guard(None), None);
+        assert_eq!(parse_guard(Some("")), None);
+        assert_eq!(parse_guard(Some(" 0 ")), Some(false));
+        assert_eq!(parse_guard(Some("off")), Some(false));
+        assert_eq!(parse_guard(Some("1")), Some(true));
+        assert_eq!(parse_guard(Some("maybe")), None);
+    }
+
+    #[test]
+    fn should_enter_over_90_and_leave_under_85_percent() {
+        assert_eq!(guard_step(false, 90, 100), (false, false));
+        assert_eq!(guard_step(false, 91, 100), (true, true));
+        assert_eq!(guard_step(true, 97, 100), (true, false));
+        assert_eq!(guard_step(true, 85, 100), (true, false));
+        assert_eq!(guard_step(true, 84, 100), (false, false));
+        assert_eq!(guard_step(false, 5, 0), (false, false));
+        assert_eq!(guard_step(true, 5, 0), (true, false));
+        // 16 GB in bytes: no overflow.
+        let budget = 15_400u64 << 20;
+        assert_eq!(guard_step(false, budget / 100 * 97, budget), (true, true));
     }
 }
 

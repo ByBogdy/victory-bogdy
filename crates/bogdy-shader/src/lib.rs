@@ -90,14 +90,18 @@ pub fn sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`BOGDY_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "BOGDY_BARRIER_GROUP_UAV",
     "BOGDY_BVH_FENCES",
+    "BOGDY_ACCESS_CLAMP",
     "BOGDY_F16_HIGH_INTERP",
     "BOGDY_HEAP_FIRST_LANE",
     "BOGDY_NATIVE_F16_RNE",
+    "BOGDY_NATIVE_F16_MATH",
     "BOGDY_HEAP_NONUNIFORM",
     "BOGDY_HOST_WAVE",
     "BOGDY_IO_HALF_FIX",
     "BOGDY_LOOP_REPORT",
+    "BOGDY_LIMIT_EXITS",
     "BOGDY_MESH_COUNTS",
     "BOGDY_MESH_EDGE_FLAGS",
     "BOGDY_NO_LIVE_QUADS",
@@ -111,4 +115,5 @@ pub const SWITCHES: &[&str] = &[
     "BOGDY_UNIFORM_LOADS",
     "BOGDY_V14_SHADER_RULES",
     "BOGDY_AMD_NO_WIDEN",
+    "BOGDY_SPLIT_WAVE64",
 ];

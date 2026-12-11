@@ -703,6 +703,89 @@ fn opaque_build(hash: &str, stage: &str, file: &File) -> Option<&'static File> {
     tracing::info!(hash, stage, file = %build.path.display(), "NVIDIA: replacement taken with opaque rays");
     Some(build)
 }
+/// Largest DXIL (bytes) of the compact structured `-O3` build of [`NVIDIA_OOM_SHADOW`] that
+/// compiles on Blackwell 616..620 drivers without the `ptxas` out-of-memory (larp #5603
+/// 9e7b1c3c: ~41 KB structured against ~173 KB flat); a larger build keeps the skip.
+const STRUCTURED_O3_MAX_BYTES: usize = 80_000;
+
+/// V2.1: whether the NVIDIA-only set (`<replacement folder>\nvidia\<hash>.<stage>.dxil`, builds
+/// of replacements that bind what the main folder's file binds) is used: only with an NVIDIA
+/// host device (native Windows) and `BOGDY_NVIDIA_REPLACE=1`. Off by default; never on AMD or
+/// any other card (`crate::vendor::nvidia_driver` is `None` there and nothing else is read).
+fn nvidia_set_now() -> bool {
+    static NOW: OnceLock<bool> = OnceLock::new();
+    if crate::vendor::nvidia_driver().is_none() {
+        return false;
+    }
+    *NOW.get_or_init(|| {
+        let on = nvidia_set_switch(std::env::var("BOGDY_NVIDIA_REPLACE").ok().as_deref());
+        tracing::info!(on, "NVIDIA: the NVIDIA-only replacement set, shader-replace/nvidia (BOGDY_NVIDIA_REPLACE=1)");
+        on
+    })
+}
+
+/// [`nvidia_set_now`]'s rule for the switch's text: opt-in.
+fn nvidia_set_switch(switch: Option<&str>) -> bool {
+    matches!(switch.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
+}
+
+/// The NVIDIA-only set's builds, read once at their first use.
+static NVIDIA_SET: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new();
+
+fn nvidia_set() -> &'static HashMap<(String, &'static str), File> {
+    NVIDIA_SET.get_or_init(|| {
+        let Some(dir) = DIR.get().map(|d| d.join("nvidia")) else {
+            return HashMap::new();
+        };
+        let mut builds = HashMap::new();
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "dxil"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            match load(&path) {
+                Ok((key, build)) => {
+                    builds.insert(key, build);
+                }
+                Err(why) => tracing::warn!(file = %path.display(), "NVIDIA-only replacement refused: {why}"),
+            }
+        }
+        tracing::info!(folder = %dir.display(), builds = builds.len(), "NVIDIA-only replacements read");
+        builds
+    })
+}
+
+/// The NVIDIA-only build for `hash` of `stage` when it is to run instead of `file`'s: there is
+/// one and it binds exactly what the main folder's file binds.
+fn nvidia_set_build(hash: &str, stage: &str, file: &File) -> Option<&'static File> {
+    if !nvidia_set_now() {
+        return None;
+    }
+    let build = nvidia_set().get(&(hash.to_owned(), STAGES.iter().find(|s| s.0 == stage)?.0))?;
+    if build.bindings != file.bindings {
+        tracing::warn!(hash, stage, "NVIDIA-only replacement binds otherwise than the main one: not used");
+        return None;
+    }
+    tracing::info!(hash, stage, file = %build.path.display(), bytes = build.bytes.len(), "NVIDIA: replacement taken from the NVIDIA-only set");
+    Some(build)
+}
+
+/// Whether [`NVIDIA_OOM_SHADOW`] has a compact structured build in the NVIDIA-only set that
+/// binds as the main file does: then the Blackwell-driver skip is not taken (larp #5603).
+fn compact_shadow_ready(hash: &str, stage: &str) -> bool {
+    if !nvidia_set_now() {
+        return false;
+    }
+    let (Some(main), Some(build)) = (file(hash, stage), nvidia_set().get(&(hash.to_owned(), "compute"))) else {
+        return false;
+    };
+    build.bytes.len() <= STRUCTURED_O3_MAX_BYTES && build.bindings == main.bindings
+}
+
 /// [`skip_nvidia_shadow_now`]'s rule for an NVIDIA driver `version`
 /// (hundredths) and the switch's text.
 fn skip_nvidia_shadow(version: u32, switch: Option<&str>) -> bool {
@@ -715,7 +798,22 @@ fn skip_nvidia_shadow(version: u32, switch: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod nvidia_shadow_tests {
-    use super::{opaque_rays, skip_nvidia_shadow};
+    use super::{nvidia_set_switch, opaque_rays, skip_nvidia_shadow};
+
+    #[test]
+    fn should_use_the_nvidia_only_set_only_when_asked() {
+        assert!(!nvidia_set_switch(None));
+        assert!(!nvidia_set_switch(Some("0")));
+        assert!(!nvidia_set_switch(Some("")));
+        assert!(nvidia_set_switch(Some(" 1 ")));
+        assert!(nvidia_set_switch(Some("ON")));
+    }
+
+    #[test]
+    fn should_never_use_the_nvidia_only_set_without_an_nvidia_host_device() {
+        assert!(!super::nvidia_set_now());
+        assert!(!super::compact_shadow_ready("191ecaed66eea3b1", "compute"));
+    }
 
     #[test]
     fn should_trace_opaque_only_on_nvidia_unless_switched_off() {
@@ -748,7 +846,7 @@ mod nvidia_shadow_tests {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    if stage == "compute" && hash == NVIDIA_OOM_SHADOW && skip_nvidia_shadow_now() {
+    if stage == "compute" && hash == NVIDIA_OOM_SHADOW && skip_nvidia_shadow_now() && !compact_shadow_ready(hash, stage) {
         return None;
     }
     let file = file(hash, stage)?;
@@ -784,7 +882,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     *host = with;
     // VIctory Bogdy V2.0: on an NVIDIA card, the build tracing every ray opaque
     // where there is one (`nvidia-opaque\`); every other card runs the file's.
-    host.dxil = opaque_build(hash, stage, file).map_or_else(|| file.bytes.clone(), |b| b.bytes.clone());
+    // V2.1 (`BOGDY_NVIDIA_REPLACE=1`, NVIDIA host device only): a build of the NVIDIA-only set
+    // (`nvidia\`) comes first. Switch off, or any other card: `nvidia_set_build` is `None` before
+    // any folder is read and this line does what it did.
+    host.dxil = nvidia_set_build(hash, stage, file)
+        .or_else(|| opaque_build(hash, stage, file))
+        .map_or_else(|| file.bytes.clone(), |b| b.bytes.clone());
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();

@@ -154,7 +154,7 @@
     "setting.first_person.label": "First-person view",
     "setting.frame_generation.about": "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
     "setting.frame_generation.label": "Frame generation",
-    "setting.frame_generator.about": "What generates the pictures between the title's frames: AMD FSR's, MVFG (the layer's own, any card, up to 4x) or Intel XeSS (2x, takes effect at the next start; needs the xess folder's DLLs). FSR and MVFG work live.",
+    "setting.frame_generator.about": "What generates the pictures between the title's frames: AMD FSR's, MVFG (the layer's own, any card, up to 4x) or Intel XeSS (2x, takes effect at the next start; needs the xess folder's DLLs). FSR and MVFG work live. On RX 9000, after choosing MVFG restart the game once: the layer then paces its frames instead of AMD's swap chain.",
     "setting.frame_generator.label": "Frame generator",
     "setting.frame_rate.about": "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
     "setting.frame_rate.label": "Frame-rate cap",

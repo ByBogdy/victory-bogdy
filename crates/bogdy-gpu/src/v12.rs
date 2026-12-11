@@ -164,6 +164,8 @@ fn resolved() -> Vec<(&'static str, String)> {
         crate::mips::kept_cap().map_or_else(|| "none".to_owned(), |b| (b >> 20).to_string()),
     ));
     v.push(("CORES", crate::cores::mode_name().to_owned()));
+    // V2.1 core T1: the thread plan's own line, once, beside the switches.
+    let _ = crate::cores::thread_plan();
     v.push(("LEAN_STEPS", on_off(crate::lean::steps())));
     v.push(("FTZ", on_off(crate::lean::ftz())));
     v.push(("SHADOW_AVX2", crate::shadow::avx2_name().to_owned()));

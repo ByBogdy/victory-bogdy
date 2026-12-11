@@ -124,7 +124,9 @@ fn seeds(asked: Option<&str>) -> Vec<(&'static str, Seed)> {
             None => match part.split_once('=') {
                 Some((k, v)) => (k, v, false),
                 None => {
-                    tracing::warn!("settings: VICTORY_TITLE_DEFAULTS: `{part}` is not key=value, ignored");
+                    tracing::error!(
+                        "settings: VICTORY_TITLE_DEFAULTS: `{part}` HAS NO VALUE and is IGNORED (not key=value). In a .cmd file an unquoted `>=` is a redirect that eats the value: write set \"VICTORY_TITLE_DEFAULTS=...\" with quotes"
+                    );
                     continue;
                 }
             },
@@ -139,7 +141,9 @@ fn seeds(asked: Option<&str>) -> Vec<(&'static str, Seed)> {
         };
         match value.trim().parse::<f64>() {
             Ok(value) if value.is_finite() => out.push((def.key, Seed { value, floor })),
-            _ => tracing::warn!("settings: VICTORY_TITLE_DEFAULTS: `{part}` has no number, ignored"),
+            _ => tracing::error!(
+                "settings: VICTORY_TITLE_DEFAULTS: `{part}` HAS NO NUMBER and is IGNORED (check the quoting of `>=` in the .cmd file)"
+            ),
         }
     }
     out
@@ -804,9 +808,35 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
-/// Reads the settings file at `path`, writing it with its defaults first
-/// if there is none, and says in the log what it changes. Call before the
-/// title runs.
+/// The size the title lays its UI out in at an output size `(w, h)` other
+/// than 3840x2160 (its legacy UI flag, +0x638, and size, +0x63C/+0x640):
+/// 2160 high and of the output's aspect (3840x2160 at 16:9; 3440x1440
+/// 5160x2160, 5120x1440 7680x2160). The title anchors its menus and HUD to
+/// that size's edges at their 16:9 scale, so at 21:9 or 32:9 they reach the
+/// picture's edges, and the UI plane it presents has the picture's aspect.
+/// `BOGDY_UI_SIZE=WxH` gives another (3840x2160: the UI kept to 16:9).
+/// The UI size the title actually uses at output `(w, h)`: 3840x2160 at a 3840x2160 output
+/// (its stock layout: the legacy UI size is written only for other sizes, see `put`), else
+/// [`ui_size_for`]. (V2.1 audit: the UI pool must be sized from this one, not from
+/// `BOGDY_UI_SIZE` at 3840x2160.)
+pub fn ui_size_used(w: u32, h: u32) -> (u32, u32) {
+    if (w, h) == (3840, 2160) { (3840, 2160) } else { ui_size_for(w, h) }
+}
+
+pub fn ui_size_for(w: u32, h: u32) -> (u32, u32) {
+    static GIVEN: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    let given = *GIVEN.get_or_init(|| {
+        std::env::var("BOGDY_UI_SIZE")
+            .ok()
+            .and_then(|v| {
+                let (w, h) = v.trim().split_once(['x', 'X'])?;
+                Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+            })
+            .filter(|&(w, h): &(u32, u32)| (640..=7680).contains(&w) && (360..=4320).contains(&h))
+    });
+    given.unwrap_or_else(|| bogdy_game::settings::ui_size_for(w, h))
+}
+
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `BOGDY_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
@@ -827,6 +857,9 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// Reads the settings file at `path`, writing it with its defaults first
+/// if there is none, and says in the log what it changes. Call before the
+/// title runs.
 pub fn load(path: PathBuf) {
     // VIctory Bogdy V2.0: the rows for this card (every row as before but on NVIDIA's).
     let rows = bogdy_game::settings::offered(rows_gpu());
@@ -1295,9 +1328,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
+                    let (uw, uh) = ui_size_for(w, h);
                     write(block, 0x638, Kind::Bool, 1.0);
-                    write(block, 0x63C, Kind::U32, 3840.0);
-                    write(block, 0x640, Kind::U32, 2160.0);
+                    write(block, 0x63C, Kind::U32, f64::from(uw));
+                    write(block, 0x640, Kind::U32, f64::from(uh));
                 }
             }
             Target::UpscalerScale
@@ -1381,6 +1415,26 @@ pub unsafe fn applying(block: *mut u8) {
         }
     }
     if first {
+        // Diagnostics: what the block holds for the far-tree levels once ours are in,
+        // so a seed that did not take (empty or dropped) is seen in the log.
+        let mut tree = Vec::new();
+        for o in &s.opts {
+            if matches!(
+                o.def.key,
+                "tree_quality" | "imposter_quality" | "tex_lod_scale_slod1" | "tex_lod_scale_slod2"
+                    | "tex_lod_scale_slod3" | "tex_lod_scale_slod4" | "tree_tessellation_enabled"
+            ) {
+                // SAFETY: the caller's block.
+                let now = unsafe { get(block, o.def.target) };
+                tree.push(format!(
+                    "{}={} ({})",
+                    o.def.key,
+                    now.map_or_else(|| "n/a".to_owned(), |v| o.number(v)),
+                    if o.seed.is_some() || o.written().is_some() { "seeded" } else { "NOT seeded: the title's own" }
+                ));
+            }
+        }
+        tracing::info!("settings: far-tree levels in the title's block after seeding: {}", tree.join(", "));
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {

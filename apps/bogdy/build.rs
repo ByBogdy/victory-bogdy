@@ -252,7 +252,51 @@ fn replacements() {
         }
     }
     opaque_builds(&sources, &out, include, &mut compiler, &mut failed);
+    nvidia_set_builds(&shaders.join("replace-nvidia"), &sources, &out, include, &mut compiler, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+/// VIctory Bogdy V2.1: the NVIDIA-only set, `shaders\replace-nvidia\<hash>.<stage>.hlsl`
+/// (written for NVIDIA cards; each binds what the file of the same name in `shaders\replace` binds),
+/// compiled into `<out>\nvidia\`. The layer reads that folder only on an NVIDIA device with
+/// `BOGDY_NVIDIA_REPLACE=1` (`crates/bogdy-gpu/src/shader_replace.rs`); no other card opens it, and
+/// nothing in `<out>` itself changes. Includes are searched in `sources` (the shared `.hlsli`).
+fn nvidia_set_builds(
+    from_dir: &Path,
+    sources: &Path,
+    out: &Path,
+    include: Option<SystemTime>,
+    compiler: &mut Option<PathBuf>,
+    failed: &mut Vec<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(from_dir) else {
+        return;
+    };
+    let to_dir = out.join("nvidia");
+    if let Err(e) = std::fs::create_dir_all(&to_dir) {
+        failed.push(format!("{}: {e}", to_dir.display()));
+        return;
+    }
+    let mut files: Vec<PathBuf> =
+        entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "hlsl")).collect();
+    files.sort();
+    for path in files {
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(profile) = profile(name) else {
+            failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.hlsl", path.display()));
+            continue;
+        };
+        let from = modified(&path);
+        let to = to_dir.join(format!("{name}.dxil"));
+        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            continue;
+        }
+        if let Err(e) = compile_in(compiler.get_or_insert_with(dxc), &path, Some(sources), &to, profile) {
+            failed.push(e);
+        }
+    }
 }
 
 /// VIctory Bogdy V2.0: the NVIDIA build of each program of

@@ -822,6 +822,30 @@ pub(super) fn present() -> bool {
     mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
 }
 
+/// Whether a DualSense (or DualSense Edge) is connected, by the HID device
+/// paths alone, as [`present`]. None with `BOGDY_DUALSENSE=0`.
+#[cfg(windows)]
+pub(super) fn dualsense_present() -> bool {
+    mode() != Mode::Off
+        && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)) == Some(Sony::DualSense))
+}
+
+/// VIctory Bogdy V2.1 (issue #135): whether the pads are read without SDL so
+/// the title's adaptive-trigger effects reach a DualSense. They go out only
+/// through our own HID readers, which the XInput source drives; SDL's HIDAPI
+/// driver owns the pad when SDL3.dll loads and does not forward them. So
+/// with `BOGDY_DS_TRIGGERS` on and a DualSense connected at the start, SDL is
+/// not started (what renaming SDL3.dll did). `BOGDY_DS_SDL=1` keeps SDL.
+#[cfg(windows)]
+pub(super) fn triggers_without_sdl() -> bool {
+    triggers_skip_sdl(enabled(), std::env::var("BOGDY_DS_SDL").as_deref() == Ok("1"), dualsense_present)
+}
+
+/// [`triggers_without_sdl`]'s rule; `dualsense` is asked only when needed.
+fn triggers_skip_sdl(triggers: bool, keep_sdl: bool, dualsense: impl FnOnce() -> bool) -> bool {
+    triggers && !keep_sdl && dualsense()
+}
+
 /// The PlayStation pad a HID device path names by its vendor and product
 /// id: `vid_054c&pid_0ce6` on USB, `vid&0002054c_pid&0ce6` on Bluetooth.
 pub(super) fn in_path(path: &str) -> Option<Sony> {
@@ -1453,6 +1477,15 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn should_skip_sdl_only_when_triggers_on_and_a_dualsense_is_connected() {
+        use super::triggers_skip_sdl;
+        assert!(triggers_skip_sdl(true, false, || true));
+        assert!(!triggers_skip_sdl(true, false, || false));
+        assert!(!triggers_skip_sdl(true, true, || true));
+        assert!(!triggers_skip_sdl(false, false, || panic!("no HID scan with the triggers off")));
+    }
+
     #[test]
     fn a_playstation_pad_is_found_by_its_device_path() {
         use super::{Sony, in_path};

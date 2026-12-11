@@ -881,9 +881,21 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         if self.desc.swizzle == Swizzle::LINEAR {
+            // larp #4169: rows tight on both sides make a slice of up to 64 KiB
+            // one contiguous run (same bytes as the row loop, one memcpy).
+            let slice_bytes = bytes.checked_mul(m.height as usize);
+            let packed = row_pitch == bytes
+                && m.pitch as usize * n == bytes
+                && slice_bytes.is_some_and(|b| b <= PACKED_SLICE_MAX)
+                && packed_slice_on();
             for z in 0..depth {
                 let (s, _) = self.split(first + z);
                 let base = u64::from(s) * self.slice_size + m.offset;
+                if packed {
+                    let len = slice_bytes.unwrap_or(0);
+                    copy_run::<DETILE>(src, dst, base as usize, z as usize * depth_pitch, len);
+                    continue;
+                }
                 for y in 0..m.height {
                     let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
                     let tiled_row = (base + u64::from(y) * u64::from(m.pitch) * n as u64) as usize;
@@ -1092,6 +1104,25 @@ impl Layout {
         drop(helpers);
         Some(Ok(()))
     }
+}
+
+/// Largest linear slice copied as one run (larp #4169).
+const PACKED_SLICE_MAX: usize = 64 * 1024;
+
+/// `BOGDY_PACKED_SLICE_COPY` (default on, `0` disables): packed linear slices
+/// of up to 64 KiB copy in one run. Output is byte-identical (unit-tested).
+fn packed_slice_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    if FORCE_NO_PACKED.get() {
+        return false;
+    }
+    *ON.get_or_init(|| std::env::var_os("BOGDY_PACKED_SLICE_COPY").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_NO_PACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `BOGDY_DETILE_BANDS=1` (default off): large detiles split into row bands
@@ -1928,6 +1959,50 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_linear_slice_copy_is_byte_identical_to_row_copy() {
+        for &(w, h, depth, mips, bpe) in &[
+            (64u32, 256u32, 1u32, 1u32, 4u32),
+            (64, 64, 1, 4, 4),
+            (128, 100, 3, 3, 4),
+            (256, 8, 4, 2, 1),
+            (32, 600, 1, 1, 8),
+            (16, 16, 5, 1, 16),
+        ] {
+            for dim in [Dimension::Tex2d, Dimension::Tex3d] {
+                let d = desc(dim, [w, h, depth], mips, bpe, 1, Swizzle::LINEAR);
+                let layout = Layout::new(&d).expect("valid layout");
+                let mut tiled = vec![0u8; layout.size as usize];
+                fill_pattern(&mut tiled, 0xfeed);
+                for mip in 0..mips {
+                    let m = &layout.mips[mip as usize];
+                    let row = m.width as usize * bpe as usize;
+                    let dp = row * m.height as usize;
+                    let len = dp * m.depth as usize;
+                    let slices = if dim == Dimension::Tex3d { 1 } else { layout.slices };
+                    for slice in 0..slices {
+                        let mut a = vec![0xAAu8; len];
+                        let mut b = vec![0xAAu8; len];
+                        FORCE_NO_PACKED.set(false);
+                        layout.detile(&tiled, mip, slice, &mut a, row, dp).unwrap();
+                        FORCE_NO_PACKED.set(true);
+                        layout.detile(&tiled, mip, slice, &mut b, row, dp).unwrap();
+                        assert_eq!(a, b, "detile {w}x{h}x{depth} mip {mip}");
+                        let mut ta = tiled.clone();
+                        let mut tb = tiled.clone();
+                        let lin: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+                        FORCE_NO_PACKED.set(false);
+                        layout.tile(&mut ta, mip, slice, &lin, row, dp).unwrap();
+                        FORCE_NO_PACKED.set(true);
+                        layout.tile(&mut tb, mip, slice, &lin, row, dp).unwrap();
+                        assert_eq!(ta, tb, "tile {w}x{h}x{depth} mip {mip}");
+                    }
+                }
+                FORCE_NO_PACKED.set(false);
             }
         }
     }

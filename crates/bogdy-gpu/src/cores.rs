@@ -281,6 +281,380 @@ fn plan(sets: &[Set], wanted: Option<usize>) -> Option<(Vec<u32>, Vec<u32>)> {
     (!own.is_empty() && !others.is_empty()).then_some((own, others))
 }
 
+/// The topology `bogdy_core::threadplan` reads: the sets of the fastest
+/// class in group 0, their cores grouped by L3.
+fn topology_of(sets: &[Set]) -> bogdy_core::threadplan::Topology {
+    let best = sets.iter().map(|s| s.class).max().unwrap_or(0);
+    let fast: Vec<&Set> = sets.iter().filter(|s| s.group == 0 && s.class == best).collect();
+    let mut llcs: Vec<u8> = fast.iter().map(|s| s.llc).collect();
+    llcs.sort_unstable();
+    llcs.dedup();
+    let complexes = llcs
+        .iter()
+        .map(|&llc| {
+            let mut cores: Vec<usize> = fast.iter().filter(|s| s.llc == llc).map(|s| usize::from(s.core)).collect();
+            cores.sort_unstable();
+            cores.dedup();
+            cores
+        })
+        .collect();
+    bogdy_core::threadplan::Topology { logical: fast.len(), complexes }
+}
+
+/// V2.1 core T1: the thread plan for this processor, computed and logged
+/// once (one line). Nothing is sized or placed by it yet.
+pub(crate) fn thread_plan() -> &'static bogdy_core::threadplan::Plan {
+    static PLAN: OnceLock<bogdy_core::threadplan::Plan> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        let plan = bogdy_core::threadplan::plan(&topology_of(&cpu_sets()));
+        tracing::info!("core: thread plan (computed, not applied): {plan}");
+        plan
+    })
+}
+
+/// `BOGDY_CORE_THREADS=main` (V2.1 core T2, off by default): the title's
+/// main thread gets the thread plan's core of its own as its CPU Set (both
+/// logical processors), and no thread of ours (any thread of the process
+/// the title did not create) runs on that core: a watcher gives each such
+/// thread the other processors as its CPU Set, or takes the core out of the
+/// set it has (`BOGDY_CORES=ccx`). Every 2 s it places new threads (seen
+/// twice, so a title thread is known first) and checks that the main
+/// thread still has its set (the title may move it), setting it again if
+/// not. Soft (CPU Sets, never affinity masks): AMD asks priority before
+/// masks, and gellhorn saw fixed placement worsen after minutes. Not with
+/// `BOGDY_CORES=lane` (that one owns a core already).
+pub fn core_threads_main() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = bogdy_core::switches::var("BOGDY_CORE_THREADS");
+        let on = asked.as_deref().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "main" | "1"));
+        tracing::info!(on, "core: the title's main thread gets a core of its own, ours stay off it (BOGDY_CORE_THREADS=main)");
+        on || core_threads_busiest()
+    })
+}
+
+/// `BOGDY_CORE_THREADS=busiest` (V2.1, off by default): as `main`, but the
+/// core of its own goes to the title thread that used the most CPU over
+/// the last window ([`BUSIEST_WINDOW`] passes of the watcher, by
+/// `GetThreadTimes`), not to the title's main thread, which waits ~95 % of
+/// the time in the dense city (engines-deep 2026-12-11 sec. 0). It starts
+/// on the main thread; a thread takes the core over from the one that has
+/// it only when it used [`BUSIEST_MARGIN`] more over the window. The
+/// thread that leaves the core gets back the set it had (none: anywhere).
+pub fn core_threads_busiest() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = bogdy_core::switches::var("BOGDY_CORE_THREADS");
+        let on = asked.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("busiest"));
+        tracing::info!(on, "core: the busiest title thread gets a core of its own, ours stay off it (BOGDY_CORE_THREADS=busiest)");
+        on
+    })
+}
+
+/// Watcher passes (2 s each) over which `busiest` measures title threads.
+const BUSIEST_WINDOW: u32 = 5;
+/// How much more CPU (as a fraction) a title thread must have used over a
+/// window than the core's holder to take the core over.
+const BUSIEST_MARGIN: f64 = 0.15;
+/// The least CPU over a window (100 ns units: 10 % of one processor for
+/// 10 s) for a thread to take the core over.
+const BUSIEST_LEAST: u64 = 10_000_000;
+
+/// Of the title threads' CPU over a window (`(thread, 100 ns used)`), the
+/// one that takes the core from `holder`, if one does
+/// (`BOGDY_CORE_THREADS=busiest`).
+fn busiest_pick(used: &[(u32, u64)], holder: u32) -> Option<u32> {
+    let &(top, most) = used.iter().max_by_key(|&&(t, n)| (n, std::cmp::Reverse(t)))?;
+    let held = used.iter().find(|&&(t, _)| t == holder).map_or(0, |&(_, n)| n);
+    (top != holder && most >= BUSIEST_LEAST && most as f64 > held as f64 * (1.0 + BUSIEST_MARGIN)).then_some(top)
+}
+
+/// CPU a thread used since it started (kernel + user, 100 ns units).
+fn thread_cpu(handle: *mut std::ffi::c_void) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetThreadTimes;
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: a thread handle with query rights; four FILETIMEs to fill.
+    if unsafe { GetThreadTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let n = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    Some(n(kernel) + n(user))
+}
+
+/// Threads the title made (or ours that run its code), never placed.
+static TITLE_THREADS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// The title's main thread (0: not started).
+static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// A thread the title made, or one of ours that runs title code
+/// (`placement::title_thread`). Nothing unless `BOGDY_CORE_THREADS=main`.
+pub fn core_threads_title(thread: u32) {
+    if thread == 0 || !core_threads_main() {
+        return;
+    }
+    let mut known = TITLE_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    if !known.contains(&thread) {
+        known.push(thread);
+    }
+}
+
+/// Called first by the title's main thread. With `BOGDY_CORE_THREADS=main`
+/// it takes its core and the watcher starts.
+pub fn core_threads_main_started() {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    if !core_threads_main() {
+        return;
+    }
+    // SAFETY: no arguments.
+    let thread = unsafe { GetCurrentThreadId() };
+    core_threads_title(thread);
+    if mode() == Mode::Lane {
+        tracing::info!("BOGDY_CORE_THREADS=main: not with BOGDY_CORES=lane; nothing placed");
+        return;
+    }
+    let sets = cpu_sets();
+    let Some(core) = thread_plan().main_core else {
+        tracing::info!("BOGDY_CORE_THREADS=main: no core of its own on this processor (fewer than six cores or no SMT)");
+        return;
+    };
+    let Some((own, others)) = split_core(&sets, core) else {
+        tracing::info!(core, "BOGDY_CORE_THREADS=main: the plan's core is not among the processor sets; nothing placed");
+        return;
+    };
+    MAIN_THREAD.store(thread, Ordering::Relaxed);
+    let ok = select(&own);
+    tracing::info!(thread, core, own = ?own, ok, "BOGDY_CORE_THREADS=main: the title's main thread has a core of its own");
+    if core_threads_busiest() {
+        tracing::info!(window_s = BUSIEST_WINDOW * WATCH_EVERY.as_secs() as u32, "BOGDY_CORE_THREADS=busiest: the core moves to the busiest title thread after each window");
+    }
+    if let Err(error) = std::thread::Builder::new()
+        .name("bogdy-core-threads".into())
+        .spawn(move || watch(thread, own, others))
+    {
+        tracing::warn!(%error, "BOGDY_CORE_THREADS=main: no watcher thread; only the main thread is placed");
+    }
+}
+
+/// The set ids of core `core` (fastest class, group 0) and all the others.
+fn split_core(sets: &[Set], core: usize) -> Option<(Vec<u32>, Vec<u32>)> {
+    let best = sets.iter().map(|s| s.class).max()?;
+    let is_own = |s: &&Set| s.group == 0 && s.class == best && usize::from(s.core) == core;
+    let own: Vec<u32> = sets.iter().filter(is_own).map(|s| s.id).collect();
+    let others: Vec<u32> = sets.iter().filter(|s| !is_own(s)).map(|s| s.id).collect();
+    (!own.is_empty() && !others.is_empty()).then_some((own, others))
+}
+
+/// A thread's selected CPU Set ids (empty: none, it may run anywhere).
+fn selected(handle: *mut std::ffi::c_void) -> Option<Vec<u32>> {
+    use windows_sys::Win32::System::Threading::GetThreadSelectedCpuSets;
+    let mut ids = vec![0u32; 64];
+    let mut count = 0u32;
+    // SAFETY: a thread handle with query rights and a buffer of `ids.len()`.
+    let ok = unsafe { GetThreadSelectedCpuSets(handle, ids.as_mut_ptr(), ids.len() as u32, &mut count) };
+    if ok == 0 {
+        return None;
+    }
+    ids.truncate(count as usize);
+    Some(ids)
+}
+
+/// The set a thread of ours should have: `others` when it has none, its
+/// own without `own` otherwise (`None`: as it is, or nothing would remain).
+fn set_for_ours(current: &[u32], own: &[u32], others: &[u32]) -> Option<Vec<u32>> {
+    if current.is_empty() {
+        return Some(others.to_vec());
+    }
+    if !current.iter().any(|id| own.contains(id)) {
+        return None;
+    }
+    let kept: Vec<u32> = current.iter().copied().filter(|id| !own.contains(id)).collect();
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// The process's threads now.
+fn process_threads() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    let mut threads = Vec::new();
+    // SAFETY: a snapshot of the system's threads, walked with a sized entry
+    // and closed.
+    unsafe {
+        let process = GetCurrentProcessId();
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return threads;
+        }
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == process {
+                threads.push(entry.th32ThreadID);
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    threads
+}
+
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+/// A report line at most every this many passes (30 s), when something changed.
+const WATCH_REPORT_PASSES: u32 = 15;
+
+/// The watcher of `BOGDY_CORE_THREADS=main` (see [`core_threads_main`]).
+fn watch(main: u32, own: Vec<u32>, others: Vec<u32>) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, SetThreadSelectedCpuSets, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    };
+    let access = THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION;
+    // SAFETY: a thread of this process; the handle is kept for its life.
+    let mut main_handle = unsafe { OpenThread(access, 0, main) };
+    // `busiest`: the thread holding the core, the set it had before, and
+    // the title threads' CPU at the window's start.
+    let busiest = core_threads_busiest();
+    let mut holder = main;
+    let mut holder_before: Vec<u32> = Vec::new();
+    let mut window_start: Vec<(u32, u64)> = Vec::new();
+    let mut moves = 0u64;
+    // Threads seen once (placed at the second sighting) and those done.
+    let mut seen_once: Vec<u32> = Vec::new();
+    let mut done: Vec<u32> = Vec::new();
+    let (mut placed, mut refused, mut main_reset) = (0u64, 0u64, 0u64);
+    let mut passes = 0u32;
+    let mut said = (u64::MAX, u64::MAX, u64::MAX);
+    loop {
+        std::thread::sleep(WATCH_EVERY);
+        passes += 1;
+        // The main thread keeps its core (the title may have moved it).
+        if !main_handle.is_null()
+            && let Some(current) = selected(main_handle)
+            && current != own
+        {
+            // SAFETY: the main thread's handle with set rights; system set ids.
+            if unsafe { SetThreadSelectedCpuSets(main_handle, own.as_ptr(), own.len() as u32) } != 0 {
+                main_reset += 1;
+            }
+        }
+        let now = process_threads();
+        let title = TITLE_THREADS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if busiest && passes.is_multiple_of(BUSIEST_WINDOW) {
+            let at_end = title_cpu(&title, access);
+            let used: Vec<(u32, u64)> = at_end
+                .iter()
+                .filter_map(|&(t, n)| window_start.iter().find(|&&(s, _)| s == t).map(|&(_, m)| (t, n.saturating_sub(m))))
+                .collect();
+            if let Some(next) = busiest_pick(&used, holder) {
+                // SAFETY: a thread of this process; closed when it leaves the core.
+                let next_handle = unsafe { OpenThread(access, 0, next) };
+                if !next_handle.is_null() {
+                    let next_before = selected(next_handle).unwrap_or_default();
+                    // SAFETY: handles with set rights; system set ids (none: any processor).
+                    let ok = unsafe { SetThreadSelectedCpuSets(next_handle, own.as_ptr(), own.len() as u32) } != 0;
+                    if ok {
+                        if !main_handle.is_null() {
+                            // SAFETY: as above.
+                            unsafe {
+                                SetThreadSelectedCpuSets(main_handle, holder_before.as_ptr(), holder_before.len() as u32);
+                                CloseHandle(main_handle);
+                            }
+                        }
+                        let ms = |t: u32| used.iter().find(|&&(u, _)| u == t).map_or(0, |&(_, n)| n / 10_000);
+                        moves += 1;
+                        tracing::info!(
+                            from = holder,
+                            to = next,
+                            from_ms = ms(holder),
+                            to_ms = ms(next),
+                            window_s = BUSIEST_WINDOW * WATCH_EVERY.as_secs() as u32,
+                            moves,
+                            "BOGDY_CORE_THREADS=busiest: the core of its own moves to the busiest title thread"
+                        );
+                        (main_handle, holder, holder_before) = (next_handle, next, next_before);
+                    } else {
+                        // SAFETY: opened above.
+                        unsafe { CloseHandle(next_handle) };
+                    }
+                }
+            }
+            window_start = at_end;
+        } else if busiest && window_start.is_empty() {
+            window_start = title_cpu(&title, access);
+        }
+        done.retain(|t| now.contains(t));
+        let mut next_once = Vec::new();
+        for &t in &now {
+            if t == main || t == holder || done.contains(&t) || title.contains(&t) {
+                continue;
+            }
+            if !seen_once.contains(&t) {
+                next_once.push(t);
+                continue;
+            }
+            done.push(t);
+            // SAFETY: a thread of this process, closed below.
+            let handle = unsafe { OpenThread(access, 0, t) };
+            if handle.is_null() {
+                refused += 1;
+                continue;
+            }
+            if let Some(current) = selected(handle)
+                && let Some(set) = set_for_ours(&current, &own, &others)
+            {
+                // SAFETY: the handle has set rights; system set ids.
+                if unsafe { SetThreadSelectedCpuSets(handle, set.as_ptr(), set.len() as u32) } != 0 {
+                    placed += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+            // SAFETY: opened above.
+            unsafe { CloseHandle(handle) };
+        }
+        seen_once = next_once;
+        let state = (placed, refused, main_reset);
+        // The first placements at once, then at most every 30 s.
+        if state != said && (passes <= 2 || passes.is_multiple_of(WATCH_REPORT_PASSES)) {
+            said = state;
+            tracing::info!(
+                placed,
+                refused,
+                main_reset,
+                title_threads = title.len(),
+                threads = now.len(),
+                "BOGDY_CORE_THREADS=main: our threads kept off the main thread's core"
+            );
+        }
+    }
+}
+
+/// The CPU each of `threads` used so far (`busiest`): those that could be
+/// opened.
+fn title_cpu(threads: &[u32], access: u32) -> Vec<(u32, u64)> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenThread;
+    threads
+        .iter()
+        .filter_map(|&t| {
+            // SAFETY: a thread of this process, closed below.
+            let handle = unsafe { OpenThread(access, 0, t) };
+            if handle.is_null() {
+                return None;
+            }
+            let used = thread_cpu(handle);
+            // SAFETY: opened above.
+            unsafe { CloseHandle(handle) };
+            used.map(|n| (t, n))
+        })
+        .collect()
+}
+
 /// The system's processor sets: each one's id, group, core and efficiency
 /// class. (`cpu_sets` of ReVIctory's `cores.rs` at 190cc364, kept to what the
 /// lane needs, all groups.)
@@ -321,6 +695,27 @@ fn cpu_sets() -> Vec<Set> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn should_move_the_core_to_a_much_busier_title_thread() {
+        // title-main waits (0.4 s of 10 s), a worker runs 6 s.
+        let used = [(1, 4_000_000), (2, 60_000_000), (3, 30_000_000)];
+        assert_eq!(busiest_pick(&used, 1), Some(2));
+    }
+
+    #[test]
+    fn should_keep_the_core_when_the_holder_is_about_as_busy() {
+        let used = [(1, 55_000_000), (2, 60_000_000)];
+        assert_eq!(busiest_pick(&used, 1), None, "within the margin");
+        assert_eq!(busiest_pick(&used, 2), None, "the holder is the busiest");
+        assert_eq!(busiest_pick(&[(1, 0), (2, 5_000_000)], 1), None, "below the least");
+        assert_eq!(busiest_pick(&[], 1), None);
+    }
+
+    #[test]
+    fn should_take_the_core_from_a_holder_that_ended() {
+        assert_eq!(busiest_pick(&[(2, 20_000_000)], 9), Some(2));
+    }
+
     /// `cores` cores of two logical processors, one class, group 0.
     fn smt(cores: u8) -> Vec<Set> {
         (0..cores * 2)
@@ -354,6 +749,33 @@ mod tests {
         let (hot, bulk) = plan_ccx(&zen2_3600(), false).expect("a plan");
         assert_eq!(hot, (0x100..0x106).collect::<Vec<_>>());
         assert_eq!(bulk, (0x106..0x10C).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn should_split_the_main_core_from_the_rest() {
+        let (own, others) = split_core(&zen2_3600(), 5).expect("a split");
+        assert_eq!(own, vec![0x10A, 0x10B]);
+        assert_eq!(others.len(), 10);
+        assert!(split_core(&zen2_3600(), 9).is_none());
+    }
+
+    #[test]
+    fn should_keep_ours_off_the_main_core() {
+        let own = [0x10A, 0x10B];
+        let others: Vec<u32> = (0x100..0x10A).collect();
+        assert_eq!(set_for_ours(&[], &own, &others), Some(others.clone()));
+        // A CCX-placed thread on the hot complex loses only the main core.
+        assert_eq!(set_for_ours(&[0x106, 0x107, 0x10A, 0x10B], &own, &others), Some(vec![0x106, 0x107]));
+        assert_eq!(set_for_ours(&[0x100, 0x101], &own, &others), None);
+        assert_eq!(set_for_ours(&[0x10A], &own, &others), None);
+    }
+
+    #[test]
+    fn should_read_the_topology_by_l3() {
+        let t = topology_of(&zen2_3600());
+        assert_eq!(t.logical, 12);
+        assert_eq!(t.complexes, vec![vec![0, 1, 2], vec![3, 4, 5]]);
+        assert_eq!(bogdy_core::threadplan::plan(&t).main_core, Some(5));
     }
 
     #[test]

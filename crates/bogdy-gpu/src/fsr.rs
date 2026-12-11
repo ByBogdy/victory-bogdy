@@ -370,7 +370,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
+pub(crate) fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
@@ -436,6 +436,23 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
+            {
+                // Optional masks the title named that the dispatch goes without.
+                const OPTIONAL: [(usize, &str); 3] = [(3, "exposure"), (4, "reactive"), (5, "transparency")];
+                static SAID: AtomicBool = AtomicBool::new(false);
+                let dropped: Vec<&str> = OPTIONAL
+                    .iter()
+                    .filter(|&&(i, _)| !named[i].is_null() && host[i].is_none())
+                    .map(|&(_, name)| name)
+                    .collect();
+                if !dropped.is_empty() && !SAID.swap(true, Relaxed) {
+                    tracing::warn!(
+                        dropped = ?dropped,
+                        "FSR: an optional mask the title named has no host copy; the dispatch goes without it \
+                         (said once)"
+                    );
+                }
+            }
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
@@ -489,6 +506,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             &crate::dlssfg::Dispatched {
                 depth: named[1],
                 vectors: named[2],
+                depth_state: title.resources[1].state,
+                vectors_state: title.resources[2].state,
                 render: title.render,
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,

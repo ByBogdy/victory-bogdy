@@ -824,6 +824,29 @@ pub struct RenderPhases {
     pub id: usize,
     /// Our names for the numbers we know.
     pub names: &'static [(u32, &'static str)],
+    /// The recording threads' queue of phase jobs (`BOGDY_HEAVY_PHASES_FIRST`).
+    pub queue: Option<PhaseQueue>,
+}
+
+/// The queue `frame_run_render_phases` hands a run of parallel phases to the
+/// recording threads through, one job each: a ring of 128 job pointers under
+/// a lock, taken at `read` (the index of the last one taken, wrapping at
+/// 128), `count` queued, a null job after a run's last for each thread. A
+/// job's phase number (32 bits) is at +8; its list is sent in the run's order
+/// whoever records it (`frame_run_render_phases` waits for the jobs in
+/// order). [luannzin/port-gellhorn release 0.8.5, c4dd2f22, GPL-3.0; the
+/// offsets checked against this build's image: the call's bytes, and the
+/// rip-relative loads of `ring`, `read` and `count` beside it at
+/// +0x43C_4211, +0x43C_42C8 and +0x43C_42BB]
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseQueue {
+    /// In `frame_subrender_worker_main`, the call that takes the queue's
+    /// lock before a thread takes the job after `read`; the lock is the
+    /// call's rcx.
+    pub take_lock: crate::mips::CallSite,
+    pub ring: usize,
+    pub read: usize,
+    pub count: usize,
 }
 
 /// The title's statements that a range of its graphics heap (regions R2 to
@@ -1514,6 +1537,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         // [rcx+8]`); a third and a jump follow.
         invoke: Function { rva: 0x43C_3890, entry: &[0x8B, 0x51, 0x18, 0x48, 0x8B, 0x41, 0x08], rip_relative: &[] },
         id: 0x1C,
+        queue: Some(PhaseQueue {
+            take_lock: crate::mips::CallSite { rva: 0x43C_42AC, bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00] },
+            ring: 0x9C3_BA30,
+            read: 0x9C3_BE4C,
+            count: 0x9C3_BE50,
+        }),
         names: &[
             (1, "lighting"),
             (2, "radar"),

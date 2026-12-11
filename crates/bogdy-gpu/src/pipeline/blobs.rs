@@ -850,12 +850,55 @@ enum Job {
     Created,
 }
 
+/// Bytes of the blobs in the writer's queue now.
+static QUEUE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Blobs not queued because the queue held [`queue_bound`] already.
+static QUEUE_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// VIctory Bogdy V2.1, idea from vodka v0.5.2 (9ce1d88, from its PR #153 by
+/// NAJEMWEHBE, GPL-3.0; fixes its #149, RAM used up during a first
+/// compile): `BOGDY_BLOB_QUEUE_MB=<n>` (16 or more; off unset) bounds the
+/// bytes of blobs waiting for the writer. A blob that would pass it is not
+/// kept (neither queued nor held for this process): its pipeline is made
+/// again by a later run. No thread ever waits for the writer (vodka's
+/// backpressure holds its workers; here a title thread may be the maker).
+fn queue_bound() -> Option<u64> {
+    static BOUND: OnceLock<Option<u64>> = OnceLock::new();
+    *BOUND.get_or_init(|| {
+        let mb = bogdy_core::switches::var("BOGDY_BLOB_QUEUE_MB")?.trim().parse::<u64>().ok()?.max(16);
+        tracing::info!(mb, "pipeline blobs: the writer's queue holds at most this many MB (BOGDY_BLOB_QUEUE_MB)");
+        Some(mb << 20)
+    })
+}
+
+/// Whether `len` more bytes fit the writer's queue holding `queued`.
+fn queue_fits(queued: u64, len: u64, bound: Option<u64>) -> bool {
+    bound.is_none_or(|bound| queued.saturating_add(len) <= bound)
+}
+
+#[cfg(test)]
+#[test]
+fn should_refuse_a_blob_only_when_it_passes_the_queue_bound() {
+    assert!(queue_fits(u64::MAX, 1 << 30, None));
+    assert!(queue_fits(10, 6, Some(16)));
+    assert!(!queue_fits(10, 7, Some(16)));
+    assert!(!queue_fits(u64::MAX, 1, Some(16)));
+}
+
 /// Publishes the blob for this process and, when scoped, for later runs.
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    let len = blob.len() as u64;
+    if store.entries.is_some() && !queue_fits(QUEUE_BYTES.load(Relaxed), len, queue_bound()) {
+        if QUEUE_DROPPED.fetch_add(1, Relaxed) == 0 {
+            tracing::info!("pipeline blobs: the writer's queue is full (BOGDY_BLOB_QUEUE_MB), a blob is not kept; the counts line says how many");
+        }
+        return;
+    }
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
     let Some(dir) = &store.entries else { return };
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    QUEUE_BYTES.fetch_add(len, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
@@ -865,6 +908,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
+        QUEUE_BYTES.fetch_sub(len, Relaxed);
     }
 }
 
@@ -875,6 +919,7 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
         pending.remove(name);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
+    QUEUE_BYTES.fetch_sub(blob.len() as u64, Relaxed);
 }
 
 /// Sends `job` to the writer, started on first use; whether it went.
@@ -1018,6 +1063,8 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_mb = QUEUE_BYTES.load(Relaxed) >> 20,
+        queue_dropped = QUEUE_DROPPED.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),

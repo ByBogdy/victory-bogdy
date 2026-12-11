@@ -63,7 +63,9 @@ pub(crate) struct Pending {
     /// dispatch with this pipeline: the next ask waits as without the
     /// budget, so a one-time draw unknown to [`Pending::lasting`] is lost
     /// once per pipeline at most, not forever (larp fea84bb, #335).
-    dropped_once: AtomicBool,
+    /// Frame of that drop (`u64::MAX`: none yet); with `BOGDY_PIPELINE_DROP_FRAME` a repeat ask in the
+    /// same frame returns at once, no wait or inline claim (larp #1642).
+    dropped_once: AtomicU64,
     /// Its making left the library (no usable blob) for the driver's
     /// compile ([`driver_compile_begins`], [`compile_grace`]).
     compiling: AtomicBool,
@@ -98,7 +100,7 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_once: AtomicU64::new(u64::MAX),
             compiling: AtomicBool::new(false),
             skipped_since: AtomicU64::new(u64::MAX),
             kept_for_stores: AtomicBool::new(false),
@@ -121,7 +123,7 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_once: AtomicU64::new(u64::MAX),
             compiling: AtomicBool::new(false),
             skipped_since: AtomicU64::new(u64::MAX),
             kept_for_stores: AtomicBool::new(false),
@@ -556,17 +558,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             return p.made.get()?.as_ref();
         }
+        if drop_frame_on() && same_frame_repeat(p.dropped_once.load(Ordering::Relaxed), frame) {
+            // larp #1642: dropped this frame already; no second wait or inline claim in it.
+            return None;
+        }
         if compile_drop_on() && !p.lasting() {
             // (quad variants returned above)
             wait_drop(p, frame);
         } else if !p.lasting()
-            && !p.dropped_once.load(Ordering::Relaxed)
+            && p.dropped_once.load(Ordering::Relaxed) == u64::MAX
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
             if p.made.get().is_none() {
                 // Lost a draw to the budget once: the next ask waits in full.
-                p.dropped_once.store(true, Ordering::Relaxed);
+                p.dropped_once.store(frame, Ordering::Relaxed);
             }
         } else if waits_for_all() {
             // `BOGDY_ASYNC_PIPELINES=1`: once the world is loaded, a draw
@@ -845,6 +851,22 @@ fn note_made_after_skips(p: &Pending) {
             "pipeline: draws with a new pipeline were skipped while a worker made it"
         );
     }
+}
+
+/// `BOGDY_PIPELINE_DROP_FRAME=1` (default off): a pipeline a budgeted wait dropped this frame is not
+/// re-waited or claimed inline again in the same frame (larp #1642, cold-pipeline hitches).
+fn drop_frame_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("BOGDY_PIPELINE_DROP_FRAME").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        tracing::info!(on, "pipelines: same-frame repeat of a dropped pipeline returns at once (BOGDY_PIPELINE_DROP_FRAME, larp #1642)");
+        on
+    })
+}
+
+/// Whether `dropped` (frame of the budget's drop, `u64::MAX` none) is the current `frame`.
+fn same_frame_repeat(dropped: u64, frame: u64) -> bool {
+    dropped != u64::MAX && dropped == frame
 }
 
 /// Opt-in per-frame wait budget (`BOGDY_PIPELINE_WAIT_MS=<ms>`) for
@@ -2156,6 +2178,31 @@ mod progress_tests {
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// What a wait of `frame` takes of the budget held in `spent` (frame, spent),
+/// and the count updated: [`run_with_frame_budget`]'s rule. `newest`: an
+/// older frame than the one held takes nothing and leaves the count.
+fn take_frame_budget(spent: &mut (u64, Duration), budget: Duration, frame: u64, newest: bool) -> Duration {
+    if newest && spent.0 != u64::MAX && frame < spent.0 {
+        return Duration::ZERO;
+    }
+    if spent.0 != frame {
+        *spent = (frame, Duration::ZERO);
+    }
+    let left = budget.saturating_sub(spent.1);
+    spent.1 += left;
+    left
+}
+
+/// `BOGDY_BUDGET_NEWEST` (V2.1, larp #4283): on unless `=0`.
+fn budget_newest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bogdy_core::switches::var("BOGDY_BUDGET_NEWEST").is_none_or(|v| v.trim() != "0");
+        tracing::info!(on, "pipelines: a wait of an older frame takes none of a newer frame's budget (BOGDY_BUDGET_NEWEST, larp #4283)");
+        on
+    })
+}
+
 /// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
 ///
 /// The frame's budget is one for all threads together: a thread that
@@ -2165,6 +2212,14 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
+///
+/// VIctory Bogdy V2.1, port of larp #4283 (a17f1384, jfm1894, GPL-3.0; fixes
+/// larp #4270): the budget is the newest frame's. A thread still recording
+/// an older frame when a newer one has begun gets nothing: reset for it, the
+/// count went back to that older frame, the next thread on the newer frame
+/// reset it again, and each waited a whole budget (up to twice the budget a
+/// frame). `BOGDY_BUDGET_NEWEST=0` brings back the reset on any other frame.
+/// `u64::MAX` in the count is "no frame yet".
 fn run_with_frame_budget(
     spent_lock: &Mutex<(u64, Duration)>,
     budget: Duration,
@@ -2173,12 +2228,7 @@ fn run_with_frame_budget(
 ) {
     let left = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1);
-        spent.1 += left;
-        left
+        take_frame_budget(&mut spent, budget, frame, budget_newest())
     };
     if left.is_zero() {
         return;
@@ -2596,6 +2646,54 @@ pub(crate) fn worker_stack() -> Option<usize> {
     }
 }
 
+/// `BOGDY_COMPILE_RAM_GUARD=1` (V2.1 test3, off by default; idea from skuza-oss/vodka v0.5.4,
+/// 901ec6c, #239, GPL-3.0): a pipeline worker past the first two checks (every 8th job, or each
+/// time while held back) the PC's available physical memory and commit headroom; below 2 GiB
+/// either, it waits 100 ms and looks again, until both are back above 3 GiB. Two workers always
+/// go on, so nothing waits for good. Off: never asked.
+fn ram_guard_holds(worker: usize) -> bool {
+    const LOW: u64 = 2 << 30;
+    const RESUME: u64 = 3 << 30;
+    static ON: OnceLock<bool> = OnceLock::new();
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("BOGDY_COMPILE_RAM_GUARD").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        tracing::info!(on, "host pipeline workers: held back while physical memory or commit is short (BOGDY_COMPILE_RAM_GUARD)");
+        on
+    });
+    if !on || worker < 2 {
+        return false;
+    }
+    let held = HELD.load(Ordering::Relaxed);
+    if !held && CHECKS.fetch_add(1, Ordering::Relaxed) % 8 != 0 {
+        return false;
+    }
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return false;
+    }
+    let bar = if held { RESUME } else { LOW };
+    let short = m.ullAvailPhys < bar || m.ullAvailPageFile < bar;
+    HELD.store(short, Ordering::Relaxed);
+    if short {
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                avail_phys_mb = m.ullAvailPhys >> 20,
+                avail_commit_mb = m.ullAvailPageFile >> 20,
+                "host pipeline workers: memory short; workers past the first two wait (BOGDY_COMPILE_RAM_GUARD)"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    short
+}
+
 /// The most workers a PC's memory lets compile at once.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     // (A PC sold with n GiB reports a little under it: 31 for 32.)
@@ -2668,6 +2766,11 @@ fn workers() -> bool {
                         }
                         if parked(i, world, holding || AT_PHASES.load(Ordering::Relaxed) || PREPARING.load(Ordering::Relaxed)) {
                             std::thread::sleep(Duration::from_millis(200));
+                            continue;
+                        }
+                        // `BOGDY_COMPILE_RAM_GUARD=1`: workers past the first two wait while
+                        // the PC's memory is short ([`ram_guard_holds`]).
+                        if ram_guard_holds(i) {
                             continue;
                         }
                         let asked = Instant::now();
@@ -2790,8 +2893,10 @@ fn say_drained() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `BOGDY_AMD_GLASS_PREPASS=1`.
+/// shader compiler (RX 9060 XT / 9070 XT; RDNA 3 named too). Skipped on every
+/// AMD card, as in V2.0 (V2.1 audit: framepace #152's RDNA 4-only skip is not
+/// proven on RDNA 2/3); `BOGDY_AMD_GLASS_PREPASS=1` keeps it. The switch has
+/// no effect on other vendors' cards, which always compile it.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// Shader hashes whose pipelines are skipped via `BOGDY_LEAVE_OUT=<hash>[,...]`.
@@ -2808,13 +2913,19 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("BOGDY_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
-        return false;
-    }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    let skip = *SKIP.get_or_init(|| {
+        amd_glass_skip(
+            std::env::var("BOGDY_AMD_GLASS_PREPASS").ok().as_deref(),
+            crate::host::host().and_then(|h| h.adapter_ids()),
+        )
+    });
+    skip && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+}
+
+fn amd_glass_skip(asked: Option<&str>, adapter: Option<(u32, u32)>) -> bool {
+    let amd = adapter.is_some_and(|(vendor, _)| vendor == 0x1002);
+    amd && asked.map(str::trim) != Some("1")
 }
 
 /// Two meshlet-cull compute programs an RDNA 4 card loses the device in.
@@ -2883,6 +2994,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn should_repeat_only_in_the_frame_of_the_drop() {
+        assert!(!same_frame_repeat(u64::MAX, u64::MAX));
+        assert!(!same_frame_repeat(u64::MAX, 5));
+        assert!(same_frame_repeat(5, 5));
+        assert!(!same_frame_repeat(5, 6));
+    }
+
+    #[test]
+    fn should_give_an_older_frame_nothing_when_budget_newest() {
+        let budget = Duration::from_millis(500);
+        let mut spent = (u64::MAX, Duration::ZERO);
+        assert_eq!(take_frame_budget(&mut spent, budget, 11, true), budget);
+        spent.1 = Duration::from_millis(100); // frame 11 gave back what it did not use
+        let after_11 = spent;
+        assert_eq!(take_frame_budget(&mut spent, budget, 10, true), Duration::ZERO);
+        assert_eq!(spent, after_11, "the older frame left the count alone");
+        assert_eq!(take_frame_budget(&mut spent, budget, 11, true), Duration::from_millis(400));
+        assert_eq!(take_frame_budget(&mut spent, budget, 12, true), budget);
+        assert_eq!(spent.0, 12);
+    }
+
+    #[test]
+    fn should_reset_for_any_other_frame_when_budget_newest_off() {
+        let budget = Duration::from_millis(500);
+        let mut spent = (11, Duration::from_millis(100));
+        assert_eq!(take_frame_budget(&mut spent, budget, 10, false), budget);
+        assert_eq!(spent, (10, budget));
+    }
+
+    #[test]
     fn should_skip_wait_only_for_quad_variants_unless_quad_wait_set() {
         assert!(skips_wait(true, false));
         assert!(!skips_wait(true, true));
@@ -2935,6 +3076,21 @@ mod tests {
         assert!(!rdna4_cull_skip(Some("0"), Some((0x1002, 0x7590))));
         assert!(rdna4_cull_skip(Some(" 1 "), Some((0x10de, 0x2684))));
         assert!(!rdna4_cull_skip(Some("x"), None));
+    }
+
+    #[test]
+    fn should_skip_amd_glass_prepass_on_every_amd_card_unless_asked() {
+        for device in RDNA4 {
+            assert!(amd_glass_skip(None, Some((0x1002, device))));
+            assert!(!amd_glass_skip(Some("1"), Some((0x1002, device))));
+        }
+        assert!(amd_glass_skip(None, Some((0x1002, 0x744c))));
+        assert!(amd_glass_skip(Some("0"), Some((0x1002, 0x744c))));
+        assert!(!amd_glass_skip(Some("1"), Some((0x1002, 0x744c))));
+        // No effect on NVIDIA, whatever the switch says.
+        assert!(!amd_glass_skip(None, Some((0x10de, 0x2684))));
+        assert!(!amd_glass_skip(Some("0"), Some((0x10de, 0x2684))));
+        assert!(!amd_glass_skip(None, None));
     }
 
     #[test]
