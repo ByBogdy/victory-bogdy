@@ -1,4 +1,5 @@
-//! Switches for performance changes taken from larp (GPL-3.0), opt-in here until measured.
+//! Switches for performance changes taken from larp (GPL-3.0): opt-in here until measured,
+//! on by default (`0` off) once they are.
 
 use std::sync::OnceLock;
 
@@ -12,13 +13,24 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
-/// `BOGDY_HEAP_PASS_FAST=1`: the heap pass (`crate::draw`) finds the watches a change meets
-/// through a sorted index instead of a scan of all of them, and keeps the list of copy spans
-/// between passes (larp #1718).
+/// `var` unset or set to anything but `0`/`off`/`false`/`no` keeps an optimization on (the
+/// default-on counterpart of [`env_bool`]); `=0` turns it off for A/B runs.
+#[inline]
+pub(crate) fn env_default_on(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = !env_off(var);
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
+/// `BOGDY_HEAP_PASS_FAST` (on by default, `0` off): the heap pass (`crate::draw`) finds the
+/// watches a change meets through a sorted index instead of a scan of all of them, and keeps the
+/// list of copy spans between passes (larp #1718).
 #[inline]
 pub(crate) fn heap_pass_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BOGDY_HEAP_PASS_FAST").is_ok_and(|v| v.trim() == "1"))
+    env_default_on(&ON, "BOGDY_HEAP_PASS_FAST", "heap pass indexed watch scan")
 }
 
 /// `BOGDY_OVERLAY_OFF_PRESENT` (opt-in, `1`/`on`): the performance panel
@@ -36,10 +48,12 @@ pub(crate) fn overlay_off_present() -> bool {
     })
 }
 
+/// `BOGDY_OPT_VIEW_MIRROR` (on by default, `0` off): `note_buffer` skips write-combined BAR
+/// writes of a view mirror that already holds the same bytes.
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "BOGDY_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
+    env_default_on(&ON, "BOGDY_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
 }
 
 /// `BOGDY_UPLOAD_SINGLEFLIGHT` (`LARP_`, on by default since V1.4 FINAL, `0` off; larp #2578, measured on RX 9060 XT: frames over 100 ms 2-3 a run -> 0): of the threads that find
@@ -112,10 +126,12 @@ pub(crate) fn coalesce_sends() -> bool {
     })
 }
 
+/// `BOGDY_OPT_COPY_BATCH` (on by default, `0` off): copy runs are batched into one list with
+/// one enhanced barrier.
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "BOGDY_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+    env_default_on(&ON, "BOGDY_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
 /// `BOGDY_SUBMIT_COALESCE` (on by default, `0` off; larp #3570): a released held part

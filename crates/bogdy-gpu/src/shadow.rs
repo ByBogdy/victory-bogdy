@@ -44,7 +44,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -102,7 +102,7 @@ pub(crate) struct Shadow {
     window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
     /// (write-combined, over the bus): the CPU writes it and must not read
-    /// it ([`WINDOW_MAPPED_MOST`]).
+    /// it ([`window_mapped_most`]).
     mapped: bool,
     /// The memory is the GPU's
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
@@ -174,7 +174,7 @@ struct Card {
     size: u64,
 }
 
-/// Small title buffers' copies (under [`CARD_LEAST`]), alive
+/// Small title buffers' copies (under [`card_least`]), alive
 /// (they stay in the PC's memory). Then per frame line (taken): 1/2 copies
 /// asked for (bound, or brought up to date) in the card's memory and in
 /// the PC's only.
@@ -199,7 +199,7 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// the time of some 170 loads one after the other, not of the
 /// arithmetic.
 ///
-/// A title buffer of [`CARD_LEAST`] bytes or more has two
+/// A title buffer of [`card_least`] bytes or more has two
 /// sides. Shaders see `Shadow::buffer`, in the card's memory. The CPU's
 /// side (`Card::staging`, what `Shadow::data` maps) takes title memory as
 /// before, and the ranges that changed in it are copied to the card's side
@@ -219,13 +219,55 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// The smallest title buffer whose copy goes to the card's memory, in
 /// bytes. One run's gameplay has ten title buffers of 16 MiB or more, 494
 /// MB, and 1,650 MB of the card's budget free. From 1 MiB up and 1,024 MB
-/// in all ([`CARD_MOST`]; it was 16 and 512): the shader writes of the
-/// smaller buffers are then found by the card's hashes too, and with that
-/// the first room's walls were drawn in every run.
-const CARD_LEAST: u64 = 1 << 20;
+/// in all at least ([`card_most`]; it was 16 and 512): the shader writes of
+/// the smaller buffers are then found by the card's hashes too, and with
+/// that the first room's walls were drawn in every run.
+///
+/// `BOGDY_CARD_LEAST_KB=<n>` (64 to 16384) names it, read once (the count
+/// of small copies, [`SMALL`], depends on it not moving); 1 MiB unset.
+fn card_least() -> u64 {
+    static LEAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| {
+        let asked = std::env::var("BOGDY_CARD_LEAST_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        match asked {
+            Some(kb) => {
+                let kb = kb.clamp(64, 16384);
+                tracing::info!(kb, "shadow: title buffers of {kb} KiB or more copied to the card (BOGDY_CARD_LEAST_KB)");
+                kb << 10
+            }
+            None => 1 << 20,
+        }
+    })
+}
+
+/// The bounds of [`card_most`] taken from the card's budget.
+const CARD_MOST_LEAST: u64 = 1 << 30;
+const CARD_MOST_MOST: u64 = 8 << 30;
+
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
-const CARD_MOST: u64 = 1024 << 20;
+///
+/// `BOGDY_CARD_MOST_MB=<n>` (256 to 8192) names it. Unset: a third of the
+/// layer's budget of the card's memory (`crate::cardmem::figures`), between
+/// 1 GiB and 8 GiB (about 7.7 GiB on a 24 GB card), read again at each
+/// copy as the budget moves; 1 GiB while the system reports no budget.
+/// `crate::cardmem::may_place` still holds every copy under four fifths of
+/// the budget, so a small card is held by that, not by this.
+fn card_most() -> u64 {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let mb = std::env::var("BOGDY_CARD_MOST_MB").ok()?.trim().parse::<u64>().ok()?.clamp(256, 8192);
+        tracing::info!(mb, "shadow: card-side copies at most {mb} MiB in all (BOGDY_CARD_MOST_MB)");
+        Some(mb << 20)
+    });
+    if let Some(most) = asked {
+        return most;
+    }
+    match crate::cardmem::figures() {
+        Some(f) if f.budget > 0 => (f.budget / 3).clamp(CARD_MOST_LEAST, CARD_MOST_MOST),
+        _ => CARD_MOST_LEAST,
+    }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -259,12 +301,11 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
-/// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
+/// copy, if the copy is to be there: the size is at least [`card_least`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
-    if size < least || size >= 1 << 30 {
+    if size < card_least() || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -272,12 +313,15 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
+    // (`crate::cardmem::may_place`), and [`card_most`] at most.
     if !crate::cardmem::may_place(size) {
+        card_refused(size, "the card's budget (cardmem::may_place)");
         return None;
     }
+    let most = card_most();
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        card_refused(size, "card_most (BOGDY_CARD_MOST_MB)");
         return None;
     }
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
@@ -287,9 +331,24 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
+/// Says, the first time only, that a title buffer's copy stays in the
+/// PC's memory (read by shaders over the bus) for want of room by `by`.
+fn card_refused(size: u64, by: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            size,
+            alive = CARD_BYTES[0].load(Ordering::Relaxed),
+            most = card_most(),
+            "shadow: a title buffer's copy of {size} bytes stays in the PC's memory, over the bus, for want of room by \
+             {by} (said once)"
+        );
+    }
+}
+
 /// The most bytes of windows outside buffers whose copies are buffers in
 /// the card's memory that the CPU maps (a GPU upload heap: write-combined
-/// over the large BAR): 4,096 MB.
+/// over the large BAR): [`window_mapped_most`].
 ///
 /// Windows hold what draws and dispatches read from the title's own
 /// allocator (root views, vertices, indices, views of memory): one run had
@@ -309,9 +368,32 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
-const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+///
+/// `BOGDY_WINDOW_MAPPED_MB=<n>` (1024 to 16384) names it. Unset: half the
+/// layer's budget of the card's memory (`crate::cardmem::figures`), between
+/// 4 GiB and 12 GiB, read again at each window as the budget moves; 4 GiB
+/// while the system reports no budget. `crate::cardmem::may_place` still
+/// holds every copy under four fifths of the budget, so a small card is
+/// held by that, not by this.
+fn window_mapped_most() -> u64 {
+    const LEAST: u64 = 4 << 30;
+    const MOST: u64 = 12 << 30;
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let mb = std::env::var("BOGDY_WINDOW_MAPPED_MB").ok()?.trim().parse::<u64>().ok()?.clamp(1024, 16384);
+        tracing::info!(mb, "shadow: mapped windows at most {mb} MiB in all (BOGDY_WINDOW_MAPPED_MB)");
+        Some(mb << 20)
+    });
+    if let Some(most) = asked {
+        return most;
+    }
+    match crate::cardmem::figures() {
+        Some(f) if f.budget > 0 => (f.budget / 2).clamp(LEAST, MOST),
+        _ => LEAST,
+    }
+}
 
-/// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
+/// Mapped windows ([`window_mapped_most`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
 /// writes to them (each makes the CPU read the copy over the bus).
 pub(crate) static MAPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -369,15 +451,27 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 }
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
-/// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
+/// window, if it is to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    let most = window_mapped_most();
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                size,
+                alive = MAPPED[0].load(Ordering::Relaxed),
+                most,
+                "shadow: a window of {size} bytes stays in the PC's memory, over the bus, for want of room by {} \
+                 (said once)",
+                if room { "window_mapped_most (BOGDY_WINDOW_MAPPED_MB)" } else { "the card's budget (cardmem::may_place)" }
+            );
+        }
         return None;
     }
     let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
@@ -1364,7 +1458,7 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// For the frame-rate line: where the CPU's search for shader writes goes
 /// (per frame). A copy of a title buffer can go to the card's memory,
-/// where the card does the search ([`CARD_LEAST`]); a
+/// where the card does the search ([`card_least`]); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
@@ -1650,7 +1744,7 @@ impl Drop for Shadow {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
                 TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
             }
-        } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
+        } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < card_least() {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
@@ -2367,7 +2461,7 @@ impl Shadow {
     /// copy would write over them).
     ///
     /// Five runs: these ranges were declared with `writing`, and in
-    /// windows mapped in the card's memory ([`WINDOW_MAPPED_MOST`]) its
+    /// windows mapped in the card's memory ([`window_mapped_most`]) its
     /// snapshot read them over the bus, write-combined:
     /// under 1 MB a frame took the snapshots from 2.3 ms (a run that had no
     /// such ranges) to 26-120 ms, 62% of the submitting thread (a run's
@@ -3516,12 +3610,22 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// `from` to `until` the buffers that start at or below the address are the
 /// same ones in the same order, and those passed over before the holder end
 /// at or below `from`, so they hold no ask that begins there.
-struct Kept {
+///
+/// (`C`, the copy: another type only in the tests, [`kept_answer`]'s.)
+struct Kept<C = std::rc::Rc<Arc<Shadow>>> {
     opened: u64,
     from: u64,
     until: u64,
     end: u64,
-    copy: std::rc::Rc<Arc<Shadow>>,
+    copy: C,
+}
+
+impl<C> Kept<C> {
+    /// Whether this answer gives the copy for `[address, end)` with the
+    /// table opened `opened` times.
+    fn answers(&self, opened: u64, address: u64, end: u64) -> bool {
+        self.opened == opened && self.from <= address && address < self.until && end <= self.end
+    }
 }
 
 /// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
@@ -3594,10 +3698,33 @@ pub(crate) fn kept_report(frames: f64) {
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
+        kept.iter().find(|k| k.answers(opened, address, end)).map(|k| f(&k.copy))
     })
+}
+
+/// One pass over a thread's kept answers `kept` for `[address, end)`, the
+/// table opened `opened` times: `f` of the copy of the first answer that
+/// gives it; with none, the answers the table's change has ended are let
+/// go, with their copies (the rest stay, in their order). On an answer
+/// given, the ended ones stay until an ask none answers, as before.
+fn kept_answer<C, R>(
+    kept: &mut Vec<Kept<C>>,
+    opened: u64,
+    address: u64,
+    end: u64,
+    f: impl FnOnce(&C) -> R,
+) -> Option<R> {
+    let mut ended = false;
+    for k in kept.iter() {
+        if k.answers(opened, address, end) {
+            return Some(f(&k.copy));
+        }
+        ended |= k.opened != opened;
+    }
+    if ended {
+        kept.retain(|k| k.opened == opened);
+    }
+    None
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
@@ -4143,20 +4270,19 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
     // The fed heap, asked about by the thread before, the table as it was
-    // then: the same copy, with no lock taken.
-    if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
+    // then: the same copy, with no lock taken. Not answered: in the same
+    // pass, the answers the table's change has ended go, with their copies,
+    // whatever this ask finds. (One read of the count: an answer the table
+    // ends after it gives nothing from then on, and goes at the next ask
+    // none answers or at `keep`.)
+    let opened = OPENED.load(Ordering::Acquire);
+    let answered = KEPT_ANSWERS
+        .with_borrow_mut(|(kept, _)| kept_answer(kept, opened, address, end, std::rc::Rc::clone));
+    if let Some(copy) = answered {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Some(Found::Kept(copy));
     }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
     lookup(address, len, end).map(Found::Shared)
 }
 
@@ -4479,7 +4605,7 @@ fn windows_in_heaps() -> (u64, u64) {
 
 /// Small copies asked for this frame, by placement ([`SMALL`]).
 fn note_small(shadow: &Shadow) {
-    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST {
+    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < card_least() {
         // Read first: most asks find it noted (a store each time made
         // every binding thread write the copy's line).
         let frame = crate::frame::current();
@@ -4819,7 +4945,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     // A small one in the PC's memory alone: counted alive until its drop.
-    if card.is_none() && size < CARD_LEAST {
+    if card.is_none() && size < card_least() {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
     shadow.card = card;
@@ -4994,7 +5120,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             std::panic::Location::caller(),
         );
     }
-    // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
+    // Mapped in the card's memory, with room (`window_mapped_most`).
     let mapped = window_mapped_for(len);
     let is_mapped = mapped.is_some();
     let (buffer, data) = match mapped {
@@ -5266,5 +5392,82 @@ mod root_reach_tests {
         if std::env::var_os("BOGDY_ROOT_REACH_KB").is_none() {
             assert_eq!(root_reach(), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+    use std::rc::Rc;
+
+    fn answer(opened: u64, from: u64, until: u64, end: u64, copy: &Rc<u32>) -> Kept<Rc<u32>> {
+        Kept { opened, from, until, end, copy: Rc::clone(copy) }
+    }
+
+    fn ids(kept: &[Kept<Rc<u32>>]) -> Vec<u32> {
+        kept.iter().map(|k| *k.copy).collect()
+    }
+
+    #[test]
+    fn should_answer_inside_the_span_and_no_further() {
+        let a = Rc::new(1);
+        let mut kept = vec![answer(5, 0x1000, 0x2000, 0x3000, &a)];
+        let ask = |kept: &mut Vec<Kept<Rc<u32>>>, address, end| kept_answer(kept, 5, address, end, |c| **c);
+        // `from` inclusive, the end up to the buffer's end.
+        assert_eq!(ask(&mut kept, 0x1000, 0x1001), Some(1));
+        assert_eq!(ask(&mut kept, 0x1fff, 0x3000), Some(1));
+        // `until` exclusive, below `from`, past the buffer's end.
+        assert_eq!(ask(&mut kept, 0x2000, 0x2001), None);
+        assert_eq!(ask(&mut kept, 0x0fff, 0x1001), None);
+        assert_eq!(ask(&mut kept, 0x1800, 0x3001), None);
+        // Misses with nothing ended leave the answers as they were.
+        assert_eq!(ids(&kept), vec![1]);
+    }
+
+    #[test]
+    fn should_never_answer_from_an_ended_answer() {
+        let (old, new) = (Rc::new(1), Rc::new(2));
+        let mut kept = vec![answer(4, 0x1000, 0x2000, 0x3000, &old), answer(5, 0x1000, 0x2000, 0x3000, &new)];
+        assert_eq!(kept_answer(&mut kept, 5, 0x1800, 0x1900, |c| **c), Some(2));
+        // An answer given: the ended one stays until an ask none answers.
+        assert_eq!(ids(&kept), vec![1, 2]);
+        // With the table opened again, neither answers.
+        assert_eq!(kept_answer(&mut kept, 6, 0x1800, 0x1900, |c| **c), None);
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn should_let_go_only_the_ended_answers_on_a_miss_in_order() {
+        let (a, b, c, d) = (Rc::new(1), Rc::new(2), Rc::new(3), Rc::new(4));
+        let mut kept = vec![
+            answer(5, 0x1000, 0x2000, 0x2000, &a),
+            answer(4, 0x3000, 0x4000, 0x4000, &b),
+            answer(5, 0x5000, 0x6000, 0x6000, &c),
+            answer(3, 0x7000, 0x8000, 0x8000, &d),
+        ];
+        assert_eq!(kept_answer(&mut kept, 5, 0x9000, 0x9001, |c| **c), None);
+        assert_eq!(ids(&kept), vec![1, 3]);
+        // The ended answers' copies are let go at once.
+        assert_eq!(Rc::strong_count(&b), 1);
+        assert_eq!(Rc::strong_count(&d), 1);
+        assert_eq!(Rc::strong_count(&a), 2);
+        assert_eq!(Rc::strong_count(&c), 2);
+    }
+
+    #[test]
+    fn should_give_the_first_answer_that_holds_the_ask() {
+        let (a, b) = (Rc::new(1), Rc::new(2));
+        let mut kept = vec![answer(5, 0x1000, 0x2000, 0x3000, &a), answer(5, 0x1000, 0x2000, 0x3000, &b)];
+        assert_eq!(kept_answer(&mut kept, 5, 0x1000, 0x1010, |c| **c), Some(1));
+        // The copy given is the answer's own, not a new one.
+        let given = kept_answer(&mut kept, 5, 0x1000, 0x1010, Rc::clone).unwrap();
+        assert!(Rc::ptr_eq(&given, &a));
+    }
+
+    #[test]
+    fn should_answer_nothing_from_no_answers() {
+        let mut kept: Vec<Kept<Rc<u32>>> = Vec::new();
+        assert_eq!(kept_answer(&mut kept, 0, 0x1000, 0x1001, |c| **c), None);
+        assert!(kept.is_empty());
     }
 }

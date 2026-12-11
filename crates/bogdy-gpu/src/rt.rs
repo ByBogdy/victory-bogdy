@@ -142,6 +142,23 @@ fn skip_refit(dest: u64, frame: u64) -> bool {
     skip_refit_with(refit_every(), dest, frame)
 }
 
+/// Whether the build description whose inputs are at `inputs` is an update of the standing
+/// bottom level at `dest` that waits for a later frame ([`skip_refit`]). Decided at the call
+/// ([`built`]), before its inputs are read, sized, placed or brought up to date and before
+/// its decode passes, so a skipped update costs nothing. Only an update of a bottom level
+/// mapped there that takes updates: one with no such structure is a full build, which runs.
+/// With [`refit_every`] 1 (the default) nothing is read.
+fn refit_waits(dest: u64, inputs: u64) -> bool {
+    if refit_every() <= 1 {
+        return false;
+    }
+    let Ok(h) = header(inputs) else { return false };
+    if h.top || h.flags & 0x20 == 0 || !skip_refit(dest, crate::queue::presented()) {
+        return false;
+    }
+    map_read().as_ref().and_then(|m| m.get(&dest)).is_some_and(|s| !s.top && s.updatable)
+}
+
 fn skip_refit_with(every: u64, dest: u64, frame: u64) -> bool {
     every > 1 && (frame + (dest >> 8)) % every != 0
 }
@@ -2309,7 +2326,12 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+        // (Its compacted-size asks counted as before; a skipped update answers none.)
         let posts = post_asks(d);
+        if refit_waits(dest, d + 8) {
+            REFITS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
@@ -2779,8 +2801,35 @@ fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    let top = kind == 0;
+    let mut flags = flags & 0x3F;
+    #[cfg(feature = "diagnostics")]
+    FLAGS_ASKED[usize::from(top) * 32 + (flags & 0x1F) as usize].fetch_add(1, Ordering::Relaxed);
+    // Top levels and bottom levels that take no updates: PREFER_FAST_TRACE in place of
+    // PREFER_FAST_BUILD. Every caller reads the flags here, so prebuild, build and update agree.
+    if fast_trace() && (top || flags & 0x1 == 0) {
+        flags = (flags | 0x4) & !0x8;
+    }
+    Ok(Header { top, flags, count, descs })
 }
+
+/// `BOGDY_RT_FAST_TRACE=1`: build top levels and static bottom levels for tracing speed
+/// ([`header`]). Off by default.
+fn fast_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("BOGDY_RT_FAST_TRACE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("host ray tracing: BOGDY_RT_FAST_TRACE=1, top levels and static bottom levels prefer fast trace");
+        }
+        on
+    })
+}
+
+/// Header reads (prebuilds, builds and updates, refit checks) by level and the title's
+/// build flags (low 5 bits): index `top * 32 + flags`. Taken by [`report`].
+#[cfg(feature = "diagnostics")]
+static FLAGS_ASKED: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
 /// the title's side of it that the build reads buffers by.
@@ -3327,6 +3376,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    // The arrays this loop has written since its last barrier (their offsets in the pool, the
+    // one buffer all arrays share): empty only before its first dispatch.
+    let mut arrays_written: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3372,10 +3424,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
+            // read it (one barrier before the loop's first dispatch), and after this loop's
+            // own write of it (a second job for the same top level).
+            if arrays_written.is_empty() || arrays_written.contains(&array.at) {
+                l.list.ResourceBarrier(&[uav_barrier()]);
+                arrays_written.clear();
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
+        arrays_written.push(array.at);
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
@@ -3444,11 +3501,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updating = flags & 0x20 != 0;
-            // The lite preset: a bottom level's update waits for its frame ([`skip_refit`]).
-            if updating && !job.top && skip_refit(job.dest, crate::queue::presented()) {
-                REFITS_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
@@ -3678,24 +3730,38 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
-    // SAFETY: an open list; the structures, scratch and inputs live while the list holds
-    // them; the geometry descriptions live through the calls.
-    unsafe {
-        // (the post-build buffer's GPU address: a live buffer)
-        let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
-                Ok(title) => title,
-                Err(offset) => base + offset,
-            };
-            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: post_gpu + 8 * u64::from(s),
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-            });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+    // A call with both levels: its top levels read the bounds of bottom levels it builds, so
+    // those are recorded first, behind a barrier ([`split_levels`]).
+    let n = descs.len();
+    let split = split_levels(n, |i| jobs[descs[i].1].top);
+    // SAFETY: a live buffer.
+    let post_gpu = post.as_ref().map_or(0, |p| unsafe { p.resource.GetGPUVirtualAddress() });
+    // (`descs` and `scratch_at` are parallel: a build is one index of both)
+    let mut build = |i: usize| {
+        let (desc, _, slot) = &mut descs[i];
+        desc.ScratchAccelerationStructureData = match scratch_at[i] {
+            Ok(title) => title,
+            Err(offset) => base + offset,
+        };
+        let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            DestBuffer: post_gpu + 8 * u64::from(s),
+            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+        });
+        // SAFETY: an open list; the structures, scratch and inputs live while the list holds
+        // them; the geometry descriptions live through the calls.
+        unsafe { l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref)) };
+    };
+    match &split {
+        None => (0..n).for_each(&mut build),
+        Some((order, bottoms)) => {
+            order[..*bottoms].iter().copied().for_each(&mut build);
+            // SAFETY: an open list.
+            unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+            order[*bottoms..].iter().copied().for_each(&mut build);
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
     }
+    // SAFETY: an open list.
+    unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
@@ -3705,6 +3771,42 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+/// The order to record a batched call's `n` builds in, where `top(i)` is build `i`'s level:
+/// `None` when they are all one level (title order, no barrier between them); else every
+/// bottom level's index then every top level's, each group in title order, and how many
+/// bottom levels lead, after which a UAV barrier goes (a top level reads the bounds of the
+/// bottom levels it instances, which D3D12 orders only by a barrier).
+fn split_levels(n: usize, top: impl Fn(usize) -> bool) -> Option<(Vec<usize>, usize)> {
+    let tops = (0..n).filter(|&i| top(i)).count();
+    if tops == 0 || tops == n {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..n).filter(|&i| !top(i)).collect();
+    let bottoms = order.len();
+    order.extend((0..n).filter(|&i| top(i)));
+    Some((order, bottoms))
+}
+
+#[cfg(test)]
+mod split_levels_tests {
+    use super::split_levels;
+
+    #[test]
+    fn one_level_has_no_split() {
+        assert_eq!(split_levels(3, |_| false), None);
+        assert_eq!(split_levels(3, |_| true), None);
+        assert_eq!(split_levels(0, |_| true), None);
+    }
+
+    #[test]
+    fn mixed_puts_bottom_levels_first_in_title_order() {
+        let tops = [true, false, true, false, false, true];
+        let (order, bottoms) = split_levels(tops.len(), |i| tops[i]).expect("a split");
+        assert_eq!(order, [1, 3, 4, 0, 2, 5]);
+        assert_eq!(bottoms, 3);
+    }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -5090,6 +5192,25 @@ pub(crate) fn report(frames: f64) {
         lp(L_UNREADABLE),
         lp(L_TAKEN),
     );
+    {
+        // ALLOW_UPDATE 0x1, ALLOW_COMPACTION 0x2, PREFER_FAST_TRACE 0x4, PREFER_FAST_BUILD 0x8,
+        // MINIMIZE_MEMORY 0x10.
+        let asked: Vec<String> = FLAGS_ASKED
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                let n = v.swap(0, Ordering::Relaxed);
+                let level = if i >= 32 { "top" } else { "bottom" };
+                (n > 0).then(|| format!("{level} {:#x} {:.2}", i % 32, n as f64 / frames))
+            })
+            .collect();
+        tracing::debug!(
+            "  host ray tracing, the title's build flags per frame (header reads: prebuilds, builds, updates, refit checks; \
+             level, flags & 0x1F): {}; BOGDY_RT_FAST_TRACE {}",
+            if asked.is_empty() { "none".to_owned() } else { asked.join(", ") },
+            if fast_trace() { "on" } else { "off" },
+        );
+    }
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
         let mb = |b: u64| b as f64 / (1 << 20) as f64;

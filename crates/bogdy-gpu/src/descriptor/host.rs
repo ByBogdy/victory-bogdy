@@ -76,9 +76,9 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// Which dynamic slots are free (taken: by lists not yet reset), and
+    /// the word the search for free ones starts at.
+    next: Mutex<FreeSlots>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -86,8 +86,7 @@ pub(crate) struct HostHeap {
     /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
     /// something is given back the free runs only shrink, so a run of that
     /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs. (A free run that lies
-    /// across the place the search starts from is seen by neither.)
+    /// whole ring under the lock every taker needs.
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
@@ -522,7 +521,11 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            next: Mutex::new({
+                let mut slots = FreeSlots::new(dynamic as usize);
+                slots.take(0, (fixed as usize).min(dynamic as usize));
+                slots
+            }),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() {
@@ -995,28 +998,11 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
+        let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { slots.alloc(n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1033,11 +1019,9 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
-        *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.dynamic_base + first as u32)
     }
 
@@ -2495,6 +2479,100 @@ fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     }
 }
 
+/// The bytes a typed buffer view in `format` needs its start on when made
+/// by byte offset, for the formats whose elements are not a power of two
+/// (12 bytes: their 4-byte channel, Microsoft's `D3D12RevisedCreateViews.md`);
+/// none for the others, which start on their element.
+fn typed_channel_bytes(format: DXGI_FORMAT) -> Option<u64> {
+    match format {
+        DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32B32_UINT | DXGI_FORMAT_R32G32B32_SINT => Some(4),
+        _ => None,
+    }
+}
+
+/// How many of `count` elements of `element` bytes from byte `byte_start`
+/// on lie in `width` bytes; 0 if none does (unlike [`elements_inside`], a
+/// view by byte offset with no element inside is not made).
+fn elements_inside_bytes(byte_start: u64, count: u32, element: u64, width: u64) -> u32 {
+    if element == 0 || byte_start >= width {
+        return 0;
+    }
+    let room = (width - byte_start) / element;
+    u32::try_from(room).map_or(count, |room| count.min(room))
+}
+
+/// What [`typed_by_bytes`] did.
+enum ByBytes {
+    /// The view was made by byte offset.
+    Made,
+    /// The title's view has no elements: to be left null.
+    Empty,
+    /// Not made (not such a format or start, no byte offset views, or
+    /// refused): the caller goes on as without byte offset views.
+    Not,
+}
+
+/// A typed buffer view (`format`, its `buffer` fields) `offset` bytes into
+/// `shadow` that is not on an element of it, made by byte offset into `at`
+/// where its start lies on its channels ([`typed_channel_bytes`]) and the
+/// device has byte offset views.
+fn typed_by_bytes(
+    shadow: &crate::shadow::Shadow,
+    format: DXGI_FORMAT,
+    buffer: D3D12_BUFFER_SRV,
+    offset: u64,
+    element: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> ByBytes {
+    let Some(channel) = typed_channel_bytes(format) else {
+        return ByBytes::Not;
+    };
+    let Some(byte_start) = buffer
+        .FirstElement
+        .checked_mul(element)
+        .and_then(|first| offset.checked_add(first))
+    else {
+        return ByBytes::Not;
+    };
+    if element == 0 || !byte_start.is_multiple_of(channel) {
+        return ByBytes::Not;
+    }
+    let Some(host) = host().filter(|h| crate::byteviews::available(&h.device)) else {
+        return ByBytes::Not;
+    };
+    if buffer.NumElements == 0 {
+        return ByBytes::Empty;
+    }
+    let width = shadow.host_shape().0;
+    let count = elements_inside_bytes(byte_start, buffer.NumElements, element, width);
+    let Some(size) = u64::from(count).checked_mul(element) else {
+        return ByBytes::Not;
+    };
+    let inside = byte_start.checked_add(size).is_some_and(|end| end <= width);
+    if count == 0 || !inside || !buffer_view_ok(format, 0, count, 0, false, size) {
+        return ByBytes::Not;
+    }
+    // The console has no component mapping: the default's.
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: count,
+                StructureByteStride: 0,
+                Flags: buffer.Flags,
+            },
+        },
+    };
+    if crate::byteviews::srv_at(&host.device, &shadow.buffer, &desc, byte_start, size, at) {
+        ByBytes::Made
+    } else {
+        ByBytes::Not
+    }
+}
+
 /// Diagnostics: a buffer view left null, and why (one of [`buffer_null`],
 /// named as `crate::nullviews` names it). Told at each doubling of the
 /// distinct views of a kind.
@@ -2769,6 +2847,30 @@ fn buffer_srv_on(
     if window.is_none() {
         let mut start = offset;
         if element == 0 || offset % element != 0 {
+            // A typed view of 12-byte elements need only start on its 4-byte
+            // channels when made by byte offset (`crate::byteviews::srv_at`);
+            // else (no byte offset views) on the element's grid as before.
+            if typed {
+                match typed_by_bytes(shadow, desc.Format, *buffer, offset, element, at) {
+                    ByBytes::Made => {
+                        #[cfg(feature = "diagnostics")]
+                        made_how(
+                            false,
+                            title_format,
+                            (structured.FirstElement, structured.NumElements, structured.StructureByteStride, title_raw),
+                            None,
+                            offset,
+                        );
+                        return Some((None, shift));
+                    }
+                    ByBytes::Empty => {
+                        left_null(w::NO_ELEMENTS, false, address, len, element, buffer.FirstElement);
+                        null_buffer(w::NO_ELEMENTS);
+                        return None;
+                    }
+                    ByBytes::Not => {}
+                }
+            }
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
                 once!(
@@ -2801,6 +2903,13 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    // A view of no elements is the title's own empty view, not one the host
+    // would refuse: null, not counted or said as a refusal.
+    if count == 0 {
+        left_null(w::NO_ELEMENTS, false, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        return None;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::pipeline::view_refused();
@@ -2915,6 +3024,12 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
+    // A view of no elements: null, not a refusal (as `buffer_srv_on`).
+    if count == 0 {
+        left_null(w::NO_ELEMENTS, true, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        return None;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::pipeline::view_refused();
@@ -2962,30 +3077,13 @@ fn buffer_uav(
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    let mips = u32::from(d.MipLevels).max(1);
-    let depth = u32::from(d.DepthOrArraySize).max(1);
-    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
-    let dimension = words[1];
-    let ok = if unordered {
-        let mip = words[at];
-        match dimension {
-            // Texture1D, Texture2D.
-            2 | 4 => mip < mips,
-            // Their arrays.
-            3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
-            // Texture3D: slices of the mip.
-            8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
-            _ => true,
-        }
-    } else {
-        match dimension {
-            // Texture1D, Texture2D, Texture3D, a cube.
-            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
-            // Texture1D and Texture2D arrays.
-            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
-            _ => true,
-        }
-    };
+    let ok = view_in_bounds(
+        words,
+        at,
+        unordered,
+        u32::from(d.MipLevels),
+        u32::from(d.DepthOrArraySize),
+    );
     if !ok {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
@@ -3002,6 +3100,47 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
         }
     }
     ok
+}
+
+/// [`in_texture`] for a texture of `mips` mips and `depth` slices (array
+/// layers, or depth for a 3D texture).
+fn view_in_bounds(words: &[u32; 10], at: usize, unordered: bool, mips: u32, depth: u32) -> bool {
+    let mips = mips.max(1);
+    let depth = depth.max(1);
+    let within = |first: u32, count: u32, of: u32| {
+        first < of && (count == u32::MAX || (count > 0 && count <= of - first))
+    };
+    let dimension = words[1];
+    if unordered {
+        let mip = words[at];
+        match dimension {
+            // Texture1D, Texture2D.
+            2 | 4 => mip < mips,
+            // Their arrays.
+            3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
+            // Texture3D: slices of the mip.
+            8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
+            _ => true,
+        }
+    } else {
+        match dimension {
+            // Texture1D, Texture2D, Texture3D.
+            2 | 4 | 8 => within(words[at], words[at + 1], mips),
+            // A cube: its six faces too.
+            9 => within(words[at], words[at + 1], mips) && depth >= 6,
+            // Texture1D and Texture2D arrays.
+            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            // A cube array (`D3D12_TEXCUBE_ARRAY_SRV`: MostDetailedMip,
+            // MipLevels, First2DArrayFace, NumCubes): six faces a cube.
+            10 => {
+                within(words[at], words[at + 1], mips)
+                    && words[at + 3]
+                        .checked_mul(6)
+                        .is_some_and(|faces| within(words[at + 2], faces, depth))
+            }
+            _ => true,
+        }
+    }
 }
 
 /// A view's description as dwords.
@@ -3900,6 +4039,58 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 #[cfg(test)]
+mod view_bounds_tests {
+    use super::view_in_bounds;
+
+    /// A shader view's dwords: its dimension and its union from dword 4.
+    fn srv(dimension: u32, union: [u32; 4]) -> [u32; 10] {
+        let mut words = [0u32; 10];
+        words[1] = dimension;
+        words[4..8].copy_from_slice(&union);
+        words
+    }
+
+    #[test]
+    fn a_cube_view_needs_six_faces() {
+        let cube = srv(9, [0, u32::MAX, 0, 0]);
+        assert!(view_in_bounds(&cube, 4, false, 1, 6));
+        assert!(!view_in_bounds(&cube, 4, false, 1, 5));
+        assert!(
+            !view_in_bounds(&srv(9, [1, 1, 0, 0]), 4, false, 1, 6),
+            "mip past the last"
+        );
+    }
+
+    #[test]
+    fn a_cube_array_view_needs_six_faces_a_cube() {
+        // First2DArrayFace 0, two cubes: twelve faces.
+        let two = srv(10, [0, 1, 0, 2]);
+        assert!(view_in_bounds(&two, 4, false, 1, 12));
+        assert!(!view_in_bounds(&two, 4, false, 1, 11));
+        // From face 6, one cube: faces 6..12.
+        let later = srv(10, [0, 1, 6, 1]);
+        assert!(view_in_bounds(&later, 4, false, 1, 12));
+        assert!(!view_in_bounds(&later, 4, false, 1, 11));
+        assert!(
+            !view_in_bounds(&srv(10, [0, 1, 12, 1]), 4, false, 1, 12),
+            "first face past the last"
+        );
+        assert!(
+            !view_in_bounds(&srv(10, [0, 1, 0, 0]), 4, false, 1, 12),
+            "no cubes"
+        );
+        assert!(
+            !view_in_bounds(&srv(10, [0, 1, 0, u32::MAX]), 4, false, 1, 12),
+            "face count overflows"
+        );
+        assert!(
+            !view_in_bounds(&srv(10, [2, 1, 0, 1]), 4, false, 2, 6),
+            "mip past the last"
+        );
+    }
+}
+
+#[cfg(test)]
 mod sampler_guard_tests {
     use super::sampler_left_out_of_views;
     use crate::descriptor::View;
@@ -3924,7 +4115,7 @@ mod sampler_guard_tests {
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
 fn give_back<T>(
-    next: &Mutex<(u32, Vec<bool>)>,
+    next: &Mutex<FreeSlots>,
     kept: &[Mutex<Option<T>>],
     base: u32,
     dynamic: u32,
@@ -3933,27 +4124,345 @@ fn give_back<T>(
     given: impl FnOnce(u32),
 ) -> Vec<T> {
     let mut old = Vec::new();
-    let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
-    let end = at.saturating_add(n).min(dynamic) as usize;
-    if let Some(slots) = guard.1.get_mut(at as usize..end) {
+    let mut slots = next.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, end) = (at as usize, at.saturating_add(n).min(dynamic) as usize);
+    if at <= end && end <= slots.len() {
         let mut count = 0;
-        for (i, taken) in slots.iter_mut().enumerate() {
-            if !*taken {
+        for i in at..end {
+            if slots.is_free(i) {
                 continue;
             }
             count += 1;
-            let index = (base as usize).saturating_add(at as usize + i);
+            let index = (base as usize).saturating_add(i);
             if let Some(slot) = kept.get(index)
                 && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
                 old.push(resource);
             }
-            *taken = false;
         }
+        slots.release(at, end - at);
         given(count);
     }
-    drop(guard);
+    drop(slots);
     old
+}
+
+/// Which of `len` slots are free, one bit each (1: free), and the word the
+/// search for free ones starts at. The bits past `len` in the last word
+/// read taken, so a search never hands out a slot past the end.
+pub(crate) struct FreeSlots {
+    words: Vec<u64>,
+    len: usize,
+    /// The word index the search starts at (taking moves it past what
+    /// was taken; giving back moves it back to what was given).
+    next: usize,
+}
+
+impl FreeSlots {
+    /// `len` slots, all free.
+    pub(crate) fn new(len: usize) -> Self {
+        let mut words = vec![u64::MAX; len.div_ceil(64)];
+        if let Some(last) = words.last_mut()
+            && !len.is_multiple_of(64)
+        {
+            *last = (1u64 << (len % 64)) - 1;
+        }
+        FreeSlots { words, len, next: 0 }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn is_free(&self, at: usize) -> bool {
+        at < self.len && (self.words[at / 64] >> (at % 64)) & 1 != 0
+    }
+
+    /// The mask of bits `from..from + n` of one word (`from + n <= 64`).
+    fn mask(from: usize, n: usize) -> u64 {
+        if n >= 64 { u64::MAX } else { ((1u64 << n) - 1) << from }
+    }
+
+    /// Sets bits `at..at + n` (cut at `len`) to `free`.
+    fn set(&mut self, at: usize, n: usize, free: bool) {
+        let end = at.saturating_add(n).min(self.len);
+        let mut i = at;
+        while i < end {
+            let (word, bit) = (i / 64, i % 64);
+            let k = (64 - bit).min(end - i);
+            let mask = Self::mask(bit, k);
+            if free {
+                self.words[word] |= mask;
+            } else {
+                self.words[word] &= !mask;
+            }
+            i += k;
+        }
+    }
+
+    /// Marks slots `at..at + n` taken, whatever they were.
+    pub(crate) fn take(&mut self, at: usize, n: usize) {
+        self.set(at, n, false);
+    }
+
+    /// Marks slots `at..at + n` free and starts the next search at them.
+    pub(crate) fn release(&mut self, at: usize, n: usize) {
+        if at >= self.len {
+            return;
+        }
+        self.set(at, n, true);
+        self.next = self.next.min(at / 64);
+    }
+
+    /// The first free slot in `from..end`.
+    fn first_free(&self, from: usize, end: usize) -> Option<usize> {
+        let mut i = from;
+        while i < end {
+            let (word, bit) = (i / 64, i % 64);
+            let free = self.words[word] >> bit;
+            if free != 0 {
+                let at = i + free.trailing_zeros() as usize;
+                return (at < end).then_some(at);
+            }
+            i += 64 - bit;
+        }
+        None
+    }
+
+    /// How many slots from `at` on are free, counting no more than `most`.
+    fn free_run(&self, at: usize, most: usize) -> usize {
+        let mut run = 0;
+        while run < most && at + run < self.len {
+            let i = at + run;
+            let (word, bit) = (i / 64, i % 64);
+            // Bits past `len` read taken, so a run never goes past `len`.
+            let ones = ((self.words[word] >> bit).trailing_ones() as usize).min(64 - bit);
+            run += ones;
+            if ones < 64 - bit {
+                break;
+            }
+        }
+        run.min(most)
+    }
+
+    /// The first start in `from..end` of `n` free slots in a row (a run
+    /// may go past `end`, not past `len`).
+    fn find_run(&self, from: usize, end: usize, n: usize) -> Option<usize> {
+        let mut i = from;
+        while let Some(at) = self.first_free(i, end) {
+            if at + n > self.len {
+                return None;
+            }
+            let run = self.free_run(at, n);
+            if run == n {
+                return Some(at);
+            }
+            // Slot `at + run` is taken: no run starts at or before it.
+            i = at + run + 1;
+        }
+        None
+    }
+
+    /// Takes `n` free slots in a row: the first's index. The search starts
+    /// at the `next` word and wraps to the start; it sees every run.
+    pub(crate) fn alloc(&mut self, n: usize) -> Option<usize> {
+        if n == 0 || n > self.len {
+            return None;
+        }
+        let words = self.words.len();
+        if n == 1 {
+            let word = (self.next..words).chain(0..self.next).find(|&w| self.words[w] != 0)?;
+            let bit = self.words[word].trailing_zeros() as usize;
+            self.words[word] &= !(1u64 << bit);
+            self.next = word;
+            return Some(word * 64 + bit);
+        }
+        let start = self.next * 64;
+        let at = self.find_run(start, self.len, n).or_else(|| self.find_run(0, start.min(self.len), n))?;
+        self.take(at, n);
+        self.next = (at + n) / 64;
+        if self.next >= words {
+            self.next = 0;
+        }
+        Some(at)
+    }
+}
+
+#[cfg(test)]
+mod dynamic_slot_tests {
+    use super::*;
+
+    fn taken_all(slots: &FreeSlots) -> bool {
+        (0..slots.len()).all(|i| !slots.is_free(i))
+    }
+
+    /// Single slots come out in order across word boundaries, given back
+    /// ones are found again first, and the last slot is reachable.
+    #[test]
+    fn single_slots_across_word_boundaries() {
+        let mut slots = FreeSlots::new(200);
+        let got: Vec<_> = (0..200).map(|_| slots.alloc(1).unwrap()).collect();
+        assert_eq!(got, (0..200).collect::<Vec<_>>());
+        assert!(taken_all(&slots));
+        assert_eq!(slots.alloc(1), None);
+        for at in [0, 63, 64, 65, 199] {
+            slots.release(at, 1);
+            assert!(slots.is_free(at));
+            assert_eq!(slots.alloc(1), Some(at), "slot {at} found again");
+            assert_eq!(slots.alloc(1), None);
+        }
+        slots.release(65, 1);
+        slots.release(63, 1);
+        assert_eq!(slots.alloc(1), Some(63));
+        assert_eq!(slots.alloc(1), Some(65));
+    }
+
+    /// The bits past a `len` that is not a multiple of 64 are never handed out.
+    #[test]
+    fn never_past_len() {
+        let mut slots = FreeSlots::new(70);
+        let got: Vec<_> = std::iter::from_fn(|| slots.alloc(1)).collect();
+        assert_eq!(got, (0..70).collect::<Vec<_>>());
+        assert!(!slots.is_free(70));
+        slots.release(70, 5);
+        assert_eq!(slots.alloc(1), None);
+        slots.release(60, 100);
+        assert_eq!(slots.alloc(10), Some(60));
+        assert_eq!(slots.alloc(1), None);
+
+        let mut slots = FreeSlots::new(70);
+        assert_eq!(slots.alloc(71), None);
+        slots.take(0, 65);
+        assert_eq!(slots.alloc(6), None, "only 5 slots left before the end");
+        assert_eq!(slots.alloc(5), Some(65));
+    }
+
+    /// A run lies across a word boundary, and one that does not fit in the
+    /// first gap is found in a later one.
+    #[test]
+    fn runs_across_word_boundaries() {
+        let mut slots = FreeSlots::new(256);
+        slots.take(0, 256);
+        slots.release(60, 16);
+        assert_eq!(slots.alloc(16), Some(60));
+        assert!(taken_all(&slots));
+
+        slots.release(10, 8);
+        slots.release(100, 40);
+        assert_eq!(slots.alloc(20), Some(100));
+        assert_eq!(slots.alloc(20), Some(120));
+        assert_eq!(slots.alloc(9), None);
+        assert_eq!(slots.alloc(8), Some(10));
+
+        // A run that starts before the search's word and ends past it.
+        let mut slots = FreeSlots::new(256);
+        slots.take(0, 256);
+        slots.release(120, 20);
+        slots.next = 2;
+        assert_eq!(slots.alloc(20), Some(120));
+
+        // A run of a whole word and more.
+        let mut slots = FreeSlots::new(256);
+        slots.take(0, 1);
+        assert_eq!(slots.alloc(200), Some(1));
+        assert_eq!(slots.alloc(56), None);
+        assert_eq!(slots.alloc(55), Some(201));
+    }
+
+    /// Taking every slot leaves nothing; giving back makes them free again.
+    #[test]
+    fn exhaustion_and_release() {
+        let mut slots = FreeSlots::new(130);
+        assert_eq!(slots.alloc(64), Some(0));
+        assert_eq!(slots.alloc(64), Some(64));
+        assert_eq!(slots.alloc(3), None);
+        assert_eq!(slots.alloc(2), Some(128));
+        assert_eq!(slots.alloc(1), None);
+        assert!(taken_all(&slots));
+        slots.release(0, 130);
+        assert_eq!(slots.alloc(130), Some(0));
+        slots.release(30, 50);
+        assert_eq!(slots.alloc(1), Some(30));
+        assert_eq!(slots.alloc(49), Some(31));
+        assert_eq!(slots.alloc(1), None);
+
+        let mut empty = FreeSlots::new(0);
+        assert_eq!(empty.alloc(1), None);
+        empty.release(0, 1);
+        assert_eq!(empty.alloc(1), None);
+    }
+
+    /// A slot given back and taken again at once keeps what its new taker
+    /// put there: the release takes the old resource before the slot reads
+    /// free, never the new one after (one slot, two threads, many rounds).
+    #[test]
+    fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
+        use std::sync::{Arc, Barrier};
+        const ROUNDS: usize = 20_000;
+        let next = Arc::new(Mutex::new(FreeSlots::new(1)));
+        let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
+        let barrier = Arc::new(Barrier::new(2));
+        let releaser = {
+            let (next, kept, barrier) = (Arc::clone(&next), Arc::clone(&kept), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let mut retired = Vec::new();
+                for round in 0..ROUNDS {
+                    // The slot is taken and keeps this round's old resource.
+                    *kept[0].lock().unwrap() = Some(2 * round);
+                    next.lock().unwrap().take(0, 1);
+                    barrier.wait();
+                    let mut count = 0;
+                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    assert_eq!(count, 1);
+                    barrier.wait();
+                    // The taker looks at the slot before the next round.
+                    barrier.wait();
+                }
+                retired
+            })
+        };
+        let mut lost = 0;
+        for round in 0..ROUNDS {
+            barrier.wait();
+            // Take the slot as soon as it reads free, and keep a new resource.
+            while next.lock().unwrap().alloc(1).is_none() {
+                std::hint::spin_loop();
+            }
+            let old = kept[0].lock().unwrap().replace(2 * round + 1);
+            assert_ne!(old, Some(2 * round + 1));
+            barrier.wait();
+            if *kept[0].lock().unwrap() != Some(2 * round + 1) {
+                lost += 1;
+            }
+            barrier.wait();
+        }
+        let retired = releaser.join().unwrap();
+        assert_eq!(lost, 0, "the new taker's resource was taken from it");
+        assert!(retired.iter().all(|r| r % 2 == 0), "a new taker's resource was retired");
+        // Every old resource went exactly once: by the release, or (when the
+        // new taker came first, which the slot's lock orders) never kept.
+        assert!(retired.len() <= ROUNDS);
+    }
+
+    /// Only slots that were taken are emptied and counted, and a range past
+    /// the dynamic slots or one that overflows is cut where they end.
+    #[test]
+    fn give_back_counts_and_empties_only_taken_slots() {
+        let next = Mutex::new(FreeSlots::new(4));
+        next.lock().unwrap().take(0, 1);
+        next.lock().unwrap().take(2, 2);
+        let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
+        let mut count = 0;
+        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+        assert_eq!((count, old), (2, vec![2, 4]));
+        assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
+        let free: Vec<_> = (0..4).map(|i| next.lock().unwrap().is_free(i)).collect();
+        assert_eq!(free, [true, true, true, false]);
+        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+        assert_eq!((count, old), (1, vec![5]));
+        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+        assert!(old.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -4014,77 +4523,40 @@ mod null_uav_tests {
         assert!(!is_raw(null_uav_buffer_desc(&uav(2, 0, 0))), "typed R32G32B32A32_FLOAT");
     }
 }
-    /// A slot given back and taken again at once keeps what its new taker
-    /// put there: the release takes the old resource before the slot reads
-    /// free, never the new one after (one slot, two threads, many rounds).
+
+#[cfg(test)]
+mod byte_view_tests {
+    use super::*;
+
+    /// Only the 12-byte typed formats start on their 4-byte channels by byte
+    /// offset; power-of-two formats keep to their element.
     #[test]
-    fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
-        use std::sync::{Arc, Barrier};
-        const ROUNDS: usize = 20_000;
-        let next = Arc::new(Mutex::new((0u32, vec![true])));
-        let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
-        let barrier = Arc::new(Barrier::new(2));
-        let releaser = {
-            let (next, kept, barrier) = (Arc::clone(&next), Arc::clone(&kept), Arc::clone(&barrier));
-            std::thread::spawn(move || {
-                let mut retired = Vec::new();
-                for round in 0..ROUNDS {
-                    // The slot is taken and keeps this round's old resource.
-                    *kept[0].lock().unwrap() = Some(2 * round);
-                    next.lock().unwrap().1[0] = true;
-                    barrier.wait();
-                    let mut count = 0;
-                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
-                    assert_eq!(count, 1);
-                    barrier.wait();
-                    // The taker looks at the slot before the next round.
-                    barrier.wait();
-                }
-                retired
-            })
-        };
-        let mut lost = 0;
-        for round in 0..ROUNDS {
-            barrier.wait();
-            // Take the slot as soon as it reads free, and keep a new resource.
-            loop {
-                let mut guard = next.lock().unwrap();
-                if !guard.1[0] {
-                    guard.1[0] = true;
-                    break;
-                }
-                drop(guard);
-                std::hint::spin_loop();
-            }
-            let old = kept[0].lock().unwrap().replace(2 * round + 1);
-            assert_ne!(old, Some(2 * round + 1));
-            barrier.wait();
-            if *kept[0].lock().unwrap() != Some(2 * round + 1) {
-                lost += 1;
-            }
-            barrier.wait();
+    fn should_give_channel_bytes_for_12_byte_typed_formats_only() {
+        for format in [DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32_SINT] {
+            assert_eq!(typed_channel_bytes(format), Some(4), "{format:?}");
         }
-        let retired = releaser.join().unwrap();
-        assert_eq!(lost, 0, "the new taker's resource was taken from it");
-        assert!(retired.iter().all(|r| r % 2 == 0), "a new taker's resource was retired");
-        // Every old resource went exactly once: by the release, or (when the
-        // new taker came first, which the slot's lock orders) never kept.
-        assert!(retired.len() <= ROUNDS);
+        for format in [DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32_TYPELESS] {
+            assert_eq!(typed_channel_bytes(format), None, "{format:?}");
+        }
     }
 
-    /// Only slots that were taken are emptied and counted, and a range past
-    /// the dynamic slots or one that overflows is cut where they end.
+    /// The logged off-element starts (8 bytes past an element of 12, on a
+    /// 4-byte channel) keep their count inside the buffer, are cut at its
+    /// end, and read nothing from its end on.
     #[test]
-    fn give_back_counts_and_empties_only_taken_slots() {
-        let next = Mutex::new((0u32, vec![true, false, true, true]));
-        let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
-        let mut count = 0;
-        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
-        assert_eq!((count, old), (2, vec![2, 4]));
-        assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
-        assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
-        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
-        assert_eq!((count, old), (1, vec![5]));
-        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
-        assert!(old.is_empty());
+    fn should_count_elements_inside_by_byte_start() {
+        for start in [124_544u64, 18_320, 98_528] {
+            assert_eq!(start % 12, 8, "off an element of 12");
+            assert!(start.is_multiple_of(4), "on a channel");
+            assert_eq!(elements_inside_bytes(start, 100, 12, 1 << 20), 100);
+            assert_eq!(elements_inside_bytes(start, 100, 12, start + 12 * 10 + 5), 10, "cut at the end");
+            assert_eq!(elements_inside_bytes(start, 3, 12, start + 12 * 3), 3, "fits exactly");
+            assert_eq!(elements_inside_bytes(start, 3, 12, start + 11), 0, "no whole element inside");
+            assert_eq!(elements_inside_bytes(start, 3, 12, start), 0, "at the end");
+            assert_eq!(elements_inside_bytes(start, 3, 12, start - 4), 0, "past the end");
+        }
+        assert_eq!(elements_inside_bytes(0, 5, 0, 64), 0, "no element size");
+        assert_eq!(elements_inside_bytes(0, 0, 12, 64), 0, "no elements");
+        assert_eq!(elements_inside_bytes(0, u32::MAX, 1, u64::MAX), u32::MAX, "room past u32");
     }
+}

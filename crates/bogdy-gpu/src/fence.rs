@@ -220,9 +220,10 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return fence.wait_null_event_with(value, || {
             // With submissions sent to the card and not waited for
             // (`crate::host::late`) the signal may be behind them: settle
-            // them without holding `fence.waiters` before blocking.
+            // them without holding `fence.waiters` before blocking, only
+            // until this fence reaches `value` (not every flight).
             if crate::host::late() {
-                crate::host::settle_for_fence();
+                crate::host::settle_for_fence_value(this, value);
             }
         });
     }

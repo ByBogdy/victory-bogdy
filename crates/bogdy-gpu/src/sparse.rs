@@ -272,8 +272,9 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
 }
 
 impl Sparse {
-    /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
-    /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
+    /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) with unordered access,
+    /// nothing mapped: made in the common state (as D3D12 makes every buffer, whatever is
+    /// asked), or in `state` where that is the acceleration structure one. `None` below the tiled resources tier its class needs
     /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
@@ -295,6 +296,14 @@ impl Sparse {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
+        };
+        // A buffer starts in the common state whatever is asked (the debug layer says
+        // so, id 1328, for unordered access): ask for that. An acceleration structure's
+        // buffer is the exception, made in its state and never leaving it.
+        let state = if state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
+            state
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
         };
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a buffer.
