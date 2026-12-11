@@ -1105,6 +1105,13 @@ pub(crate) fn note_non_gameplay_window() {
     make::note_non_gameplay_window();
 }
 
+/// Whether the frames lately drew like gameplay (at least 500 draws a frame over the
+/// last second): a world on screen, a cutscene's included, not a menu or a loading
+/// screen. For runs nobody plays (the input script's `world`).
+pub fn drawing_gameplay() -> bool {
+    make::drawing_gameplay()
+}
+
 #[cfg(test)]
 mod stream_tests {
     use super::subobject_end;
