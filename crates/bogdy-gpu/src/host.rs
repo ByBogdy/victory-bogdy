@@ -14453,7 +14453,16 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let largest = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
-        crate::planes::set_content([largest.0, largest.1]);
+        // The window shows the picture's own aspect, a plane over it of another at its own
+        // (`crate::planes::fit_plane`): the largest plane's width and height, each the largest
+        // of any plane's, need not be any plane's aspect (a 5120x1440 picture under a 3840x2160
+        // UI plane made 5120x2160). `BOGDY_CONTENT_PICTURE=0`: the largest plane's, as before.
+        static CONTENT_PICTURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *CONTENT_PICTURE.get_or_init(|| !std::env::var("BOGDY_CONTENT_PICTURE").is_ok_and(|v| v.trim() == "0")) {
+            crate::planes::set_content([own.0, own.1]);
+        } else {
+            crate::planes::set_content([largest.0, largest.1]);
+        }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         // The swap chain's size: the window's client area in the monitor's
         // pixels (`BOGDY_SWAPCHAIN_WINDOW`, on), else the largest plane's.

@@ -222,15 +222,17 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
-/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
+/// Computes the 2 MiB-aligned UI memory pool size for two legacy UI surfaces
+/// of the title's UI size (3840x2160 at 16:9, `bogdy_hle::settings::ui_size_for`)
+/// plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
 /// remain unused in this pool (Issues #7 & #14).
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
     let surface_64k = |sw: u32, sh: u32| -> u64 {
         u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
     };
-    let total = surface_64k(3840, 2160) * 2 + surface_64k(w, h) * 2;
+    let (uw, uh) = bogdy_hle::settings::ui_size_for(w, h);
+    let total = surface_64k(uw, uh) * 2 + surface_64k(w, h) * 2;
     total.next_multiple_of(2 << 20) as u32
 }
 
@@ -296,6 +298,41 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
         Err(e) => {
             tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
         }
+    }
+}
+
+/// Puts the output size asked for into the retail build's own list of
+/// output modes (`.rdata` +0x615C0C0: five `{width, height, 60, 1}`
+/// entries, 1280x720 to 3840x2160, smallest first), from which the device
+/// config takes the mode for the output size. A size not in the list became
+/// a listed one: 3440x1440 2560x1440 (its UI targets 12.25 MiB short of the
+/// UI pool sized for 3440x1440, the `+0x247AF2D` assert, exit 0x80000003)
+/// and 5120x1440 3840x2160 (the pool too small, the assert at `+0x56A2AFD`).
+/// The size takes the place of the listed mode of its width (2560x1080
+/// 2560x1440's, 3840x1600 3840x2160's), else 1664x936's, the list kept in
+/// order. Call before the title runs.
+pub fn mode_list_for_resolution(blake3_hex: &str, base: usize, (w, h): (u32, u32)) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const MODES: usize = 0x0615_C0C0;
+    const STOCK: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
+    if blake3_hex != RETAIL_BUILD || STOCK.contains(&(w, h)) {
+        return;
+    }
+    let entry = |(w, h): (u32, u32)| [w, h, 60, 1].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
+    let old: Vec<u8> = STOCK.into_iter().flat_map(entry).collect();
+    let out = STOCK.into_iter().find(|s| s.0 == w).unwrap_or((1664, 936));
+    let mut sizes: Vec<(u32, u32)> = STOCK.into_iter().filter(|&s| s != out).collect();
+    sizes.push((w, h));
+    sizes.sort_unstable();
+    let new: Vec<u8> = sizes.iter().copied().flat_map(entry).collect();
+    // SAFETY: the verified retail build's mode list, its bytes checked before the write; no
+    // title code runs yet.
+    match unsafe { bogdy_loader::patch(base + MODES, &old, &new) } {
+        Ok(()) => {
+            tracing::info!(width = w, height = h, "hook: the title's mode list takes the output size");
+            println!("resolution     the title's mode list takes {w}x{h} (in {}x{}'s place)", out.0, out.1);
+        }
+        Err(e) => tracing::warn!("hook: the title's mode list at title+{MODES:#x} not patched: {e}"),
     }
 }
 
@@ -375,6 +412,9 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+        // Wider than 16:9: UI surfaces 5160x2160 and 7680x2160 (both ran without the assert).
+        assert_eq!(ui_pool_bytes_for(3440, 1440), 0x0800_0000); // 128 MiB
+        assert_eq!(ui_pool_bytes_for(5120, 1440), 0x0BC0_0000); // 188 MiB
     }
 }
 

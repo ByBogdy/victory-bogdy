@@ -214,6 +214,7 @@ pub fn run(
             matches!(console, Console::SeriesS),
             res,
         );
+        crate::hooks::mode_list_for_resolution(&hash, image.base(), res);
     }
     bogdy_loader::report_crashes();
     bogdy_loader::log_crashes_to(temp.with_file_name("crashes.log"));

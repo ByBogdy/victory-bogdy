@@ -352,14 +352,46 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_in(buf, win, content)
 }
 
-/// The size of the title's picture as presented (its largest plane), whose
+/// The size of the title's picture as presented (its first plane), whose
 /// aspect the window shows: set at each present (`crate::host`); 0 until then,
-/// when the buffer's own aspect is taken.
+/// when the buffer's own aspect is taken. A plane laid over it with another
+/// aspect is shown at its own, centred in it ([`fit_plane`]).
 static CONTENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The title presents a picture of `size` (its largest plane).
+/// The title presents a picture of `size` (its first plane).
 pub(crate) fn set_content(size: [u32; 2]) {
     CONTENT.store((u64::from(size[0]) << 32) | u64::from(size[1]), Ordering::Relaxed);
+}
+
+/// The part of `vp`, where the picture is shown at its own aspect
+/// (`CONTENT`'s), in which a plane of `plane`'s size is shown at its own:
+/// centred, the whole height (a narrower plane, as the title's 16:9 UI over
+/// a 21:9 picture) or the whole width (a wider one). `vp` itself if the two
+/// aspects are within 1% of each other or either is unknown.
+pub(crate) fn fit_plane(vp: D3D12_VIEWPORT, plane: [u32; 2]) -> D3D12_VIEWPORT {
+    let content = match CONTENT.load(Ordering::Relaxed) {
+        0 => return vp,
+        v => [(v >> 32) as u32, v as u32],
+    };
+    fit_plane_in(vp, content, plane)
+}
+
+fn fit_plane_in(vp: D3D12_VIEWPORT, content: [u32; 2], plane: [u32; 2]) -> D3D12_VIEWPORT {
+    if content.contains(&0) || plane.contains(&0) {
+        return vp;
+    }
+    let content_ar = content[0] as f32 / content[1] as f32;
+    let plane_ar = plane[0] as f32 / plane[1] as f32;
+    if (plane_ar - content_ar).abs() / content_ar < 0.01 {
+        return vp;
+    }
+    if plane_ar < content_ar {
+        let w = vp.Width * plane_ar / content_ar;
+        D3D12_VIEWPORT { TopLeftX: vp.TopLeftX + (vp.Width - w) * 0.5, Width: w, ..vp }
+    } else {
+        let h = vp.Height * content_ar / plane_ar;
+        D3D12_VIEWPORT { TopLeftY: vp.TopLeftY + (vp.Height - h) * 0.5, Height: h, ..vp }
+    }
 }
 
 pub(crate) fn record(
@@ -428,7 +460,7 @@ pub(crate) fn record_to(
         };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let vp = viewport.unwrap_or(D3D12_VIEWPORT {
+        let mut vp = viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -436,6 +468,11 @@ pub(crate) fn record_to(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
+        if blend {
+            // A plane laid over the picture: at its own aspect.
+            let of = plane.GetDesc();
+            vp = fit_plane(vp, [of.Width as u32, of.Height]);
+        }
         if !blend && viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
@@ -451,6 +488,25 @@ pub(crate) fn record_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_16_9_plane_over_a_21_9_picture_is_centred_at_its_own_aspect() {
+        let whole = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 3440.0, Height: 1440.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        let ui = fit_plane_in(whole, [3440, 1440], [3840, 2160]);
+        assert!((ui.Width - 2560.0).abs() < 0.5 && (ui.TopLeftX - 440.0).abs() < 0.5);
+        assert_eq!((ui.TopLeftY, ui.Height), (0.0, 1440.0));
+        // The same aspect: the whole picture.
+        let same = fit_plane_in(whole, [3840, 2160], [3840, 2160]);
+        assert_eq!((same.TopLeftX, same.Width), (0.0, 3440.0));
+        // A 32:9 picture letterboxed in a 21:9 buffer: the UI keeps the picture's height.
+        let lb = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 236.25, Width: 3440.0, Height: 967.5, MinDepth: 0.0, MaxDepth: 1.0 };
+        let ui = fit_plane_in(lb, [5120, 1440], [3840, 2160]);
+        assert!((ui.Height - 967.5).abs() < 0.5 && (ui.Width - 1720.0).abs() < 0.5 && (ui.TopLeftX - 860.0).abs() < 0.5);
+        // A wider plane over a 16:9 picture: the whole width, centred vertically.
+        let w169 = D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..whole };
+        let wide = fit_plane_in(w169, [3840, 2160], [3440, 1440]);
+        assert!((wide.Width - 3840.0).abs() < 0.5 && (wide.Height - 1607.4).abs() < 0.5);
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
