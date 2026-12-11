@@ -53,6 +53,8 @@ Set these in `Bogdy\bin\launch.ps1` (or in your shell before running `bogdy.exe 
 | `BOGDY_MOUSE_CAMERA` | `stick` to disable | direct (mouse & keyboard) | Direct 1:1 mouse camera (from Darner / larp); `stick` goes back to the emulated right stick. `BOGDY_MOUSE_CAMERA_SENS` sets radians per mouse count (default `0.0015`). |
 | `BOGDY_MAP_MOUSE` | `0`, `wheel` | on (mouse & keyboard) | Mouse on the world map: click = waypoint, drag = pan, wheel = zoom, right click = back. |
 | `BOGDY_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
+| `BOGDY_UI_SIZE` | `<W>x<H>` (`640..7680` x `360..4320`) | unset (3840x2160 at 16:9; at a wider output 2160 high and of its aspect, e.g. 5160x2160 at 3440x1440) | The size the title lays its UI out in below 4K (output sizes wider than 16:9, such as 3440x1440 or 5120x1440, are offered in the resolution setting). The title anchors its menus to that size's edges, so by default they reach the edges of a 21:9 or 32:9 picture. `3840x2160` keeps the UI to 16:9, centred over the picture. |
+| `BOGDY_CONTENT_PICTURE` | `0`, `1` | `1` (on) | The window shows the title's picture at its own aspect, and a plane over it of another aspect (the UI) centred at its own. `0`: the aspect of the largest plane, as before (a 21:9 picture is squeezed into a 16:9 pillarbox under a 16:9 UI). |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
