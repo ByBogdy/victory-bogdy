@@ -882,6 +882,12 @@ pub(crate) fn note_non_gameplay_window() {
     }
 }
 
+/// Whether the frames lately drew like gameplay ([`note_gameplay_frames`]): a world on
+/// screen, a cutscene's included, not a menu or a loading screen.
+pub(crate) fn drawing_gameplay() -> bool {
+    GAMEPLAY_FRAMES.load(Ordering::Relaxed) > 0
+}
+
 pub(crate) fn world_loaded() -> bool {
     PHASES_DONE.load(Ordering::Relaxed) && GAMEPLAY_FRAMES.load(Ordering::Relaxed) >= 120
 }
