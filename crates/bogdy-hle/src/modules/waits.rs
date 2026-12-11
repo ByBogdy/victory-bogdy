@@ -19,6 +19,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
 
+use super::waitstats::Api;
 use crate::{HleModule, hle_export, runtime};
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
@@ -339,11 +340,153 @@ extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alerta
     )
 }
 
+/// The caller's offset in the title (0: outside it).
+fn place_of(caller: usize) -> usize {
+    runtime::main_image().and_then(|base| caller.checked_sub(base)).unwrap_or(0)
+}
+
+/// `WaitForSingleObject` with `BOGDY_WAIT_STATS=1`: the return address is
+/// passed as a third argument (as `Sleep` does).
+#[unsafe(naked)]
+extern "system" fn counted_wait(_handle: HANDLE, _timeout_ms: u32) -> u32 {
+    core::arch::naked_asm!("mov r8, [rsp]", "jmp {from}", from = sym counted_wait_from)
+}
+
+extern "system" fn counted_wait_from(handle: HANDLE, timeout_ms: u32, caller: usize) -> u32 {
+    super::waitstats::counted(place_of(caller), Api::Single, timeout_ms, || WaitForSingleObject(handle, timeout_ms))
+}
+
+/// `WaitForSingleObjectEx` with `BOGDY_WAIT_STATS=1` (return address as a fourth argument).
+#[unsafe(naked)]
+extern "system" fn counted_wait_ex(_handle: HANDLE, _timeout_ms: u32, _alertable: i32) -> u32 {
+    core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym counted_wait_ex_from)
+}
+
+extern "system" fn counted_wait_ex_from(handle: HANDLE, timeout_ms: u32, alertable: i32, caller: usize) -> u32 {
+    super::waitstats::counted(place_of(caller), Api::Single, timeout_ms, || {
+        WaitForSingleObjectEx(handle, timeout_ms, alertable)
+    })
+}
+
+// V2.1 core W1: the multiple-object and signal-and-wait calls, counted
+// only (`BOGDY_WAIT_STATS=1`), passed to the host as they are. Their
+// return address is the fifth (sixth) argument, so these shims make a
+// frame of their own: 0x20 of home space, two stack arguments, alignment.
+
+/// `WaitForMultipleObjects` with `BOGDY_WAIT_STATS=1`.
+#[unsafe(naked)]
+extern "system" fn counted_wait_multiple(_count: u32, _handles: *const HANDLE, _all: i32, _timeout_ms: u32) -> u32 {
+    core::arch::naked_asm!(
+        "mov rax, [rsp]",
+        "sub rsp, 0x38",
+        "mov [rsp + 0x20], rax",
+        "call {from}",
+        "add rsp, 0x38",
+        "ret",
+        from = sym counted_wait_multiple_from
+    )
+}
+
+extern "system" fn counted_wait_multiple_from(
+    count: u32,
+    handles: *const HANDLE,
+    all: i32,
+    timeout_ms: u32,
+    caller: usize,
+) -> u32 {
+    super::waitstats::counted(place_of(caller), Api::Multiple, timeout_ms, || {
+        // SAFETY: the title's own arguments, passed on.
+        unsafe { windows_sys::Win32::System::Threading::WaitForMultipleObjects(count, handles, all, timeout_ms) }
+    })
+}
+
+/// `WaitForMultipleObjectsEx` with `BOGDY_WAIT_STATS=1`.
+#[unsafe(naked)]
+extern "system" fn counted_wait_multiple_ex(
+    _count: u32,
+    _handles: *const HANDLE,
+    _all: i32,
+    _timeout_ms: u32,
+    _alertable: i32,
+) -> u32 {
+    core::arch::naked_asm!(
+        "mov rax, [rsp]",
+        "mov r10, [rsp + 0x28]",
+        "sub rsp, 0x38",
+        "mov [rsp + 0x20], r10",
+        "mov [rsp + 0x28], rax",
+        "call {from}",
+        "add rsp, 0x38",
+        "ret",
+        from = sym counted_wait_multiple_ex_from
+    )
+}
+
+extern "system" fn counted_wait_multiple_ex_from(
+    count: u32,
+    handles: *const HANDLE,
+    all: i32,
+    timeout_ms: u32,
+    alertable: i32,
+    caller: usize,
+) -> u32 {
+    super::waitstats::counted(place_of(caller), Api::Multiple, timeout_ms, || {
+        // SAFETY: the title's own arguments, passed on.
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitForMultipleObjectsEx(count, handles, all, timeout_ms, alertable)
+        }
+    })
+}
+
+/// `SignalObjectAndWait` with `BOGDY_WAIT_STATS=1`.
+#[unsafe(naked)]
+extern "system" fn counted_signal_and_wait(_signal: HANDLE, _wait: HANDLE, _timeout_ms: u32, _alertable: i32) -> u32 {
+    core::arch::naked_asm!(
+        "mov rax, [rsp]",
+        "sub rsp, 0x38",
+        "mov [rsp + 0x20], rax",
+        "call {from}",
+        "add rsp, 0x38",
+        "ret",
+        from = sym counted_signal_and_wait_from
+    )
+}
+
+extern "system" fn counted_signal_and_wait_from(
+    signal: HANDLE,
+    wait: HANDLE,
+    timeout_ms: u32,
+    alertable: i32,
+    caller: usize,
+) -> u32 {
+    super::waitstats::counted(place_of(caller), Api::SignalAndWait, timeout_ms, || {
+        // SAFETY: the title's own arguments, passed on.
+        unsafe { windows_sys::Win32::System::Threading::SignalObjectAndWait(signal, wait, timeout_ms, alertable) }
+    })
+}
+
 pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(Sleep)];
     // Do not install wait hooks at all unless explicitly enabled. The default
     // path therefore adds no per-wait branch or atomic read.
-    if wait_spin_us() != 0 {
+    if super::waitstats::on() {
+        // The counting hooks call the spin path (itself a plain wait when
+        // `BOGDY_WAIT_SPIN_US` is 0).
+        exports.push(crate::HleExport { name: "WaitForSingleObject", address: counted_wait as *const () as usize });
+        exports.push(crate::HleExport { name: "WaitForSingleObjectEx", address: counted_wait_ex as *const () as usize });
+        exports.push(crate::HleExport {
+            name: "WaitForMultipleObjects",
+            address: counted_wait_multiple as *const () as usize,
+        });
+        exports.push(crate::HleExport {
+            name: "WaitForMultipleObjectsEx",
+            address: counted_wait_multiple_ex as *const () as usize,
+        });
+        exports.push(crate::HleExport {
+            name: "SignalObjectAndWait",
+            address: counted_signal_and_wait as *const () as usize,
+        });
+    } else if wait_spin_us() != 0 {
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
     }
@@ -555,6 +698,34 @@ mod tests {
         assert_ne!(unsafe { ReleaseMutex(mutex) }, 0);
         // SAFETY: close the mutex created above.
         assert_ne!(unsafe { CloseHandle(mutex) }, 0);
+    }
+
+    #[test]
+    fn counted_multiple_and_signal_waits_pass_arguments_and_results_through() {
+        // SAFETY: events owned by this test, closed below.
+        let (a, b) = unsafe {
+            (CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()), CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()))
+        };
+        assert!(!a.is_null() && !b.is_null());
+        let both = [a, b];
+        // Nothing signaled: the timeouts come back as they are.
+        assert_eq!(counted_wait_multiple(2, both.as_ptr(), 0, 0), WAIT_TIMEOUT);
+        assert_eq!(counted_wait_multiple_ex(2, both.as_ptr(), 0, 1, 0), WAIT_TIMEOUT);
+        // SAFETY: a live event.
+        assert_ne!(unsafe { SetEvent(b) }, 0);
+        assert_eq!(counted_wait_multiple(2, both.as_ptr(), 0, 0), WAIT_OBJECT_0 + 1);
+        assert_ne!(unsafe { SetEvent(a) }, 0);
+        assert_eq!(counted_wait_multiple_ex(2, both.as_ptr(), 0, 5, 0), WAIT_OBJECT_0);
+        // Signals `a`, waits on `a`: the auto-reset signal is taken at once.
+        assert_eq!(counted_signal_and_wait(a, a, 100, 0), WAIT_OBJECT_0);
+        assert_eq!(counted_signal_and_wait(b, a, 0, 0), WAIT_TIMEOUT);
+        // SAFETY: `b` was signaled by the call above and is auto-reset.
+        assert_eq!(unsafe { host_wait_for_single_object(b, 0) }, WAIT_OBJECT_0);
+        // SAFETY: close the handles created above.
+        unsafe {
+            CloseHandle(a);
+            CloseHandle(b);
+        }
     }
 
     #[test]

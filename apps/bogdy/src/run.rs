@@ -214,6 +214,7 @@ pub fn run(
             matches!(console, Console::SeriesS),
             res,
         );
+        crate::hooks::mode_list_for_resolution(&hash, image.base(), res);
     }
     bogdy_loader::report_crashes();
     bogdy_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -223,6 +224,8 @@ pub fn run(
     bogdy_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     bogdy_hle::modules::d3d12x::stacks_at_stall(bogdy_loader::dump_stacks);
+    // Where the CPU goes, per thread (`BOGDY_CPU_REPORT=1`; unset: nothing; larp #5406).
+    bogdy_hle::cpureport::install(image.base(), image.info().size_of_image as usize);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -283,7 +286,7 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls, bogdy_hle::modules::placement::title_thread)? };
+    let main = unsafe { Arc::new(image).spawn_main(dlls, bogdy_hle::modules::placement::title_main_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;

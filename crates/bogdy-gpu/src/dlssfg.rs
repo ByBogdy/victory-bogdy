@@ -520,6 +520,10 @@ pub(crate) struct Dispatched {
     /// The title's depth and motion vector textures.
     pub depth: This,
     pub vectors: This,
+    /// The `FfxApiResourceState` the title reported for `depth` and `vectors` (0: none): the
+    /// layout a bracket falls back to (`BOGDY_AMD_KEEP_DCC`, larp #5502).
+    pub depth_state: u32,
+    pub vectors_state: u32,
     pub render: [u32; 2],
     pub upscale: [u32; 2],
     pub vectors_scale: [f32; 2],
@@ -926,13 +930,54 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     };
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
-    crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
+    // `BOGDY_AMD_KEEP_DCC` (AMD only; larp #5502): the title's two textures may rest in
+    // SHADER_RESOURCE, which does not hold a copy's read: bracketed to COPY_SOURCE and back.
+    // Off (and on every other vendor's card): as before, no bracket.
+    let (to_copy, back_from_copy) = if crate::barriers::keep_dcc() {
+        let (Some(depth_copy), Some(vectors_copy)) =
+            (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors))
+        else {
+            return;
+        };
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        let wanted = |c: &crate::resource::HostTexture| if c.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE };
+        list.uses(d.depth, &depth_copy, wanted(&depth_copy));
+        list.uses(d.vectors, &vectors_copy, wanted(&vectors_copy));
+        let fallback_for = |title_res: This, ffx_state: u32| -> u32 {
+            let title_layout = if ffx_state == 0 {
+                crate::barriers::LAYOUT_SHADER_RESOURCE
+            } else {
+                crate::barriers::state_layout(crate::fsr::legacy_state(ffx_state))
+            };
+            crate::barriers::made_in(title_layout, crate::resource::depth_and_unordered(title_res))
+        };
+        let (mut to, mut back) = crate::barriers::bracket_in_list(
+            list,
+            &depth_copy,
+            fallback_for(d.depth, d.depth_state),
+            crate::barriers::ACCESS_COPY_SOURCE,
+        );
+        let (v_to, v_back) = crate::barriers::bracket_in_list(
+            list,
+            &vectors_copy,
+            fallback_for(d.vectors, d.vectors_state),
+            crate::barriers::ACCESS_COPY_SOURCE,
+        );
+        to.extend(v_to);
+        back.extend(v_back);
+        (to, back)
+    } else {
+        crate::list::uses(list, d.depth, COPY_SOURCE);
+        crate::list::uses(list, d.vectors, COPY_SOURCE);
+        (Vec::new(), Vec::new())
+    };
     // SAFETY: an open host list; the title's two textures in the layouts
     // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
+    // may (`crate::barriers`), or bracketed into a copy-source layout
+    // (`BOGDY_AMD_KEEP_DCC`); our two, which every list leaves in their
     // state of rest.
     unsafe {
+        crate::barriers::record_textures(&list.list, &to_copy);
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -943,6 +988,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
+        crate::barriers::record_textures(&list.list, &back_from_copy);
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
@@ -2106,6 +2152,18 @@ fn switch(
     }
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
+    if generator == Generator::Mvfg && crate::fsrfg::proxy() {
+        // V2.1: AMD's swap chain is made at the start (RX 9000) and paces
+        // FSR's frames only; PLAY_AMD does not make it when the saved
+        // generator is MVFG (BOGDY_FSR_FG_PROXY=0), so a restart fixes it.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "MVFG frame generation under AMD's frame generation swap chain (made at the start for FSR): its \
+                 pictures may not be shown as paced; restart the game with MVFG chosen (or BOGDY_FSR_FG_PROXY=0)"
+            );
+        }
+    }
     tracing::info!(
         generated_each = wanted,
         "{} frame generation: on, {wanted} generated to each frame of the title ({}x)",
@@ -2505,7 +2563,10 @@ fn queue_shown(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    // (`BOGDY_FSR_HUDLESS`, larp #4335: with FSR, the copy's ring lease too, so the ring does not
+    // write over it before the list has run; None with the switch off and with DLSS.)
+    let hudless_lease = hudless.as_ref().and_then(crate::hudless::hold);
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), hudless_lease)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

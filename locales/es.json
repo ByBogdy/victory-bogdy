@@ -152,7 +152,7 @@
     "setting.exposure.label": "Exposición (EV)",
     "setting.frame_generation.about": "Frames generados entre los del título: uno, dos o tres por cada uno (×2 a ×4; FSR hace uno). Necesita el upscaler DLSS o FSR activo.",
     "setting.frame_generation.label": "Frame generation",
-    "setting.frame_generator.about": "Lo que genera los frames entre los del título: la frame generation de NVIDIA DLSS, o la de AMD FSR. Cualquiera funciona con cualquier upscaler.",
+    "setting.frame_generator.about": "Lo que genera los frames entre los del título: AMD FSR, MVFG (el propio de la capa, cualquier tarjeta, hasta 4x) o Intel XeSS (2x, al siguiente arranque; necesita las DLL de la carpeta xess). FSR y MVFG cambian al momento. En RX 9000, tras elegir MVFG reinicia el juego una vez: así la capa reparte sus frames en lugar de la swap chain de AMD.",
     "setting.first_person.about": "La vista desde los ojos del personaje, a pie y conduciendo (el título la tiene, pero ningún control la alcanza). F7 también la activa. Solo build 1.0.2.1.",
     "setting.first_person.label": "Vista en primera persona",
     "setting.frame_generator.label": "Frame generator",

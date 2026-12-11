@@ -142,6 +142,23 @@ fn skip_refit(dest: u64, frame: u64) -> bool {
     skip_refit_with(refit_every(), dest, frame)
 }
 
+/// Whether the build description whose inputs are at `inputs` is an update of the standing
+/// bottom level at `dest` that waits for a later frame ([`skip_refit`]). Decided at the call
+/// ([`built`]), before its inputs are read, sized, placed or brought up to date and before
+/// its decode passes, so a skipped update costs nothing. Only an update of a bottom level
+/// mapped there that takes updates: one with no such structure is a full build, which runs.
+/// With [`refit_every`] 1 (the default) nothing is read.
+fn refit_waits(dest: u64, inputs: u64) -> bool {
+    if refit_every() <= 1 {
+        return false;
+    }
+    let Ok(h) = header(inputs) else { return false };
+    if h.top || h.flags & 0x20 == 0 || !skip_refit(dest, crate::queue::presented()) {
+        return false;
+    }
+    map_read().as_ref().and_then(|m| m.get(&dest)).is_some_and(|s| !s.top && s.updatable)
+}
+
 fn skip_refit_with(every: u64, dest: u64, frame: u64) -> bool {
     every > 1 && (frame + (dest >> 8)) % every != 0
 }
@@ -305,8 +322,19 @@ fn make_ready() -> Option<Ready> {
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
-    let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
-    let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
+    // `BOGDY_RT_MESHLET_BOUNDS` (larp #2004): the passes with bounds checks and NaN/Inf
+    // positions made inactive; off, V2.0's.
+    let (decode, positions) = if meshlet_bounds() {
+        (
+            pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?,
+            pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?,
+        )
+    } else {
+        (
+            pass(&host.device, "packed indices", DECODE_V20, &POSITIONS_ROOT)?,
+            pass(&host.device, "quantised positions", POSITIONS_V20, &POSITIONS_ROOT)?,
+        )
+    };
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
@@ -1062,6 +1090,11 @@ struct Structure {
     top: bool,
     /// Built with `ALLOW_UPDATE`.
     updatable: bool,
+    /// The host build flags it was built with, but `PERFORM_UPDATE`, and a signature of its
+    /// geometry or instance layout ([`geom_signature`]): an in-place update must match both
+    /// (`BOGDY_RT_UPDATE_CHECK`, larp #5464).
+    build_flags: u32,
+    geom_sig: u64,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
@@ -2251,8 +2284,8 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
-    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
-    decodes: Vec<(usize, (u64, u64), u32, bool)>,
+    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
+    decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -2309,7 +2342,12 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+        // (Its compacted-size asks counted as before; a skipped update answers none.)
         let posts = post_asks(d);
+        if refit_waits(dest, d + 8) {
+            REFITS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
@@ -2505,6 +2543,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+        let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -2581,6 +2620,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 span,
                 top,
                 updatable,
+                build_flags,
+                geom_sig,
                 holds,
                 range,
                 ranges,
@@ -2675,8 +2716,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
-                if let Some((source, triangles, swap)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap));
+                if let Some((source, triangles, swap, ib_bytes)) = decode {
+                    job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
                 }
                 if let Some((source, stride)) = positions {
                     // SAFETY: triangle descriptions (`geometry` makes only those).
@@ -2779,8 +2820,35 @@ fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    let top = kind == 0;
+    let mut flags = flags & 0x3F;
+    #[cfg(feature = "diagnostics")]
+    FLAGS_ASKED[usize::from(top) * 32 + (flags & 0x1F) as usize].fetch_add(1, Ordering::Relaxed);
+    // Top levels and bottom levels that take no updates: PREFER_FAST_TRACE in place of
+    // PREFER_FAST_BUILD. Every caller reads the flags here, so prebuild, build and update agree.
+    if fast_trace() && (top || flags & 0x1 == 0) {
+        flags = (flags | 0x4) & !0x8;
+    }
+    Ok(Header { top, flags, count, descs })
 }
+
+/// `BOGDY_RT_FAST_TRACE=1`: build top levels and static bottom levels for tracing speed
+/// ([`header`]). Off by default.
+fn fast_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("BOGDY_RT_FAST_TRACE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("host ray tracing: BOGDY_RT_FAST_TRACE=1, top levels and static bottom levels prefer fast trace");
+        }
+        on
+    })
+}
+
+/// Header reads (prebuilds, builds and updates, refit checks) by level and the title's
+/// build flags (low 5 bits): index `top * 32 + flags`. Taken by [`report`].
+#[cfg(feature = "diagnostics")]
+static FLAGS_ASKED: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
 /// the title's side of it that the build reads buffers by.
@@ -2960,7 +3028,7 @@ fn geometry(
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
-        Option<((u64, u64), u32, bool)>,
+        Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         Seen,
@@ -3034,12 +3102,16 @@ fn geometry(
             if len == 0 {
                 return Err(Refusal::Unreadable);
             }
+            let ib_bytes = u32::try_from(len)
+                .ok()
+                .filter(|&n| n <= u32::MAX - 16)
+                .ok_or(Refusal::Unreadable)?;
             let gpu = copy_of(ib, len)?;
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
             }
             // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap)))
+            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -3278,11 +3350,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             ready.decode.bind(l);
         }
         for job in &mut jobs {
-            for &(g, (source, bias), triangles, swap) in &job.decodes {
+            for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    let vertex_count = job.geometries[g].Anonymous.Triangles.VertexCount;
+                    let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
+                    // (V2.0's pass takes the first four.)
+                    let n = if meshlet_bounds() { 5 } else { 4 };
+                    l.list.SetComputeRoot32BitConstants(0, n, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
                     l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
@@ -3327,6 +3402,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    // The arrays this loop has written since its last barrier (their offsets in the pool, the
+    // one buffer all arrays share): empty only before its first dispatch.
+    let mut arrays_written: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3372,10 +3450,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
+            // read it (one barrier before the loop's first dispatch), and after this loop's
+            // own write of it (a second job for the same top level).
+            if arrays_written.is_empty() || arrays_written.contains(&array.at) {
+                l.list.ResourceBarrier(&[uav_barrier()]);
+                arrays_written.clear();
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
+        arrays_written.push(array.at);
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
@@ -3399,6 +3482,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // offset in it, for a rehydrate).
     let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
     let mut scratch_len = 0u64;
+    // Each build's memory, in the order of `descs` ([`BuildSpan`]).
+    let mut spans: Vec<BuildSpan> = Vec::new();
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
@@ -3432,10 +3517,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mapped = map_read()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.build_flags, s.geom_sig));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
-            if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
+            let geom_sig = if update_check() { geom_signature(job.top, job.count, &job.geometries) } else { 0 };
+            if update
+                && !mapped.as_ref().is_some_and(|s| {
+                    s.0 == job.top && s.1 && (!update_check() || update_compatible((s.6, s.7), flags, geom_sig))
+                })
+            {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
@@ -3444,11 +3534,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updating = flags & 0x20 != 0;
-            // The lite preset: a bottom level's update waits for its frame ([`skip_refit`]).
-            if updating && !job.top && skip_refit(job.dest, crate::queue::presented()) {
-                REFITS_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
@@ -3507,6 +3592,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 None if updating => m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
                 None => info.ResultDataMaxSizeInBytes,
             };
+            // What the build touches, for the barriers between builds (V2.1, `BOGDY_RT_BUILD_BARRIERS`):
+            // the layer's scratch ranges never overlap, so only the title's are kept.
+            spans.push(BuildSpan {
+                top: job.top,
+                dest: (gpu, size.max(1)),
+                scratch: job.scratch.map(|(at, _)| (at, need.max(1))),
+            });
             l.keep(&resource);
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
@@ -3577,6 +3669,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     span,
                     top: job.top,
                     updatable: flags & 0x1 != 0,
+                    build_flags: flags & !0x20,
+                    geom_sig,
                     holds,
                     range,
                     ranges,
@@ -3678,13 +3772,43 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    // A call with both levels: its top levels read the bounds of bottom levels it builds, so
+    // those are recorded first, behind a barrier ([`split_levels`]; PR #152, framepace). Within
+    // each part, `BOGDY_RT_BUILD_BARRIERS` still puts a barrier before a build that meets one
+    // since the last barrier ([`hazard`]).
+    let n = descs.len();
+    let split = split_levels(n, |i| jobs[descs[i].1].top);
+    let (order, bottoms): (Vec<usize>, Option<usize>) = match split {
+        Some((order, bottoms)) => (order, Some(bottoms)),
+        None => ((0..n).collect(), None),
+    };
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
+        let barriers = build_barriers();
+        // The builds since the last barrier (indices of `descs`).
+        let mut since: Vec<usize> = Vec::new();
+        for (k, &i) in order.iter().enumerate() {
+            if bottoms == Some(k) && k > 0 {
+                l4.ResourceBarrier(&[uav_barrier()]);
+                since.clear();
+            } else if !since.is_empty()
+                && match barriers {
+                    BuildBarriers::Off => false,
+                    BuildBarriers::Every => true,
+                    BuildBarriers::Hazards => spans.get(i).is_some_and(|s| {
+                        since.iter().any(|&j| spans.get(j).is_some_and(|b| hazard(std::slice::from_ref(b), s)))
+                    }),
+                }
+            {
+                l4.ResourceBarrier(&[uav_barrier()]);
+                BUILD_BARRIERS.fetch_add(1, Ordering::Relaxed);
+                since.clear();
+            }
+            let (desc, _, slot) = &mut descs[i];
+            desc.ScratchAccelerationStructureData = match scratch_at[i] {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
@@ -3693,6 +3817,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            since.push(i);
         }
         l4.ResourceBarrier(&[uav_barrier()]);
     }
@@ -3705,6 +3830,42 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+/// The order to record a batched call's `n` builds in, where `top(i)` is build `i`'s level:
+/// `None` when they are all one level (title order, no barrier between them); else every
+/// bottom level's index then every top level's, each group in title order, and how many
+/// bottom levels lead, after which a UAV barrier goes (a top level reads the bounds of the
+/// bottom levels it instances, which D3D12 orders only by a barrier).
+fn split_levels(n: usize, top: impl Fn(usize) -> bool) -> Option<(Vec<usize>, usize)> {
+    let tops = (0..n).filter(|&i| top(i)).count();
+    if tops == 0 || tops == n {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..n).filter(|&i| !top(i)).collect();
+    let bottoms = order.len();
+    order.extend((0..n).filter(|&i| top(i)));
+    Some((order, bottoms))
+}
+
+#[cfg(test)]
+mod split_levels_tests {
+    use super::split_levels;
+
+    #[test]
+    fn one_level_has_no_split() {
+        assert_eq!(split_levels(3, |_| false), None);
+        assert_eq!(split_levels(3, |_| true), None);
+        assert_eq!(split_levels(0, |_| true), None);
+    }
+
+    #[test]
+    fn mixed_puts_bottom_levels_first_in_title_order() {
+        let tops = [true, false, true, false, false, true];
+        let (order, bottoms) = split_levels(tops.len(), |i| tops[i]).expect("a split");
+        assert_eq!(order, [1, 3, 4, 0, 2, 5]);
+        assert_eq!(bottoms, 3);
+    }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -3979,6 +4140,185 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// V2.1 `BOGDY_RT_BUILD_BARRIERS`: UAV barriers between the structure builds of one title
+/// call. D3D12 may run builds with no barrier between them at once; a top level built after
+/// bottom levels of the same call, an update of a structure just built, or two builds sharing
+/// the title's scratch race on the card. Idea from MrEikka/jaxe v2026.12.10.1/.2
+/// (https://git.gtahub.st/MrEikka/jaxe, `rt.rs`, `JAXE_RT_BUILD_BARRIERS`, GPL-3.0) after two
+/// DEVICE_HUNG on an RX 6800 XT in runs of 100+ builds in one list; written here for our loop.
+/// `hazards` (default on AMD): a barrier only before a build that touches what one since the
+/// last barrier writes; `all`: between every build; `0`/`off` (default elsewhere): none (V2.0).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BuildBarriers {
+    Off,
+    Hazards,
+    Every,
+}
+
+/// Barriers placed by [`BuildBarriers`] since the start.
+static BUILD_BARRIERS: AtomicU64 = AtomicU64::new(0);
+
+fn parse_build_barriers(value: Option<&str>, amd: bool) -> BuildBarriers {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => BuildBarriers::Off,
+        Some("1" | "on" | "true" | "yes" | "hazards") => BuildBarriers::Hazards,
+        Some("all" | "every" | "2") => BuildBarriers::Every,
+        _ if amd => BuildBarriers::Hazards,
+        _ => BuildBarriers::Off,
+    }
+}
+/// `BOGDY_RT_UPDATE_CHECK=1` (V2.1 test3, off by default; larpcity/larp #5464, 86ae4598,
+/// gsucristo): an update in place (`PERFORM_UPDATE`) is built whole instead unless the structure
+/// there was built with the same flags (but the update bit) and the same geometry or instance
+/// layout ([`geom_signature`]), as D3D12 requires. Off: only its level and `ALLOW_UPDATE` are
+/// checked, as before.
+fn update_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::lean::on_off(bogdy_core::switches::var("BOGDY_RT_UPDATE_CHECK").as_deref(), false);
+        tracing::info!(on, "ray tracing: updates in place only over a structure of the same flags and layout (BOGDY_RT_UPDATE_CHECK; larp #5464)");
+        on
+    })
+}
+
+/// Whether a structure built with `(build_flags, geom_sig)` takes an update with `flags` (the
+/// update bit included) over a layout of `geom_sig`.
+#[inline]
+fn update_compatible(existing: (u32, u64), flags: u32, geom_sig: u64) -> bool {
+    existing.0 == (flags & !0x20) && existing.1 == geom_sig
+}
+
+/// A signature of a structure's geometry or instance layout: its level, count, and per geometry
+/// its type, flags, formats, counts and whether it has a transform (larp #5464).
+fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    top.hash(&mut h);
+    count.hash(&mut h);
+    if !top {
+        geometries.len().hash(&mut h);
+        for d in geometries {
+            d.Type.0.hash(&mut h);
+            d.Flags.0.hash(&mut h);
+            if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES`.
+                let t = unsafe { d.Anonymous.Triangles };
+                t.VertexFormat.0.hash(&mut h);
+                t.VertexCount.hash(&mut h);
+                t.IndexFormat.0.hash(&mut h);
+                t.IndexCount.hash(&mut h);
+                (t.Transform3x4 != 0).hash(&mut h);
+            } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
+                // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS`.
+                let a = unsafe { d.Anonymous.AABBs };
+                a.AABBCount.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+#[cfg(test)]
+mod update_check_tests {
+    use super::*;
+
+    #[test]
+    fn should_take_an_update_only_over_the_same_flags_and_layout() {
+        let sig = geom_signature(true, 10, &[]);
+        assert!(update_compatible((0x1, sig), 0x21, sig));
+        assert!(!update_compatible((0x1, sig), 0x29, sig), "other flags");
+        assert!(!update_compatible((0x1, sig), 0x21, geom_signature(true, 11, &[])), "other count");
+        assert_ne!(geom_signature(true, 10, &[]), geom_signature(false, 10, &[]));
+    }
+}
+
+
+fn build_barriers() -> BuildBarriers {
+    static MODE: std::sync::OnceLock<BuildBarriers> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = bogdy_core::switches::var("BOGDY_RT_BUILD_BARRIERS");
+        let amd = crate::vendor::card_vendor() == Some(crate::vendor::AMD);
+        let mode = parse_build_barriers(raw.as_deref(), amd);
+        tracing::info!(
+            ?mode,
+            asked = ?raw,
+            amd,
+            "ray tracing: barriers between the structure builds of one call (BOGDY_RT_BUILD_BARRIERS; default \
+             hazards on AMD, 0 = off as V2.0, all = every build)"
+        );
+        crate::v12::note("RT_BUILD_BARRIERS", format!("{mode:?}"));
+        mode
+    })
+}
+
+/// What one build of a call touches: its level, its destination (address, bytes; an update
+/// reads it too) and the title's scratch it uses (none: a range of the layer's own buffer,
+/// never shared).
+#[derive(Clone, Copy, Debug)]
+struct BuildSpan {
+    top: bool,
+    dest: (u64, u64),
+    scratch: Option<(u64, u64)>,
+}
+
+fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
+}
+
+/// Whether `next` must wait for the builds in `before` (none with a barrier between them):
+/// a top level after a bottom level (its instances name them), a destination or scratch that
+/// meets one of theirs.
+fn hazard(before: &[BuildSpan], next: &BuildSpan) -> bool {
+    before.iter().any(|b| {
+        (next.top && !b.top)
+            || overlaps(b.dest, next.dest)
+            || next.scratch.is_some_and(|s| overlaps(b.dest, s) || b.scratch.is_some_and(|t| overlaps(s, t)))
+            || b.scratch.is_some_and(|t| overlaps(t, next.dest))
+    })
+}
+
+#[cfg(test)]
+mod build_barrier_tests {
+    use super::*;
+
+    const fn bottom(dest: u64, scratch: Option<u64>) -> BuildSpan {
+        BuildSpan { top: false, dest: (dest, 0x1000), scratch: match scratch {
+            Some(s) => Some((s, 0x100)),
+            None => None,
+        } }
+    }
+
+    #[test]
+    fn should_default_to_hazards_on_amd_only() {
+        assert_eq!(parse_build_barriers(None, true), BuildBarriers::Hazards);
+        assert_eq!(parse_build_barriers(None, false), BuildBarriers::Off);
+        assert_eq!(parse_build_barriers(Some("0"), true), BuildBarriers::Off);
+        assert_eq!(parse_build_barriers(Some("all"), false), BuildBarriers::Every);
+        assert_eq!(parse_build_barriers(Some(" 1 "), false), BuildBarriers::Hazards);
+        assert_eq!(parse_build_barriers(Some("junk"), true), BuildBarriers::Hazards);
+    }
+
+    #[test]
+    fn should_see_only_real_hazards() {
+        let a = bottom(0x10000, None);
+        // Disjoint bottom levels with the layer's own scratch: no barrier.
+        assert!(!hazard(&[a], &bottom(0x20000, None)));
+        // A top level after a bottom level.
+        assert!(hazard(&[a], &BuildSpan { top: true, dest: (0x90000, 0x100), scratch: None }));
+        // Two top levels: no barrier for that alone.
+        let t = BuildSpan { top: true, dest: (0x90000, 0x100), scratch: None };
+        assert!(!hazard(&[t], &BuildSpan { top: true, dest: (0xA0000, 0x100), scratch: None }));
+        // An update of (or a build into) a structure just built.
+        assert!(hazard(&[a], &bottom(0x10800, None)));
+        // The title's scratch shared.
+        assert!(hazard(&[bottom(0x10000, Some(0x50000))], &bottom(0x20000, Some(0x50080))));
+        assert!(!hazard(&[bottom(0x10000, Some(0x50000))], &bottom(0x20000, Some(0x50100))));
+        // Scratch over a destination of before, and the other way.
+        assert!(hazard(&[a], &bottom(0x20000, Some(0x10010))));
+        assert!(hazard(&[bottom(0x30000, Some(0x20000))], &bottom(0x20000, None)));
+    }
+}
+
 // ---- our passes ----
 
 /// A compute pass of ours.
@@ -4004,7 +4344,8 @@ struct RootShape {
     uavs: u32,
 }
 
-const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
+const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
+const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
@@ -4067,18 +4408,22 @@ fn decoded_indices(triangles: u32) -> u64 {
     (u64::from(triangles.div_ceil(2)) * 12).next_multiple_of(256)
 }
 
-/// The console's packed index buffer (DXGI format 53) as 16-bit
-/// indices (R16_UINT, what the title's prebuilds are told; an index is one of the buffer's
-/// 16-bit values), in triangle order, one pair of triangles a thread: the pair's six indices are
-/// three whole dwords at 12 bytes a pair, so no two threads write one dword (a store to a
-/// `RWByteAddressBuffer` is of dwords). The last pair of an odd count has a second triangle of
-/// 0 0 0, past the build's index count. At `bias` bytes into t0: a 12-byte header (dword 0 bits
-/// 16:0 the block records, dword 1 the triangle dwords), the 16-byte block records, a dword per
-/// triangle (corners in bits 6:0, 13:7, 20:14, block in 31:21), then the 16-bit indices; a
-/// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
-/// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
-/// stride bit 15).
-const DECODE: &str = r"
+/// `BOGDY_RT_MESHLET_BOUNDS=1` (V2.1 test3, off by default; larpcity/larp #2004, c5f9a1d1,
+/// egemego): the packed-index decode pass checks its block ids, offsets and corners against the
+/// index buffer's bytes and the vertex count (a bad one makes a degenerate triangle), and the
+/// positions pass writes NaN (an inactive triangle) for NaN, infinite or huge coordinates,
+/// before the bottom-level builds. Off: V2.0's passes ([`DECODE_V20`], [`POSITIONS_V20`]).
+fn meshlet_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::lean::on_off(bogdy_core::switches::var("BOGDY_RT_MESHLET_BOUNDS").as_deref(), false);
+        tracing::info!(on, "ray tracing: index decode bounds-checked, NaN/Inf positions made inactive (BOGDY_RT_MESHLET_BOUNDS; larp #2004)");
+        on
+    })
+}
+
+/// [`DECODE`] as before larp #2004 (`BOGDY_RT_MESHLET_BOUNDS` off).
+const DECODE_V20: &str = r"
 cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
@@ -4108,6 +4453,85 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint first = 12u + 16u * blocks;
     uint3 a = corners(2u * p, first, words);
     uint3 b = corners(2u * p + 1u, first, words);
+    outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+}
+";
+
+/// [`POSITIONS`] as before larp #2004 (`BOGDY_RT_MESHLET_BOUNDS` off).
+const POSITIONS_V20: &str = r"
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
+ByteAddressBuffer vb : register(t0);
+RWByteAddressBuffer outb : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint v = id.x;
+    if (v >= vertices) return;
+    uint4 head = vb.Load4(bias);
+    float3 offset = asfloat(head.xyz);
+    float3 scale = asfloat(vb.Load3(bias + 16u));
+    uint2 d = vb.Load2(bias + 32u + stride * v);
+    float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
+    float3 p = q * scale + offset;
+    float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
+    outb.Store3(12u * v, asuint(o));
+}
+";
+
+/// The console's packed index buffer (DXGI format 53) as 16-bit
+/// indices (R16_UINT, what the title's prebuilds are told; an index is one of the buffer's
+/// 16-bit values), in triangle order, one pair of triangles a thread: the pair's six indices are
+/// three whole dwords at 12 bytes a pair, so no two threads write one dword (a store to a
+/// `RWByteAddressBuffer` is of dwords). The last pair of an odd count has a second triangle of
+/// 0 0 0, past the build's index count. At `bias` bytes into t0: a 12-byte header (dword 0 bits
+/// 16:0 the block records, dword 1 the triangle dwords), the 16-byte block records, a dword per
+/// triangle (corners in bits 6:0, 13:7, 20:14, block in 31:21), then the 16-bit indices; a
+/// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
+/// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
+/// stride bit 15).
+const DECODE: &str = r"
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertex_count; uint ib_bytes; };
+ByteAddressBuffer ib : register(t0);
+RWByteAddressBuffer outb : register(u0);
+uint u16at(uint o) {
+    uint a = bias + o;
+    uint w = ib.Load(a & ~3u);
+    return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
+}
+uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
+    if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
+    uint tri = ib.Load(bias + first + 4u * t);
+    uint id = tri >> 21;
+    if (id >= blocks) return uint3(0u, 0u, 0u);
+    uint2 rec = ib.Load2(bias + 12u + 16u * id);
+    uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
+    uint c0 = tri & 0x7Fu;
+    uint c1 = (tri >> 7) & 0x7Fu;
+    uint c2 = (tri >> 14) & 0x7Fu;
+    if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
+    uint max_c = max(c0, max(c1, c2));
+    uint max_off = 2u * (base + max_c);
+    uint stream_bytes = ib_bytes - at;
+    if (stream_bytes < 4u || (max_off & ~3u) > stream_bytes - 4u) return uint3(0u, 0u, 0u);
+    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    if (v.x >= vertex_count || v.y >= vertex_count || v.z >= vertex_count) {
+        return uint3(0u, 0u, 0u);
+    }
+    return v;
+}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint p = id.x;
+    if (2u * p >= triangles) return;
+    uint blocks = ib.Load(bias) & 0x1FFFFu;
+    uint words = ib.Load(bias + 4u);
+    uint first = 12u + 16u * blocks;
+    if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
+        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
+    uint at = first + 4u * words;
+    uint3 a = corners(2u * p, first, words, blocks, at);
+    uint3 b = corners(2u * p + 1u, first, words, blocks, at);
     outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 ";
@@ -4152,7 +4576,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    uint3 u = asuint(o);
+    uint3 m = u & 0x7FFFFFFFu;
+    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to quiet NaN (DXR inactive triangle).
+    if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
+        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    }
+    outb.Store3(12u * v, u);
 }
 ";
 
@@ -5091,6 +5521,25 @@ pub(crate) fn report(frames: f64) {
         lp(L_TAKEN),
     );
     {
+        // ALLOW_UPDATE 0x1, ALLOW_COMPACTION 0x2, PREFER_FAST_TRACE 0x4, PREFER_FAST_BUILD 0x8,
+        // MINIMIZE_MEMORY 0x10.
+        let asked: Vec<String> = FLAGS_ASKED
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                let n = v.swap(0, Ordering::Relaxed);
+                let level = if i >= 32 { "top" } else { "bottom" };
+                (n > 0).then(|| format!("{level} {:#x} {:.2}", i % 32, n as f64 / frames))
+            })
+            .collect();
+        tracing::debug!(
+            "  host ray tracing, the title's build flags per frame (header reads: prebuilds, builds, updates, refit checks; \
+             level, flags & 0x1F): {}; BOGDY_RT_FAST_TRACE {}",
+            if asked.is_empty() { "none".to_owned() } else { asked.join(", ") },
+            if fast_trace() { "on" } else { "off" },
+        );
+    }
+    {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
         tracing::debug!(
@@ -5131,6 +5580,10 @@ pub(crate) fn report(frames: f64) {
          {host_slots}, the empty one {empty_slots}; made while the host side was not ready {unready}; remakes after \
          a build retired {retired}, run {run}; dispatches of programs that pick structures from the heap \
          {dispatches}, with no slot showing one {none_shown}"
+    );
+    tracing::debug!(
+        "  host ray tracing: UAV barriers between builds of one call (BOGDY_RT_BUILD_BARRIERS), since the start: {}",
+        BUILD_BARRIERS.load(Ordering::Relaxed)
     );
     {
         let mut unbuilt = std::mem::take(&mut *UNBUILT.lock().unwrap_or_else(|e| e.into_inner()));
@@ -5325,6 +5778,360 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod meshlet_bounds_tests {
+    #[test]
+    fn decode_and_positions_shaders_compile() {
+        use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, s};
+
+        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: static source string and entry/target literals live for the call.
+            let res = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            assert!(res.is_ok(), "{name} shader failed to compile: {res:?}");
+            let blob = code.expect("compiled DXBC blob");
+            // SAFETY: valid COM blob returned by D3DCompile.
+            assert!(unsafe { blob.GetBufferSize() } > 0);
+        }
+    }
+
+    #[test]
+    fn decode_and_positions_enforce_bounds_and_nan_sanitize_on_gpu() {
+        use super::{DECODE, DECODE_ROOT, POSITIONS, POSITIONS_ROOT, Pass, pass};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        let decode = pass(&host.device, "test decode", DECODE, &DECODE_ROOT)
+            .expect("DECODE PSO");
+        let positions = pass(&host.device, "test positions", POSITIONS, &POSITIONS_ROOT)
+            .expect("POSITIONS PSO");
+
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        // SAFETY: standalone D3D12 objects created on the live host device for this test.
+        let (queue, alloc, list, fence): (
+            ID3D12CommandQueue,
+            ID3D12CommandAllocator,
+            ID3D12GraphicsCommandList,
+            ID3D12Fence,
+        ) = unsafe {
+            let q = host.device.CreateCommandQueue(&queue_desc).unwrap();
+            let a = host
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let l: ID3D12GraphicsCommandList = host
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
+                .unwrap();
+            l.Close().unwrap();
+            let f = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            (q, a, l, f)
+        };
+
+        let make_buf = |heap_type: D3D12_HEAP_TYPE,
+                        size: u64,
+                        flags: D3D12_RESOURCE_FLAGS,
+                        state: D3D12_RESOURCE_STATES|
+         -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: valid buffer creation parameters.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
+                    .unwrap();
+            }
+            out.unwrap()
+        };
+
+        let mut fence_val = 0u64;
+        let mut run_pass = |p: &Pass, input: &[u8], constants: &[u32], out_len: usize| -> Vec<u8> {
+            let in_size = input.len().max(256) as u64;
+            let out_size = out_len.max(256) as u64;
+            let upload = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                in_size,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let poison = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                out_size,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let output = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                out_size,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            let readback = make_buf(
+                D3D12_HEAP_TYPE_READBACK,
+                out_size,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            // SAFETY: mapped CPU pointers match buffer sizes; command list submitted and awaited before readback.
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                upload.Map(0, None, Some(&mut ptr)).unwrap();
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, in_size as usize);
+                std::ptr::copy_nonoverlapping(input.as_ptr(), ptr.cast::<u8>(), input.len());
+                upload.Unmap(0, None);
+
+                let mut pptr = std::ptr::null_mut();
+                poison.Map(0, None, Some(&mut pptr)).unwrap();
+                std::ptr::write_bytes(pptr.cast::<u8>(), 0xEE, out_size as usize);
+                poison.Unmap(0, None);
+
+                alloc.Reset().unwrap();
+                list.Reset(&alloc, Some(&p.pso)).unwrap();
+                list.CopyBufferRegion(&output, 0, &poison, 0, out_size);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &output,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                list.SetComputeRootSignature(&p.root);
+                list.SetComputeRoot32BitConstants(
+                    0,
+                    constants.len() as u32,
+                    constants.as_ptr().cast(),
+                    0,
+                );
+                list.SetComputeRootShaderResourceView(1, upload.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &output,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&readback, 0, &output, 0, out_size);
+                list.Close().unwrap();
+
+                let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).unwrap();
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).unwrap();
+                while fence.GetCompletedValue() < fence_val {
+                    std::thread::yield_now();
+                }
+
+                let mut rptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut rptr)).unwrap();
+                let mut res = vec![0u8; out_len];
+                std::ptr::copy_nonoverlapping(rptr.cast::<u8>(), res.as_mut_ptr(), out_len);
+                readback.Unmap(0, None);
+                res
+            }
+        };
+
+        let run_decode = |run: &mut dyn FnMut(&Pass, &[u8], &[u32], usize) -> Vec<u8>,
+                          ib: &[u8],
+                          ib_bytes: u32,
+                          bias: u32,
+                          triangles: u32,
+                          swap: bool,
+                          vertex_count: u32|
+         -> Vec<u16> {
+            let bytes = run(
+                &decode,
+                ib,
+                &[triangles, u32::from(swap), bias, vertex_count, ib_bytes],
+                12,
+            );
+            bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        };
+
+        let pack_tri = |block: u32, c0: u32, c1: u32, c2: u32| -> u32 {
+            (block << 21) | (c2 << 14) | (c1 << 7) | c0
+        };
+        let build_meshlet = |bias: usize,
+                             blocks: u32,
+                             words: u32,
+                             base: u32,
+                             tris: &[u32],
+                             indices: &[u16]|
+         -> (Vec<u8>, u32) {
+            let mut buf = vec![0u8; bias];
+            buf.extend_from_slice(&blocks.to_le_bytes());
+            buf.extend_from_slice(&words.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            // 16-byte block record: dword0 bit14 = base>>16, dword1 low16 = base & 0xFFFF.
+            let r0 = ((base >> 16) & 1) << 14;
+            let r1 = base & 0xFFFF;
+            buf.extend_from_slice(&r0.to_le_bytes());
+            buf.extend_from_slice(&r1.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            for &t in tris {
+                buf.extend_from_slice(&t.to_le_bytes());
+            }
+            for &idx in indices {
+                buf.extend_from_slice(&idx.to_le_bytes());
+            }
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            let ib_bytes = (buf.len() - bias) as u32;
+            // Append non-zero sentinel indices past ib_bytes so an unchecked OOB read
+            // would decode non-zero values rather than zeros.
+            for sentinel in 1u16..=64 {
+                buf.extend_from_slice(&sentinel.to_le_bytes());
+            }
+            (buf, ib_bytes)
+        };
+
+        // 1. Valid 2-triangle decode with bias=4, both unswapped and swapped.
+        let tris = [pack_tri(0, 0, 1, 2), pack_tri(0, 1, 2, 3)];
+        let (valid_buf, valid_len) = build_meshlet(4, 1, 2, 0, &tris, &[10, 20, 30, 40]);
+        assert_eq!(
+            run_decode(&mut run_pass, &valid_buf, valid_len, 4, 2, false, 50),
+            vec![10, 20, 30, 20, 30, 40]
+        );
+        assert_eq!(
+            run_decode(&mut run_pass, &valid_buf, valid_len, 4, 2, true, 50),
+            vec![30, 20, 10, 40, 30, 20]
+        );
+
+        // 2. Hostile header: blocks exceeds ib_bytes.
+        let (hostile_blocks, hb_len) = build_meshlet(0, 1000, 2, 0, &tris, &[10, 20, 30, 40]);
+        assert_eq!(
+            run_decode(&mut run_pass, &hostile_blocks, hb_len, 0, 2, false, 50),
+            vec![0; 6]
+        );
+
+        // 3. Hostile header: words = u32::MAX (overflows 4 * words without subtraction check).
+        let (hostile_overflow, ho_len) =
+            build_meshlet(0, 1, u32::MAX, 0, &tris, &[10, 20, 30, 40]);
+        assert_eq!(
+            run_decode(&mut run_pass, &hostile_overflow, ho_len, 0, 2, false, 50),
+            vec![0; 6]
+        );
+
+        // 4. Hostile header: words fits u32 multiply but exceeds ib_bytes.
+        let (hostile_words, hw_len) = build_meshlet(0, 1, 64, 0, &tris, &[10, 20, 30, 40]);
+        assert_eq!(
+            run_decode(&mut run_pass, &hostile_words, hw_len, 0, 2, false, 50),
+            vec![0; 6]
+        );
+
+        // 5. Hostile block base pointing past ib_bytes into trailing sentinel indices.
+        let (hostile_base, base_len) = build_meshlet(0, 1, 2, 16, &tris, &[10, 20, 30, 40]);
+        assert_eq!(
+            run_decode(&mut run_pass, &hostile_base, base_len, 0, 2, false, 50),
+            vec![0; 6]
+        );
+
+        // 6. Hostile triangle referencing block id >= blocks.
+        let bad_id_tris = [pack_tri(1, 0, 1, 2), pack_tri(0, 1, 2, 3)];
+        let (bad_id_buf, bad_id_len) = build_meshlet(0, 1, 2, 0, &bad_id_tris, &[10, 20, 30, 40]);
+        assert_eq!(
+            run_decode(&mut run_pass, &bad_id_buf, bad_id_len, 0, 2, false, 50),
+            vec![0, 0, 0, 20, 30, 40]
+        );
+
+        // 7. VertexCount guard: index 40 >= 35 turns tri 1 degenerate; vertex_count == 0 turns all degenerate.
+        assert_eq!(
+            run_decode(&mut run_pass, &valid_buf, valid_len, 4, 2, false, 35),
+            vec![10, 20, 30, 0, 0, 0]
+        );
+        assert_eq!(
+            run_decode(&mut run_pass, &valid_buf, valid_len, 4, 2, false, 0),
+            vec![0; 6]
+        );
+
+        // 8. Truncated header (ib_bytes < 12).
+        assert_eq!(
+            run_decode(&mut run_pass, &valid_buf, 8, 4, 2, false, 50),
+            vec![0; 6]
+        );
+
+        // 9. POSITIONS sanitization: finite passes through; NaN, Inf, and |coord| > 1e10 map to quiet NaN.
+        let build_pos = |offset: [f32; 3], scale: [f32; 3]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(40);
+            for f in offset {
+                b.extend_from_slice(&f.to_le_bytes());
+            }
+            b.extend_from_slice(&2u32.to_le_bytes()); // mode 2: identity xyz
+            for f in scale {
+                b.extend_from_slice(&f.to_le_bytes());
+            }
+            b.extend_from_slice(&0u32.to_le_bytes());
+            // Vertex 0: q = (1, 1, 1) -> d0 = (1<<8) | 1, d1 = 1<<16.
+            b.extend_from_slice(&((1u32 << 8) | 1u32).to_le_bytes());
+            b.extend_from_slice(&(1u32 << 16).to_le_bytes());
+            b
+        };
+        let to_u32s = |bytes: Vec<u8>| -> Vec<u32> {
+            bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        let ok_pos = to_u32s(run_pass(
+            &positions,
+            &build_pos([1.0, 2.0, 3.0], [0.5, 0.5, 0.5]),
+            &[1, 8, 0, 0],
+            12,
+        ));
+        assert_eq!(
+            ok_pos,
+            vec![1.5f32.to_bits(), 2.5f32.to_bits(), 3.5f32.to_bits()]
+        );
+        for bad_offset in [
+            [f32::NAN, 0.0, 0.0],
+            [0.0, f32::INFINITY, 0.0],
+            [0.0, 0.0, -2.0e10],
+        ] {
+            let out = to_u32s(run_pass(
+                &positions,
+                &build_pos(bad_offset, [1.0, 1.0, 1.0]),
+                &[1, 8, 0, 0],
+                12,
+            ));
+            assert_eq!(out, vec![0x7FC0_0000; 3], "failed to sanitize {bad_offset:?}");
+        }
     }
 }
 

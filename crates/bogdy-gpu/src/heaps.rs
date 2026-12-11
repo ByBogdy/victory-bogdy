@@ -307,15 +307,17 @@ struct Pool {
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    /// `BOGDY_HEAP_RETRY`: refused for being out of memory, until then.
+    cooling_until: Option<std::time::Instant>,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false, cooling_until: None },
+    Pool { heaps: Vec::new(), refused: false, cooling_until: None },
+    Pool { heaps: Vec::new(), refused: false, cooling_until: None },
+    Pool { heaps: Vec::new(), refused: false, cooling_until: None },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -324,6 +326,39 @@ static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `BOGDY_HEAP_RETRY=1` (V2.1 test3, off by default; larpcity/larp #4620, f6c29944,
+/// cjt42554-crypto): a heap that could not be made for lack of memory stops the kind's heaps only
+/// for [`HEAP_RETRY_DELAY`], then one is tried again; any other refusal stays for good, as
+/// before. Off: the first refusal of any kind is for good.
+fn heap_retry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::lean::on_off(bogdy_core::switches::var("BOGDY_HEAP_RETRY").as_deref(), false);
+        tracing::info!(on, "heaps: placed-buffer heaps tried again after an out-of-memory pause (BOGDY_HEAP_RETRY; larp #4620)");
+        on
+    })
+}
+
+/// Give memory pressure time to ease before another heap is asked for.
+const HEAP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether `pool` makes no heap now: refused for good, or still cooling after an out of memory
+/// (`BOGDY_HEAP_RETRY`); past the pause the next take tries again.
+fn refused_now(kind: Kind, pool: &mut Pool) -> bool {
+    if !pool.refused {
+        return false;
+    }
+    match pool.cooling_until {
+        Some(until) if std::time::Instant::now() >= until => {
+            pool.refused = false;
+            pool.cooling_until = None;
+            tracing::info!(kind = kind as usize, "heaps for placed buffers: trying again after the pause (BOGDY_HEAP_RETRY)");
+            false
+        }
+        _ => true,
+    }
 }
 
 /// A heap of `kind` made: the driver call, counted and noted; `None` (and the kind committed from
@@ -348,9 +383,22 @@ fn create(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
+    let Some(heap) = made.as_ref().ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
+        // `BOGDY_HEAP_RETRY` (larp #4620): out of memory pauses this kind for a while only.
+        if heap_retry() && made.as_ref().err().is_some_and(|e| e.code().0 == crate::object::E_OUTOFMEMORY) {
+            if !pool.refused {
+                tracing::warn!(
+                    kind = kind as usize,
+                    "out of memory making a heap for placed buffers: this kind is committed for {HEAP_RETRY_DELAY:?}, then tried again (BOGDY_HEAP_RETRY)"
+                );
+            }
+            pool.refused = true;
+            pool.cooling_until = Some(std::time::Instant::now() + HEAP_RETRY_DELAY);
+            return None;
+        }
+        pool.cooling_until = None;
         if !pool.refused {
             pool.refused = true;
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
@@ -404,7 +452,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             reserve_ahead(device, kind, pool);
             return Some(found);
         }
-        if pool.refused {
+        if refused_now(kind, pool) {
             return None;
         }
     }
@@ -417,7 +465,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             reserve_ahead(device, kind, pool);
             return Some(found);
         }
-        if pool.refused {
+        if refused_now(kind, pool) {
             return None;
         }
     }
@@ -784,6 +832,21 @@ mod reset_on_drop_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `BOGDY_HEAP_RETRY` (larp #4620): a refusal for lack of memory lasts until its pause ends;
+    /// one with no pause is for good.
+    #[test]
+    fn should_try_again_only_after_an_out_of_memory_pause() {
+        let mut pool = Pool::default();
+        assert!(!refused_now(Kind::Card, &mut pool));
+        pool.refused = true;
+        assert!(refused_now(Kind::Card, &mut pool), "refused for good");
+        pool.cooling_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert!(refused_now(Kind::Card, &mut pool), "still cooling");
+        pool.cooling_until = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        assert!(!refused_now(Kind::Card, &mut pool), "the pause is over");
+        assert!(!pool.refused && pool.cooling_until.is_none());
+    }
 
     #[test]
     fn hold_is_60_s_by_default_and_0_turns_it_off() {

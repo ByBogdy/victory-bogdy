@@ -48,8 +48,9 @@
 //!   with no barrier of the layer's. A list cannot bracket such a read: it
 //!   does not know the layout a texture has at its start.
 //! - Layout 31, the back buffer handed to the display (state 22), becomes
-//!   the common layout with any access: the layer reads the frame from it
-//!   there (`crate::host` `present`).
+//!   GENERIC_READ with the shaders' and copies' reads (not COMMON, whose
+//!   move decompresses the picture on RDNA, nor SYNC_ALL): the layer reads
+//!   the frame from it there (`crate::host` `present`).
 //! - UNORDERED_ACCESS on a depth texture becomes the common layout with
 //!   any access. The host gives a depth texture no unordered access: the
 //!   shaders write its colour twin (`crate::resource::Twin`), and the
@@ -117,7 +118,7 @@ const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -262,6 +263,85 @@ fn discard_first_use(layouts: [u32; 2], flags: u32, resource: u32, placed: impl 
 
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
+/// `BOGDY_AMD_KEEP_DCC=1` (V2.1 test3, off by default, AMD cards only; larpcity/larp PR #5502,
+/// e8606f65, open): a title texture barrier into SHADER_RESOURCE (or GENERIC_READ,
+/// DIRECT_GENERIC_READ) keeps the title's layout, access and sync instead of GENERIC_READ with
+/// COPY_SOURCE, so RDNA keeps the texture's DCC/HTILE compression; the two layer copies that
+/// read such a texture inside a title list (frame generation's inputs, a non-castable alias
+/// copy) bracket it to COPY_SOURCE and back ([`bracket_in_list`]). Off, or another vendor's
+/// card: as before.
+pub(crate) fn keep_dcc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::lean::on_off(bogdy_core::switches::var("BOGDY_AMD_KEEP_DCC").as_deref(), false);
+        let amd = crate::vendor::card_vendor() == Some(crate::vendor::AMD);
+        let on = asked && amd;
+        tracing::info!(on, asked, amd, "barriers: shader-read textures keep their layout and compression (BOGDY_AMD_KEEP_DCC; larp #5502)");
+        on
+    })
+}
+
+/// Whether `layout` is a read-only (or common) host layout, used when checking
+/// if a texture's last submitted layout already reflects a read state.
+pub(crate) fn is_read_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_COMMON
+            | LAYOUT_GENERIC_READ
+            | LAYOUT_DEPTH_STENCIL_READ
+            | LAYOUT_SHADER_RESOURCE
+            | LAYOUT_COPY_SOURCE
+            | LAYOUT_RESOLVE_SOURCE
+            | LAYOUT_SHADING_RATE_SOURCE
+            | 18
+            | LAYOUT_DIRECT_GENERIC_READ
+            | 21
+            | 22
+    )
+}
+
+/// `BOGDY_AMD_KEEP_DCC`: the texture barriers that bracket an in-list layer read/copy on
+/// `texture` inside a title command list `list` (`dlssfg::dispatched` copying upscaler inputs,
+/// `texture::alias` copying a non-castable source). Uses `list`'s own barriers first, then
+/// submitted read layouts, falling back to `fallback_layout` when an unsubmitted concurrent
+/// list transitioned it. None with the switch off, or for a texture of the layer's own.
+pub(crate) fn bracket_in_list(
+    list: &HostList,
+    texture: &crate::resource::HostTexture,
+    fallback_layout: u32,
+    access: u32,
+) -> (Vec<Texture>, Vec<Texture>) {
+    if !keep_dcc() || texture.rest().is_some() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    for (sub, layout) in list.layouts_for_read_copy(texture, fallback_layout) {
+        if holds(layout, access) {
+            continue;
+        }
+        let [to, from] = around(&texture.texture, sub, layout, access);
+        there.push(to);
+        back.push(from);
+    }
+    (there, back)
+}
+
+/// `BOGDY_PRESENT_GENERIC_READ=1` (V2.1 audit fix, off by default, AMD cards only; framepace
+/// PR #153 9a5d357e): a presented title texture rests in GENERIC_READ with shader and copy
+/// reads instead of COMMON with SYNC_ALL, so RDNA keeps its DCC. Off, and on any other
+/// vendor's card: COMMON, as before (copy queues and cross-queue decay need it).
+pub(crate) fn present_generic_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::lean::on_off(bogdy_core::switches::var("BOGDY_PRESENT_GENERIC_READ").as_deref(), false);
+        let amd = crate::vendor::card_vendor() == Some(crate::vendor::AMD);
+        let on = asked && amd;
+        tracing::info!(on, asked, amd, "barriers: presented textures in GENERIC_READ, not COMMON (BOGDY_PRESENT_GENERIC_READ)");
+        on
+    })
+}
+
 
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
@@ -281,6 +361,15 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     match layout {
+        // A read layout, not COMMON: on RDNA a move to COMMON decompresses
+        // the target's DCC (the whole picture, each frame) and SYNC_ALL
+        // drains the pipe; GENERIC_READ keeps it compressed and holds the
+        // present's copy and draws (`crate::host::Host::present`, by
+        // [`bracket`]).
+        // (`BOGDY_PRESENT_GENERIC_READ=1`, AMD only; framepace 9a5d357e. Off: COMMON, as before.)
+        LAYOUT_DISPLAYED if present_generic_read() => {
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_ALL_SHADING | SYNC_COPY)
+        }
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
@@ -288,6 +377,11 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
             } else {
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
+        }
+        // `BOGDY_AMD_KEEP_DCC` (larp #5502): the title's own, DCC/HTILE kept; the layer's few
+        // copies of such textures in a title list bracket them ([`bracket_in_list`]).
+        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ if keep_dcc() => {
+            (layout, access, sync)
         }
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
             let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
@@ -299,6 +393,52 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
         }
         _ => (layout, access, sync),
     }
+}
+
+/// `BOGDY_EXEC_SCOPES=1` (default off; larp #3330): host lists are sent in
+/// `ExecuteCommandLists` scopes cut where a texture is named again after a
+/// SyncAfter NONE / before a SyncBefore NONE (debug layer ID 1417, candidate
+/// for device-removed hangs), and a defined terminal after-side stays accessible.
+pub(crate) fn exec_scopes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bogdy_core::switches::var("BOGDY_EXEC_SCOPES").is_some_and(|v| matches!(v.trim(), "1" | "on"));
+        tracing::info!(on, "barriers: ExecuteCommandLists scopes cut at SYNC_NONE sides (BOGDY_EXEC_SCOPES, larp #3330)");
+        on
+    })
+}
+
+/// The after-side of a title texture entry on the host, and whether it is
+/// terminal (SyncAfter NONE). With [`exec_scopes`] a defined terminal side
+/// stays accessible (COMMON, ALL) for in-list work such as the depth twin's
+/// copy; an UNDEFINED discard stays as it is (larp #3330).
+fn after_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> ((u32, u32, u32), bool) {
+    let after = side(layout, access, sync, depth_unordered);
+    let terminal = after.2 == SYNC_NONE;
+    if terminal && after.0 != LAYOUT_UNDEFINED && exec_scopes() {
+        ((after.0, ACCESS_COMMON, SYNC_ALL), terminal)
+    } else {
+        (after, terminal)
+    }
+}
+
+/// Whether the next list must start a new `ExecuteCommandLists` call (debug
+/// layer ID 1417). Each entry names a host copy and its before/after NONE
+/// sides; an ordinary access has neither. The whole list is compared with the
+/// previous lists before adding its own accesses (larp #3330).
+pub(crate) fn scope_cut(
+    scope: &mut std::collections::HashMap<usize, bool, impl std::hash::BuildHasher>,
+    named: impl IntoIterator<Item = (usize, bool, bool), IntoIter: Clone>,
+) -> bool {
+    let named = named.into_iter();
+    let cut = named.clone().any(|(t, before_none, _)| scope.get(&t).is_some_and(|after_none| *after_none || before_none));
+    if cut {
+        scope.clear();
+    }
+    for (t, _, after_none) in named {
+        *scope.entry(t).or_insert(false) |= after_none;
+    }
+    cut
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -467,7 +607,13 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     };
     let resource = texture.as_raw();
     // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    // (`BOGDY_AMD_KEEP_DCC`, larp #5502: SHADER_RESOURCE and DIRECT_QUEUE_SHADER_RESOURCE only
+    // allow shader reads, so both sync and access are narrowed.)
+    let (sync, held) = match layout {
+        LAYOUT_UNDEFINED => (SYNC_NONE, ACCESS_NO_ACCESS),
+        LAYOUT_SHADER_RESOURCE | 21 if keep_dcc() => (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    };
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
@@ -722,13 +868,14 @@ pub(crate) struct Read {
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
-    says: Vec<(usize, bool)>,
+    says: Vec<(usize, bool, bool)>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
     /// given what the depth texture holds behind the first kind, the depth
     /// texture what the twin holds ahead of the second (not where the
-    /// other layout is UNDEFINED: nothing is held).
+    /// other layout is UNDEFINED, nor into UNORDERED_ACCESS with a
+    /// discard: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
@@ -937,7 +1084,8 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
+        let (after, terminal) = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
             Some(at) => at,
             None => {
@@ -954,7 +1102,12 @@ impl Read {
         }
         if let Some(twin) = backing.twin {
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            // (A discard leaves the depth texture's contents undefined as
+            // UNDEFINED does: nothing to give the twin.)
+            if to == LAYOUT_UNORDERED_ACCESS
+                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+                && r.flags & FLAG_DISCARD == 0
+            {
                 self.twins.push((true, at, twin, r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((false, at, twin, r.sub));
@@ -975,7 +1128,7 @@ impl Read {
             sub: r.sub,
             flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        self.says.push((at, written_layout(r.layout[1]), terminal));
     }
 
     fn keep(&mut self, g: Global) {
@@ -1205,11 +1358,42 @@ pub(crate) fn uav_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// The fed heap's card buffer (`crate::heapfeed`), once made: the one copy
+/// with element grids (`Shadow::has_grids`), whose bytes other buffers
+/// placed over the same host heap alias (`Shadow::on_element`). Made once
+/// and never let go, so its pointer is kept (the feed's lock taken once).
+fn grid_aliased() -> Option<*mut std::ffi::c_void> {
+    static RAW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if let Some(&raw) = RAW.get() {
+        return Some(raw as *mut _);
+    }
+    if !crate::heapfeed::made() {
+        return None;
+    }
+    let (buffer, ..) = crate::heapfeed::card_buffer()?;
+    Some(*RAW.get_or_init(|| buffer.as_raw() as usize) as *mut _)
+}
+
+/// Whether any of `raws` is `aliased`: a barrier naming it would not order
+/// accesses through the buffers aliasing it, so the global one is wanted.
+fn names_aliased(
+    raws: impl IntoIterator<Item = *mut std::ffi::c_void>,
+    aliased: Option<*mut std::ffi::c_void>,
+) -> bool {
+    aliased.is_some_and(|a| raws.into_iter().any(|r| r == a))
+}
+
+/// The UAV barrier on all resources.
+fn uav_all() -> Vec<D3D12_RESOURCE_BARRIER> {
+    vec![D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]
+}
+
 /// The UAV barriers before copies of `resources`: one on all resources (as
-/// before), or with [`targeted`] one on each distinct resource.
+/// before), or with [`targeted`] one on each distinct resource; one on all
+/// still if any is the fed heap's ([`grid_aliased`]).
 pub(crate) fn uavs<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
     if !targeted() {
-        return vec![D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
+        return uav_all();
     }
     let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
     let mut out = Vec::new();
@@ -1220,13 +1404,21 @@ pub(crate) fn uavs<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) 
             out.push(uav_for(r));
         }
     }
+    if names_aliased(seen, grid_aliased()) {
+        return uav_all();
+    }
     out
 }
 
 /// [`wait`] scoped to `buffers` (with [`targeted`]; else [`wait`] itself): a
 /// buffer barrier with the wait's sync and access on each distinct buffer.
+/// [`wait`] too if any is the fed heap's ([`grid_aliased`]).
 pub(crate) fn wait_buffers(list: &HostList, wait: Wait, buffers: &[&ID3D12Resource]) {
-    if !targeted() || buffers.is_empty() || buffers.len() > 4 {
+    if !targeted()
+        || buffers.is_empty()
+        || buffers.len() > 4
+        || names_aliased(buffers.iter().map(|b| b.as_raw()), grid_aliased())
+    {
         self::wait(list, wait);
         return;
     }
@@ -1337,8 +1529,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        for (texture, &(at, says, terminal)) in read.textures.iter().zip(&read.says) {
+            list.stated(&read.copies[at], texture.sub, texture.layout[1], says, texture.sync[0] == SYNC_NONE, terminal);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -1481,13 +1673,15 @@ fn layout_holds(layout: u32) -> u32 {
         4 => 0x10 | 0x20,
         5 => 0x20,
         // (GENERIC_READ on the host, [`side`].)
+        6 if keep_dcc() => SHADER,
         6 => SHADER | 0x800,
         7 => 0x800,
         8 => 0x400,
         9 => 0x2000,
         10 => 0x1000,
-        // The back buffer handed to the display: the common layout on the
-        // host ([`side`]).
+        // The back buffer handed to the display: GENERIC_READ on the host
+        // ([`side`]).
+        31 if present_generic_read() => SHADER | 0x800,
         31 => SHADER | 0x400 | 0x800,
         // The direct queue's COMMON, GENERIC_READ, UNORDERED_ACCESS,
         // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST.
@@ -2037,5 +2231,43 @@ mod targeted_tests {
         let b = uavs(std::iter::empty());
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+    }
+
+    #[test]
+    fn a_grid_aliased_buffer_wants_the_global_barrier() {
+        let [a, b] = [0x1000usize as *mut std::ffi::c_void, 0x2000usize as *mut _];
+        assert!(!names_aliased([a, b], None));
+        assert!(!names_aliased([a], Some(b)));
+        assert!(names_aliased([a, b], Some(b)));
+        assert!(!names_aliased(std::iter::empty(), Some(a)));
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn should_cut_after_a_terminal_after_side_and_before_a_none_before_side() {
+        let mut scope = HashMap::new();
+        assert!(!scope_cut(&mut scope, [(1, true, true)]));
+        assert!(!scope_cut(&mut scope, [(2, false, false)]));
+        assert!(scope_cut(&mut scope, [(1, true, true)]));
+        assert_eq!(scope.len(), 1);
+        assert!(!scope_cut(&mut scope, [(1, false, false)]) || scope.contains_key(&1));
+        let mut scope = HashMap::new();
+        assert!(!scope_cut(&mut scope, [(1, false, false)]));
+        assert!(scope_cut(&mut scope, [(1, true, false)]));
+        assert!(!scope_cut(&mut scope, [(1, false, false), (2, false, false)]));
+    }
+
+    #[test]
+    fn should_keep_an_undefined_discard_and_report_terminal_sides() {
+        let (after, terminal) = after_side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false);
+        assert_eq!(after, (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE));
+        assert!(terminal);
+        let (_, terminal) = after_side(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL, false);
+        assert!(!terminal);
     }
 }

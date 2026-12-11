@@ -31,6 +31,10 @@ struct Journal {
     asked: u64,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// `BOGDY_COLD_SKIP`: chunk (`crate::coldskip::CHUNK_PAGES`) → the
+    /// count of notes at the last page of it noted written ([`Journal::note`]).
+    marks: BTreeMap<usize, u64>,
+    notes: u64,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -47,6 +51,8 @@ struct Journal {
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
+    marks: BTreeMap::new(),
+    notes: 0,
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -223,7 +229,19 @@ pub(crate) fn wrote(at: usize, len: usize) {
     let now = j.asked;
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        j.note(page, now);
+    }
+}
+
+impl Journal {
+    /// Page `page` found written at asking `now`; with `BOGDY_COLD_SKIP`
+    /// its chunk marked.
+    fn note(&mut self, page: usize, now: u64) {
+        self.written.insert(page, now);
+        if crate::coldskip::marking() {
+            self.notes += 1;
+            self.marks.insert(page / crate::coldskip::CHUNK_PAGES, self.notes);
+        }
     }
 }
 
@@ -286,7 +304,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     let now = j.ahead_asked;
     for k in 0..count {
         let page = j.found[k] / PAGE;
-        j.written.insert(page, now);
+        j.note(page, now);
     }
     true
 }
@@ -296,36 +314,58 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// pages written since tracking began and the asking that last found each
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+///
+/// V2.1 (larpcity/larp #5646, modeape, GPL-3.0): asks `pred` of each
+/// `(page, asking)` in place and stops at the first yes, with no list made:
+/// `Some(true)` if one answers yes.
+pub(crate) fn asked_any(start: usize, end: usize, pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    asked_any_in(&journal(), first, last, pred)
+}
+
+/// Whether `[first, last)` (pages) lies in a range asked ahead.
+#[inline]
+fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    ahead.iter().any(|&(a, b)| a <= first && last <= b)
+}
+
+#[inline]
+fn asked_any_in(j: &Journal, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
+    ahead_covers(&j.ahead, first, last).then(|| j.written.range(first..last).any(|(&p, &w)| pred(p, w)))
+}
+
+/// The journal's answer for `[first, last)` into `out` when asked ahead.
+#[inline]
+fn writes_ahead_into(j: &Journal, first: usize, last: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    if ahead_covers(&j.ahead, first, last) {
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        if crate::coldskip::marking() {
+            crate::coldskip::take_marks(&j.marks, first, last);
+        }
+        Some(j.ahead_asked)
+    } else {
+        None
+    }
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
-/// written since tracking began: `(page number, asking)` in page order, and
-/// this asking's number, which is higher than any in the list but those the
-/// kernel just reported. `None` if the memory is neither write-watched nor
-/// view memory, which is guarded.
-pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// written since tracking began: `out` (emptied first) gets `(page number,
+/// asking)` in page order, and this asking's number is returned, which is
+/// higher than any in the list but those the kernel just reported. `None`
+/// if the memory is neither write-watched nor view memory, which is
+/// guarded. The caller's `out` is used again (larp #5646: no list made
+/// and freed at every range).
+pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     let _zone = bogdy_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut j = journal();
     let j = &mut *j;
     // Asked ahead with the submission's other ranges: the journal has it.
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+    if let Some(asked) = writes_ahead_into(j, first, last, out) {
+        return Some(asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -378,15 +418,13 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let now = j.asked;
     let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
     for page in pages.collect::<Vec<_>>() {
-        j.written.insert(page, now);
+        j.note(page, now);
     }
-    Some((
-        now,
-        j.written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+    if crate::coldskip::marking() {
+        crate::coldskip::take_marks(&j.marks, first, last);
+    }
+    Some(now)
 }
 
 /// Guarded blocks of view memory.
@@ -1727,5 +1765,46 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+/// larp #5646's test, adapted: the journal's answers in place and into a
+/// list used again.
+#[cfg(test)]
+mod zero_alloc_tests {
+    use super::*;
+
+    #[test]
+    fn asked_any_and_writes_ahead_into_reuse_buffer_and_honor_ahead_bounds() {
+        let mut j = Journal {
+            asked: 42,
+            written: BTreeMap::new(),
+            marks: BTreeMap::new(),
+            notes: 0,
+            found: Vec::new(),
+            ahead: vec![(10, 20), (30, 40)],
+            ahead_asked: 42,
+            kept: false,
+        };
+        j.written.insert(12, 39);
+        j.written.insert(15, 42);
+        j.written.insert(35, 41);
+        let mut out = Vec::with_capacity(16);
+        let cap_before = out.capacity();
+        // Not covered: no answer, `out` untouched.
+        assert_eq!(asked_any_in(&j, 5, 15, |_, _| true), None);
+        assert_eq!(writes_ahead_into(&j, 20, 30, &mut out), None);
+        assert!(out.is_empty());
+        // Covered: the predicate in place.
+        assert_eq!(asked_any_in(&j, 10, 20, |_, w| w >= 42), Some(true));
+        assert_eq!(asked_any_in(&j, 10, 20, |_, w| w > 42), Some(false));
+        assert_eq!(asked_any_in(&j, 16, 20, |_, _| true), Some(false));
+        // Covered: in page order, the caller's room kept.
+        assert_eq!(writes_ahead_into(&j, 10, 20, &mut out), Some(42));
+        assert_eq!(out, vec![(12, 39), (15, 42)]);
+        out.clear();
+        assert_eq!(writes_ahead_into(&j, 30, 40, &mut out), Some(42));
+        assert_eq!(out, vec![(35, 41)]);
+        assert_eq!(out.capacity(), cap_before);
     }
 }

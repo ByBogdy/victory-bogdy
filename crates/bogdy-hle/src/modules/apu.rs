@@ -289,8 +289,9 @@ fn thread_count(value: Option<&str>) -> usize {
 }
 
 /// The audio worker threads, made at the first connection that uses them.
-fn workers() -> &'static [Mutex<Sender<Job>>] {
-    static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
+/// The senders are used without a lock (`Sender` is `Sync`; V2.1: one lock less per command).
+fn workers() -> &'static [Sender<Job>] {
+    static WORKERS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
         (0..worker_threads())
             .filter_map(|i| {
@@ -300,15 +301,62 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                     .spawn(move || {
                         bogdy_gpu::ccx_bulk_thread();
                         raise_priority();
+                        let spin = worker_spin();
                         while let Ok(job) = rx.recv() {
                             run_job(job);
+                            // `BOGDY_APU_SPIN_US`: awake a little longer, so the title's next
+                            // command finds the worker running (no wake-up call on its thread).
+                            if let Some(spin) = spin {
+                                spin_for_jobs(&rx, spin, run_job);
+                            }
                         }
                     })
                     .ok()
-                    .map(|_| Mutex::new(tx))
+                    .map(|_| tx)
             })
             .collect()
     })
+}
+
+/// `BOGDY_APU_SPIN_US=<1..200>` (V2.1, off by default): after a job an
+/// audio worker polls its queue that long (each job found restarts the
+/// window) before it blocks, so the title's next command finds it awake and
+/// its send makes no wake-up call. Costs that much CPU per job on 6 cores.
+fn worker_spin() -> Option<std::time::Duration> {
+    static SPIN: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *SPIN.get_or_init(|| {
+        let us = parse_spin_us(std::env::var("BOGDY_APU_SPIN_US").ok().as_deref());
+        tracing::info!(us = us.unwrap_or(0), "audio workers: poll before blocking (BOGDY_APU_SPIN_US; 0 off)");
+        bogdy_gpu::v12::note("APU_SPIN_US", us.map_or_else(|| "off".to_owned(), |u| u.to_string()));
+        us.map(|u| std::time::Duration::from_micros(u64::from(u)))
+    })
+}
+
+fn parse_spin_us(value: Option<&str>) -> Option<u32> {
+    value?.trim().parse::<u32>().ok().filter(|&u| u > 0).map(|u| u.min(200))
+}
+
+/// Polls `rx` for `spin` after the last job, running each job found.
+fn spin_for_jobs<T>(rx: &std::sync::mpsc::Receiver<T>, spin: std::time::Duration, mut run: impl FnMut(T)) {
+    use std::sync::mpsc::TryRecvError;
+    let mut until = std::time::Instant::now() + spin;
+    loop {
+        match rx.try_recv() {
+            Ok(job) => {
+                run(job);
+                until = std::time::Instant::now() + spin;
+            }
+            Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Empty) => {
+                if std::time::Instant::now() >= until {
+                    return;
+                }
+                for _ in 0..32 {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    }
 }
 
 /// Above the title's ordinary threads, like the hardware beside it; above
@@ -570,10 +618,7 @@ pub extern "system" fn XApuEnqueueCommand(
         let workers = workers();
         let sent = match workers.len() {
             0 => Err(job),
-            n => workers[(shared.lane + stream) % n]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .send(job)
+            n => workers[(shared.lane + stream) % n].send(job)
                 .map_err(|e| e.0),
         };
         if let Err(job) = sent {
@@ -1685,5 +1730,34 @@ mod abi {
             id: 0, state: 24, state_data: 28, usec: 36, error: 44, frames: 48, output_length: 52,
             output: 56, pitch: 64, input_length: 68, input: 72,
         });
+    }
+}
+
+/// V2.1 audio hand-off (`BOGDY_APU_SPIN_US`).
+#[cfg(test)]
+mod spin_tests {
+    use super::*;
+
+    #[test]
+    fn should_parse_spin_off_unless_a_positive_number() {
+        assert_eq!(parse_spin_us(None), None);
+        assert_eq!(parse_spin_us(Some("0")), None);
+        assert_eq!(parse_spin_us(Some("x")), None);
+        assert_eq!(parse_spin_us(Some(" 20 ")), Some(20));
+        assert_eq!(parse_spin_us(Some("5000")), Some(200));
+    }
+
+    #[test]
+    fn should_run_jobs_found_while_spinning_in_order_and_stop_when_idle() {
+        let (tx, rx) = channel::<u32>();
+        for i in 0..3 {
+            tx.send(i).unwrap();
+        }
+        let mut ran = Vec::new();
+        spin_for_jobs(&rx, std::time::Duration::from_micros(50), |j| ran.push(j));
+        assert_eq!(ran, [0, 1, 2]);
+        drop(tx);
+        // Disconnected: returns at once.
+        spin_for_jobs(&rx, std::time::Duration::from_secs(5), |_| unreachable!());
     }
 }

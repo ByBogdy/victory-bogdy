@@ -660,6 +660,9 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// `E_FAIL`: the status of a request whose execution panicked.
+const PANIC_FAILED: HRESULT = 0x8000_4005_u32 as i32;
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
@@ -678,7 +681,19 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        // larp #4371: a panicking request fails with a status instead of
+        // killing this worker (a lost lane stalls texture streaming).
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute(&job.request, job.into.as_ref())
+        }))
+        .unwrap_or_else(|_| {
+            tracing::error!(
+                tag = job.request.tag,
+                name = text(job.request.name),
+                "dstorage: request panicked; failing it, worker kept"
+            );
+            Err(PANIC_FAILED)
+        });
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -1518,7 +1533,50 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = bogdy_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    stats::timed(Phase::Inflate, || {
+        if libdeflate_on()
+            && let Some(n) = inflate_libdeflate(source, out)
+        {
+            return Ok(n);
+        }
+        inflate_into(source, out)
+    })
+}
+
+/// `BOGDY_LIBDEFLATE=1` (V2.1, off by default): zlib requests inflated
+/// whole-buffer by libdeflate 1.27 (`bogdy-deflate`, MIT), one decompressor
+/// per worker thread; any refusal falls back to zlib-rs, which then gives
+/// the answer. Port of skuza-oss/vodka 682324b (`larp-deflate`,
+/// `dstorage.rs`), GPL-3.0 (vodka: "3x faster zlib").
+fn libdeflate_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("BOGDY_LIBDEFLATE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        tracing::info!(on, "dstorage: zlib inflated by libdeflate, zlib-rs on a refusal (BOGDY_LIBDEFLATE)");
+        on
+    })
+}
+
+/// [`inflate_into`] by libdeflate; None where it refuses (the caller asks
+/// zlib-rs).
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Option<usize> {
+    thread_local! {
+        static DECOMPRESSOR: std::cell::RefCell<Option<bogdy_deflate::Decompressor>> =
+            std::cell::RefCell::new(bogdy_deflate::Decompressor::new());
+    }
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    DECOMPRESSOR.with_borrow_mut(|d| {
+        let d = d.as_mut()?;
+        match d.zlib(source, out) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                if !REFUSED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(code = e.0, len = source.len(), "dstorage: libdeflate refused a stream, zlib-rs asked (said once)");
+                }
+                None
+            }
+        }
+    })
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -2435,5 +2493,27 @@ mod worker_priority_tests {
         assert_eq!(worker_priority(Some("lowest")), Some(-2));
         assert_eq!(worker_priority(Some(" Above ")), Some(1));
         assert_eq!(worker_priority(Some("above_normal")), Some(1));
+    }
+}
+#[cfg(test)]
+mod libdeflate_tests {
+    use super::*;
+
+    // zlib of b"hello hello hello hello" (level 9).
+    const HELLO: &[u8] = &[0x78, 0xda, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x27, 0x01, 0x68, 0x03, 0x08, 0xb1];
+
+    #[test]
+    fn should_inflate_as_zlib_rs_does() {
+        let (mut a, mut b) = ([0u8; 40], [0u8; 40]);
+        let n = inflate_libdeflate(HELLO, &mut a).expect("libdeflate");
+        let m = inflate_into(HELLO, &mut b).expect("zlib-rs");
+        assert_eq!((n, &a[..n]), (m, &b[..m]));
+    }
+
+    #[test]
+    fn should_leave_a_refused_stream_to_zlib_rs() {
+        let mut small = [0u8; 3];
+        assert_eq!(inflate_libdeflate(HELLO, &mut small), None);
+        assert!(inflate_into(HELLO, &mut small).is_err());
     }
 }

@@ -50,6 +50,15 @@ pub(crate) fn counts() -> (u64, u64) {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
+        let own = [include_str!("shader_cache.rs")];
+        build_key(bogdy_shader::sources().iter().copied().chain(own))
+    })
+}
+
+/// [`build`]'s key, from `sources` (the translator's sources and this file) and the
+/// translation settings as they stand now.
+fn build_key<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
+    {
         let limit = bogdy_shader::emit::loop_limit();
         if limit != bogdy_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -58,7 +67,7 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in bogdy_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        for source in sources {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
@@ -76,13 +85,21 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[
             u8::from(bogdy_shader::emit::host_uses_wave32()),
             u8::from(bogdy_shader::emit::bvh_fences_enabled()),
+            u8::from(bogdy_shader::emit::access_clamp_enabled()),
             u8::from(bogdy_shader::emit::heap_first_lane()),
             u8::from(bogdy_shader::emit::quad_live_on()),
         ]);
         // Salt: the first-lane heap read became pixel-only (build4); compute
         // translations cached with it on must never be served again.
         hash.update(b"heap-first-lane:pixel-only:v2");
+        // Salt: BOGDY_VEC_SBUFFER became on when unset; translations cached
+        // unset before read one dword a load.
+        hash.update(b"vec-sbuffer:default-on");
+        hash.update(b"native-f16:math-rne-default-on:minmax:rtz");
         hash.update(&[u8::from(bogdy_shader::emit::hair_wave64_on())]);
+        // BOGDY_SPLIT_WAVE64 is in SWITCHES below, but whether it applies also
+        // follows from the card's widest wave (not an env var).
+        hash.update(&[u8::from(bogdy_shader::emit::split_wave64_on())]);
         // And the programs whose heap indices are marked non-uniform: their default
         // list depends on the host (RDNA 2), not only on BOGDY_HEAP_NONUNIFORM.
         for program in bogdy_shader::emit::heap_nonuniform_programs() {
@@ -101,14 +118,28 @@ fn build() -> &'static [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&bogdy_shader::emit::shader_opt().to_le_bytes());
+        // V2.1 vendor gate: the switches that are on by default on AMD only (f16 math, f16 RNE,
+        // limit exits, vector s_buffer, split wave 64, skip procedural) are part of a translation
+        // made for any other host, whatever the environment says. Never hashed on AMD: its key
+        // is the one it had before the gate (`amd_key_settings_part_is_unchanged`).
+        if !bogdy_shader::emit::host_amd_now() {
+            hash.update(b"vendor-gate:not-amd:v1");
+            for on in bogdy_shader::emit::vendor_gated_switches() {
+                hash.update(&[u8::from(on)]);
+            }
+        }
         *hash.finalize().as_bytes()
-    })
+    }
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| bogdy_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let shader = bogdy_shader::emit::translate(c);
+        note_promoted_wave64();
+        shader.map_err(|e| e.to_string())
+    };
     translation(container, "shader.dxil", translate)
 }
 
@@ -116,8 +147,23 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// (`bogdy_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| bogdy_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let shader = bogdy_shader::emit::translate_quad_masked(c);
+        note_promoted_wave64();
+        shader.map_err(|e| e.to_string())
+    };
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// Logs a translation just made on this thread that `BOGDY_SPLIT_WAVE64` kept in the
+/// card's native waves of 64 (`bogdy_shader::emit::take_promoted_wave64`).
+fn note_promoted_wave64() {
+    if let Some(hash) = bogdy_shader::emit::take_promoted_wave64() {
+        tracing::debug!(
+            hash = format_args!("{hash:016x}"),
+            "BOGDY_SPLIT_WAVE64: split-wave compute program translated for native waves of 64"
+        );
+    }
 }
 
 fn translation(
@@ -430,4 +476,41 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
     })
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::build_key;
+
+    fn hex(key: [u8; 32]) -> String {
+        key.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The settings part of the translator key (everything but the sources, which are
+    /// replaced by two fixed strings) of an AMD host with 64-lane cards, no `BOGDY_`
+    /// switch set. Computed with the code before the vendor gate (feat/v21-all fddcba51's
+    /// `build`), so it proves the AMD key's settings part did not move.
+    const AMD_GOLDEN: &str = "93df70306060763b3cbea4214ba95beba9049008ab2b4406e4bc98dfa46e48e5";
+
+    /// Same for a host that is not AMD (cards of 32 lanes): the vendor gate's own key part.
+    const NVIDIA_GOLDEN: &str = "0f914b100b66f72e26cd30cba27355e9685b06a8128efece7eff68af49a93582";
+
+    #[test]
+    fn amd_key_settings_part_is_unchanged() {
+        // The settings are process-wide; this is the only test in this crate that sets them.
+        bogdy_shader::emit::set_host_amd(true);
+        bogdy_shader::emit::set_card_max_wave(64);
+        assert_eq!(bogdy_shader::emit::vendor_gated_switches(), [true; 6]);
+        let got = hex(build_key(["fixed source a", "fixed source b"]));
+        assert_eq!(got, AMD_GOLDEN, "AMD key moved: {got}");
+
+        // The same run seen as NVIDIA (sequential: the setting is process-wide): every gated
+        // switch off by default, and a key of its own.
+        bogdy_shader::emit::set_host_amd(false);
+        assert_eq!(bogdy_shader::emit::vendor_gated_switches(), [false; 6]);
+        let other = hex(build_key(["fixed source a", "fixed source b"]));
+        assert_ne!(other, AMD_GOLDEN);
+        assert_eq!(other, NVIDIA_GOLDEN, "NVIDIA key moved: {other}");
+        bogdy_shader::emit::set_host_amd(true);
+    }
 }

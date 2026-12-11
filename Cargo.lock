@@ -116,6 +116,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bogdy-deflate"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "bogdy-formats"
 version = "0.1.0"
 
@@ -158,6 +165,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bogdy-core",
+ "bogdy-deflate",
  "bogdy-formats",
  "bogdy-game",
  "bogdy-gpu",

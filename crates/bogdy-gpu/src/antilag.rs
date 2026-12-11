@@ -379,10 +379,47 @@ static ENDS: AtomicU64 = AtomicU64::new(0);
 static TYPES: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
+/// V2.1 `BOGDY_ANTILAG_WITH_FG`: whether Anti-Lag 2 stays on while frame
+/// generation runs. Default `0` (paused: the mode is given as off while
+/// generation runs, and on again once it stops); `1` the V2.0 way. From
+/// LovelyCrybaby/thanos-larp v5.6.0-rc3 (CHANGELOG, GPL-3.0): in all their
+/// lock-ups Anti-Lag 2 with FSR frame generation held 20-180 ms of every
+/// frame. (Since V1.4 our mode is never asked to be on, see [`changed`]: this
+/// keeps the pair from coming back with it.)
+fn with_fg() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asked(bogdy_core::switches::var("BOGDY_ANTILAG_WITH_FG").as_deref());
+        tracing::info!(
+            on,
+            "Anti-Lag 2 with frame generation (BOGDY_ANTILAG_WITH_FG; default 0 = paused while frame generation runs)"
+        );
+        crate::v12::note("ANTILAG_WITH_FG", crate::v12::on_off(on));
+        on
+    })
+}
+
+/// Whether frame generation runs (FSR's by hand, or XeSS's).
+fn fg_running() -> bool {
+    crate::dlssfg::generated_each() != 0 || crate::xefg::status().is_some()
+}
+
+/// The mode to give: `wanted`, or off (its frame limit kept) while frame
+/// generation runs and `with_fg` is not set.
+const fn paused_for_fg(wanted: u64, fg: bool, with_fg: bool) -> u64 {
+    if wanted >= NONE {
+        return wanted;
+    }
+    let (on, fps) = unword(wanted);
+    if on && fg && !with_fg { word(false, fps) } else { wanted }
+}
+
 /// The title's update thread is about to run a game tick, which reads the
 /// pads: the SDK's `Update` (a change of mode given first, then the wait).
 pub fn tick_begin() {
     let wanted = wanted();
+    // (only looked at with the mode asked on: off, the tick is as before)
+    let wanted = if wanted < NONE && unword(wanted).0 { paused_for_fg(wanted, fg_running(), with_fg()) } else { wanted };
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
@@ -465,6 +502,16 @@ mod tests {
         assert_eq!(max_fps(Some(" 60 ")), 60);
         assert_eq!(max_fps(Some("-5")), 0);
         assert_eq!(max_fps(Some("99999")), 1000);
+    }
+
+    #[test]
+    fn should_pause_the_mode_while_frame_generation_runs_unless_asked() {
+        let on = word(true, 90);
+        assert_eq!(paused_for_fg(on, true, false), word(false, 90));
+        assert_eq!(paused_for_fg(on, true, true), on);
+        assert_eq!(paused_for_fg(on, false, false), on);
+        assert_eq!(paused_for_fg(word(false, 0), true, false), word(false, 0));
+        assert_eq!(paused_for_fg(UNREAD, true, false), UNREAD);
     }
 
     #[test]

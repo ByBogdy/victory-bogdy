@@ -94,6 +94,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    if bogdy_hle::core_waits() {
+        return core_wait(value, addr, expected, fallback);
+    }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe { bogdy_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
@@ -121,6 +124,91 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             TIMEOUTS.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// `BOGDY_CORE_WAITS`: waits woken in the last window, and those that
+/// ended on a timeout instead (the value came from a store nobody woke for:
+/// the title's own, or a race with the registration).
+static WINDOW_WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static WINDOW_TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+/// The safety-net timeout in ms: 1, or 4 while the last window's waits were
+/// nearly all woken (never 25 as larp #5602: the title's stores wake nobody).
+static NET_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+/// The next report, in ms since the first wait.
+static NEXT_REPORT_MS: AtomicU64 = AtomicU64::new(0);
+const REPORT_EVERY_MS: u64 = 10_000;
+
+/// The safety net for the next window from this one's hits.
+fn net_ms(wakes: u64, timeouts: u64) -> u32 {
+    if wakes >= 64 && wakes >= timeouts.saturating_mul(8) { 4 } else { 1 }
+}
+
+/// The `BOGDY_CORE_WAITS` sleep: the qword registered as waited on (so a
+/// list's landed write wakes it, `bogdy_gpu::fence::stored`), read again
+/// after the registration, then `WaitOnAddress` with the adaptive net.
+fn core_wait(value: &AtomicU64, addr: u64, expected: u64, fallback: impl FnOnce()) {
+    let slot = bogdy_hle::waited_begin(addr as usize);
+    let mut observed = value.load(Ordering::SeqCst);
+    // Some(true): reached on a wake, Some(false): on a timeout, None: the
+    // title's "lost device" value, to the original.
+    let mut woken_last = true;
+    let outcome = loop {
+        if observed == u64::MAX {
+            break None;
+        }
+        if fence_reached(observed, expected) {
+            break Some(woken_last);
+        }
+        let net = NET_MS.load(Ordering::Relaxed);
+        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+        woken_last = unsafe { bogdy_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, net) };
+        if !woken_last {
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+        observed = value.load(Ordering::Acquire);
+    };
+    if let Some(slot) = slot {
+        bogdy_hle::waited_done(slot);
+    }
+    match outcome {
+        None => fallback(),
+        Some(woken) => {
+            let (all, window) =
+                if woken { (&WAKE_HITS, &WINDOW_WAKE_HITS) } else { (&TIMEOUT_HITS, &WINDOW_TIMEOUT_HITS) };
+            all.fetch_add(1, Ordering::Relaxed);
+            window.fetch_add(1, Ordering::Relaxed);
+            core_report();
+        }
+    }
+}
+
+/// Every [`REPORT_EVERY_MS`]: the counters, and the next window's net.
+fn core_report() {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let next = NEXT_REPORT_MS.load(Ordering::Relaxed);
+    if now < next
+        || NEXT_REPORT_MS.compare_exchange(next, now + REPORT_EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let wakes = WINDOW_WAKE_HITS.swap(0, Ordering::Relaxed);
+    let timeouts = WINDOW_TIMEOUT_HITS.swap(0, Ordering::Relaxed);
+    let net = net_ms(wakes, timeouts);
+    NET_MS.store(net, Ordering::Relaxed);
+    tracing::info!(
+        wake_hits = wakes,
+        timeout_hits = timeouts,
+        stored_wakes = bogdy_hle::stored_wakes(),
+        total_wake_hits = WAKE_HITS.load(Ordering::Relaxed),
+        total_timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+        timeouts = TIMEOUTS.load(Ordering::Relaxed),
+        fast_hits = FAST_HITS.load(Ordering::Relaxed),
+        spin_hits = SPIN_HITS.load(Ordering::Relaxed),
+        fallbacks = FALLBACKS.load(Ordering::Relaxed),
+        net_ms = net,
+        "core waits: title fence wait, last 10 s (BOGDY_CORE_WAITS)"
+    );
 }
 
 /// Patches the title's constant buffer uploads in the image at `base` to
@@ -168,7 +256,9 @@ unsafe extern "C" fn audio_output_mode(regs: *mut bogdy_loader::callhook::Regs) 
     // SAFETY: the thunk passes its saved registers.
     let on = unsafe { (*regs).rdx } & 0xFF != 0;
     let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was {
+    if on && !was && bogdy_hle::modules::lifecycle::ending() {
+        tracing::debug!("audio: the title let its audio output go (suspending to end)");
+    } else if on && !was {
         tracing::warn!(
             "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
         );
@@ -222,15 +312,23 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
-/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
+/// Computes the 2 MiB-aligned UI memory pool size for two legacy UI surfaces
+/// of the title's UI size (3840x2160 at 16:9, `bogdy_hle::settings::ui_size_for`)
+/// plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
 /// remain unused in this pool (Issues #7 & #14).
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
+    // (The size the title uses: at 3840x2160 its stock 3840x2160 even with `BOGDY_UI_SIZE`,
+    // which only applies where the legacy UI size is written; V2.1 audit fix.)
+    ui_pool_bytes_with(w, h, bogdy_hle::settings::ui_size_used(w, h))
+}
+
+/// [`ui_pool_bytes_for`] with the title's UI size `(uw, uh)` given.
+fn ui_pool_bytes_with(w: u32, h: u32, (uw, uh): (u32, u32)) -> u32 {
     let surface_64k = |sw: u32, sh: u32| -> u64 {
         u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
     };
-    let total = surface_64k(3840, 2160) * 2 + surface_64k(w, h) * 2;
+    let total = surface_64k(uw, uh) * 2 + surface_64k(w, h) * 2;
     total.next_multiple_of(2 << 20) as u32
 }
 
@@ -299,6 +397,41 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
 }
 
+/// Puts the output size asked for into the retail build's own list of
+/// output modes (`.rdata` +0x615C0C0: five `{width, height, 60, 1}`
+/// entries, 1280x720 to 3840x2160, smallest first), from which the device
+/// config takes the mode for the output size. A size not in the list became
+/// a listed one: 3440x1440 2560x1440 (its UI targets 12.25 MiB short of the
+/// UI pool sized for 3440x1440, the `+0x247AF2D` assert, exit 0x80000003)
+/// and 5120x1440 3840x2160 (the pool too small, the assert at `+0x56A2AFD`).
+/// The size takes the place of the listed mode of its width (2560x1080
+/// 2560x1440's, 3840x1600 3840x2160's), else 1664x936's, the list kept in
+/// order. Call before the title runs.
+pub fn mode_list_for_resolution(blake3_hex: &str, base: usize, (w, h): (u32, u32)) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const MODES: usize = 0x0615_C0C0;
+    const STOCK: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
+    if blake3_hex != RETAIL_BUILD || STOCK.contains(&(w, h)) {
+        return;
+    }
+    let entry = |(w, h): (u32, u32)| [w, h, 60, 1].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
+    let old: Vec<u8> = STOCK.into_iter().flat_map(entry).collect();
+    let out = STOCK.into_iter().find(|s| s.0 == w).unwrap_or((1664, 936));
+    let mut sizes: Vec<(u32, u32)> = STOCK.into_iter().filter(|&s| s != out).collect();
+    sizes.push((w, h));
+    sizes.sort_unstable();
+    let new: Vec<u8> = sizes.iter().copied().flat_map(entry).collect();
+    // SAFETY: the verified retail build's mode list, its bytes checked before the write; no
+    // title code runs yet.
+    match unsafe { bogdy_loader::patch(base + MODES, &old, &new) } {
+        Ok(()) => {
+            tracing::info!(width = w, height = h, "hook: the title's mode list takes the output size");
+            println!("resolution     the title's mode list takes {w}x{h} (in {}x{}'s place)", out.0, out.1);
+        }
+        Err(e) => tracing::warn!("hook: the title's mode list at title+{MODES:#x} not patched: {e}"),
+    }
+}
+
 /// Lets the retail build's per-object tint lookup (`+0x50EB750`) give up
 /// when the object is not in the table. The title probes the table's
 /// 16-slot groups until it finds the key and never stops at an empty slot,
@@ -358,7 +491,16 @@ fn should_match_tint_lookup_stock_jump_to_its_loop() {
 }
 #[cfg(test)]
 mod ui_pool_tests {
-    use super::{fence_reached, ui_pool_bytes_for};
+    use super::{fence_reached, ui_pool_bytes_for, ui_pool_bytes_with};
+
+    #[test]
+    fn should_keep_net_short_when_timeouts_are_common() {
+        assert_eq!(super::net_ms(0, 0), 1);
+        assert_eq!(super::net_ms(63, 0), 1);
+        assert_eq!(super::net_ms(800, 101), 1);
+        assert_eq!(super::net_ms(800, 100), 4);
+        assert_eq!(super::net_ms(64, 0), 4);
+    }
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -375,6 +517,18 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+        // Wider than 16:9: UI surfaces 5160x2160 and 7680x2160 (both ran without the assert).
+        assert_eq!(ui_pool_bytes_for(3440, 1440), 0x0800_0000); // 128 MiB
+        assert_eq!(ui_pool_bytes_for(5120, 1440), 0x0BC0_0000); // 188 MiB
+    }
+
+    #[test]
+    fn should_size_the_4k_ui_pool_for_3840x2160_whatever_bogdy_ui_size_says() {
+        // The title uses 3840x2160 at a 3840x2160 output: a 5120x2160 UI size there would leave
+        // more than 0x1FFFFF bytes unused (the +0x247AF2D assert).
+        assert_eq!(bogdy_hle::settings::ui_size_used(3840, 2160), (3840, 2160));
+        assert_eq!(ui_pool_bytes_with(3840, 2160, (3840, 2160)), 0x0800_0000);
+        assert!(ui_pool_bytes_with(3840, 2160, (5120, 2160)) > ui_pool_bytes_for(3840, 2160) + 0x1F_FFFF);
     }
 }
 
@@ -1035,21 +1189,228 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+    // `BOGDY_HEAVY_PHASES_FIRST` without the profiler: the phase timed only.
+    if !bogdy_tracy::ON {
+        let begun = heavy::begin(id);
+        let result = original(phase);
+        heavy::timed(id, begun);
+        return result;
+    }
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = bogdy_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = bogdy_hle::cardzones::title_records(names.map(|n| n.0));
+    let begun = heavy::begin(id);
     let result = original(phase);
+    heavy::timed(id, begun);
     bogdy_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// `BOGDY_HEAVY_PHASES_FIRST=1` (V2.1, default off): the recording threads
+/// take the heaviest queued render phase of a run first, two a frame.
+///
+/// Port of luannzin/port-gellhorn release 0.8.5 (c4dd2f22, GPL-3.0): their
+/// trace had one recording thread run 30 ms unbroken and lighting (16.9 ms)
+/// begin 15.7 ms into the frame; A/B 40.9 -> 36.9 ms with two moved a frame
+/// (every heavy one first measured only -1.1 ms: the light jobs first keep
+/// the sender fed). The lists are still sent in the title's order
+/// (`frame_run_render_phases` waits for the jobs in order); only which job a
+/// thread records first changes. The queue's take is a call site checked
+/// byte for byte against this build's before it is changed.
+mod heavy {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+    /// The clock phases are timed on, once the switch is on.
+    pub(super) static CLOCK: OnceLock<std::time::Instant> = OnceLock::new();
+    /// Per phase number, the µs a call of it records: an average that
+    /// follows the last eight calls or so.
+    pub(super) static COST: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+    /// The phase that begins the frame's draws.
+    pub(super) const FRAME_BEGINS: u32 = 62;
+    /// A job that records this long (µs) or longer is taken before the
+    /// lighter ones queued ahead of it.
+    pub(super) const HEAVY_US: u32 = 8000;
+    /// Jobs moved to the front a frame, at most (two measured best).
+    pub(super) const MOST_A_FRAME: u32 = 2;
+    /// Jobs moved since the frame's draws began.
+    static MOVED: AtomicU32 = AtomicU32::new(0);
+    /// The lock call as it was, and the queue's ring, read index and count
+    /// in the image.
+    pub(super) static TAKE_LOCK: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static QUEUE: OnceLock<(usize, usize, usize)> = OnceLock::new();
+    /// Since the last line: frames, jobs moved, takes looked at, takes with
+    /// the queue's numbers out of range (left alone), µs of the moved jobs.
+    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static LAST_LINE_NS: AtomicU64 = AtomicU64::new(0);
+    static SAID_ODD: AtomicBool = AtomicBool::new(false);
+
+    /// The phase's start on [`CLOCK`] (ns), if phases are timed.
+    pub(super) fn begin(id: u32) -> Option<u64> {
+        let clock = CLOCK.get()?;
+        let now = clock.elapsed().as_nanos() as u64;
+        if id == FRAME_BEGINS {
+            MOVED.store(0, Relaxed);
+            COUNTS[0].fetch_add(1, Relaxed);
+            let last = LAST_LINE_NS.load(Relaxed);
+            if now.saturating_sub(last) >= 10_000_000_000 && LAST_LINE_NS.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+                line();
+            }
+        }
+        Some(now)
+    }
+
+    /// The phase `id` begun at `begun` has recorded: its cost follows.
+    pub(super) fn timed(id: u32, begun: Option<u64>) {
+        let (Some(begun), Some(clock)) = (begun, CLOCK.get()) else { return };
+        let Some(cost) = COST.get(id as usize) else { return };
+        let us = ((clock.elapsed().as_nanos() as u64).saturating_sub(begun) / 1000).min(u64::from(u32::MAX / 8)) as u32;
+        let old = cost.load(Relaxed);
+        cost.store(if old == 0 { us } else { (old * 7 + us) / 8 }, Relaxed);
+    }
+
+    /// In place of the lock call before a recording thread takes the next
+    /// phase job: the lock (its arguments passed on as they came), then, up
+    /// to [`MOST_A_FRAME`] a frame, the heaviest queued job of the run moved
+    /// to the front ([`heaviest_first`]).
+    pub(super) extern "system" fn take_locked(a: usize, b: usize, c: usize, d: usize) -> u64 {
+        // SAFETY: the function the call named, as `render_phases` read it.
+        let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+            unsafe { std::mem::transmute(TAKE_LOCK.load(std::sync::atomic::Ordering::Acquire)) };
+        let result = original(a, b, c, d);
+        if MOVED.load(Relaxed) < MOST_A_FRAME
+            && let Some(&(ring, read, count)) = QUEUE.get()
+        {
+            COUNTS[2].fetch_add(1, Relaxed);
+            // SAFETY: the title's queue, under its lock, just taken.
+            let (read, count) = unsafe { ((read as *const i32).read_volatile(), (count as *const i32).read_volatile()) };
+            if !(0..128).contains(&read) || !(0..=128).contains(&count) {
+                COUNTS[3].fetch_add(1, Relaxed);
+                if !SAID_ODD.swap(true, Relaxed) {
+                    tracing::warn!(read, count, "render phases: the phase queue's numbers are out of range; left in the title's order (said once)");
+                }
+            } else if let Some(us) = unsafe { heaviest_first(ring as *mut usize, read, count) } {
+                // SAFETY (above): the ring of 128 under its lock, jobs with
+                // their numbers at +8.
+                MOVED.fetch_add(1, Relaxed);
+                COUNTS[1].fetch_add(1, Relaxed);
+                COUNTS[4].fetch_add(u64::from(us), Relaxed);
+            }
+        }
+        result
+    }
+
+    /// Of the `count` jobs queued after index `read` of the 128 at `ring`, up
+    /// to the first null (a run's end), the one whose phase records longest
+    /// goes first, if it is [`HEAVY_US`] or more; the others keep their
+    /// order. Its cost (µs) if one moved. A job whose number is past the
+    /// table stops the look.
+    ///
+    /// # Safety
+    /// `ring` is the queue's ring of 128 job pointers, held under its lock;
+    /// a job not null has its phase number at +8.
+    pub(super) unsafe fn heaviest_first(ring: *mut usize, read: i32, count: i32) -> Option<u32> {
+        let slot = |j: usize| (i64::from(read) + 1 + j as i64).rem_euclid(128) as usize;
+        // SAFETY: by contract.
+        let job = |j: usize| unsafe { ring.add(slot(j)).read() };
+        let (mut best, mut most) = (0, 0);
+        for j in 0..count.clamp(0, 128) as usize {
+            let at = job(j);
+            if at == 0 {
+                break;
+            }
+            // SAFETY: by contract.
+            let id = unsafe { ((at + 8) as *const u32).read_unaligned() };
+            let Some(cost) = COST.get(id as usize) else { break };
+            let c = cost.load(Relaxed);
+            if c > most {
+                (best, most) = (j, c);
+            }
+        }
+        if best == 0 || most < HEAVY_US {
+            return None;
+        }
+        let heavy = job(best);
+        for j in (0..best).rev() {
+            // SAFETY: by contract.
+            unsafe { ring.add(slot(j + 1)).write(job(j)) };
+        }
+        // SAFETY: by contract.
+        unsafe { ring.add(slot(0)).write(heavy) };
+        Some(most)
+    }
+
+    /// The counts since the last line, per frame.
+    fn line() {
+        let c = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+        let frames = c[0].max(1) as f64;
+        let mut top: Vec<(usize, u32)> = COST.iter().enumerate().map(|(i, c)| (i, c.load(Relaxed))).filter(|x| x.1 > 0).collect();
+        top.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let top: Vec<String> = top.iter().take(4).map(|(id, us)| format!("{id}: {:.1} ms", *us as f64 / 1000.0)).collect();
+        tracing::info!(
+            "render phases (BOGDY_HEAVY_PHASES_FIRST) per frame over {} frames: {:.2} heavy jobs moved first ({:.1} ms of \
+             recording each, on average), {:.1} takes looked at, {:.2} left alone for out-of-range queue numbers; the \
+             heaviest phases now: {}",
+            c[0],
+            c[1] as f64 / frames,
+            c[4] as f64 / 1000.0 / c[1].max(1) as f64,
+            c[2] as f64 / frames,
+            c[3] as f64 / frames,
+            top.join(", "),
+        );
+    }
+}
+
+/// The heaviest queued job of the run goes first, the others keep their
+/// order, a run's end (a null job) bounds the look, and a light one stays
+/// where it is. [port-gellhorn 0.8.5's test, GPL-3.0]
+#[cfg(test)]
+#[test]
+fn heaviest_first_takes_the_heavy_job_of_the_run_first() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // Jobs with phase numbers 200 to 204 at +8; 203 the heaviest, 204
+    // behind a null.
+    let jobs: Vec<[u32; 4]> = (200..205).map(|id| [0, 0, id, 0]).collect();
+    let at = |i: usize| jobs[i].as_ptr() as usize;
+    for (id, us) in [(200, 100), (201, 9000), (202, 50), (203, 12_000), (204, 90_000)] {
+        heavy::COST[id].store(us, Relaxed);
+    }
+    let mut ring = [0usize; 128];
+    // Taken up to index 125: the queue wraps past 127.
+    let queued = [at(0), at(1), at(2), at(3), 0, at(4)];
+    for (j, &job) in queued.iter().enumerate() {
+        ring[(126 + j) % 128] = job;
+    }
+    // SAFETY: a ring of 128 and jobs with their numbers at +8.
+    assert_eq!(unsafe { heavy::heaviest_first(ring.as_mut_ptr(), 125, 6) }, Some(12_000));
+    assert_eq!([ring[126], ring[127], ring[0], ring[1], ring[2], ring[3]], [at(3), at(0), at(1), at(2), 0, at(4)]);
+    // Nothing heavy ahead of the run's end: the order stays.
+    heavy::COST[203].store(10, Relaxed);
+    heavy::COST[201].store(10, Relaxed);
+    let before = ring;
+    // SAFETY: as above.
+    assert_eq!(unsafe { heavy::heaviest_first(ring.as_mut_ptr(), 125, 6) }, None);
+    assert_eq!(ring, before);
+}
+
+/// `BOGDY_HEAVY_PHASES_FIRST` (default off).
+fn heavy_phases_first() -> bool {
+    bogdy_core::switches::var("BOGDY_HEAVY_PHASES_FIRST").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+}
+
+/// Detours the title's call of a render phase in the image at `base`, if it
+/// is a build we have it for: in a build that is a profiler's client the
+/// zones of the card's time are grouped by the phase whose work they are;
+/// with `BOGDY_HEAVY_PHASES_FIRST=1` each phase's time is kept and the
+/// recording threads take the heaviest queued phase first ([`heavy`]). Call
+/// before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !bogdy_tracy::ON {
+    let ordered = heavy_phases_first();
+    if !(bogdy_tracy::ON || ordered) {
         return;
+    }
+    if ordered {
+        let _ = heavy::CLOCK.set(std::time::Instant::now());
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
     let Some(phases) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
@@ -1074,7 +1435,44 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     // `base`, and no title code runs yet.
     match unsafe { bogdy_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
         Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
+        Err(e) => {
+            tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva);
+            if ordered {
+                tracing::warn!("render phases: taken in the title's order (BOGDY_HEAVY_PHASES_FIRST=1 needs the phases timed)");
+            }
+            return;
+        }
+    }
+    if !ordered {
+        return;
+    }
+    let Some(q) = phases.queue else {
+        tracing::warn!("hook: none for this build (the phase queue): phases are taken in the title's order (BOGDY_HEAVY_PHASES_FIRST=1)");
+        return;
+    };
+    let site = base + q.take_lock.rva;
+    let b = q.take_lock.bytes;
+    let rel = i32::from_le_bytes([b[1], b[2], b[3], b[4]]);
+    heavy::TAKE_LOCK.store((site + 5).wrapping_add_signed(rel as isize), Ordering::Release);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // `call_site` compares the call's five bytes first and refuses otherwise;
+    // no title code runs yet.
+    match unsafe { bogdy_loader::call_site(site, &q.take_lock.bytes, heavy::take_locked as *const () as usize) } {
+        Ok(()) => {
+            let _ = heavy::QUEUE.set((base + q.ring, base + q.read, base + q.count));
+            tracing::info!(
+                "render phases: the recording threads take the heaviest queued phase first, {} a frame, {} ms or more \
+                 (BOGDY_HEAVY_PHASES_FIRST=1; port-gellhorn 0.8.5; the queue's take at title+{:#x})",
+                heavy::MOST_A_FRAME,
+                heavy::HEAVY_US / 1000,
+                q.take_lock.rva
+            );
+        }
+        Err(e) => tracing::warn!(
+            "hook: the phase queue's take at title+{:#x} not placed: {e}; phases are taken in the title's order \
+             (BOGDY_HEAVY_PHASES_FIRST=1)",
+            q.take_lock.rva
+        ),
     }
 }
 
@@ -2310,6 +2708,52 @@ fn lod_mult(name: &str) -> Option<f32> {
     }
 }
 
+/// `BOGDY_LOD_SCALE_MULTS=11:1.25,12:1.25` (V2.1 trees, default unset): a
+/// multiplier for single LOD scales by index (`0..=31`, each `0..=16`), to
+/// find which of the title's scales is the far-tree (imposter) distance
+/// without moving the near mesh's, which `BOGDY_TREE_LOD_MULT` (all eight at
+/// once) made flicker. Entries out of range or malformed are said and
+/// ignored; a multiplier of 1 is dropped.
+fn lod_mult_list(name: &str) -> Vec<(usize, f32)> {
+    let Some(raw) = bogdy_core::switches::var(name) else { return Vec::new() };
+    parse_lod_mult_list(name, &raw)
+}
+
+fn parse_lod_mult_list(name: &str, raw: &str) -> Vec<(usize, f32)> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        let parsed = part.split_once(':').and_then(|(i, m)| Some((i.trim().parse::<usize>().ok()?, m.trim().parse::<f32>().ok()?)));
+        match parsed {
+            Some((i, m)) if i < 32 && m.is_finite() && (0.0..=16.0).contains(&m) => {
+                if m != 1.0 {
+                    out.push((i, m));
+                }
+            }
+            _ => tracing::warn!("{name}: `{part}` is not index:multiplier (index 0..=31, multiplier 0..=16); ignored"),
+        }
+    }
+    out
+}
+
+/// `BOGDY_LOD_SCALES_LOG=1` (V2.1 trees, default off, reads only): every 5 s
+/// one `lod scales` line with the title's 32 per-frame LOD scales (f32 at
+/// `block`, as the title leaves them after the multipliers), so the index of
+/// each scale is told by how it moves with `lod_scale` and the object
+/// detail setting.
+fn lod_scales_log(block: usize, mults: [f32; 32]) {
+    let started = std::thread::Builder::new().name("bogdy-lod-log".to_owned()).spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        // SAFETY: `block` is the title's table of 32 f32 in its mapped image (the hook's
+        // table names this exact build); a plain read of floats, torn at worst.
+        let now: Vec<String> =
+            (0..32).map(|i| format!("{i}={:.3}", unsafe { std::ptr::read_volatile((block + 4 * i) as *const f32) })).collect();
+        tracing::info!("lod scales (index=value, after our multipliers {:?}): {}", mults.iter().enumerate().filter(|(_, m)| **m != 1.0).collect::<Vec<_>>(), now.join(" "));
+    });
+    if let Err(e) = started {
+        tracing::warn!("BOGDY_LOD_SCALES_LOG: its thread did not start: {e}");
+    }
+}
+
 /// The code put after the title's last LOD scale store (`s`, image at
 /// `base`) at `at`: that store; `ymm0` kept on the stack; each scale whose
 /// multiplier is not 1 multiplied by it (the 32 f32 at `at` +
@@ -2359,7 +2803,9 @@ fn lod_scales_code(at: usize, base: usize, s: &bogdy_game::hooks::LodScales, mul
 /// victory-rx580 project's WORLD menu (GPL-3.0). Call before the title runs.
 pub fn lod_scales(blake3_hex: &str, base: usize) {
     let (trees, skyline) = (lod_mult("BOGDY_TREE_LOD_MULT"), lod_mult("BOGDY_SKYLINE_LOD_MULT"));
-    if trees.is_none() && skyline.is_none() {
+    let each = lod_mult_list("BOGDY_LOD_SCALE_MULTS");
+    let log = bogdy_core::switches::var("BOGDY_LOD_SCALES_LOG").is_some_and(|v| v.trim() == "1");
+    if trees.is_none() && skyline.is_none() && each.is_empty() && !log {
         return;
     }
     const WITHOUT: &str = "the LOD multipliers do nothing";
@@ -2374,6 +2820,16 @@ pub fn lod_scales(blake3_hex: &str, base: usize) {
     if let Some(m) = skyline {
         mults[SKYLINE_LOD_INDEX] = m;
     }
+    // V2.1 trees: single scales by index (after the group switches, which they override).
+    for &(i, m) in &each {
+        mults[i] = m;
+    }
+    if log {
+        lod_scales_log(base + s.block, mults);
+    }
+    if trees.is_none() && skyline.is_none() && each.is_empty() {
+        return;
+    }
     // SAFETY: the table is for this exact image (its hash), mapped at `base`;
     // `jump_stub` compares the store's bytes first; no title code runs yet;
     // the code keeps every register and flag the title's code goes on with.
@@ -2387,6 +2843,13 @@ pub fn lod_scales(blake3_hex: &str, base: usize) {
         ),
         Err(e) => tracing::warn!("hook: the LOD scales' store at title+{:#x} not placed: {e}; {WITHOUT}", s.store),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn should_parse_single_lod_scale_multipliers() {
+    assert_eq!(parse_lod_mult_list("x", "11:1.25, 12:1.5;3:1"), vec![(11, 1.25), (12, 1.5)]);
+    assert!(parse_lod_mult_list("x", "40:2,5:99,a:b,7").is_empty());
 }
 
 #[cfg(test)]

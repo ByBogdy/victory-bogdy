@@ -26,6 +26,7 @@ pub mod speech;
 pub mod storage;
 pub mod theme;
 pub mod waits;
+mod waitstats;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;

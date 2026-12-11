@@ -425,7 +425,7 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
 /// What our render target views hold: the resource and the view
 /// description, turned into a host view when a command uses them.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RtvRecord {
     tag: u32,
     described: u32,
@@ -584,8 +584,9 @@ impl View {
 /// without the address: as many as the title has kinds of textures and
 /// sizes of buffers, however often it moves them).
 struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
+    /// How many entries there are; each one's view and generation are in
+    /// [`VIEW_LIST`].
+    len: u32,
     index: FastMap<View, u32>,
     /// Entries naming each resource.
     by_resource: FastMap<usize, Vec<u32>>,
@@ -599,14 +600,106 @@ struct Views {
     shapes: usize,
 }
 
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
+static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+    len: 0,
     index: FastMap::with_hasher(FastHash),
     by_resource: FastMap::with_hasher(FastHash),
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
+
+/// Each [`Views`] entry's view and generation, in stripes by entry: entry
+/// `i` is at `i / VIEW_STRIPES` of stripe `i % VIEW_STRIPES`. Changed only
+/// under [`VIEWS`]' lock (taken first), so what the table holds is what one
+/// list under that lock held; [`view_at`] takes just its entry's stripe, and
+/// so neither waits for a thread looking a view up under [`VIEWS`]' lock nor
+/// passes one lock's line between all the recording threads.
+static VIEW_LIST: ViewList = ViewList::new();
+
+const VIEW_STRIPES: usize = 64;
+
+#[repr(align(128))]
+struct ViewStripe(std::sync::RwLock<Vec<(View, u32)>>);
+
+struct ViewList([ViewStripe; VIEW_STRIPES]);
+
+impl ViewList {
+    const fn new() -> ViewList {
+        ViewList([const { ViewStripe(std::sync::RwLock::new(Vec::new())) }; VIEW_STRIPES])
+    }
+
+    /// Entry `i`'s stripe, read, and its place there.
+    fn read(&self, i: u32) -> (std::sync::RwLockReadGuard<'_, Vec<(View, u32)>>, usize) {
+        let stripe = &self.0[i as usize % VIEW_STRIPES].0;
+        (stripe.read().unwrap_or_else(|e| e.into_inner()), i as usize / VIEW_STRIPES)
+    }
+
+    /// Entry `i`'s stripe, written, and its place there.
+    fn write(&self, i: u32) -> (std::sync::RwLockWriteGuard<'_, Vec<(View, u32)>>, usize) {
+        let stripe = &self.0[i as usize % VIEW_STRIPES].0;
+        (stripe.write().unwrap_or_else(|e| e.into_inner()), i as usize / VIEW_STRIPES)
+    }
+
+    /// The stripes of `entries` (each taken once, in stripe order), for
+    /// changes to several entries a reader sees all of or none.
+    fn write_all(&self, entries: &[u32]) -> [Option<std::sync::RwLockWriteGuard<'_, Vec<(View, u32)>>>; VIEW_STRIPES] {
+        let mut wanted = [false; VIEW_STRIPES];
+        for &i in entries {
+            wanted[i as usize % VIEW_STRIPES] = true;
+        }
+        std::array::from_fn(|s| wanted[s].then(|| self.0[s].0.write().unwrap_or_else(|e| e.into_inner())))
+    }
+
+    /// Entry `i`'s view if `generation` is still its own.
+    fn at(&self, i: u32, generation: u32) -> Option<View> {
+        let (stripe, at) = self.read(i);
+        let (view, current) = stripe.get(at)?;
+        (*current == generation).then(|| view.clone())
+    }
+
+    /// Entry `i`'s view and generation.
+    fn get(&self, i: u32) -> Option<(View, u32)> {
+        let (stripe, at) = self.read(i);
+        stripe.get(at).cloned()
+    }
+
+    fn generation(&self, i: u32) -> u32 {
+        let (stripe, at) = self.read(i);
+        stripe[at].1
+    }
+
+    fn set_view(&self, i: u32, view: View) {
+        let (mut stripe, at) = self.write(i);
+        stripe[at].0 = view;
+    }
+
+    fn set_generation(&self, i: u32, generation: u32) {
+        let (mut stripe, at) = self.write(i);
+        stripe[at].1 = generation;
+    }
+
+    /// Adds entry `i`, the one after the last.
+    fn push(&self, i: u32, entry: (View, u32)) {
+        let (mut stripe, at) = self.write(i);
+        debug_assert_eq!(stripe.len(), at);
+        stripe.push(entry);
+    }
+
+    /// Calls `f` on every entry's view, in no order, and gives the bytes the
+    /// stripes hold (diagnostics: under [`VIEWS`]' lock, so no entry changes
+    /// meanwhile).
+    #[cfg(feature = "diagnostics")]
+    fn each(&self, mut f: impl FnMut(&View)) -> usize {
+        let mut bytes = 0;
+        for stripe in &self.0 {
+            let stripe = stripe.0.read().unwrap_or_else(|e| e.into_inner());
+            stripe.iter().for_each(|(view, _)| f(view));
+            bytes += stripe.capacity() * size_of::<(View, u32)>();
+        }
+        bytes
+    }
+}
 
 /// An Fx-style hasher (multiply and rotate, as rustc's) for the views
 /// table's two maps: their keys are plain words, the maps are private to
@@ -664,16 +757,16 @@ impl std::hash::BuildHasher for FastHash {
 
 type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 
-/// Whether reads of the views table share its lock (a read lock for
-/// [`view_at`]); `BOGDY_VIEWS_RWLOCK=0` makes them take it exclusively as
-/// the plain mutex did. What the table holds is the same either way.
+/// Whether [`view_at`] reads the views table under its entry's stripe of
+/// [`VIEW_LIST`] alone; `BOGDY_VIEWS_RWLOCK=0` makes it take [`VIEWS`]'
+/// lock too, as the plain mutex did. What it reads is the same either way.
 fn views_shared() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("BOGDY_VIEWS_RWLOCK").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
 }
 
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+fn views_write() -> std::sync::MutexGuard<'static, Views> {
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -1015,14 +1108,14 @@ impl Views {
     /// frame, so telling the heap pass to remake them would null a slot
     /// the title has not replaced yet.
     fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+        let Some((view, current)) = VIEW_LIST.get(i) else {
             return;
         };
         if current != generation || self.index.get(&view) != Some(&i) {
             return;
         }
         self.index.remove(&view);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        VIEW_LIST.set_generation(i, ((generation + 1) & GENERATIONS).max(1));
         self.free.push(i);
     }
 
@@ -1032,12 +1125,14 @@ impl Views {
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
+                        VIEW_LIST.set_view(i, view.clone());
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
+                        let i = self.len;
+                        VIEW_LIST.push(i, (view.clone(), 1));
+                        self.len += 1;
+                        i
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -1047,7 +1142,7 @@ impl Views {
                 i
             }
         };
-        [i, self.list[i as usize].1]
+        [i, VIEW_LIST.generation(i)]
     }
 }
 
@@ -1097,17 +1192,15 @@ pub(crate) fn views_kept() -> [u64; 8] {
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
-        match view {
-            View::Constant(..) => constants += 1,
-            View::Placed(..) => placed += 1,
-            _ => {}
-        }
-    }
+    let list_bytes = VIEW_LIST.each(|view| match view {
+        View::Constant(..) => constants += 1,
+        View::Placed(..) => placed += 1,
+        _ => {}
+    });
     [
-        views.list.len() as u64,
+        u64::from(views.len),
         views.free.len() as u64,
-        views.list.capacity() as u64 * each
+        list_bytes as u64
             + views.index.len() as u64 * each * 3 / 2
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
@@ -1555,11 +1648,15 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
-    // Under the views' lock, after the generation is changed: a record read
-    // after a count names no view this release ended at or before it.
+    // Under the views' lock and the entries' stripes, after the generation
+    // is changed: a record read after a count names no view this release
+    // ended at or before it.
+    let mut stripes = VIEW_LIST.write_all(&entries);
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let stripe = stripes[i as usize % VIEW_STRIPES].as_mut().expect("taken by write_all");
+        let at = i as usize / VIEW_STRIPES;
+        let (view, generation) = stripe[at].clone();
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
@@ -1567,7 +1664,7 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        stripe[at].1 = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1587,14 +1684,8 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            if views_shared() {
-                let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-                let (view, current) = views.list.get(i as usize)?;
-                return (*current == generation).then(|| view.clone());
-            }
-            let views = views_write();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            let _all = (!views_shared()).then(views_write);
+            VIEW_LIST.at(i, generation)
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -2046,7 +2137,65 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_placed_desc, shape_of};
+    use super::{VIEW_STRIPES, View, ViewList, normalize_placed_desc, shape_of};
+
+    fn sampler(n: u32) -> View {
+        View::Sampler([n; 13])
+    }
+
+    /// A list of `n` entries, entry `i` a sampler of `i` at generation 1.
+    fn list_of(n: u32) -> ViewList {
+        let list = ViewList::new();
+        for i in 0..n {
+            list.push(i, (sampler(i), 1));
+        }
+        list
+    }
+
+    #[test]
+    fn view_list_keeps_entries_across_stripes() {
+        let n = VIEW_STRIPES as u32 * 3 + 5;
+        let list = list_of(n);
+        for i in 0..n {
+            assert_eq!(list.get(i), Some((sampler(i), 1)));
+            assert_eq!(list.at(i, 1), Some(sampler(i)));
+            assert_eq!(list.at(i, 2), None);
+        }
+        assert_eq!(list.get(n), None);
+        assert_eq!(list.at(n, 1), None);
+        // Stripe 1 holds entries 1, 65, 129 and 193, in order.
+        let (stripe, at) = list.read(VIEW_STRIPES as u32 + 1);
+        assert_eq!(at, 1);
+        assert_eq!(stripe.len(), 4);
+    }
+
+    #[test]
+    fn view_list_changes_one_entry() {
+        let list = list_of(VIEW_STRIPES as u32 * 2);
+        let i = VIEW_STRIPES as u32 + 7;
+        list.set_generation(i, 2);
+        assert_eq!(list.at(i, 1), None);
+        assert_eq!(list.generation(i), 2);
+        list.set_view(i, sampler(99));
+        assert_eq!(list.at(i, 2), Some(sampler(99)));
+        // The stripe's other entry and the next entry are untouched.
+        assert_eq!(list.get(7), Some((sampler(7), 1)));
+        assert_eq!(list.get(i + 1), Some((sampler(i + 1), 1)));
+    }
+
+    #[test]
+    fn view_list_write_all_takes_each_stripe_once() {
+        let list = list_of(VIEW_STRIPES as u32 * 2);
+        // Two entries share stripe 3; stripe 10 is taken too.
+        let taken = list.write_all(&[3, VIEW_STRIPES as u32 + 3, 10]);
+        let held: Vec<usize> = (0..VIEW_STRIPES).filter(|&s| taken[s].is_some()).collect();
+        assert_eq!(held, [3, 10]);
+        // Readers of other stripes go on meanwhile; those of a taken one wait.
+        assert!(list.0[4].0.try_read().is_ok());
+        assert!(list.0[3].0.try_read().is_err());
+        drop(taken);
+        assert!(list.0[3].0.try_read().is_ok());
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {

@@ -12,6 +12,13 @@ Set-StrictMode -Version Latest
 $root = Split-Path $PSScriptRoot -Parent
 if ([string]::IsNullOrWhiteSpace($Executable)) { $Executable = Join-Path $root 'victory-amd.exe' }
 if (!(Test-Path -LiteralPath $Executable -PathType Leaf)) { throw "victory-amd.exe not found: $Executable" }
+# V2.1: the program's own files (fsr\, D3D12\D3D12Core.dll, SDL3.dll) and the Visual C++ runtime: fetched from their makers
+# when missing (pinned SHA-256), or said clearly. VICTORY_NO_AUTO_DEPS=1 only reports.
+$depsCheck = Join-Path $PSScriptRoot 'CHECK_DEPS_AMD.ps1'
+if (Test-Path -LiteralPath $depsCheck -PathType Leaf) {
+    & $depsCheck -Root $root
+    if ($LASTEXITCODE -ne 0) { throw 'Missing files / Faltan archivos: see the messages above / mira los mensajes de arriba.' }
+}
 foreach ($running in 'victory-amd','game_scarlett_master') {
     if (Get-Process $running -ErrorAction SilentlyContinue) { throw 'The game is running: prepare before starting it.' }
 }
@@ -19,7 +26,11 @@ $home_ = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIcto
 if ([string]::IsNullOrWhiteSpace($CacheDirectory)) { $CacheDirectory = Join-Path $home_ 'bogdy-cache' }
 if ([string]::IsNullOrWhiteSpace($LogDirectory)) { $LogDirectory = Join-Path $home_ 'amd-preload-v1\logs' }
 $list = Join-Path $CacheDirectory 'pipelines\created-pipelines.bin'
-if (!(Test-Path -LiteralPath $list -PathType Leaf)) { throw "No pipeline list yet ($list): start the game once first." }
+if (!(Test-Path -LiteralPath $list -PathType Leaf)) {
+    Write-Host 'No pipeline list yet: the first start of the game makes its pipelines (wait for the count at the top); this script only remakes them afterwards (e.g. after a driver update).'
+    Write-Host 'Aun no hay lista de pipelines: la primera partida los crea (espera al contador de arriba); este script solo los rehace despues (p. ej. tras actualizar el driver).'
+    exit 0
+}
 New-Item -ItemType Directory -Force $LogDirectory | Out-Null
 
 # The same switches as PLAY_AMD.ps1 sets for the engine (they are part of the caches' keys).

@@ -182,6 +182,15 @@ pub fn run(
     if let Some(n) = std::env::var("BOGDY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         bogdy_shader::emit::set_host_max_wave(n);
     }
+    // `BOGDY_CARD_MAX_WAVE=64`: the card's own widest wave, as the runtime reads it
+    // (`WaveLaneCountMax`; the host-wave forms that need a wave64-capable card).
+    if let Some(n) = std::env::var("BOGDY_CARD_MAX_WAVE").ok().and_then(|v| v.trim().parse().ok()) {
+        bogdy_shader::emit::set_card_max_wave(n);
+    }
+    // `BOGDY_HOST_AMD=1`: translate as for an AMD host (the forms the runtime picks on one).
+    if std::env::var("BOGDY_HOST_AMD").is_ok_and(|v| v.trim() == "1") {
+        bogdy_shader::emit::set_host_amd(true);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

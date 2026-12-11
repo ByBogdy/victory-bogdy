@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod cpureport;
 pub mod discord;
 pub mod firstperson;
 mod host;
@@ -61,6 +62,8 @@ pub use bogdy_gpu::reflex;
 /// VIctory Bogdy V2.0: the card's real vendor (NVIDIA paths, AMD unchanged).
 pub use bogdy_gpu::vendor;
 pub use bogdy_gpu::{fence::wait_on_address, opt_fence_wait};
+/// V2.1 core W2 (`BOGDY_CORE_WAITS`): waited fence qwords woken by landed writes.
+pub use bogdy_gpu::{core_waits, fence::{stored_wakes, waited_begin, waited_done}};
 pub use bogdy_gpu::antilag;
 pub use modules::xmem::alias_pool_pages;
 pub use bogdy_gpu::title_wc_heap;

@@ -126,6 +126,8 @@ pub(crate) struct Staging {
     /// with when it last saw it grow (ms).
     grown: u64,
     grown_seen: (u64, u64),
+    /// Bytes of each of its arenas ([`ARENA`] unless [`Staging::with_arena`]).
+    arena: u64,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -137,7 +139,16 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made, grown: 0, grown_seen: (0, 0) }
+        Staging { arenas: Vec::new(), current: None, name, made, grown: 0, grown_seen: (0, 0), arena: ARENA }
+    }
+
+    /// The same, with arenas of `bytes` (at least [`ARENA_PIECE_MOST`], so a
+    /// piece that is not a buffer of its own always fits one): the fed heap's
+    /// per-thread queues (`BOGDY_FEED_QUEUES`, `crate::heapfeed`) keep many
+    /// small ones instead of a few of [`ARENA`].
+    pub(crate) const fn with_arena(mut self, bytes: u64) -> Staging {
+        self.arena = if bytes < ARENA_PIECE_MOST { ARENA_PIECE_MOST } else { bytes };
+        self
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -145,8 +156,8 @@ impl Staging {
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
-        let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
+        let (name, made, arena) = (self.name, self.made, self.arena);
+        let want = |own| Want { len, own, name, made, arena };
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
@@ -219,7 +230,7 @@ impl Staging {
     /// room for it.
     fn has_room(&self, piece: u64) -> bool {
         self.current
-            .is_some_and(|i| self.arenas[i].as_ref().is_some_and(|a| a.used + piece <= ARENA))
+            .is_some_and(|i| self.arenas[i].as_ref().is_some_and(|a| a.used + piece <= self.arena))
     }
 
     fn cut_current(&mut self, piece: u64) -> Piece {
@@ -296,6 +307,8 @@ pub(crate) struct Want {
     own: bool,
     name: &'static str,
     made: fn(bool, u64),
+    /// Bytes of an arena of the [`Staging`] that wants it.
+    arena: u64,
 }
 
 impl Want {
@@ -303,7 +316,7 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
+        let bytes = if self.own { self.len } else { self.arena };
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;

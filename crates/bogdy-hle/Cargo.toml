@@ -16,6 +16,7 @@ bogdy-formats.workspace = true
 bogdy-game.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
+bogdy-deflate.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 bogdy-tracy.workspace = true

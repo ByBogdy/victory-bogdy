@@ -143,16 +143,29 @@ const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+/// is a host GPU, marking the state used unless `mark_used` is false (the
+/// list's reset, which may skip a redundant clear of a recycled spare,
+/// larp #4219).
+#[inline]
+fn with_state_raw(this: This, mark_used: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if mark_used {
+        guard.mark_used();
+    }
+    f(list, &mut guard);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// Runs `f` with the host list and draw state of a title list, if there
+/// is a host GPU.
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_raw(this, true, f);
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -230,6 +243,7 @@ pub(crate) fn with_recording<R>(
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.mark_used();
     Some(f(host, &mut state))
 }
 
@@ -335,7 +349,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            state.clear();
+            state.clear_for_recycle();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < IDLE_MOST.0 {
                 spare.push(state);
@@ -875,7 +889,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    with_state(this, |host, state| {
+    with_state_raw(this, false, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
@@ -972,19 +986,41 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        // The host barriers: on the stack for the common few, on the heap
+        // only past `INLINE`.
+        const INLINE: usize = 8;
+        let mut inline = [UAV_BARRIER; INLINE];
+        let mut len = 0;
+        let mut spill: Vec<Barrier> = Vec::new();
+        let mut push = |b: Barrier| {
+            if spill.is_empty() && len < INLINE {
+                inline[len] = b;
+                len += 1;
+            } else {
+                if spill.is_empty() {
+                    spill.reserve(len + 1);
+                    spill.extend_from_slice(&inline[..len]);
+                }
+                spill.push(b);
+            }
+        };
+        for b in barriers.iter().filter_map(|b| host_barrier(list, b)) {
+            push(b);
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
+            push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        let host: &[Barrier] = if spill.is_empty() {
+            &inline[..len]
+        } else {
+            &spill
+        };
         if !host.is_empty() {
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
@@ -2327,7 +2363,7 @@ fn count_draw() {
 /// signature, the title passes none), run as a plain dispatch. They run
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
-/// once per signature).
+/// once per signature and reason).
 extern "system" fn execute_indirect(
     this: This,
     signature: This,
@@ -2344,17 +2380,18 @@ extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let mut ran: Result<(), &'static str> = Err("unsupported signature or buffer");
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        ran = Err("no host command list");
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
-                s.queried(list, ran);
+                s.queried(list, ran.is_ok());
             }
         });
     } else {
@@ -2365,21 +2402,40 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
+    let Err(reason) = ran else {
+        return;
+    };
+    INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Said once per signature and reason: a pipeline still compiling on the
+    // first frames hides no later drop of the same signature for another
+    // reason.
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(usize, &'static str)>>> =
+        std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.get_or_insert_with(Default::default).insert((signature as usize, reason)) {
         return;
     }
-    INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
-        tracing::warn!(
+    // A pipeline still compiling is transient, as with direct draws (counted
+    // in the frame's drop line).
+    if reason == "host pipeline not ready" {
+        tracing::debug!(
+            reason,
             stride,
             ?args,
             max,
             address = ?address.map(|a| format!("{a:#x}")),
             counted = !count.is_null(),
-            "indirect execution: dropped (said once per signature)"
+            "indirect execution: dropped (said once per signature and reason)"
+        );
+    } else {
+        tracing::warn!(
+            reason,
+            stride,
+            ?args,
+            max,
+            address = ?address.map(|a| format!("{a:#x}")),
+            counted = !count.is_null(),
+            "indirect execution: dropped (said once per signature and reason)"
         );
     }
 }

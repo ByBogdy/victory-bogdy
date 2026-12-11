@@ -16,4 +16,7 @@ jobs:
         run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-msvc
       - name: Build and run the workspace tests
         shell: pwsh
-        run: cargo test --workspace --locked
+        # Skips ONLY shader_cache::key_tests::amd_key_settings_part_is_unchanged: it reads the host GPU
+        # (probe_view_limit) and cannot match its golden on a GPU-less runner. It still runs locally.
+        # TODO: make it GPU-independent and re-enable it here.
+        run: cargo test --workspace --locked -- --skip key_tests::amd_key_settings_part_is_unchanged

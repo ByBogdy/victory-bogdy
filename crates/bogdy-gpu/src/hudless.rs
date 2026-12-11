@@ -18,7 +18,7 @@
 //! for it since the target's last present.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -46,7 +46,72 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 pub(crate) fn wanted() -> bool {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| parse_switch(std::env::var("BOGDY_FG_HUDLESS").ok().as_deref()));
-    crate::dlssfg::generated_each() != 0 && takes_capture(asked, crate::dlssfg::running())
+    let running = crate::dlssfg::running();
+    crate::dlssfg::generated_each() != 0
+        && (takes_capture(asked, running)
+            || (asked.is_none() && running == Some(crate::dlssfg::Generator::Fsr) && fsr_hudless() && !crate::fsrfg::proxy()))
+}
+
+/// `BOGDY_FSR_HUDLESS=1` (V2.1 test3, off by default, AMD cards with FSR frame generation
+/// only; the FSR side of larpcity/larp PR #4335, 92aab2f5 + 02ad9ca9, Naitan): the colour
+/// without the interface is captured for FSR too (not under AMD's swap chain, which reads the
+/// back buffer), the copy ring grows from 4 to 6 textures, a copy FSR reads stays leased until
+/// the present's list has run ([`hold`]), and a copy of a list reset unsubmitted is let go
+/// ([`cancel`]). It is the race #4335 fixes (a ring texture written over while the generation
+/// still reads it) that may be behind the flicker that made 416e53fc keep the capture from FSR.
+/// Off, and with DLSS or on another vendor's card: as before.
+pub(crate) fn fsr_hudless() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = parse_switch(std::env::var("BOGDY_FSR_HUDLESS").ok().as_deref()) == Some(true);
+        let amd = crate::vendor::card_vendor() == Some(crate::vendor::AMD);
+        let on = asked && amd;
+        tracing::info!(on, asked, amd, "frame generation: colour without the interface for FSR, leased ring (BOGDY_FSR_HUDLESS; larp #4335)");
+        if on && crate::barriers::keep_dcc() {
+            // (V2.1 audit M6: KEEP_DCC brackets only two in-list copies; the hudless capture of a
+            // texture resting in SHADER_RESOURCE is not one of them.)
+            tracing::warn!(
+                "BOGDY_FSR_HUDLESS and BOGDY_AMD_KEEP_DCC are both on: the hudless copy may read a texture in a \
+                 layout that does not hold a copy; test them apart (and once with the D3D12 debug layer)"
+            );
+        }
+        on
+    })
+}
+
+/// The number of ring textures: 6 with [`fsr_hudless`], else 4 as before.
+fn ring_len() -> usize {
+    if fsr_hudless() { 6 } else { 4 }
+}
+
+/// Ring textures FSR's generation still reads (their addresses), with the lease that keeps
+/// them from being written over ([`hold`]; `BOGDY_FSR_HUDLESS`).
+static HUD_HELD: Mutex<Vec<(usize, Weak<()>)>> = Mutex::new(Vec::new());
+
+/// `BOGDY_FSR_HUDLESS` (larp #4335): a lease on `texture`, a copy handed to FSR's generation,
+/// kept with what the present's list names until it has run; while it lives the ring does not
+/// write over the texture. None (no lease, as before) with the switch off or another generator.
+pub(crate) fn hold(texture: &ID3D12Resource) -> Option<Arc<()>> {
+    if !fsr_hudless() || crate::dlssfg::running() != Some(crate::dlssfg::Generator::Fsr) {
+        return None;
+    }
+    let lease = Arc::new(());
+    let mut held = lock(&HUD_HELD);
+    held.retain(|(_, l)| l.strong_count() > 0);
+    held.push((texture.as_raw() as usize, Arc::downgrade(&lease)));
+    Some(lease)
+}
+
+/// `BOGDY_FSR_HUDLESS` (larp #4335): the pending copy `id` of a list reset without being
+/// submitted is let go, so its ring texture is free at once.
+pub(crate) fn cancel(id: u64) {
+    if id == 0 {
+        return;
+    }
+    let mut pending = lock(&HUD_PENDING);
+    if let Some(i) = pending.iter().position(|c| c.id == id) {
+        pending.swap_remove(i);
+    }
 }
 
 /// `BOGDY_FG_HUDLESS`: off, on, or not said.
@@ -97,7 +162,7 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    textures: Vec<ID3D12Resource>,
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -248,27 +313,30 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let textures = (0..4)
+        let textures = (0..ring_len())
             .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });
     }
     let textures = &slot.as_ref()?.textures;
     // A texture a copy still to be presented names is not written over.
     let pending = lock(&HUD_PENDING);
     let submitted = lock(&HUD_SUBMITTED);
+    // (`BOGDY_FSR_HUDLESS`: nor one FSR's generation still reads, [`hold`].)
+    let held = fsr_hudless().then(|| lock(&HUD_HELD));
     let busy = |t: &ID3D12Resource| {
         let at = t.as_raw() as usize;
         pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+            || held.as_ref().is_some_and(|h| h.iter().any(|(a, l)| *a == at && l.strong_count() > 0))
     };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
+    let count = textures.len();
+    for i in 0..count {
+        let pick = (id as usize + i) % count;
         if !busy(&textures[pick]) {
             return Some(textures[pick].clone());
         }
     }
-    drop((pending, submitted));
+    drop((pending, submitted, held));
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
     None
 }
@@ -331,4 +399,12 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+#[test]
+fn should_keep_four_ring_textures_and_no_lease_with_the_fsr_switch_off() {
+    // (The test process sets no BOGDY_FSR_HUDLESS and has no AMD card made.)
+    assert!(!fsr_hudless());
+    assert_eq!(ring_len(), 4);
 }

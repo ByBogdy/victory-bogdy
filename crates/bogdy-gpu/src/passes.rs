@@ -702,6 +702,10 @@ pub(crate) fn report(frames: f64) {
         per_frame(drain(|c| &c.noop_barriers)),
         per_frame(drain(|c| &c.unknown_signatures)),
     );
+    tracing::debug!(
+        "  title target sets not passed on (same targets on the same host list, BOGDY_SAME_TARGETS_SKIP): {:.0} a frame",
+        per_frame(crate::draw::SAME_TARGETS_SKIPPED.swap(0, Relaxed)),
+    );
     let mut ended = String::new();
     for cause in 0..CAUSES {
         let e = per_frame(drain(|c| &c.ended[cause]));

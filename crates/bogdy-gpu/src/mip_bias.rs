@@ -149,9 +149,178 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     out
 }
 
+/// `BOGDY_AMD_STATIC_SAMPLER_BIAS=1` (off by default, AMD cards only): the static
+/// (immediate) samplers of the root signatures, which `adjust` never reaches and
+/// which carry nearly all of the title's texture sampling, get the level bias of
+/// `BOGDY_MIP_BIAS` (a number; else `BOGDY_SAMPLER_MIP_BIAS` when that is a number)
+/// and the anisotropy floor of `BOGDY_ANISOTROPY`. Only plain trilinear or
+/// anisotropic filters change (never comparison, reduction, point or flat-range
+/// samplers). The root signature's bytes name the cached pipeline blobs, so only
+/// the pipelines with a changed sampler are rebuilt, and only while this is on.
+const STATIC_SWITCH: &str = "BOGDY_AMD_STATIC_SAMPLER_BIAS";
+
+/// The offset for static samplers, `None` while off.
+fn static_offset() -> Option<f32> {
+    static OFFSET: OnceLock<Option<f32>> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        let on = bogdy_core::switches::var(STATIC_SWITCH).is_some_and(|v| v.trim() == "1");
+        if !on {
+            return None;
+        }
+        let number = |name: &str| match bogdy_core::switches::var(name).map(|v| parse(&v)) {
+            Some(Mode::Offset(v)) => Some(v),
+            _ => None,
+        };
+        let offset = number("BOGDY_MIP_BIAS").or_else(|| number(SWITCH)).unwrap_or(0.0);
+        tracing::info!(
+            offset,
+            "textures: static samplers get the level bias offset and the anisotropy floor, AMD only ({STATIC_SWITCH}; bias from BOGDY_MIP_BIAS or {SWITCH})"
+        );
+        Some(offset)
+    })
+}
+
+/// `BOGDY_AMD_TREE_SAMPLER_BIAS=<number>` (V2.1 trees, off by default, AMD
+/// cards only): the level bias (and the `BOGDY_ANISOTROPY` floor) of
+/// [`BOGDY_AMD_STATIC_SAMPLER_BIAS`](STATIC_SWITCH) for the static samplers of
+/// the root signatures of the TREE pipelines alone, those with a shader whose
+/// hash is in [`TREE_SHADERS`] (the tree imposters' pixel programs, hashes as
+/// the title's other forks give them: Northstar-AMD's notes, "Distant trees
+/// and shadows") or in `BOGDY_AMD_TREE_SAMPLER_HASHES=hash,hash` (16 hex
+/// digits each, added). The whole-title switch rebuilds every pipeline (tens of
+/// thousands, 5-8 s each); this one only the few that draw trees, so it can
+/// be tried without that wait. A pipeline that matches is said in the log
+/// (`textures: tree sampler bias`): no line = the hashes are not in this build.
+/// Beats the whole-title switch where both apply.
+const TREE_SWITCH: &str = "BOGDY_AMD_TREE_SAMPLER_BIAS";
+const TREE_HASHES_SWITCH: &str = "BOGDY_AMD_TREE_SAMPLER_HASHES";
+
+/// Pixel programs of the tree imposters (`PS_OctaVsplit` and its variants).
+const TREE_SHADERS: [&str; 4] = ["659fe9cae59dbd88", "4a399c417a239bc8", "59b1ba494f18c894", "7115e46a79c78f98"];
+
+struct Tree {
+    offset: f32,
+    hashes: Vec<String>,
+}
+
+fn tree() -> Option<&'static Tree> {
+    static TREE: OnceLock<Option<Tree>> = OnceLock::new();
+    TREE.get_or_init(|| {
+        let raw = bogdy_core::switches::var(TREE_SWITCH)?;
+        let offset = match parse(&raw) {
+            Mode::Offset(v) => v.clamp(-4.0, 4.0),
+            _ => {
+                tracing::warn!("{TREE_SWITCH}={raw}: not a number other than 0; the tree samplers stay as the title made them");
+                return None;
+            }
+        };
+        let mut hashes: Vec<String> = TREE_SHADERS.iter().map(|h| (*h).to_owned()).collect();
+        if let Some(extra) = bogdy_core::switches::var(TREE_HASHES_SWITCH) {
+            hashes.extend(extra.split([',', ';', ' ']).map(|h| h.trim().to_ascii_lowercase()).filter(|h| h.len() == 16));
+        }
+        tracing::info!(offset, ?hashes, "textures: static samplers of the tree pipelines get the level bias offset, AMD only ({TREE_SWITCH})");
+        Some(Tree { offset, hashes })
+    })
+    .as_ref()
+}
+
+/// The static-sampler offset for a pipeline whose shaders have `hashes`:
+/// `Some` only on AMD, with the switch on, when one is a tree shader.
+pub(crate) fn tree_pipeline<'a>(is_amd: bool, hashes: impl IntoIterator<Item = &'a str>) -> Option<f32> {
+    if !is_amd {
+        return None;
+    }
+    let t = tree()?;
+    let mut hit = None;
+    for h in hashes {
+        if t.hashes.iter().any(|x| x == h) {
+            hit = Some(h.to_owned());
+            break;
+        }
+    }
+    let hit = hit?;
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let n = MADE.fetch_add(1, Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(shader = %hit, n, offset = t.offset, "textures: tree sampler bias applied to a host pipeline ({TREE_SWITCH})");
+    }
+    Some(t.offset)
+}
+
+/// A static sampler's `(bias, anisotropy)` for a tree pipeline at `offset`
+/// ([`tree_pipeline`]); the same rules as the whole-title switch.
+pub(crate) fn adjust_static_tree(
+    offset: f32,
+    filter: u32,
+    bias: f32,
+    anisotropy: u32,
+    comparison: u32,
+    min_lod: f32,
+    max_lod: f32,
+) -> (f32, u32) {
+    static_with(offset, filter, bias, anisotropy, comparison, min_lod, max_lod)
+}
+
+/// A static sampler's `(bias, anisotropy)` after `BOGDY_AMD_STATIC_SAMPLER_BIAS`;
+/// as given while it is off or `is_amd` is false.
+pub(crate) fn adjust_static(
+    is_amd: bool,
+    filter: u32,
+    bias: f32,
+    anisotropy: u32,
+    comparison: u32,
+    min_lod: f32,
+    max_lod: f32,
+) -> (f32, u32) {
+    if !is_amd {
+        return (bias, anisotropy);
+    }
+    let Some(offset) = static_offset() else {
+        return (bias, anisotropy);
+    };
+    static_with(offset, filter, bias, anisotropy, comparison, min_lod, max_lod)
+}
+
+fn static_with(
+    offset: f32,
+    filter: u32,
+    bias: f32,
+    anisotropy: u32,
+    comparison: u32,
+    min_lod: f32,
+    max_lod: f32,
+) -> (f32, u32) {
+    let desc = D3D12_SAMPLER_DESC {
+        Filter: windows::Win32::Graphics::Direct3D12::D3D12_FILTER(filter as i32),
+        MipLODBias: bias,
+        MaxAnisotropy: anisotropy,
+        ComparisonFunc: windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC(comparison as i32),
+        MinLOD: min_lod,
+        MaxLOD: max_lod,
+        ..Default::default()
+    };
+    // NEVER (1) is "no comparison"; apply() keeps any other.
+    let (out, _) = apply(desc, offset);
+    let aniso = crate::sampler::raised_anisotropy(filter, anisotropy);
+    (out.MipLODBias, aniso)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_samplers_follow_the_same_rules() {
+        // trilinear (0x15), offset -0.5
+        assert_eq!(static_with(-0.5, 0x15, 0.0, 1, 1, 0.0, 1000.0).0, -0.5);
+        // point (0x00), comparison (LESS = 2) and flat range stay
+        assert_eq!(static_with(-0.5, 0x00, 0.0, 1, 1, 0.0, 1000.0).0, 0.0);
+        assert_eq!(static_with(-0.5, 0x15, 0.0, 1, 2, 0.0, 1000.0).0, 0.0);
+        assert_eq!(static_with(-0.5, 0x15, 0.0, 1, 1, 0.0, 0.0).0, 0.0);
+        // not AMD: untouched
+        assert_eq!(adjust_static(false, 0x15, 0.25, 1, 1, 0.0, 1000.0), (0.25, 1));
+    }
+
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_COMPARISON_FUNC_LESS, D3D12_FILTER_ANISOTROPIC, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
         D3D12_FILTER_MIN_MAG_MIP_POINT,
@@ -166,6 +335,17 @@ mod tests {
             MaxLOD: 1000.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn tree_pipelines_follow_the_static_rules_and_only_on_amd() {
+        assert_eq!(adjust_static_tree(-1.0, 0x15, 0.0, 1, 1, 0.0, 1000.0).0, -1.0);
+        assert_eq!(adjust_static_tree(-1.0, 0x00, 0.0, 1, 1, 0.0, 1000.0).0, 0.0);
+        // The switch is unset in the test run: nothing, AMD or not.
+        if std::env::var_os(TREE_SWITCH).is_none() {
+            assert_eq!(tree_pipeline(true, ["659fe9cae59dbd88"]), None);
+        }
+        assert_eq!(tree_pipeline(false, ["659fe9cae59dbd88"]), None);
     }
 
     #[test]

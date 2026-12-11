@@ -21,6 +21,7 @@ bogdy-formats = { path = "crates/bogdy-formats" }
 bogdy-pipeline = { path = "crates/bogdy-pipeline" }
 bogdy-game = { path = "crates/bogdy-game" }
 bogdy-tracy = { path = "crates/bogdy-tracy" }
+bogdy-deflate = { path = "crates/bogdy-deflate" }
 
 # External crates
 anyhow = "1.0.104"

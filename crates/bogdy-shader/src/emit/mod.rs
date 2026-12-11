@@ -121,7 +121,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, host_amd_now, heap_first_lane, heap_nonuniform_programs, host_uses_wave32, hair_wave64_on, native_wave64_program, set_card_max_wave, quad_live_on, set_host_amd, set_host_max_wave, set_host_rdna2,
+    access_clamp_enabled, bvh_fences_enabled, host_amd_now, heap_first_lane, heap_nonuniform_programs, host_uses_wave32, hair_wave64_on, native_wave64_program, set_card_max_wave, split_wave64_on, quad_live_on, set_host_amd, set_host_max_wave, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -186,17 +186,31 @@ pub fn uniform_loads() -> bool {
     *ON.get_or_init(|| std::env::var_os("BOGDY_UNIFORM_LOADS").is_some_and(|v| v == "1"))
 }
 
-/// `BOGDY_NATIVE_F16_RNE=1`: an f32 narrowed to f16 rounding to nearest even (`f16_bits` without
+/// `BOGDY_NATIVE_F16_RNE` (on by default on an AMD host only; `0` off, any other value on): an f32 narrowed to f16 rounding to nearest even (`f16_bits` without
 /// `rtz`: about 42 integer operations on the bits) takes about 18 operations with the native
 /// half type (SM 6.2; the module already says SM 6.6): the f32 adder rounds the value to the half
 /// grid and `fptrunc float to half` (exact then) gives the bits (`f16_bits_native_rne`). A bare
 /// `fptrunc` is not used: AMD's driver rounds it toward zero. The shader then declares
 /// LowPrecisionPresent and UseNativeLowPrecision (`SFI0` 0x40000), only if a half or i16 is left
-/// in it after the clean-up. Off by default.
+/// in it after the clean-up.
 /// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+/// `BOGDY_NATIVE_F16_MATH` (on by default on an AMD host only; `0` off, any other value on): the console's 16-bit float adds, multiplies and fused
+/// multiply-adds (`v_add_f16`, `v_mul_f16`, `v_fma_f16`, their packed `v_pk_` forms and the
+/// rest of [`crate::emit::lower`]'s list) are the host's own half operations where MODE rounds
+/// 16-bit results to nearest even, as the console's do: one IEEE operation on halves, rounded
+/// once, with half denormals kept (SM 6.2's rule for native 16-bit types), the result the
+/// console's bit for bit (a fused multiply-add included, which the f32 form rounds twice).
+/// Otherwise each is computed in f32 and rounded back to 16 bits on the integer bits
+/// ([`crate::emit::lower`]'s `f16_bits`: about 42 operations a result). Where the program sets
+/// rounding toward zero the f32 form stays. Part of the translation ([`crate::SWITCHES`]).
+pub fn native_f16_math() -> bool {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    lower::vendor_switch(&ENV, "BOGDY_NATIVE_F16_MATH")
+}
+
 pub fn native_f16_rne() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("BOGDY_NATIVE_F16_RNE").ok().as_deref().map(str::trim), Some("1")))
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    lower::vendor_switch(&ENV, "BOGDY_NATIVE_F16_RNE")
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -231,6 +245,40 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+}
+
+/// `BOGDY_LIMIT_EXITS` (on by default on an AMD host only; `0` off, any other value on; in [`crate::SWITCHES`]): in a compute
+/// program, a counted loop whose back edge goes back without a test of its own
+/// leaves at the iteration limit ([`loop_limit`]) by an exit branch it already
+/// has, one before every such back edge, and goes on after the loop, as a lane
+/// does from a loop whose back edge has a test. Without it (or where the loop
+/// has no such exit) the back edge gets a way out to the end of the program: a
+/// way out of every loop around it too, which the AMD compiler of the PC
+/// driver joins at the end of each of them with all the values they carry
+/// (CS 7a071f90, gfx1100: 2368 bytes of scratch and 256 VGPRs with those ways
+/// out, none and 193 VGPRs without). (Flags that kept a lane the limit stopped
+/// out of the loops after it cost CS 39f0e9ae twice the scratch reloads of
+/// none, 8006 against 3948, so a lane in nested loops can come to the limit
+/// again in each, as from loops whose back edge has the test.)
+pub fn limit_exits() -> bool {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    lower::vendor_switch(&ENV, "BOGDY_LIMIT_EXITS")
+}
+
+/// The V2.1 translator switches that are on by default on an AMD host only, as they stand
+/// (native f16 math, native f16 RNE, limit exits, vector s_buffer reads, split wave 64,
+/// skip procedural primitives). On a host that is not AMD they are off unless a tester sets
+/// them to something other than `0`, which is what a translation made there depends on;
+/// `bogdy-gpu`'s cache key takes them in there (never on AMD, whose key stays as it was).
+pub fn vendor_gated_switches() -> [bool; 6] {
+    [
+        native_f16_math(),
+        native_f16_rne(),
+        limit_exits(),
+        lower::sbuffer_width() == 4,
+        lower::split_wave64_on(),
+        lower::skip_procedural_on(),
+    ]
 }
 
 /// `BOGDY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -352,7 +400,21 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    PROMOTED_WAVE64.set(None);
+    // (what a translation this one is part of saw so far, restored after it)
+    let outer = lower::take_hit_split_wave(false);
+    let wave32 = host_uses_wave32();
     let first = translate_for_host(container);
+    let split = lower::take_hit_split_wave(outer);
+    // `BOGDY_SPLIT_WAVE64` (on unless `0`): a compute program whose 32-lane form splits each console wave
+    // into two host waves that meet through group memory (its LDS, or the lane exchange) is
+    // translated once more for the card's own waves of 64, and kept so when it translates.
+    if split && wave32 && lower::split_wave64_on() {
+        if let Ok(shader) = lower::with_native_wave64(|| translate_for_host(container)) {
+            PROMOTED_WAVE64.set(Some(Container::parse(container).map_or(0, |c| by_hash::hash(&c))));
+            return Ok(shader);
+        }
+    }
     // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
     // that does not translate for 64 lanes is translated once more with the forms for 32
     // lanes, the ones tested on NVIDIA. Every program that translates stays as it was.
@@ -512,6 +574,16 @@ thread_local! {
     /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
+    /// The program hash of the last [`translate`] on this thread that `BOGDY_SPLIT_WAVE64`
+    /// kept in the card's waves of 64 ([`take_promoted_wave64`]).
+    static PROMOTED_WAVE64: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The program hash of the last translation on this thread that was kept in the card's
+/// native waves of 64 because its 32-lane form split each console wave in two host waves
+/// meeting through group memory (`BOGDY_SPLIT_WAVE64`, [`split_wave64_on`]); taken once.
+pub fn take_promoted_wave64() -> Option<u64> {
+    PROMOTED_WAVE64.take()
 }
 
 /// Whether the last translation on this thread fell back to killed lanes leaving at the kill,

@@ -469,6 +469,12 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// [`super::limit_exits`]: by IR block, the loops whose iteration limit its exit
+    /// branch also tests (header, and the block outside the loop it leaves to).
+    limit_exits: HashMap<usize, Vec<(usize, usize)>>,
+    /// The back edges (IR blocks) without a test of their own whose loop's limit an exit
+    /// branch tests (`limit_exits`): they only go back.
+    free_latches: HashSet<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -615,8 +621,11 @@ struct Span {
 /// [`super::loop_limit`] says otherwise. The console runs a loop as long as
 /// its data says; data the host has not mirrored yet (a null view reads
 /// zeros) can make that four billion iterations, which hangs the host GPU
-/// until the driver resets it. A lane that reaches the limit leaves the
-/// program as killed (a pixel discards).
+/// until the driver resets it. A lane that reaches the limit leaves the loop
+/// by its exit where the back edge has a test (or, with
+/// [`super::limit_exits`], an exit branch before a back edge without one
+/// tests the count) and goes on after it, else the program as killed (a
+/// pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
@@ -2116,6 +2125,22 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether every buffer access's offset or element index is clamped below 2 GiB of
+/// bytes (`shader::Shader::op`): for a host that adds an offset to a view's address
+/// without bounding it (NVIDIA under vkd3d-proton, base project pull requests 526 and
+/// 542). On by default except on AMD GPUs, whose native D3D12 views bound every access
+/// themselves (zeros past the end either way), where the clamp is only a `UMin` per
+/// access; overrideable via `BOGDY_ACCESS_CLAMP=0|1`. RX 7900 XTX, settled world
+/// scene: see the commit that made it.
+pub fn access_clamp_enabled() -> bool {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    match env_once(&ENV, "BOGDY_ACCESS_CLAMP").map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
@@ -2129,6 +2154,17 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+/// `BOGDY_BARRIER_GROUP_UAV=1` (A/B aid, off by default): a translated `s_barrier` in a
+/// program that writes UAVs fences them for the thread group (`dx.op.barrier` mode
+/// `1 | 4 | 8`, UAV_FENCE_THREAD_GROUP) instead of the whole device (`1 | 2 | 8`,
+/// UAV_FENCE_GLOBAL). The BVH builder's device fences ([`bvh_fences_enabled`]) are not
+/// affected. It changes the translation and is in `crate::SWITCHES`, so the shader cache
+/// keys on it.
+fn barrier_group_uav() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("BOGDY_BARRIER_GROUP_UAV").ok().as_deref().map(str::trim), Some("1")))
+}
+
 /// `BOGDY_AMD_NO_WIDEN=0` (V1.4 FINAL, bisect aid): compute programs of one console
 /// wave are widened on AMD as in V1.3 (8a22fbc) instead of taking a non-uniform handle
 /// (larp-amd 9c7e9428 turned the widening off on AMD for an amdxc64 crash on RX 9000:
@@ -2140,6 +2176,26 @@ pub(super) fn amd_no_widen() -> bool {
 /// Whether [`set_host_amd`] said the host GPU is AMD.
 pub fn host_amd_now() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A translator switch that is on by default on an AMD host only (V2.1 vendor gate:
+/// AMD and NVIDIA are kept apart, so what was measured on Radeon cards alone does not
+/// change an NVIDIA card's translations): `explicit` is the environment value. `0` turns it
+/// off, any other value on, whatever the vendor (so a tester sets `1` on NVIDIA); unset, it is
+/// `amd`.
+pub(super) fn amd_default_switch(explicit: Option<&str>, amd: bool) -> bool {
+    match explicit.map(str::trim) {
+        Some("0") => false,
+        Some(_) => true,
+        None => amd,
+    }
+}
+
+/// [`amd_default_switch`] of environment switch `name` (read once a run into `cell`) on the
+/// host [`set_host_amd`] told, read at each call (the vendor is known after the first
+/// call may have been made).
+pub(super) fn vendor_switch(cell: &'static std::sync::OnceLock<Option<String>>, name: &str) -> bool {
+    amd_default_switch(env_once(cell, name), host_amd_now())
 }
 
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2515,6 +2571,11 @@ pub fn host_uses_wave32() -> bool {
     if native_wave64_program(super::by_hash::current_hash()) {
         return false;
     }
+    // (a split-wave compute program retried for the card's native waves of 64,
+    // [`with_native_wave64`])
+    if NATIVE_WAVE64.get() && CARD_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) >= 64 {
+        return false;
+    }
     FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
@@ -2545,6 +2606,20 @@ pub fn hair_wave64_on() -> bool {
         && *SWITCH.get_or_init(|| std::env::var("BOGDY_HAIR_WAVE64").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `BOGDY_SPLIT_WAVE64` (on by default on an AMD host only, `0` off, any other value on; in `crate::SWITCHES`): on a card that has
+/// waves of 64 though the run uses waves of 32, a console wave64 compute program whose
+/// 32-lane form splits it into two host waves that meet through group memory (its LDS or
+/// its cross-half lane exchange, as [`native_wave64_program`] does for the hair shadow
+/// masks by hash) is translated once more for waves of 64 ([`with_native_wave64`]) and
+/// kept in that form when it translates. RX 7900 XTX, settled world scene, three
+/// interleaved runs each: 29.09 +/- 0.31 ms a frame off, 28.30 +/- 0.38 on (faster in
+/// every round, by 0.66-0.92 ms); default build, three more each: 28.75 +/- 0.15 off,
+/// 27.80 +/- 0.04 on.
+pub fn split_wave64_on() -> bool {
+    static SWITCH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CARD_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) >= 64 && vendor_switch(&SWITCH, "BOGDY_SPLIT_WAVE64")
+}
+
 /// Whether a wave32 pixel/vertex program's lane-mask reads (`s_bcnt1`,
 /// `s_ff1`, `s_cmp_eq/lg_u32`) take both dwords of the host's ballot, so a
 /// driver that runs it in waves of 64 asks the upper 32 lanes too (xmem #344:
@@ -2558,6 +2633,29 @@ pub(super) fn wide_ballots_on() -> bool {
 thread_local! {
     /// See [`with_forced_wave32`].
     static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_native_wave64`].
+    static NATIVE_WAVE64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a lowering on this thread split a console wave64 compute program into two
+    /// host waves of 32 that meet through group memory (its LDS or the lane exchange);
+    /// see [`take_hit_split_wave`].
+    static HIT_SPLIT_WAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (one program's translation) with the forms for the card's native waves of 64
+/// although the run uses waves of 32 ([`split_wave64_on`]): [`host_uses_wave32`] is false
+/// inside it when the card has waves of 64.
+pub(super) fn with_native_wave64<R>(f: impl FnOnce() -> R) -> R {
+    let was = NATIVE_WAVE64.replace(true);
+    let r = f();
+    NATIVE_WAVE64.set(was);
+    r
+}
+
+/// Sets whether a lowering split a program into two meeting host waves since the last
+/// call, returning what it was: `take_hit_split_wave(false)` clears it before a
+/// translation, and what it returns after is what that translation did.
+pub(super) fn take_hit_split_wave(to: bool) -> bool {
+    HIT_SPLIT_WAVE.replace(to)
 }
 
 /// Whether `v_interp_p2_f16` honours omod, clamp and the high half (see below).
@@ -3044,6 +3142,10 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            // (for `BOGDY_SPLIT_WAVE64`: the two host waves meet through group memory)
+            if split_lds || exchange.is_some() {
+                HIT_SPLIT_WAVE.set(true);
+            }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
@@ -3297,6 +3399,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            limit_exits: HashMap::new(),
+            free_latches: HashSet::new(),
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
@@ -3947,6 +4051,11 @@ impl<'a> Lower<'a> {
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
             }
+        }
+        // (the loop report says which loop stopped from the back edge; compute programs
+        // only, as measured)
+        if super::limit_exits() && !super::loop_report() && self.s.threads.is_some() && self.s.mesh.is_none() {
+            self.place_limit_exits(&order);
         }
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
@@ -5399,6 +5508,19 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         if !rtz && super::native_f16_rne() {
             return self.f16_bits_native_rne(f);
+        }
+        if rtz && super::native_f16_rne() && !rdna4_f16_enabled() {
+            // Toward zero: `f` made the half it rounds to ([`Self::f16_exact`]: the mantissa
+            // cut, denormals in units of 2^-24, a finite overflow 65504, infinities and NaN
+            // as they are), which `fptrunc` then gives exactly whatever the host's rounding
+            // (about 17 operations for the 27 below). A NaN keeps the top of its payload,
+            // quieted, as in [`Self::f16_bits_native_rne`].
+            let p = self.f16_exact(f, true);
+            let (half, i16t) = (self.s.m.half(), self.s.m.int(16));
+            let h = self.s.m.cast(c, Cast::FpTrunc, p, half);
+            let h = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+            self.s.flags |= flags::NATIVE_16;
+            return self.s.m.cast(c, Cast::ZExt, h, self.s.t.i32);
         }
         if rdna4_f16_enabled() {
             // On the RDNA4 path, the translator rounds the input before emitting
@@ -7900,7 +8022,13 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                // `BOGDY_BARRIER_GROUP_UAV=1` (A/B, off by default): the
+                // UAV fence is the group's (4) instead of the device's (2).
+                let mode = match (self.writes_uavs, barrier_group_uav()) {
+                    (true, true) => 1 | 4 | 8,
+                    (true, false) => 1 | 2 | 8,
+                    (false, _) => 1 | 8,
+                };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -11902,6 +12030,48 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        if v.omod == 0
+            && matches!(
+                name,
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_fmac_f16" | "v_max_f16"
+                    | "v_min_f16" | "v_max3_f16" | "v_min3_f16"
+            )
+            && self.native16()
+        {
+            let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
+            let h = match name {
+                "v_max_f16" => self.half_op("max", &[a, b], v.clamp),
+                "v_min_f16" => self.half_op("min", &[a, b], v.clamp),
+                "v_max3_f16" | "v_min3_f16" => {
+                    let third = self.half_hsrc(inst, 2)?;
+                    self.half_op(&name[2..6], &[a, b, third], v.clamp)
+                }
+                "v_add_f16" => self.half_op("add", &[a, b], v.clamp),
+                "v_sub_f16" => self.half_op("sub", &[a, b], v.clamp),
+                "v_subrev_f16" => self.half_op("sub", &[b, a], v.clamp),
+                "v_mul_f16" => self.half_op("mul", &[a, b], v.clamp),
+                _ => {
+                    let acc = if name == "v_fmac_f16" {
+                        // The accumulator is the destination's half that is written.
+                        let Some(Operand::Vector { reg, .. }) = v.dst else {
+                            return Err("an accumulator");
+                        };
+                        let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                        let x = if v.opsel >> 3 & 1 != 0 {
+                            let k16 = self.s.m.i32(16);
+                            self.s.m.bin(c, Bin::LShr, x, k16)
+                        } else {
+                            x
+                        };
+                        self.to_half(x)
+                    } else {
+                        self.half_hsrc(inst, 2)?
+                    };
+                    self.half_op("fma", &[a, b, acc], v.clamp)
+                }
+            };
+            return self.write_half(inst, h, guard);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -12153,6 +12323,98 @@ impl<'a> Lower<'a> {
     /// 16 bits: op_sel picks the half the low result reads, op_sel_hi the
     /// half the high result reads. Packed integer instructions see the f32
     /// bits of an inline float constant.
+    /// Whether 16-bit float results here are the host's own half operations
+    /// (`BOGDY_NATIVE_F16_MATH`; MODE rounds them to nearest even here, [`Self::f16_narrow`]).
+    fn native16(&self) -> bool {
+        super::native_f16_math() && self.mode16 != Some(3)
+    }
+
+    /// The low 16 bits of `x` as a half.
+    fn to_half(&mut self, x: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.m.int(16);
+        let half = self.s.m.half();
+        self.s.flags |= flags::NATIVE_16;
+        let t = self.s.m.cast(c, Cast::Trunc, x, i16t);
+        self.s.m.cast(c, Cast::Bitcast, t, half)
+    }
+
+    /// A half's bits in the low 16 bits of an i32 (the rest 0).
+    fn from_half(&mut self, h: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.m.int(16);
+        let t = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, t, self.s.t.i32)
+    }
+
+    /// The half operation `name` (`add`, `sub`, `mul`, `fma`, `max`, `min`, `max3`, `min3`)
+    /// of halves `x`, clamped to [0, 1] with `clamp`, as the bits of its half result
+    /// (`BOGDY_NATIVE_F16_MATH`).
+    fn half_op(&mut self, name: &str, x: &[V], clamp: bool) -> V {
+        let c = self.cur;
+        let half = self.s.m.half();
+        let mut r = match name {
+            "add" => self.s.m.bin(c, Bin::Add, x[0], x[1]),
+            "sub" => self.s.m.bin(c, Bin::Sub, x[0], x[1]),
+            "mul" => self.s.m.bin(c, Bin::Mul, x[0], x[1]),
+            "fma" => self.s.op(c, "tertiary.f16", Attr::ReadNone, half, 46, &[x[0], x[1], x[2]]),
+            "max" | "min" => {
+                let r = self.max_min_half(name == "max", x[0], x[1]);
+                self.to_half(r)
+            }
+            _ => {
+                let max = name == "max3";
+                let t = self.max_min_half(max, x[0], x[1]);
+                let t = self.to_half(t);
+                let r = self.max_min_half(max, t, x[2]);
+                self.to_half(r)
+            }
+        };
+        if clamp {
+            r = self.s.op(c, "unary.f16", Attr::ReadNone, half, 7, &[r]);
+        }
+        self.from_half(r)
+    }
+
+    /// [`Self::max_min`] of halves, as the bits of the result: the host's FMax/FMin on
+    /// halves, -0 ordered below +0 as the hardware orders them. The result is one of the
+    /// operands, so nothing is rounded (the f32 form rounds it back to 16 bits all the same).
+    fn max_min_half(&mut self, max: bool, a: V, b: V) -> V {
+        let c = self.cur;
+        let half = self.s.m.half();
+        let r = self.s.op(c, "binary.f16", Attr::ReadNone, half, if max { 35 } else { 36 }, &[a, b]);
+        let r = self.from_half(r);
+        let (ia, ib) = (self.from_half(a), self.from_half(b));
+        let either = self.s.m.bin(c, Bin::Or, ia, ib);
+        let magnitude = self.s.m.i32(0x7FFF);
+        let either = self.s.m.bin(c, Bin::And, either, magnitude);
+        let zero = self.s.m.i32(0);
+        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
+        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
+        let op = if max { Bin::And } else { Bin::Or };
+        let sign = self.s.m.bin(c, op, ia, ib);
+        self.s.m.select(c, zeros, sign, r)
+    }
+
+    /// Source `k` of a 16-bit operation as a half, its abs and neg modifiers
+    /// applied to the sign bit as the console applies them.
+    fn half_hsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let mut h = self.half_src(inst, k)?;
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let m = self.s.m.i32(0x7FFF);
+            h = self.s.m.bin(c, Bin::And, h, m);
+        }
+        if v.neg >> k & 1 != 0 {
+            let m = self.s.m.i32(0x8000);
+            h = self.s.m.bin(c, Bin::Xor, h, m);
+        }
+        Ok(self.to_half(h))
+    }
+
     fn packed_src(&mut self, inst: &Inst, k: usize, high: bool, float: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -12195,7 +12457,23 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
+        let native = float && matches!(op, "add_f16" | "mul_f16" | "fma_f16" | "max_f16" | "min_f16") && self.native16();
         for high in [false, true] {
+            if native {
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let mut h = self.packed_src(inst, k, high, float)?;
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let m = self.s.m.i32(0x8000);
+                        h = self.s.m.bin(c, Bin::Xor, h, m);
+                    }
+                    xs.push(self.to_half(h));
+                }
+                let name = op.trim_end_matches("_f16");
+                halves.push(self.half_op(name, &xs, v.clamp));
+                continue;
+            }
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
@@ -14958,8 +15236,13 @@ impl<'a> Lower<'a> {
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if self.free_latches.contains(&b) {
+                    // (an exit branch of the loop tests the count: `limit_exits`)
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -15051,6 +15334,23 @@ impl<'a> Lower<'a> {
                     }
                     _ => cond,
                 };
+                // The iteration limit of the loops whose back edges have no test
+                // (`limit_exits`): a lane leaves by this exit once the count (of the
+                // iterations before this one) reaches it.
+                let cond = match self.limit_exits.get(&b).cloned() {
+                    Some(loops) => loops.into_iter().fold(cond, |cond, (h, out)| {
+                        let count = self.counters[&h].0;
+                        let limit = self.limit_value();
+                        if out == taken {
+                            let over = self.s.m.cmp(self.cur, pred::IUGE, count, limit);
+                            self.s.m.bin(self.cur, Bin::Or, cond, over)
+                        } else {
+                            let ok = self.s.m.cmp(self.cur, pred::IULT, count, limit);
+                            self.s.m.bin(self.cur, Bin::And, cond, ok)
+                        }
+                    }),
+                    None => cond,
+                };
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
@@ -15118,24 +15418,7 @@ impl<'a> Lower<'a> {
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
-        // Per stage unless the switch names one: a loop that never meets its
-        // exit (a count read from a buffer the host has not got yet, say)
-        // runs to the limit in every lane. A million iterations a pixel
-        // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        let limit = self.s.m.i32(limit);
+        let limit = self.limit_value();
         let over = self.s.m.cmp(c, p, next, limit);
         if super::loop_report() {
             // The loop report: the lanes the limit stops here say which
@@ -15153,6 +15436,99 @@ impl<'a> Lower<'a> {
             .1
             .push((next, self.cur));
         over
+    }
+
+    /// The iteration limit of this program's loops.
+    fn limit_value(&mut self) -> V {
+        // Per stage unless the switch names one: a loop that never meets its
+        // exit (a count read from a buffer the host has not got yet, say)
+        // runs to the limit in every lane. A million iterations a pixel
+        // hung the GPU for seconds a draw until Windows reset it
+        // (PS_Textured_Eight).
+        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
+        // past 256 or a compute loop past 4,096 is cut short. (They were
+        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
+        // 14-25 frames in, in a minimap or shadow mesh draw; with every
+        // loop cut at 64 it ran 90 frames. Raise them again once shaders
+        // stop reading data that is not there yet.)
+        let limit = match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        };
+        self.s.m.i32(limit)
+    }
+
+    /// [`super::limit_exits`]: each counted loop with a back edge that has no test of its
+    /// own (a jump back) gets as its limit's test an exit branch it has that comes before
+    /// every such back edge (dominates them), the one nearest its header: forward on both
+    /// sides, one of them outside the loop. Then the lanes the limit stops leave the loop
+    /// there, and no way out of the program leaves the loops around it. A loop without such
+    /// a branch keeps the way out ([`Self::abort_block`]).
+    fn place_limit_exits(&mut self, order: &[usize]) {
+        let p = self.x.p;
+        let st = self.x.st;
+        let idom = crate::ir::idoms(&p.blocks, order, &self.rpo);
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            let d = idom[b];
+            if d == b || d == usize::MAX {
+                return false;
+            }
+            b = d;
+        };
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable_by_key(|&h| self.rpo[h]);
+        for h in headers {
+            let latches: Vec<usize> = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some() && self.rpo[h] <= self.rpo[q])
+                .collect();
+            let jumps: Vec<usize> = latches
+                .iter()
+                .copied()
+                .filter(|&q| st.exits[q] == LaneExit::Jump(h))
+                .collect();
+            if jumps.is_empty() || !jumps.iter().all(|&q| dominates(h, q)) {
+                continue;
+            }
+            // The loop: the blocks that reach a back edge without passing the header.
+            let mut inside = vec![false; p.blocks.len()];
+            inside[h] = true;
+            let mut work = latches;
+            while let Some(b) = work.pop() {
+                if !inside[b] {
+                    inside[b] = true;
+                    work.extend(p.blocks[b].preds.iter().copied().filter(|&q| self.block[q].is_some()));
+                }
+            }
+            let exit = order
+                .iter()
+                .copied()
+                .filter(|&x| inside[x] && !st.wide.contains(&x))
+                .filter(|&x| jumps.iter().all(|&q| dominates(x, q)))
+                .find_map(|x| match st.exits[x] {
+                    LaneExit::Branch { taken, not_taken, .. }
+                        if self.rpo[x] < self.rpo[taken] && self.rpo[x] < self.rpo[not_taken] =>
+                    {
+                        match (inside[taken], inside[not_taken]) {
+                            (true, false) => Some((x, not_taken)),
+                            (false, true) => Some((x, taken)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                });
+            if let Some((x, out)) = exit {
+                self.limit_exits.entry(x).or_default().push((h, out));
+                self.free_latches.extend(jumps);
+            }
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -16190,8 +16566,46 @@ mod native_rne_tests {
     }
 }
 
-/// `BOGDY_VEC_SBUFFER=1`: `s_buffer_load` x2-x16 reads up to 4 dwords with one raw load; else 1.
-fn sbuffer_width() -> u32 {
-    static W: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *W.get_or_init(|| if std::env::var("BOGDY_VEC_SBUFFER").is_ok_and(|v| v.trim() == "1") { 4 } else { 1 })
+/// `BOGDY_VEC_SBUFFER` (on by default on an AMD host only; `0` off, any other value on): `s_buffer_load` x2-x16 reads up to 4 dwords with one
+/// raw load; with `0`, 1. The same dwords either way, out of bounds too: a raw load zeroes
+/// each 32-bit component out of the view's bounds alone (D3D11.3 functional spec, 22.4.10
+/// `ld_raw`). RX 7900 XTX, settled world scene: 27.84 -> 27.28 ms a frame (3 interleaved
+/// runs each), 28.09 -> 27.49 (4 more); frame captures match.
+pub(super) fn sbuffer_width() -> u32 {
+    static W: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if vendor_switch(&W, "BOGDY_VEC_SBUFFER") { 4 } else { 1 }
+}
+
+/// `BOGDY_SKIP_PROCEDURAL` (on by default on an AMD host only; `0` off, any other value on): every
+/// RayQuery site's constant flags get `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`rayquery.rs`).
+/// Not in `crate::SWITCHES` (that would move the AMD key): bogdy-gpu's key adds
+/// [`super::vendor_gated_switches`] on hosts that are not AMD.
+pub(super) fn skip_procedural_on() -> bool {
+    static W: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    vendor_switch(&W, "BOGDY_SKIP_PROCEDURAL")
+}
+
+#[cfg(test)]
+mod vendor_gate_tests {
+    use super::amd_default_switch as on;
+
+    #[test]
+    fn should_be_on_when_unset_on_amd() {
+        assert!(on(None, true));
+    }
+
+    #[test]
+    fn should_be_off_when_unset_elsewhere() {
+        assert!(!on(None, false));
+    }
+
+    #[test]
+    fn should_follow_an_explicit_value_on_either_vendor() {
+        for amd in [true, false] {
+            assert!(!on(Some("0"), amd));
+            assert!(!on(Some(" 0 "), amd));
+            assert!(on(Some("1"), amd));
+            assert!(on(Some(""), amd));
+        }
+    }
 }

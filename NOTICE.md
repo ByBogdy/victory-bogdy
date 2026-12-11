@@ -35,16 +35,49 @@ as the GPL requires.
 
 - `SDL3.dll`: Simple DirectMedia Layer 3, zlib license,
   <https://github.com/libsdl-org/SDL>.
-- AMD FidelityFX (FSR) and NVIDIA DLSS runtime files, under their vendors'
-  own licenses.
+- `D3D12\D3D12Core.dll` (V2.1 on): Microsoft DirectX Agility SDK 1.620.2,
+  unmodified x64 binary from the `Microsoft.Direct3D.D3D12` NuGet package
+  (SHA-256 `70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0`),
+  <https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2>. The
+  package's `distributable files.txt` names it ("You may distribute the
+  following files: D3D12Core.dll ..."), and its license
+  (`licenses\DirectX-Agility-SDK-LICENSE.txt`) grants: "Distributables. You
+  may copy and distribute the object code form of the software listed in the
+  distributables file list in the software; and Third Party Distribution. You
+  may permit distributors of your applications to copy and distribute any of
+  this distributable code you elect to distribute with your applications."
+  Its use stays subject to those Microsoft terms; Microsoft does not endorse
+  this program.
+- `fsr\amd_fidelityfx_loader_dx12.dll`, `fsr\amd_fidelityfx_upscaler_dx12.dll`,
+  `fsr\amd_fidelityfx_framegeneration_dx12.dll` (V2.1 on): AMD FidelityFX SDK
+  2.4.0 signed binaries (`Kits/FidelityFX/signedbin`), unmodified (SHA-256
+  `e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb`,
+  `aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace`,
+  `e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6`),
+  <https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0>.
+  The SDK's `Kits/FidelityFX/docs/license.md` lists them under the MIT
+  license: "Copyright (C) Advanced Micro Devices, Inc. All rights reserved.
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to
+  deal in the Software without restriction, including without limitation the
+  rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+  sell copies of the Software ... The above copyright notice and this
+  permission notice shall be included in all copies or substantial portions
+  of the Software." Full text: `licenses\AMD-FidelityFX-SDK-2.4.0-license.md`.
+- NVIDIA DLSS runtime files are not shipped: the launcher downloads them from
+  NVIDIA, under NVIDIA's own license.
 - Microsoft Visual C++ runtime files, under Microsoft's redistribution
-  terms.
+  terms (where a package ships them).
 
 ## Third-party code in the source
 
 - mimalloc, Copyright (c) Microsoft Corporation, Daan Leijen, MIT license,
   <https://github.com/microsoft/mimalloc>: built into the program as its own
   code's heap since V1.2, through the `mimalloc` Rust crate (MIT).
+- libdeflate 1.27, Copyright 2016 Eric Biggers, Copyright 2024 Google LLC, MIT
+  license, <https://github.com/ebiggers/libdeflate>: its decompression sources
+  in `third-party/libdeflate-1.27` (its `COPYING` beside them) are built into
+  the program by the `bogdy-deflate` crate; used only with `BOGDY_LIBDEFLATE=1`.
 - AMD Radeon Anti-Lag 2 SDK (`ffx_antilag2_dx12.h`), Copyright (c) 2024
   Advanced Micro Devices, Inc., MIT license,
   <https://github.com/GPUOpen-LibrariesAndSDKs/AntiLag2-SDK>: its interface
