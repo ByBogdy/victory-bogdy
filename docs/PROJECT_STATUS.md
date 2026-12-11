@@ -1,6 +1,6 @@
 # Project status
 
-> **Current (2026-12-10):** [V2.0](https://github.com/ByBogdy/victory-bogdy/releases/tag/v2.0.0) is the recommended release (AMD Radeon path tested in gameplay, NVIDIA GeForce path experimental); V1.8 is the previous one. Use [Launcher 1.4.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/launcher-v1.4.1), which installs the AMD FSR and `D3D12Core.dll` files V2.0 needs. The sections below are the historical log.
+> **Current (2026-12-12):** [V2.1](https://github.com/ByBogdy/victory-bogdy/releases/tag/v2.1.0) is the only recommended release (AMD Radeon path tested in gameplay, NVIDIA GeForce path experimental and untested on NVIDIA hardware); older versions are pre-releases. The V2.1 ZIP includes the AMD FSR, `D3D12Core.dll` and SDL3 files and its scripts download a missing one with a pinned SHA-256. Known and not fixed: far-distance blur, especially trees. The sections below are the historical log.
 
 ## Beta.19 AMD released — 2026-12-03
 

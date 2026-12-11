@@ -9,13 +9,14 @@ const TEXT = {
   es: {
     skip: 'Ir al contenido', 'nav.live': 'En vivo', 'nav.fps': 'FPS', 'nav.history': 'Historia', 'nav.releases': 'Versiones', 'nav.install': 'Instalar', 'nav.status': 'Estado', 'nav.pc': 'PC de pruebas', 'pc.parts': 'Componentes', 'pc.setup': 'Configuración', 'pc.more': 'Todos los detalles',
     'hero.h': 'VIctory Bogdy para AMD y NVIDIA',
-    'hero.p': 'Runtime de código abierto para Windows. V2.0 incorpora una ruta para AMD Radeon, probada en partida, y una ruta experimental para NVIDIA GeForce.',
+    'hero.p': 'Runtime de código abierto para Windows. V2.1 trae una ruta para AMD Radeon, probada en partida, y una ruta experimental para NVIDIA GeForce.',
     'report.h': 'Informes de rendimiento', 'report.p': 'Indica tu GPU, versión, ajustes y recorrido. Puedes pegar un fragmento depurado o adjuntar un log o una captura. Los informes y adjuntos son públicos.', 'report.cta': 'Enviar informe de rendimiento',
-    'file.v20': 'V2.0 para AMD y NVIDIA experimental. V1.8 sigue disponible como referencia AMD.', 'file.v18': 'V1.8 · ZIP para Ryzen e Intel desde Haswell',
+    'file.v20': 'V2.1 para AMD y NVIDIA experimental. La V2.0 sigue disponible como prelanzamiento.', 'file.v18': 'V2.0 (prelanzamiento) · ZIP para Ryzen e Intel desde Haswell',
     'hero.launcher': 'Descargar el launcher', 'hero.need': 'Necesitas tu propia copia autorizada del juego y tus tablas BCPack: el proyecto no incluye archivos del juego.',
     'tile.latest': 'Versión recomendada', 'tile.launcher': 'Launcher', 'tile.count': 'Versiones publicadas', 'tile.downloads': 'Descargas en GitHub', 'tile.stars': 'Estrellas',
     'live.h': 'En vivo desde GitHub', 'live.feed': 'Últimos cambios', 'live.news': 'Último aviso del proyecto', 'live.all': 'Todos los cambios', 'live.at': 'Actualizado a las ', 'live.load': 'Cargando…', 'live.fail': 'GitHub no responde ahora; se reintentará en unos minutos.',
     'live.commit': 'Cambio en el código', 'live.pr': 'Pull request', 'live.merged': 'integrado', 'live.open': 'abierto', 'live.closed': 'cerrado', 'live.release': 'Versión publicada', 'live.issues': 'Incidencias abiertas',
+    'vram.h': 'Memoria gráfica (VRAM)', 'vram.p': 'Pico de uso de VRAM en las pruebas del mismo PC de 16 GB: la V2.1 deja margen frente a la V2.0.', 'vram.cap': 'Un solo PC. El porcentaje es el pico medido durante la sesión; con otra tarjeta, otra resolución u otros ajustes cambia.',
     'fps.h': 'FPS reales medidos', 'fps.p': 'Rango de FPS dentro del mundo en cada versión, en un solo PC y sin contar los fotogramas generados. Pasa por una barra para ver las condiciones.',
     'fps.cap': 'Son observaciones de partidas, no un benchmark controlado: las escenas, la carga y el modo de imagen cambian entre versiones. Compara solo dentro del mismo modo, y con cuidado.',
     'fps.table': 'Ver los datos en una tabla', 'fps.goal': 'Objetivo: 30', 'col.v': 'Versión', 'col.f': 'FPS reales', 'col.m': 'Modo de imagen', 'col.n': 'Condiciones',
@@ -32,13 +33,14 @@ const TEXT = {
   en: {
     skip: 'Skip to content', 'nav.live': 'Live', 'nav.fps': 'FPS', 'nav.history': 'History', 'nav.releases': 'Releases', 'nav.install': 'Install', 'nav.status': 'Status', 'nav.pc': 'Test PC', 'pc.parts': 'Components', 'pc.setup': 'Settings', 'pc.more': 'Full details',
     'hero.h': 'VIctory Bogdy for AMD and NVIDIA',
-    'hero.p': 'An open-source Windows runtime. V2.0 adds a gameplay-tested AMD Radeon path and an experimental NVIDIA GeForce path.',
+    'hero.p': 'An open-source Windows runtime. V2.1 brings a gameplay-tested AMD Radeon path and an experimental NVIDIA GeForce path.',
     'report.h': 'Performance reports', 'report.p': 'Include your GPU, runtime version, settings and route. Paste a sanitized excerpt or attach a log or screenshot. Reports and attachments are public.', 'report.cta': 'Send a performance report',
-    'file.v20': 'V2.0 for AMD and experimental NVIDIA. V1.8 remains available as the AMD reference.', 'file.v18': 'V1.8 · ZIP for Ryzen and Intel since Haswell',
+    'file.v20': 'V2.1 for AMD and experimental NVIDIA. V2.0 remains available as a pre-release.', 'file.v18': 'V2.0 (pre-release) · ZIP for Ryzen and Intel since Haswell',
     'hero.launcher': 'Download the launcher', 'hero.need': 'You need your own authorized copy of the game and your BCPack tables: the project includes no game files.',
     'tile.latest': 'Recommended version', 'tile.launcher': 'Launcher', 'tile.count': 'Versions released', 'tile.downloads': 'GitHub downloads', 'tile.stars': 'Stars',
     'live.h': 'Live from GitHub', 'live.feed': 'Latest changes', 'live.news': 'Latest project notice', 'live.all': 'All changes', 'live.at': 'Updated at ', 'live.load': 'Loading…', 'live.fail': 'GitHub is not answering now; it will be tried again in a few minutes.',
     'live.commit': 'Code change', 'live.pr': 'Pull request', 'live.merged': 'merged', 'live.open': 'open', 'live.closed': 'closed', 'live.release': 'Version released', 'live.issues': 'Open issues',
+    'vram.h': 'Graphics memory (VRAM)', 'vram.p': 'Peak VRAM use in the runs on the same 16 GB PC: V2.1 leaves headroom against V2.0.', 'vram.cap': 'One PC. The percentage is the peak measured during the session; another card, resolution or settings changes it.',
     'fps.h': 'Measured real FPS', 'fps.p': 'The in-world FPS range of each version, on one PC and without generated frames. Point at a bar to see the conditions.',
     'fps.cap': 'These are observations from play sessions, not a controlled benchmark: scenes, load and picture mode change between versions. Compare only within one mode, and with care.',
     'fps.table': 'See the data as a table', 'fps.goal': 'Goal: 30', 'col.v': 'Version', 'col.f': 'Real FPS', 'col.m': 'Picture mode', 'col.n': 'Conditions',
@@ -87,8 +89,28 @@ function tip(event, text) {
   box.style.top = `${Math.max(8, r.top - box.offsetHeight + 24)}px`;
 }
 
+function drawVram() {
+  const W = 1000, rowH = 56, T = 16, L = 90, R = 24, H = T + rowH * VRAM.length + 36;
+  const x = (v) => L + (W - L - R) * (v / 100);
+  const s = svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'group', 'aria-label': t('vram.h') });
+  for (const v of [0, 25, 50, 75, 100]) {
+    s.append(svg('line', { x1: x(v), x2: x(v), y1: T - 6, y2: H - 28, class: v === 100 ? 'goal' : 'grid' }), svg('text', { x: x(v), y: H - 10, 'text-anchor': 'middle' }, `${v}%`));
+  }
+  VRAM.forEach((r, i) => {
+    const y = T + i * rowH, text = `${r.v}: ${r.lo === r.hi ? r.lo : `${r.lo}-${r.hi}`}%\n${r[lang]}`;
+    const g = svg('g', { class: 'hit', tabindex: 0, role: 'img', 'aria-label': text });
+    g.append(svg('text', { x: L - 12, y: y + 28, 'text-anchor': 'end', class: 'val' }, r.v),
+      svg('rect', { class: 'bar', x: L, y: y + 8, width: x(r.hi) - L, height: 30, rx: 5 }),
+      svg('text', { x: x(r.hi) - 10, y: y + 28, 'text-anchor': 'end', class: 'val' }, `${r.lo === r.hi ? r.lo : `${r.lo}-${r.hi}`}%`));
+    g.addEventListener('pointerenter', (e) => tip(e, text)); g.addEventListener('pointerleave', (e) => tip(e));
+    g.addEventListener('focus', (e) => tip(e, text)); g.addEventListener('blur', (e) => tip(e));
+    s.append(g);
+  });
+  $('#vram-chart').replaceChildren(s);
+}
+
 function drawChart() {
-  const W = 1000, H = 330, L = 34, R = 8, T = 34, B = 48, top = 32;
+  const W = 1000, H = 330, L = 34, R = 8, T = 34, B = 48, top = 36;
   const y = (v) => T + (H - T - B) * (1 - v / top);
   const step = (W - L - R) / FPS.length;
   const s = svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'group', 'aria-label': t('fps.h') });
@@ -142,7 +164,7 @@ function drawReleases() {
     if (exe) files.push(fileRow(launchers[0], exe, 'file.exe'));
   }
   // The recommended version (data.js RECOMMENDED): the one that runs best, shown before the newest beta.
-  const previous = sorted.find((r) => r.tag === 'v1.8.0');
+  const previous = sorted.find((r) => r.tag === 'v2.0.0');
   const rec = sorted.find((r) => r.tag === RECOMMENDED) || previous;
   if (rec && rec !== betas[0]) {
     if (rec.tag === RECOMMENDED) files.push(el('p', 'sub', t('file.v20')));
@@ -208,7 +230,7 @@ function render() {
   $('#pc-parts').replaceChildren(...specs(PC_PARTS));
   $('#pc-setup').replaceChildren(...specs(PC_SETUP));
   $('#faqs').replaceChildren(...FAQ.map((f) => { const d = el('details'); d.append(el('summary', '', pick(f)[0]), el('p', '', pick(f)[1])); return d; }));
-  drawChart(); drawReleases(); drawLive();
+  drawChart(); drawVram(); drawReleases(); drawLive();
 }
 
 async function ask(path) {

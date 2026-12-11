@@ -1,5 +1,16 @@
 # Changelog
 
+## V2.1.0 - 2026-12-12
+
+- Engine V2.1.0 (build commit `252ecae0`, source release `a86d67cc`): the only recommended release; V2.0 and earlier are pre-releases.
+- Measured on one PC (Ryzen 5 3600X + RX 9060 XT, 2560x1440, FSR 4.1), V2.0 -> V2.1: light 27.6-31.2 -> 32.8, medium 23.7-25.0 -> 28.3, dense 19.5-20.8 -> 25.2 (few windows), 8,000+ draws 17.1-17.3 -> 19.6 (few windows). Graphics memory peak 94-95% -> 65%. Frames over 50 ms 875-1,355 -> 170. 0 hangs, 0 errors; longest stable run 22 minutes. Not a promise for other PCs.
+- CPU work: per-thread queues, dedicated main thread, larp #4169, #4371, #4448, #5409, #4620, vodka CPU ports, libdeflate 1.27, framepace #153.
+- AMD-only shader improvements (framepace #154, #155, #157), VRAM control, HDR10, FSR 4.1 with frame generation.
+- Automatic dependency check with pinned SHA-256 (`scripts\CHECK_DEPS_AMD.ps1`) and a self-contained ZIP; Bogdy Menu (F2) stays an optional launcher toggle.
+- NVIDIA remains a separate experimental path, untested on NVIDIA hardware.
+- Known: the first start prepares shaders and takes a long time (about 40 minutes on the test PC); far-distance blur (trees) is not fixed.
+- Notes: https://github.com/ByBogdy/victory-bogdy/releases/tag/v2.1.0 and `docs/releases/v2.1.0.md`.
+
 ## Launcher 1.4.1 - 2026-12-10
 
 - Fixes "Missing DLLs" when playing V2.0: after installing V2.0 and before Play, the launcher downloads the AMD FSR DLLs (official FidelityFX SDK, `fsr\`) from AMD and Microsoft's `D3D12Core.dll` (DirectX Agility SDK 1.620.2, `D3D12\`) from Microsoft, beside `victory-amd.exe`, and verifies them against pinned SHA-256 values.

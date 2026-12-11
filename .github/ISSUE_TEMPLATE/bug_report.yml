@@ -1,5 +1,5 @@
 name: Bug report / Informe de error
-description: A problem with a beta or the launcher / Un fallo de una beta o del launcher
+description: A problem with a version or the launcher / Un fallo de una versión o del launcher
 labels: [bug]
 body:
   - type: markdown
@@ -11,8 +11,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: Beta and launcher version / Versión de la beta y del launcher
-      placeholder: beta.22, launcher 0.3.0
+      label: Version and launcher version / Versión y versión del launcher
+      placeholder: V2.1.0, launcher 1.4.1
     validations:
       required: true
   - type: input
