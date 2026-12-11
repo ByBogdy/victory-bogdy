@@ -407,6 +407,17 @@ pub const fn size(width: u32, height: u32) -> f64 {
     (width as u64 * 65536 + height as u64) as f64
 }
 
+/// The title's UI size for an output size `(w, h)`: 2160 high, as the
+/// title's UI is made for, and of the output's aspect, the width even;
+/// 3840x2160 for every 16:9 size.
+pub fn ui_size_for(w: u32, h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || u64::from(w) * 9 == u64::from(h) * 16 {
+        return (3840, 2160);
+    }
+    let width = (u64::from(w) * 2160).div_ceil(u64::from(h));
+    ((width.next_multiple_of(2) as u32).clamp(640, 7680), 2160)
+}
+
 /// The width and the height of a number made by [`size`].
 pub fn size_of(v: f64) -> (u32, u32) {
     let n = v as u64;
@@ -1268,6 +1279,18 @@ pub fn offered(gpu: Gpu) -> Vec<&'static Setting> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ui_is_2160_high_and_of_the_outputs_aspect() {
+        for (w, h) in [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)] {
+            assert_eq!(ui_size_for(w, h), (3840, 2160));
+        }
+        assert_eq!(ui_size_for(3440, 1440), (5160, 2160));
+        assert_eq!(ui_size_for(5120, 1440), (7680, 2160));
+        assert_eq!(ui_size_for(2560, 1080), (5120, 2160));
+        assert_eq!(ui_size_for(3840, 1600), (5184, 2160));
+        assert_eq!(ui_size_for(5120, 2160), (5120, 2160));
+    }
 
     #[test]
     fn should_name_each_pad_option_after_its_button() {

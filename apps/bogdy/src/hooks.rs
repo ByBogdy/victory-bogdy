@@ -222,15 +222,17 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
-/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
+/// Computes the 2 MiB-aligned UI memory pool size for two legacy UI surfaces
+/// of the title's UI size (3840x2160 at 16:9, `bogdy_hle::settings::ui_size_for`)
+/// plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
 /// remain unused in this pool (Issues #7 & #14).
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
     let surface_64k = |sw: u32, sh: u32| -> u64 {
         u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
     };
-    let total = surface_64k(3840, 2160) * 2 + surface_64k(w, h) * 2;
+    let (uw, uh) = bogdy_hle::settings::ui_size_for(w, h);
+    let total = surface_64k(uw, uh) * 2 + surface_64k(w, h) * 2;
     total.next_multiple_of(2 << 20) as u32
 }
 
@@ -410,6 +412,9 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+        // Wider than 16:9: UI surfaces 5160x2160 and 7680x2160 (both ran without the assert).
+        assert_eq!(ui_pool_bytes_for(3440, 1440), 0x0800_0000); // 128 MiB
+        assert_eq!(ui_pool_bytes_for(5120, 1440), 0x0BC0_0000); // 188 MiB
     }
 }
 

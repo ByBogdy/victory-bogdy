@@ -807,6 +807,27 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
+/// The size the title lays its UI out in at an output size `(w, h)` other
+/// than 3840x2160 (its legacy UI flag, +0x638, and size, +0x63C/+0x640):
+/// 2160 high and of the output's aspect (3840x2160 at 16:9; 3440x1440
+/// 5160x2160, 5120x1440 7680x2160). The title anchors its menus and HUD to
+/// that size's edges at their 16:9 scale, so at 21:9 or 32:9 they reach the
+/// picture's edges, and the UI plane it presents has the picture's aspect.
+/// `BOGDY_UI_SIZE=WxH` gives another (3840x2160: the UI kept to 16:9).
+pub fn ui_size_for(w: u32, h: u32) -> (u32, u32) {
+    static GIVEN: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    let given = *GIVEN.get_or_init(|| {
+        std::env::var("BOGDY_UI_SIZE")
+            .ok()
+            .and_then(|v| {
+                let (w, h) = v.trim().split_once(['x', 'X'])?;
+                Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+            })
+            .filter(|&(w, h): &(u32, u32)| (640..=7680).contains(&w) && (360..=4320).contains(&h))
+    });
+    given.unwrap_or_else(|| bogdy_game::settings::ui_size_for(w, h))
+}
+
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `BOGDY_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
@@ -1295,9 +1316,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
+                    let (uw, uh) = ui_size_for(w, h);
                     write(block, 0x638, Kind::Bool, 1.0);
-                    write(block, 0x63C, Kind::U32, 3840.0);
-                    write(block, 0x640, Kind::U32, 2160.0);
+                    write(block, 0x63C, Kind::U32, f64::from(uw));
+                    write(block, 0x640, Kind::U32, f64::from(uh));
                 }
             }
             Target::UpscalerScale
