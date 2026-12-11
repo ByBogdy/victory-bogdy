@@ -32,6 +32,17 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
 
+/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`: OR'd into every query's constant flags (its
+/// `AllocateRayQuery` and `TraceRayInline`). The host builds only triangle geometry
+/// (`bogdy-gpu`'s `rt.rs`: every geometry is `D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES`, no
+/// AABBs), so no candidate is ever procedural and the driver may drop that path.
+const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+
+/// The constant ray flags a site's query is allocated and traced with.
+fn query_flags(site: &sites::Site) -> u32 {
+    site.flags | SKIP_PROCEDURAL_PRIMITIVES
+}
+
 /// What [`Lower::ray_query`] gives.
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
@@ -121,7 +132,7 @@ impl<'a> Lower<'a> {
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let flags = self.s.m.i32(site.flags);
+        let flags = self.s.m.i32(query_flags(site));
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
         let mut args = vec![rq, handle, flags, mask];
@@ -235,7 +246,7 @@ impl<'a> Lower<'a> {
         let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
-        let flags = self.s.m.i32(site.flags);
+        let flags = self.s.m.i32(query_flags(site));
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let valid = self.ray_valid(tmin, tmax, origin, direction);
         let traced = match guard {
