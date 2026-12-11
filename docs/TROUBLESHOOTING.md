@@ -2,11 +2,11 @@
 
 [Español](TROUBLESHOOTING.es.md)
 
-Known faults of V2.0, V1 and the betas, with what to do about each. "Known" does not mean fixed.
+Known faults of V2.1, V2.0, V1 and the betas, with what to do about each. "Known" does not mean fixed.
 
 ## Supported graphics cards
 
-V2.0 has an AMD Radeon path, tested in gameplay, and an experimental NVIDIA GeForce path; the notes below are about AMD cards. The AMD path needs an **AMD Radeon RX 6000 (RDNA 2) or newer** card. RX 7000 (RDNA 3) and RX 9000 (RDNA 4) cards are supported too. On RX 6000 cards the game detects RDNA 2 by itself and applies fixes for it. They are not tested on our PC yet, and they share the in-world crash described below.
+V2.1 has an AMD Radeon path, tested in gameplay, and an experimental NVIDIA GeForce path (untested on NVIDIA hardware); the notes below are about AMD cards. The AMD path needs an **AMD Radeon RX 6000 (RDNA 2) or newer** card. RX 7000 (RDNA 3) and RX 9000 (RDNA 4) cards are supported too. On RX 6000 cards the game detects RDNA 2 by itself and applies fixes for it. They are not tested on our PC yet, and they share the in-world crash described below.
 
 **RX 5000 cards (RDNA 1: RX 5500, 5600, 5700) are not supported.** They lack two things the game needs: mesh shaders, which draw part of the world, and D3D12 enhanced barriers. On these cards the game stops at startup with `the host device has no D3D12 enhanced barriers`, or parts of the world are missing. A settings change cannot fix this. Older cards (RX 500, Vega) are not supported either.
 
@@ -19,8 +19,8 @@ V2.0 has an AMD Radeon path, tested in gameplay, and an experimental NVIDIA GeFo
 | PowerShell 7 is required | PowerShell 7 is missing. | Install it and open a new terminal. |
 | Selected runtime does not match its build manifest | Files of two versions are mixed. | Extract the release ZIP into an empty folder and keep `victory-amd.exe` and `build-info.json` together. |
 | The required local title executable is missing | The game folder is wrong or the file was renamed. | Choose the right folder and keep the original file name. |
-| Missing DLLs (V2.0) | The AMD FSR DLLs (`fsr\`) or Microsoft's `D3D12Core.dll` (`D3D12\`) are not beside `victory-amd.exe`; the ZIP does not include them. | Update to Launcher 1.4.1 and press Play: it downloads and verifies them. For a manual install, follow step 2 of the [quick start guide](QUICK_START.en.md). |
-| AMD PC SDK is missing (older betas) | The SDK step was skipped. | Use V2.0 with Launcher 1.4.1, or repeat that beta's SDK step. |
+| Missing DLLs | An AMD FSR DLL (`fsr\`), `D3D12Core.dll` (`D3D12\`) or `SDL3.dll` is not beside `victory-amd.exe` (the V2.1 ZIP includes them; an antivirus or an incomplete extraction can remove them). | Run `scripts\PLAY_AMD.ps1` again: it downloads the missing file from its maker and checks a pinned SHA-256 (`VICTORY_NO_AUTO_DEPS=1` turns that off). Or extract the complete ZIP again. For V2.0, update to Launcher 1.4.1. |
+| AMD PC SDK is missing (older betas) | The SDK step was skipped. | Use V2.1, or repeat that beta's SDK step. |
 | The log names missing `libHttpClient.GDK.dll` functions (`HCInitialize`, `HCHttpCallRequestSetUrl`…) and the game exits with `0x80000003` | That library is one of the game's own files and is not in the selected game folder. The public Microsoft GDK does not provide it, and there is no extra dependency package. | Check that the folder is the one with `game_scarlett_master.exe`, that `libHttpClient.GDK.dll` is in it, and that your antivirus has not quarantined it. Restore it from your own copy; do not download it from other sites. |
 | External format tables are not configured / cannot be read | The BCPack file is missing or its path is wrong. | Check the path in the launcher's Settings or in `VICTORY_BCPACK_TABLES`. This project does not supply that file. |
 
@@ -28,7 +28,8 @@ V2.0 has an AMD Radeon path, tested in gameplay, and an experimental NVIDIA GeFo
 
 | What you see | Why | What to do |
 | --- | --- | --- |
-| The first start takes long, or the first scenes stutter | Shaders and pipelines are being prepared. | Let the preparation finish. Do not compare FPS during it. |
+| The first start takes very long (about 40 minutes on the test PC), or the first scenes stutter | Shaders and pipelines are being prepared. It happens once; later starts are quick. | Let the preparation finish. Do not compare FPS during it. |
+| **Known issue:** far-distance vision looks blurry, especially trees, trees appear late, roads at speed can look blurry in patches | Not fixed in V2.1. We investigated streaming, sampler bias, render resolution and detail distances without a fix yet. | Nothing in the settings fixes it (native render costs about 6 FPS and does not remove it). We keep working on it. [Known-issue thread](https://github.com/ByBogdy/victory-bogdy/issues/160). |
 | Black screen at the first ray-tracing start | Ray-tracing shaders are compiling. | It can take several minutes. Ray tracing is experimental and uses more VRAM. |
 | Moving objects look double | Frame generation with a low real frame rate. | Turn frame generation off in the F1 menu. |
 | Thin lines flicker in the cutscene bars | Known picture fault. | Try the `fg-bars` experiment and compare the same scene. |
