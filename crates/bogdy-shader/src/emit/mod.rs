@@ -1103,7 +1103,9 @@ fn emit_program(
             .map(|(n, &w)| {
                 let mut s = StaticSampler::from_words(w);
                 if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
+                    // Comparison replaces the reduction: a minimum
+                    // (0x100) sampler must not become maximum (0x180).
+                    s.filter = (s.filter & !0x180) | 0x80;
                 }
                 s
             })

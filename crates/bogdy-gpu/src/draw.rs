@@ -3410,16 +3410,22 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        self.prepare_why(list, indexed, mesh).is_ok()
+    }
+
+    /// As [`State::prepare_for`], with why the draw cannot run on the host
+    /// if it cannot.
+    fn prepare_why(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Result<(), &'static str> {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return Err("skipped pipeline");
         }
         crate::pipeline::name_after_refused_view(self.pipeline as This, if mesh { "mesh" } else { "draw" });
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
+            return Err("host pipeline not ready");
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-            return false;
+            return Err("pipeline kind mismatch");
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -3427,10 +3433,10 @@ impl State {
         }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
-            return false;
+            return Err("bind failed");
         }
         if !self.input_buffers(list, p.slots, indexed) {
-            return false;
+            return Err("input or index buffer missing");
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -3440,7 +3446,7 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
-        true
+        Ok(())
     }
 
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
@@ -7080,23 +7086,23 @@ impl State {
     /// records `stride` bytes apart at title address `arguments`, and the
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
-    /// written them. False if it cannot run on the host.
+    /// written them. Why not if it cannot run on the host.
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         crate::pipeline::name_after_refused_view(self.pipeline as This, "indirect");
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Err("skipped pipeline");
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
+            return Err("rt structure builder pipeline");
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -7104,7 +7110,7 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
-            return true;
+            return Ok(());
         }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
@@ -7113,7 +7119,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Err("host pipeline not ready");
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -7143,19 +7149,19 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return false;
+            return Err("pipeline kind mismatch");
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
-            return false;
+            return Err("arguments outside title buffers");
         };
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
-                    return false;
+                    return Err("count outside title buffers");
                 }
             },
             None => None,
@@ -7165,7 +7171,7 @@ impl State {
             .flatten()
         else {
             why("no host signature");
-            return false;
+            return Err("no host command signature");
         };
         // `BOGDY_INDIRECT_LEAN=0` holds a reference of its own to the
         // signature and to the arguments' buffer for the execution, as it did
@@ -7214,7 +7220,7 @@ impl State {
             let (clamped, at) = if parts.is_some() {
                 let Some((clamped, at)) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                    return false;
+                    return Err("dispatch clamp failed");
                 };
                 (Some(clamped), at)
             } else {
@@ -7245,15 +7251,16 @@ impl State {
         };
         let (clamped, held_buffer, at) = bounded_at;
         let bounded = clamped.as_ref().or(held_buffer.as_ref()).unwrap_or(&args.buffer);
-        let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
-            _ => false,
+        let prepared = match kind {
+            DRAW | INDEXED => self.prepare_why(list, kind == INDEXED, false),
+            MESH => self.prepare_why(list, false, true),
+            DISPATCH if self.bind(list, p, true) => Ok(()),
+            DISPATCH => Err("bind failed"),
+            _ => Err("prepare failed"),
         };
-        if !ran {
-            why("prepare failed");
-            return false;
+        if let Err(reason) = prepared {
+            why(reason);
+            return Err(reason);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -7315,7 +7322,7 @@ impl State {
         } else {
             DRAWN.add(1);
         }
-        true
+        Ok(())
     }
 }
 

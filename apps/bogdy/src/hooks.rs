@@ -168,7 +168,9 @@ unsafe extern "C" fn audio_output_mode(regs: *mut bogdy_loader::callhook::Regs) 
     // SAFETY: the thunk passes its saved registers.
     let on = unsafe { (*regs).rdx } & 0xFF != 0;
     let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was {
+    if on && !was && bogdy_hle::modules::lifecycle::ending() {
+        tracing::debug!("audio: the title let its audio output go (suspending to end)");
+    } else if on && !was {
         tracing::warn!(
             "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
         );

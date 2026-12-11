@@ -2495,6 +2495,100 @@ fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     }
 }
 
+/// The bytes a typed buffer view in `format` needs its start on when made
+/// by byte offset, for the formats whose elements are not a power of two
+/// (12 bytes: their 4-byte channel, Microsoft's `D3D12RevisedCreateViews.md`);
+/// none for the others, which start on their element.
+fn typed_channel_bytes(format: DXGI_FORMAT) -> Option<u64> {
+    match format {
+        DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32B32_UINT | DXGI_FORMAT_R32G32B32_SINT => Some(4),
+        _ => None,
+    }
+}
+
+/// How many of `count` elements of `element` bytes from byte `byte_start`
+/// on lie in `width` bytes; 0 if none does (unlike [`elements_inside`], a
+/// view by byte offset with no element inside is not made).
+fn elements_inside_bytes(byte_start: u64, count: u32, element: u64, width: u64) -> u32 {
+    if element == 0 || byte_start >= width {
+        return 0;
+    }
+    let room = (width - byte_start) / element;
+    u32::try_from(room).map_or(count, |room| count.min(room))
+}
+
+/// What [`typed_by_bytes`] did.
+enum ByBytes {
+    /// The view was made by byte offset.
+    Made,
+    /// The title's view has no elements: to be left null.
+    Empty,
+    /// Not made (not such a format or start, no byte offset views, or
+    /// refused): the caller goes on as without byte offset views.
+    Not,
+}
+
+/// A typed buffer view (`format`, its `buffer` fields) `offset` bytes into
+/// `shadow` that is not on an element of it, made by byte offset into `at`
+/// where its start lies on its channels ([`typed_channel_bytes`]) and the
+/// device has byte offset views.
+fn typed_by_bytes(
+    shadow: &crate::shadow::Shadow,
+    format: DXGI_FORMAT,
+    buffer: D3D12_BUFFER_SRV,
+    offset: u64,
+    element: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> ByBytes {
+    let Some(channel) = typed_channel_bytes(format) else {
+        return ByBytes::Not;
+    };
+    let Some(byte_start) = buffer
+        .FirstElement
+        .checked_mul(element)
+        .and_then(|first| offset.checked_add(first))
+    else {
+        return ByBytes::Not;
+    };
+    if element == 0 || !byte_start.is_multiple_of(channel) {
+        return ByBytes::Not;
+    }
+    let Some(host) = host().filter(|h| crate::byteviews::available(&h.device)) else {
+        return ByBytes::Not;
+    };
+    if buffer.NumElements == 0 {
+        return ByBytes::Empty;
+    }
+    let width = shadow.host_shape().0;
+    let count = elements_inside_bytes(byte_start, buffer.NumElements, element, width);
+    let Some(size) = u64::from(count).checked_mul(element) else {
+        return ByBytes::Not;
+    };
+    let inside = byte_start.checked_add(size).is_some_and(|end| end <= width);
+    if count == 0 || !inside || !buffer_view_ok(format, 0, count, 0, false, size) {
+        return ByBytes::Not;
+    }
+    // The console has no component mapping: the default's.
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: count,
+                StructureByteStride: 0,
+                Flags: buffer.Flags,
+            },
+        },
+    };
+    if crate::byteviews::srv_at(&host.device, &shadow.buffer, &desc, byte_start, size, at) {
+        ByBytes::Made
+    } else {
+        ByBytes::Not
+    }
+}
+
 /// Diagnostics: a buffer view left null, and why (one of [`buffer_null`],
 /// named as `crate::nullviews` names it). Told at each doubling of the
 /// distinct views of a kind.
@@ -2769,6 +2863,30 @@ fn buffer_srv_on(
     if window.is_none() {
         let mut start = offset;
         if element == 0 || offset % element != 0 {
+            // A typed view of 12-byte elements need only start on its 4-byte
+            // channels when made by byte offset (`crate::byteviews::srv_at`);
+            // else (no byte offset views) on the element's grid as before.
+            if typed {
+                match typed_by_bytes(shadow, desc.Format, *buffer, offset, element, at) {
+                    ByBytes::Made => {
+                        #[cfg(feature = "diagnostics")]
+                        made_how(
+                            false,
+                            title_format,
+                            (structured.FirstElement, structured.NumElements, structured.StructureByteStride, title_raw),
+                            None,
+                            offset,
+                        );
+                        return Some((None, shift));
+                    }
+                    ByBytes::Empty => {
+                        left_null(w::NO_ELEMENTS, false, address, len, element, buffer.FirstElement);
+                        null_buffer(w::NO_ELEMENTS);
+                        return None;
+                    }
+                    ByBytes::Not => {}
+                }
+            }
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
                 once!(
@@ -2801,6 +2919,13 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    // A view of no elements is the title's own empty view, not one the host
+    // would refuse: null, not counted or said as a refusal.
+    if count == 0 {
+        left_null(w::NO_ELEMENTS, false, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        return None;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::pipeline::view_refused();
@@ -2915,6 +3040,12 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
+    // A view of no elements: null, not a refusal (as `buffer_srv_on`).
+    if count == 0 {
+        left_null(w::NO_ELEMENTS, true, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        return None;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::pipeline::view_refused();
@@ -2962,30 +3093,13 @@ fn buffer_uav(
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    let mips = u32::from(d.MipLevels).max(1);
-    let depth = u32::from(d.DepthOrArraySize).max(1);
-    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
-    let dimension = words[1];
-    let ok = if unordered {
-        let mip = words[at];
-        match dimension {
-            // Texture1D, Texture2D.
-            2 | 4 => mip < mips,
-            // Their arrays.
-            3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
-            // Texture3D: slices of the mip.
-            8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
-            _ => true,
-        }
-    } else {
-        match dimension {
-            // Texture1D, Texture2D, Texture3D, a cube.
-            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
-            // Texture1D and Texture2D arrays.
-            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
-            _ => true,
-        }
-    };
+    let ok = view_in_bounds(
+        words,
+        at,
+        unordered,
+        u32::from(d.MipLevels),
+        u32::from(d.DepthOrArraySize),
+    );
     if !ok {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
@@ -3002,6 +3116,47 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
         }
     }
     ok
+}
+
+/// [`in_texture`] for a texture of `mips` mips and `depth` slices (array
+/// layers, or depth for a 3D texture).
+fn view_in_bounds(words: &[u32; 10], at: usize, unordered: bool, mips: u32, depth: u32) -> bool {
+    let mips = mips.max(1);
+    let depth = depth.max(1);
+    let within = |first: u32, count: u32, of: u32| {
+        first < of && (count == u32::MAX || (count > 0 && count <= of - first))
+    };
+    let dimension = words[1];
+    if unordered {
+        let mip = words[at];
+        match dimension {
+            // Texture1D, Texture2D.
+            2 | 4 => mip < mips,
+            // Their arrays.
+            3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
+            // Texture3D: slices of the mip.
+            8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
+            _ => true,
+        }
+    } else {
+        match dimension {
+            // Texture1D, Texture2D, Texture3D.
+            2 | 4 | 8 => within(words[at], words[at + 1], mips),
+            // A cube: its six faces too.
+            9 => within(words[at], words[at + 1], mips) && depth >= 6,
+            // Texture1D and Texture2D arrays.
+            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            // A cube array (`D3D12_TEXCUBE_ARRAY_SRV`: MostDetailedMip,
+            // MipLevels, First2DArrayFace, NumCubes): six faces a cube.
+            10 => {
+                within(words[at], words[at + 1], mips)
+                    && words[at + 3]
+                        .checked_mul(6)
+                        .is_some_and(|faces| within(words[at + 2], faces, depth))
+            }
+            _ => true,
+        }
+    }
 }
 
 /// A view's description as dwords.
@@ -3900,6 +4055,58 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 #[cfg(test)]
+mod view_bounds_tests {
+    use super::view_in_bounds;
+
+    /// A shader view's dwords: its dimension and its union from dword 4.
+    fn srv(dimension: u32, union: [u32; 4]) -> [u32; 10] {
+        let mut words = [0u32; 10];
+        words[1] = dimension;
+        words[4..8].copy_from_slice(&union);
+        words
+    }
+
+    #[test]
+    fn a_cube_view_needs_six_faces() {
+        let cube = srv(9, [0, u32::MAX, 0, 0]);
+        assert!(view_in_bounds(&cube, 4, false, 1, 6));
+        assert!(!view_in_bounds(&cube, 4, false, 1, 5));
+        assert!(
+            !view_in_bounds(&srv(9, [1, 1, 0, 0]), 4, false, 1, 6),
+            "mip past the last"
+        );
+    }
+
+    #[test]
+    fn a_cube_array_view_needs_six_faces_a_cube() {
+        // First2DArrayFace 0, two cubes: twelve faces.
+        let two = srv(10, [0, 1, 0, 2]);
+        assert!(view_in_bounds(&two, 4, false, 1, 12));
+        assert!(!view_in_bounds(&two, 4, false, 1, 11));
+        // From face 6, one cube: faces 6..12.
+        let later = srv(10, [0, 1, 6, 1]);
+        assert!(view_in_bounds(&later, 4, false, 1, 12));
+        assert!(!view_in_bounds(&later, 4, false, 1, 11));
+        assert!(
+            !view_in_bounds(&srv(10, [0, 1, 12, 1]), 4, false, 1, 12),
+            "first face past the last"
+        );
+        assert!(
+            !view_in_bounds(&srv(10, [0, 1, 0, 0]), 4, false, 1, 12),
+            "no cubes"
+        );
+        assert!(
+            !view_in_bounds(&srv(10, [0, 1, 0, u32::MAX]), 4, false, 1, 12),
+            "face count overflows"
+        );
+        assert!(
+            !view_in_bounds(&srv(10, [2, 1, 0, 1]), 4, false, 2, 6),
+            "mip past the last"
+        );
+    }
+}
+
+#[cfg(test)]
 mod sampler_guard_tests {
     use super::sampler_left_out_of_views;
     use crate::descriptor::View;
@@ -4088,3 +4295,40 @@ mod null_uav_tests {
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
     }
+
+#[cfg(test)]
+mod byte_view_tests {
+    use super::*;
+
+    /// Only the 12-byte typed formats start on their 4-byte channels by byte
+    /// offset; power-of-two formats keep to their element.
+    #[test]
+    fn should_give_channel_bytes_for_12_byte_typed_formats_only() {
+        for format in [DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32_SINT] {
+            assert_eq!(typed_channel_bytes(format), Some(4), "{format:?}");
+        }
+        for format in [DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32_TYPELESS] {
+            assert_eq!(typed_channel_bytes(format), None, "{format:?}");
+        }
+    }
+
+    /// The logged off-element starts (8 bytes past an element of 12, on a
+    /// 4-byte channel) keep their count inside the buffer, are cut at its
+    /// end, and read nothing from its end on.
+    #[test]
+    fn should_count_elements_inside_by_byte_start() {
+        for start in [124_544u64, 18_320, 98_528] {
+            assert_eq!(start % 12, 8, "off an element of 12");
+            assert!(start.is_multiple_of(4), "on a channel");
+            assert_eq!(elements_inside_bytes(start, 100, 12, 1 << 20), 100);
+            assert_eq!(elements_inside_bytes(start, 100, 12, start + 12 * 10 + 5), 10, "cut at the end");
+            assert_eq!(elements_inside_bytes(start, 3, 12, start + 12 * 3), 3, "fits exactly");
+            assert_eq!(elements_inside_bytes(start, 3, 12, start + 11), 0, "no whole element inside");
+            assert_eq!(elements_inside_bytes(start, 3, 12, start), 0, "at the end");
+            assert_eq!(elements_inside_bytes(start, 3, 12, start - 4), 0, "past the end");
+        }
+        assert_eq!(elements_inside_bytes(0, 5, 0, 64), 0, "no element size");
+        assert_eq!(elements_inside_bytes(0, 0, 12, 64), 0, "no elements");
+        assert_eq!(elements_inside_bytes(0, u32::MAX, 1, u64::MAX), u32::MAX, "room past u32");
+    }
+}

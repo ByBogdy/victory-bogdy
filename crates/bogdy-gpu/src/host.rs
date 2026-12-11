@@ -1950,6 +1950,17 @@ fn create() -> windows::core::Result<Host> {
         name(&compute_fence, || "host compute queue fence".into());
         name(&copy_fence, || "host copy queue fence".into());
         name(&tiles_fence, || "host tile mapping fence".into());
+        // With the debug layer on, its messages name the queue they are about
+        // (not "Unnamed ID3D12CommandQueue Object") even where `names_on` is off.
+        if debug && !names_on() {
+            for (q, text) in [
+                (&queue, "host graphics queue"),
+                (&compute, "host compute queue"),
+                (&copy_queue, "host copy queue"),
+            ] {
+                let _ = q.SetName(&windows::core::HSTRING::from(text));
+            }
+        }
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -11942,8 +11953,8 @@ impl HostList {
     /// card runs the same work without the list's start and end, about
     /// 6 µs each on an RX 7900 XTX (`BOGDY_CARD_TIMES`: 1.6 ms a frame
     /// between lists of one submission, most after lists with no draw or
-    /// dispatch; 290 such lists a frame in a diagnostics run). Opt-in:
-    /// `BOGDY_SKIP_EMPTY_LISTS=1`; never while the card's time is measured
+    /// dispatch; 290 such lists a frame in a diagnostics run). On by
+    /// default (`BOGDY_SKIP_EMPTY_LISTS=0` turns it off); never while the card's time is measured
     /// (its lists' timestamps are read when they land).
     pub(crate) fn skippable(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
